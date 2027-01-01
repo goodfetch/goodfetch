@@ -445,6 +445,14 @@ not_journey = "part"
 status = "active"
 
 [[story]]
+id = 74
+title = "As a developer, I want `run.trace()` to give me the same trace the Timeline reads, so that a CI job keeps it beside its logs (ADR 0102)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
 id = 91
 title = "As a user, I want a Session source refused where its kind is not allowed, `domains` required and `*` taken only when typed, so that a login never leaves by accident (ADR 0056)."
 milestone = "M3 Browser automation"

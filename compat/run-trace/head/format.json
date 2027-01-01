@@ -1,0 +1,379 @@
+{
+  "name": "run-trace",
+  "schema": {
+    "$defs": {
+      "NoTraceMark": {
+        "description": "Mark indicating a Run kept no trace.",
+        "properties": {
+          "folder": {
+            "arrived_in": "0.1",
+            "description": "Optional trace folder path.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mark": {
+            "arrived_in": "0.1",
+            "description": "Constant mark (`\"no_trace\"`).",
+            "type": "string"
+          },
+          "reason": {
+            "arrived_in": "0.1",
+            "description": "Why no trace was kept.",
+            "type": "string"
+          },
+          "stopped_at": {
+            "arrived_in": "0.1",
+            "description": "Optional RFC 3339 stop time.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "mark",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "ProtocolVersion": {
+        "description": "A version `major.minor` (ADR 0030).",
+        "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$",
+        "type": "string"
+      },
+      "RunId": {
+        "description": "A Run ID (ADR 0036): lowercase letters, digits, `.`, `_` and `-`, starting and ending with a letter or a digit, never a name Windows reserves for a device.",
+        "pattern": "^[a-z0-9]([a-z0-9._-]{0,126}[a-z0-9])?$",
+        "type": "string"
+      },
+      "RunTraceManifest": {
+        "description": "Registered `run-trace` contract format manifest (`manifest.json`, ADRs 0031,\n0066 and 0102): packaged inside every Run trace archive `run.trace` writes\nand read before any step or artifact bytes are delivered.",
+        "properties": {
+          "ended": {
+            "arrived_in": "0.1",
+            "description": "Whether the Run had ended when this trace archive was captured.",
+            "type": "boolean"
+          },
+          "files": {
+            "arrived_in": "0.1",
+            "default": [],
+            "description": "Every archive member file (excluding `manifest.json`), sorted by path.",
+            "items": {
+              "$ref": "#/$defs/TraceArchiveFile"
+            },
+            "type": "array"
+          },
+          "format_version": {
+            "$ref": "#/$defs/ProtocolVersion",
+            "arrived_in": "0.1",
+            "description": "The `run-trace` format version this archive was written in."
+          },
+          "gaps": {
+            "arrived_in": "0.1",
+            "description": "Declared missing or degraded Timeline ranges for this trace.",
+            "items": {
+              "$ref": "#/$defs/TraceGap"
+            },
+            "type": "array"
+          },
+          "har_file": {
+            "arrived_in": "0.1",
+            "description": "Archive-relative path to the synthesized HAR 1.2 log (`trace.har`), when present.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "masking": {
+            "$ref": "#/$defs/TraceMasking",
+            "arrived_in": "0.1",
+            "description": "Capture-time masking provenance and verified member-mapping digest."
+          },
+          "no_trace": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/NoTraceMark"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "arrived_in": "0.1",
+            "description": "Optional `no_trace` stop mark (for example `storage_critical` or `write_failed`)."
+          },
+          "plan_only": {
+            "arrived_in": "0.1",
+            "description": "Whether this archive carries only required Plan evidence (`plan.json`).",
+            "type": "boolean"
+          },
+          "requests_file": {
+            "arrived_in": "0.1",
+            "description": "Archive-relative path to the request log (`requests.jsonl`), when present.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_id": {
+            "$ref": "#/$defs/RunId",
+            "arrived_in": "0.1",
+            "description": "The Run's ID."
+          },
+          "segments": {
+            "arrived_in": "0.1",
+            "default": [],
+            "description": "Ordered Timeline segments included in this archive.",
+            "items": {
+              "$ref": "#/$defs/TraceSegmentEntry"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "format_version",
+          "run_id",
+          "masking",
+          "ended",
+          "plan_only"
+        ],
+        "type": "object"
+      },
+      "TraceArchiveFile": {
+        "description": "One member file inside a registered `run-trace` archive (excluding `manifest.json`).",
+        "properties": {
+          "digest": {
+            "arrived_in": "0.1",
+            "description": "Lowercase SHA-256 hex digest of the member bytes.",
+            "type": "string"
+          },
+          "path": {
+            "arrived_in": "0.1",
+            "description": "Archive-relative POSIX path (for example `segment-000001.jsonl` or `trace.har`).",
+            "type": "string"
+          },
+          "size": {
+            "arrived_in": "0.1",
+            "description": "Exact byte length of the member file.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path",
+          "size",
+          "digest"
+        ],
+        "type": "object"
+      },
+      "TraceGap": {
+        "description": "Missing or degraded Timeline range recorded at segment eviction, oversized\nentry bounding, storage pressure, or diagnostic write failure (ADRs 0031 and 0122).",
+        "properties": {
+          "dropped_entries": {
+            "arrived_in": "0.1",
+            "description": "Optional count of dropped frames or entries in this gap.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "evicted_bytes": {
+            "arrived_in": "0.1",
+            "description": "Optional count of diagnostic bytes reclaimed or omitted.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "from_seq": {
+            "arrived_in": "0.1",
+            "description": "Inclusive first missing or affected Timeline sequence position.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reason": {
+            "$ref": "#/$defs/TraceGapReason",
+            "arrived_in": "0.1",
+            "description": "Why this range is missing or degraded."
+          },
+          "recorded_at": {
+            "arrived_in": "0.1",
+            "description": "Optional RFC 3339 UTC timestamp when this gap was recorded.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "to_seq": {
+            "arrived_in": "0.1",
+            "description": "Inclusive last missing or affected Timeline sequence position.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "from_seq",
+          "to_seq",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "TraceGapReason": {
+        "description": "Why a Timeline range is missing or degraded (ADRs 0031 and 0122).",
+        "oneOf": [
+          {
+            "const": "frames_evicted",
+            "description": "Oldest frames were evicted under `trace.max_size` while non-frame steps stayed.",
+            "type": "string"
+          },
+          {
+            "const": "segments_evicted",
+            "description": "Oldest diagnostic segments were evicted because non-video data alone exceeded `trace.max_size`.",
+            "type": "string"
+          },
+          {
+            "const": "oversized_entry",
+            "description": "One diagnostic entry or artifact exceeded the cap and was truncated or omitted.",
+            "type": "string"
+          },
+          {
+            "const": "low_storage",
+            "description": "Visual frames stopped at the `low` storage level while snapshots and network continued.",
+            "type": "string"
+          },
+          {
+            "const": "critical_storage",
+            "description": "Diagnostic tracing stopped at the `critical` storage level.",
+            "type": "string"
+          },
+          {
+            "const": "write_failed",
+            "description": "Diagnostic tracing stopped after a storage write failure.",
+            "type": "string"
+          }
+        ],
+        "open": true
+      },
+      "TraceMasking": {
+        "description": "Durable masking provenance carried by a registered `run-trace` manifest.",
+        "properties": {
+          "mapping_digest": {
+            "arrived_in": "0.1",
+            "description": "Lowercase SHA-256 hex digest of the canonical sorted `(path, sha256, size)`\nmember mapping attested as masked.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "redaction_enabled": {
+            "arrived_in": "0.1",
+            "description": "Whether `security.redaction` was enabled for the Run.",
+            "type": "boolean"
+          },
+          "status": {
+            "$ref": "#/$defs/TraceMaskingStatus",
+            "arrived_in": "0.1",
+            "description": "Capture-time masking status of the recorded diagnostic trace."
+          }
+        },
+        "required": [
+          "status",
+          "redaction_enabled"
+        ],
+        "type": "object"
+      },
+      "TraceMaskingStatus": {
+        "description": "Capture-time masking status of a registered `run-trace` archive\n(ADRs 0014, 0016, 0031 and 0092).",
+        "oneOf": [
+          {
+            "const": "capture_masked",
+            "description": "Every diagnostic entry, DOM snapshot, and artifact in this trace was\nmasked at capture time under `Scope::KeptOutput` (`security.redaction = true`).",
+            "type": "string"
+          },
+          {
+            "const": "unmasked_raw",
+            "description": "Raw retention (`security.redaction = false`) was active when recorded;\nthis representation is not proven masked for post-restart delivery.",
+            "type": "string"
+          }
+        ]
+      },
+      "TraceSegmentEntry": {
+        "description": "One Timeline segment listed in a registered `run-trace` manifest.",
+        "properties": {
+          "bytes": {
+            "arrived_in": "0.1",
+            "description": "Exact byte length of this segment file.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "digest": {
+            "arrived_in": "0.1",
+            "description": "Lowercase SHA-256 hex digest of the segment file bytes.",
+            "type": "string"
+          },
+          "entry_count": {
+            "arrived_in": "0.1",
+            "description": "Number of records in this segment.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "file": {
+            "arrived_in": "0.1",
+            "description": "Archive-relative POSIX path (`segment-000001.jsonl`).",
+            "type": "string"
+          },
+          "first_seq": {
+            "arrived_in": "0.1",
+            "description": "First Timeline sequence number in this segment.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "has_frames": {
+            "arrived_in": "0.1",
+            "description": "Whether this segment contains visual frame steps or frame artifacts.",
+            "type": "boolean"
+          },
+          "last_seq": {
+            "arrived_in": "0.1",
+            "description": "Last Timeline sequence number in this segment.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "segment_id": {
+            "arrived_in": "0.1",
+            "description": "1-based monotonic segment number.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "segment_id",
+          "file",
+          "first_seq",
+          "last_seq",
+          "entry_count",
+          "bytes",
+          "digest",
+          "has_frames"
+        ],
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/RunTraceManifest"
+  },
+  "storage": "json",
+  "version": "0.1"
+}

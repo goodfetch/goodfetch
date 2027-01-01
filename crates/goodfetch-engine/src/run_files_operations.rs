@@ -43,7 +43,8 @@ use crate::composition::{CallContext, Handler};
 use crate::response_recording;
 use crate::run::{run_error, unwritten};
 use crate::run_files::{self, KeepError, SaveError, Saving};
-use crate::runs::RunError;
+use crate::run_trace::{RunTraceMaskingState, TraceArchiveError};
+use crate::runs::{RunError, TraceCopyError};
 
 /// The handlers of the calls on a Run's kept files, Checkpoints, trace copies,
 /// Timeline steps, and Response recordings.
@@ -477,11 +478,36 @@ struct KeptTrace {
     digest: String,
 }
 
+/// Reads the Run's committed existence, lifecycle-ended status, `trace_meta`,
+/// and `trace_mask_map` in one SQLite read so `kept_trace`, `run_timeline`, and
+/// `trace_step_artifact` share one fail-closed lookup.
+fn read_committed_trace_masking_row(
+    connection: &rusqlite::Connection,
+) -> rusqlite::Result<(
+    bool,
+    bool,
+    Option<crate::run_trace::TraceMetaRecord>,
+    Vec<crate::run_trace::TraceMaskEntry>,
+)> {
+    let lifecycle: Option<String> = connection
+        .prepare_cached("SELECT lifecycle FROM run")?
+        .query_row([], |row| row.get(0))
+        .optional()?;
+    let exists = lifecycle.is_some();
+    let lifecycle_ended = lifecycle
+        .as_deref()
+        .is_some_and(|l| l != goodfetch_protocol::run::Lifecycle::Running.as_str());
+    let meta = crate::run_trace::index::read_meta(connection)?;
+    let mask_map = crate::run_trace::index::read_mask_map(connection)?;
+    Ok((exists, lifecycle_ended, meta, mask_map))
+}
+
 async fn kept_trace(
     run_id: &RunId,
     location: &str,
     context: &CallContext,
 ) -> Result<KeptTrace, CallError> {
+    context.check_authority()?;
     let failed = |error: RunError| run_error(error, context);
     let folder = context
         .runs()
@@ -498,9 +524,63 @@ async fn kept_trace(
     if given != file {
         return Err(no_trace_copy(run_id, location));
     }
-    let size = kept_size(context, &file)
+    let live_redaction = context
+        .runs()
+        .live(run_id.clone())
         .await
-        .map_err(|_| no_trace_copy(run_id, location))?;
+        .ok()
+        .map(|live| live.trace.redaction());
+    let masking_state = if let Some(redaction) = live_redaction {
+        RunTraceMaskingState {
+            live_redaction: Some(redaction),
+            lifecycle_ended: false,
+            meta: None,
+            mask_map: Vec::new(),
+        }
+    } else {
+        let mut reader = context
+            .runs()
+            .reader(run_id.clone())
+            .await
+            .map_err(failed)?;
+        let (exists, lifecycle_ended, meta, mask_map) = reader
+            .read(read_committed_trace_masking_row)
+            .await
+            .map_err(failed)?;
+        if !exists {
+            return Err(run_error(RunError::NotFound(run_id.clone()), context));
+        }
+        RunTraceMaskingState {
+            live_redaction: None,
+            lifecycle_ended,
+            meta,
+            mask_map,
+        }
+    };
+    let verify_folder = folder.clone();
+    let verify_file = file.clone();
+    let expected_run_id = run_id.clone();
+    let verified = context
+        .engine()
+        .owner()
+        .blocking(move || {
+            crate::run_trace::archive::verify_kept_trace_copy(
+                &verify_folder,
+                &verify_file,
+                &expected_run_id,
+                &masking_state,
+            )
+        })
+        .await
+        .map_err(|error| match error {
+            TraceArchiveError::Io(io_error) if io_error.kind() == std::io::ErrorKind::NotFound => {
+                no_trace_copy(run_id, location)
+            }
+            other => other.to_call_error(run_id, Some(&file)),
+        })?;
+    let Some(size) = verified else {
+        return Err(no_trace_copy(run_id, location));
+    };
     Ok(KeptTrace {
         folder,
         file,
@@ -510,6 +590,7 @@ async fn kept_trace(
 }
 
 async fn run_trace(params: RunParams, context: CallContext) -> Result<RunTraceResult, CallError> {
+    context.check_authority()?;
     let failed = |error: RunError| run_error(error, &context);
     let folder = context
         .runs()
@@ -520,7 +601,10 @@ async fn run_trace(params: RunParams, context: CallContext) -> Result<RunTraceRe
         .runs()
         .keep_trace_copy(params.run_id.clone())
         .await
-        .map_err(|error| keep_error(&params.run_id, &folder, error))?;
+        .map_err(|error| match error {
+            TraceCopyError::Keep(error) => keep_error(&params.run_id, &folder, error),
+            TraceCopyError::Archive(error) => error.to_call_error(&params.run_id, Some(&folder)),
+        })?;
     Ok(RunTraceResult { trace })
 }
 
@@ -528,6 +612,7 @@ async fn trace_save_as(
     params: TraceSaveAsParams,
     context: CallContext,
 ) -> Result<TraceSaved, CallError> {
+    context.check_authority()?;
     let kept = kept_trace(&params.run_id, &params.location, &context).await?;
     let written = save_kept(&context, &kept.folder, kept.file, params.path).await?;
     Ok(TraceSaved {
@@ -541,6 +626,7 @@ async fn trace_stream(
     params: TraceStreamParams,
     context: CallContext,
 ) -> Result<TraceStreamed, CallError> {
+    context.check_authority()?;
     let kept = kept_trace(&params.run_id, &params.location, &context).await?;
     send_kept(&context, &kept.folder, &kept.file).await?;
     Ok(TraceStreamed {
@@ -555,7 +641,7 @@ async fn run_timeline(
 ) -> Result<RunTimelineResult, CallError> {
     context.check_authority()?;
     let failed = |error: RunError| run_error(error, &context);
-    let (live_segments, live_gaps, live_no_trace, live_ended, live_folder) =
+    let (live_segments, live_gaps, live_no_trace, live_ended, live_folder, live_redaction) =
         if let Ok(live) = context.runs().live(params.run_id.clone()).await {
             let segments = live
                 .trace
@@ -569,29 +655,23 @@ async fn run_timeline(
                 live.trace.no_trace_mark(),
                 false,
                 Some(live.identity.folder().to_owned()),
+                Some(live.trace.redaction()),
             )
         } else {
-            (Vec::new(), Vec::new(), None, true, None)
+            (Vec::new(), Vec::new(), None, true, None, None)
         };
     let mut reader = context
         .runs()
         .reader(params.run_id.clone())
         .await
         .map_err(failed)?;
-    let (exists, lifecycle_ended, mut indexed, mut indexed_gaps, meta) = reader
+    let (exists, lifecycle_ended, mut indexed, mut indexed_gaps, meta, mask_map) = reader
         .read(|connection| {
-            let lifecycle: Option<String> = connection
-                .prepare_cached("SELECT lifecycle FROM run")?
-                .query_row([], |row| row.get(0))
-                .optional()?;
-            let exists = lifecycle.is_some();
-            let lifecycle_ended = lifecycle
-                .as_deref()
-                .is_some_and(|l| l != goodfetch_protocol::run::Lifecycle::Running.as_str());
+            let (exists, lifecycle_ended, meta, mask_map) =
+                read_committed_trace_masking_row(connection)?;
             let segments = crate::run_trace::index::read_segments(connection)?;
             let gaps = crate::run_trace::index::read_gaps(connection)?;
-            let meta = crate::run_trace::index::read_meta(connection)?;
-            Ok((exists, lifecycle_ended, segments, gaps, meta))
+            Ok((exists, lifecycle_ended, segments, gaps, meta, mask_map))
         })
         .await
         .map_err(failed)?;
@@ -620,6 +700,12 @@ async fn run_timeline(
                     stopped_at: None,
                 })
         });
+    let masking_state = RunTraceMaskingState {
+        live_redaction,
+        lifecycle_ended,
+        meta,
+        mask_map,
+    };
     let run_ended = live_ended && lifecycle_ended;
     let after = params.after;
     let limit = params.limit;
@@ -629,6 +715,7 @@ async fn run_timeline(
         .engine()
         .owner()
         .blocking(move || {
+            crate::run_trace::verify_run_trace_masking(&read_folder, &masking_state)?;
             crate::run_trace::timeline::read_timeline(crate::run_trace::TimelineRead {
                 run_folder: &read_folder,
                 indexed_segments: &indexed,
@@ -639,14 +726,16 @@ async fn run_timeline(
                 limit,
                 kinds: kinds.as_deref(),
             })
+            .map_err(TraceArchiveError::from)
         })
         .await
-        .map_err(|error| {
-            keep_error(
+        .map_err(|error| match error {
+            TraceArchiveError::Io(io_error) => keep_error(
                 &params.run_id,
                 &folder,
-                KeepError::io(&error, "read the Run trace Timeline"),
-            )
+                KeepError::io(&io_error, "read the Run trace Timeline"),
+            ),
+            other => other.to_call_error(&params.run_id, Some(&folder)),
         })
 }
 
@@ -656,24 +745,23 @@ async fn trace_step_artifact(
 ) -> Result<TraceStepArtifact, CallError> {
     context.check_authority()?;
     let failed = |error: RunError| run_error(error, &context);
-    let live_folder = if let Ok(live) = context.runs().live(params.run_id.clone()).await {
-        let _ = live.trace.flush_segments_snapshot().await;
-        Some(live.identity.folder().to_owned())
-    } else {
-        None
-    };
+    let (live_folder, live_redaction) =
+        if let Ok(live) = context.runs().live(params.run_id.clone()).await {
+            let _ = live.trace.flush_segments_snapshot().await;
+            (
+                Some(live.identity.folder().to_owned()),
+                Some(live.trace.redaction()),
+            )
+        } else {
+            (None, None)
+        };
     let mut reader = context
         .runs()
         .reader(params.run_id.clone())
         .await
         .map_err(failed)?;
-    let exists: bool = reader
-        .read(|connection| {
-            let count: i64 = connection
-                .prepare_cached("SELECT count(*) FROM run")?
-                .query_row([], |row| row.get(0))?;
-            Ok(count > 0)
-        })
+    let (exists, lifecycle_ended, meta, mask_map) = reader
+        .read(read_committed_trace_masking_row)
         .await
         .map_err(failed)?;
     if !exists {
@@ -687,6 +775,12 @@ async fn trace_step_artifact(
             .await
             .map_err(failed)?,
     };
+    let masking_state = RunTraceMaskingState {
+        live_redaction,
+        lifecycle_ended,
+        meta,
+        mask_map,
+    };
     let read_folder = folder.clone();
     let handle_id = params.handle_id.clone();
     let expected_digest = params.digest.clone();
@@ -694,19 +788,22 @@ async fn trace_step_artifact(
         .engine()
         .owner()
         .blocking(move || {
+            crate::run_trace::verify_run_trace_masking(&read_folder, &masking_state)?;
             crate::run_trace::timeline::read_step_artifact(
                 &read_folder,
                 &handle_id,
                 &expected_digest,
             )
+            .map_err(TraceArchiveError::from)
         })
         .await
-        .map_err(|error| {
-            keep_error(
+        .map_err(|error| match error {
+            TraceArchiveError::Io(io_error) => keep_error(
                 &params.run_id,
                 &folder,
-                KeepError::io(&error, "read the Timeline step artifact"),
-            )
+                KeepError::io(&io_error, "read the Timeline step artifact"),
+            ),
+            other => other.to_call_error(&params.run_id, Some(&folder)),
         })?;
     let Some((content_type, bytes, digest)) = resolved else {
         return Err(CallError::protocol(

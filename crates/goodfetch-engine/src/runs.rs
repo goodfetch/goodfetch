@@ -3962,16 +3962,18 @@ impl Runs {
         Ok(KeptExport { sha256, size })
     }
 
-    /// Packages the Run `run_id`'s `trace/` folder into a whole ZIP copy in
-    /// the Run's folder (`trace-copies/<sha256>`), or answers `None` when the
-    /// Run keeps no trace files yet (ADRs 0102, 0116 and 0122). While the Run
-    /// folder's filesystem is at the `critical` storage level, fails at once
-    /// before writing anything.
+    /// Packages the Run `run_id`'s `trace/` folder into a whole registered
+    /// `run-trace` ZIP archive in the Run's folder (`trace-copies/<sha256>`),
+    /// or answers `None` when the Run keeps no trace files yet (ADRs 0031,
+    /// 0066, 0102, 0116 and 0122). Fails closed before packaging or writing
+    /// anything when durable capture-time masking cannot be verified or the
+    /// Run folder's filesystem is at the `critical` storage level.
     ///
     /// # Errors
     ///
-    /// `Storage` when the folder cannot take the file or is at `critical`;
-    /// `State` never.
+    /// `Keep` when the folder cannot take the file or is at `critical`;
+    /// `Archive` when capture-time masking cannot be verified or archive
+    /// encoding fails.
     ///
     /// # Cancel safety
     ///
@@ -3980,16 +3982,27 @@ impl Runs {
     pub async fn keep_trace_copy(
         &self,
         run_id: RunId,
-    ) -> Result<Option<goodfetch_protocol::run_trace::RunTrace>, KeepError> {
-        let stopped = || KeepError::Storage {
-            reason: "other",
-            os_code: None,
-            message: "the engine's Runs have stopped".to_owned(),
+    ) -> Result<Option<goodfetch_protocol::run_trace::RunTrace>, TraceCopyError> {
+        let stopped = || {
+            TraceCopyError::Keep(KeepError::Storage {
+                reason: "other",
+                os_code: None,
+                message: "the engine's Runs have stopped".to_owned(),
+            })
         };
-        let (plan_only, max_size, gaps) = if let Ok(live) = self.live(run_id.clone()).await {
+        let (plan_only, max_size, gaps, ended, no_trace, masking_state) = if let Ok(live) =
+            self.live(run_id.clone()).await
+        {
             let max_size = live.trace.max_size();
+            let no_trace = live.trace.no_trace_mark();
+            let masking_state = run_trace::RunTraceMaskingState {
+                live_redaction: Some(live.trace.redaction()),
+                lifecycle_ended: false,
+                meta: None,
+                mask_map: Vec::new(),
+            };
             if live.trace.keep() == TraceKeep::Never {
-                (true, max_size, Vec::new())
+                (true, max_size, Vec::new(), false, no_trace, masking_state)
             } else {
                 let _ = live.trace.flush_segments_snapshot().await;
                 let mut gaps = live
@@ -3998,31 +4011,75 @@ impl Runs {
                     .await
                     .unwrap_or_default();
                 gaps.extend(live.trace.gaps_snapshot());
-                (false, max_size, run_trace::normalize_gaps(gaps))
-            }
-        } else if let Ok(mut reader) = self.reader(run_id.clone()).await {
-            match reader
-                .read(|connection| {
-                    let meta = run_trace::index::read_meta(connection)?;
-                    let gaps = run_trace::index::read_gaps(connection)?;
-                    let report_max_size = read_report_trace_max_size(connection);
-                    Ok((meta, gaps, report_max_size))
-                })
-                .await
-            {
-                Ok((meta, gaps, report_max_size)) => {
-                    let plan_only = meta
-                        .is_some_and(|record| !record.retained || record.keep == TraceKeep::Never);
-                    (
-                        plan_only,
-                        report_max_size.unwrap_or(DEFAULT_TRACE_MAX_SIZE),
-                        if plan_only { Vec::new() } else { gaps },
-                    )
-                }
-                Err(_) => (false, DEFAULT_TRACE_MAX_SIZE, Vec::new()),
+                (
+                    false,
+                    max_size,
+                    run_trace::normalize_gaps(gaps),
+                    false,
+                    no_trace,
+                    masking_state,
+                )
             }
         } else {
-            (false, DEFAULT_TRACE_MAX_SIZE, Vec::new())
+            let mut reader = self.reader(run_id.clone()).await.map_err(|error| {
+                TraceCopyError::Archive(run_trace::TraceArchiveError::MaskingUnverified {
+                    reason: format!("could not open run state to verify trace masking: {error}"),
+                })
+            })?;
+            let (lifecycle_ended, meta, mask_map, gaps, report_max_size) = reader
+                .read(|connection| {
+                    use rusqlite::OptionalExtension as _;
+                    let lifecycle: Option<String> = connection
+                        .prepare_cached("SELECT lifecycle FROM run")?
+                        .query_row([], |row| row.get(0))
+                        .optional()?;
+                    let lifecycle_ended = lifecycle
+                        .as_deref()
+                        .is_some_and(|l| l != Lifecycle::Running.as_str());
+                    let meta = run_trace::index::read_meta(connection)?;
+                    let mask_map = run_trace::index::read_mask_map(connection)?;
+                    let gaps = run_trace::index::read_gaps(connection)?;
+                    let report_max_size = read_report_trace_max_size(connection);
+                    Ok((lifecycle_ended, meta, mask_map, gaps, report_max_size))
+                })
+                .await
+                .map_err(|error| {
+                    TraceCopyError::Archive(run_trace::TraceArchiveError::MaskingUnverified {
+                        reason: format!(
+                            "could not read run state to verify trace masking: {error}"
+                        ),
+                    })
+                })?;
+            let plan_only = meta
+                .as_ref()
+                .is_some_and(|record| !record.retained || record.keep == TraceKeep::Never);
+            let no_trace = meta
+                .as_ref()
+                .and_then(|record| record.no_trace.clone())
+                .or_else(|| {
+                    meta.as_ref()
+                        .is_some_and(|record| !record.retained)
+                        .then(|| NoTraceMark {
+                            mark: "no_trace".to_owned(),
+                            reason: "not_needed".to_owned(),
+                            folder: None,
+                            stopped_at: None,
+                        })
+                });
+            let masking_state = run_trace::RunTraceMaskingState {
+                live_redaction: None,
+                lifecycle_ended,
+                meta,
+                mask_map,
+            };
+            (
+                plan_only,
+                report_max_size.unwrap_or(DEFAULT_TRACE_MAX_SIZE),
+                if plan_only { Vec::new() } else { gaps },
+                lifecycle_ended,
+                no_trace,
+                masking_state,
+            )
         };
         let folder = self.folder(run_id.clone()).await.map_err(|_| stopped())?;
         let (answer, answered) = oneshot::channel();
@@ -4041,6 +4098,9 @@ impl Runs {
                     plan_only,
                     max_size,
                     gaps: &gaps,
+                    ended,
+                    no_trace,
+                    masking_state: &masking_state,
                 })
             })
             .await
@@ -5613,14 +5673,19 @@ async fn applied(
     if !changed.is_empty() {
         let kept = resumed.kept();
         let trace_keep_changed = changed.iter().any(|change| change.key == TRACE_KEEP.name);
+        let redaction_changed = changed
+            .iter()
+            .any(|change| change.key == SECURITY_REDACTION.name);
         let new_trace_keep = settings
             .and_then(|s| TraceKeep::parse(s.resolved().get::<&str>(&TRACE_KEEP)))
             .unwrap_or(TraceKeep::WhenNeeded);
+        let new_redaction_enabled =
+            settings.is_none_or(|s| s.resolved().get::<bool>(&SECURITY_REDACTION));
         let trace_folder = run_folder.join("trace");
         state
             .write(move |connection| {
                 folder::record_setting_digests(connection, &kept)?;
-                if trace_keep_changed {
+                if trace_keep_changed || redaction_changed {
                     let no_trace = (new_trace_keep == TraceKeep::Never).then(|| {
                         run_trace::TraceStopped::kept_never(&trace_folder).to_no_trace_mark()
                     });
@@ -5628,6 +5693,7 @@ async fn applied(
                         connection,
                         new_trace_keep,
                         no_trace.as_ref(),
+                        new_redaction_enabled,
                     )?;
                 }
                 Ok(())
@@ -9950,6 +10016,16 @@ impl Closing {
         if let Some(error) = finalize_error {
             tracing::warn!(%error, %run_id, "the Run trace failed during end finalization and stopped with write_failed");
         }
+        let redaction_enabled = trace.redaction() == crate::mask::Redaction::On;
+        let mask_folder = folder.clone();
+        let mask_entries = self
+            .writer
+            .blocking(move || run_trace::collect_mask_map_entries(&mask_folder, redaction_enabled))
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, %run_id, "could not hash Run trace files for trace_mask_map");
+                Vec::new()
+            });
         let no_trace = trace.stopped_info_snapshot();
         let trace_end = TraceEndIndex {
             segments: end_snapshot.segments,
@@ -9961,6 +10037,8 @@ impl Closing {
                 .map(run_trace::TraceStopped::to_no_trace_mark),
             had_takeover: trace.had_takeover(),
             had_effect: trace.had_effect(),
+            redaction_enabled,
+            mask_entries,
         };
         let facts = self.build_end_facts(no_trace).await;
         let state = self.run.state.clone();
@@ -9992,6 +10070,8 @@ impl Closing {
             &self.run_end_observers,
             RunEndNotificationInputs {
                 trace: &trace,
+                folder: &folder,
+                writer: &self.writer,
                 engine: &self.engine,
                 product: self.product,
                 tags: &self.tags,
@@ -10224,10 +10304,14 @@ pub(super) struct TraceEndIndex {
     pub(super) no_trace: Option<NoTraceMark>,
     pub(super) had_takeover: bool,
     pub(super) had_effect: bool,
+    pub(super) redaction_enabled: bool,
+    pub(super) mask_entries: Vec<run_trace::TraceMaskEntry>,
 }
 
 struct RunEndNotificationInputs<'a> {
     trace: &'a RunTrace,
+    folder: &'a Path,
+    writer: &'a TaskOwner,
     engine: &'a EngineContext,
     product: Product,
     tags: &'a Tags,
@@ -10237,9 +10321,9 @@ struct RunEndNotificationInputs<'a> {
 }
 
 /// Evaluates `trace.keep` retention against the assembled Run report and
-/// commits `trace_segments`, `trace_gaps`, and `trace_meta` inside the Run's
-/// end transaction. Returns whether unretained diagnostic segments must be
-/// pruned from disk once the trace actor stops.
+/// commits `trace_segments`, `trace_gaps`, `trace_mask_map`, and `trace_meta`
+/// inside the Run's end transaction. Returns whether unretained diagnostic
+/// segments must be pruned from disk once the trace actor stops.
 pub(super) fn commit_run_end_trace_index(
     connection: &Connection,
     report: &RunReport,
@@ -10251,6 +10335,10 @@ pub(super) fn commit_run_end_trace_index(
     let had_effect = trace_end.had_effect
         || prior_meta.as_ref().is_some_and(|meta| meta.had_effect)
         || run_trace::index::has_effect_journal_rows(connection)?;
+    let redaction_enabled = trace_end.redaction_enabled
+        && prior_meta
+            .as_ref()
+            .is_none_or(|meta| meta.redaction_enabled);
     let should_retain = match trace_end.keep {
         TraceKeep::Always => true,
         TraceKeep::Never => false,
@@ -10261,6 +10349,20 @@ pub(super) fn commit_run_end_trace_index(
                 || had_effect
         }
     };
+    let mut persisted_mask_entries: Vec<run_trace::TraceMaskEntry> = trace_end
+        .mask_entries
+        .iter()
+        .filter(|entry| should_retain || run_trace::parse_segment_id(&entry.path).is_none())
+        .cloned()
+        .collect();
+    if !redaction_enabled {
+        for entry in &mut persisted_mask_entries {
+            entry.masking_status = goodfetch_protocol::run_trace::TraceMaskingStatus::UnmaskedRaw;
+            entry.scope = run_trace::archive::MASK_SCOPE_UNMASKED.to_owned();
+        }
+    }
+    let mask_map_digest = redaction_enabled
+        .then(|| run_trace::archive::mapping_digest_for_entries(&persisted_mask_entries));
     let meta_no_trace = trace_end
         .no_trace
         .clone()
@@ -10285,6 +10387,8 @@ pub(super) fn commit_run_end_trace_index(
         had_takeover,
         had_effect,
         retained: should_retain,
+        redaction_enabled,
+        mask_map_digest,
     };
     if should_retain {
         let mut merged_gaps = run_trace::index::read_gaps(connection)?;
@@ -10295,10 +10399,18 @@ pub(super) fn commit_run_end_trace_index(
             &trace_end.segments,
             &merged_gaps,
             &meta,
+            &persisted_mask_entries,
             trace_end.cap_mutated,
         )?;
     } else {
-        run_trace::index::write_run_end_index(connection, &[], &[], &meta, true)?;
+        run_trace::index::write_run_end_index(
+            connection,
+            &[],
+            &[],
+            &meta,
+            &persisted_mask_entries,
+            true,
+        )?;
     }
     Ok(!should_retain && trace_end.keep == TraceKeep::WhenNeeded)
 }
@@ -10356,7 +10468,7 @@ async fn write_end_and_notify(
     if active_observers.is_empty() {
         return written;
     }
-    if let WriteEnd::Written(ref report, _) = written {
+    if let WriteEnd::Written(ref report, prune_trace) = written {
         let context = RunEndedContext {
             report,
             state,
@@ -10371,6 +10483,44 @@ async fn write_end_and_notify(
         for observer in active_observers {
             observer.on_run_end(&context).await;
         }
+        let _ = inputs.trace.flush_segments_snapshot().await;
+        let folder = inputs.folder.to_owned();
+        let redaction_enabled = inputs.trace.redaction() == crate::mask::Redaction::On;
+        let trace_keep = inputs.trace.keep();
+        let updated_entries = inputs
+            .writer
+            .blocking(move || run_trace::collect_mask_map_entries(&folder, redaction_enabled))
+            .await
+            .ok();
+        let final_commit = move |connection: &rusqlite::Connection| {
+            if let Some(entries) = updated_entries {
+                let prior = run_trace::index::read_meta(connection)?;
+                let effective_redaction =
+                    redaction_enabled && prior.as_ref().is_none_or(|meta| meta.redaction_enabled);
+                let should_retain = !prune_trace && trace_keep != TraceKeep::Never;
+                let mut persisted: Vec<run_trace::TraceMaskEntry> = entries
+                    .into_iter()
+                    .filter(|entry| {
+                        should_retain || run_trace::parse_segment_id(&entry.path).is_none()
+                    })
+                    .collect();
+                if !effective_redaction {
+                    for entry in &mut persisted {
+                        entry.masking_status =
+                            goodfetch_protocol::run_trace::TraceMaskingStatus::UnmaskedRaw;
+                        entry.scope = run_trace::archive::MASK_SCOPE_UNMASKED.to_owned();
+                    }
+                }
+                let digest = effective_redaction
+                    .then(|| run_trace::archive::mapping_digest_for_entries(&persisted));
+                run_trace::index::replace_mask_map(connection, &persisted, digest.as_deref())?;
+            }
+            Ok(())
+        };
+        if let Err(error) = state.write_last(final_commit).await {
+            tracing::warn!(%error, run_id = %run_id, "the Run's state writer did not close cleanly after run-end observers");
+        }
+        return written;
     }
     if let Err(error) = state.write_last(|_| Ok(())).await {
         tracing::warn!(%error, run_id = %run_id, "the Run's state writer did not close cleanly after run-end observers");
@@ -10587,39 +10737,15 @@ fn replay_cache_mode(identity: &RunIdentity) -> Option<String> {
         .map(|mode| mode.as_str().to_owned())
 }
 
-/// Collects every regular file under `dir`, returning `(relative_posix_path, path)` sorted.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "runs on the Runs TaskOwner blocking policy"
-)]
-fn collect_trace_files(
-    root: &Path,
-    dir: &Path,
-    out: &mut Vec<(String, PathBuf)>,
-) -> std::io::Result<()> {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    for entry in entries {
-        let entry = entry?;
-        let path = entry.path();
-        let file_type = entry.file_type()?;
-        if file_type.is_dir() {
-            collect_trace_files(root, &path, out)?;
-        } else if file_type.is_file() {
-            let relative = path
-                .strip_prefix(root)
-                .unwrap_or(&path)
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy())
-                .collect::<Vec<_>>()
-                .join("/");
-            out.push((relative, path));
-        }
-    }
-    Ok(())
+/// Why a Run's registered trace copy could not be produced.
+#[derive(Debug, thiserror::Error)]
+pub enum TraceCopyError {
+    /// Storage or run-state failure while writing the copy.
+    #[error(transparent)]
+    Keep(#[from] KeepError),
+    /// Durable capture-time masking or `run-trace` archive contract failure.
+    #[error(transparent)]
+    Archive(#[from] run_trace::TraceArchiveError),
 }
 
 /// Reads the resolved `trace.max_size` setting from an ended Run's stored
@@ -10640,7 +10766,6 @@ fn read_report_trace_max_size(connection: &Connection) -> Option<u64> {
         .and_then(Value::as_u64)
 }
 
-#[derive(Clone, Copy)]
 struct TraceCopyArgs<'a> {
     folder: &'a Path,
     run_id: &'a RunId,
@@ -10648,93 +10773,21 @@ struct TraceCopyArgs<'a> {
     plan_only: bool,
     max_size: u64,
     gaps: &'a [TraceGap],
+    ended: bool,
+    no_trace: Option<NoTraceMark>,
+    masking_state: &'a run_trace::RunTraceMaskingState,
 }
 
-/// Encodes `files` plus optional synthesized `trace.har` and `gaps.json` into a
-/// deterministic ZIP byte buffer.
+/// Packages `<folder>/trace/` into a deterministic registered `run-trace` ZIP
+/// stored atomically under `<folder>/trace-copies/<sha256>`, or returns
+/// `Ok(None)` when no trace files exist.
 #[expect(
     clippy::disallowed_methods,
     reason = "runs on the Runs TaskOwner blocking policy"
 )]
-fn write_trace_archive(
-    mut files: Vec<(String, PathBuf)>,
-    synthesized_har: Option<Vec<u8>>,
-    gaps: &[TraceGap],
-    plan_only: bool,
-) -> Result<Vec<u8>, KeepError> {
-    use std::io::{Cursor, Write as _};
-
-    files.sort_by(|(left, _), (right, _)| left.cmp(right));
-    let has_har = files.iter().any(|(name, _)| name == "trace.har");
-    let has_gaps = files.iter().any(|(name, _)| name == "gaps.json");
-    let mut buffer = Cursor::new(Vec::new());
-    {
-        let mut archive = zip::ZipWriter::new(&mut buffer);
-        let options = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated)
-            .last_modified_time(zip::DateTime::default());
-        for (name, path) in files {
-            let bytes = std::fs::read(&path)
-                .map_err(|error| KeepError::io(&error, "read a Run trace file"))?;
-            archive
-                .start_file(name, options)
-                .map_err(|error| KeepError::Storage {
-                    reason: "other",
-                    os_code: None,
-                    message: format!("could not write the Run trace archive: {error}"),
-                })?;
-            archive
-                .write_all(&bytes)
-                .map_err(|error| KeepError::io(&error, "write the Run trace archive"))?;
-        }
-        if !has_har && let Some(har_bytes) = synthesized_har {
-            archive
-                .start_file("trace.har", options)
-                .map_err(|error| KeepError::Storage {
-                    reason: "other",
-                    os_code: None,
-                    message: format!(
-                        "could not write trace.har into the Run trace archive: {error}"
-                    ),
-                })?;
-            archive.write_all(&har_bytes).map_err(|error| {
-                KeepError::io(&error, "write trace.har into the Run trace archive")
-            })?;
-        }
-        if !plan_only && !has_gaps && !gaps.is_empty() {
-            let gaps_bytes =
-                serde_json::to_vec_pretty(gaps).map_err(|error| KeepError::Storage {
-                    reason: "other",
-                    os_code: None,
-                    message: format!("could not encode trace gaps: {error}"),
-                })?;
-            archive
-                .start_file("gaps.json", options)
-                .map_err(|error| KeepError::Storage {
-                    reason: "other",
-                    os_code: None,
-                    message: format!(
-                        "could not write gaps.json into the Run trace archive: {error}"
-                    ),
-                })?;
-            archive.write_all(&gaps_bytes).map_err(|error| {
-                KeepError::io(&error, "write gaps.json into the Run trace archive")
-            })?;
-        }
-        archive.finish().map_err(|error| KeepError::Storage {
-            reason: "other",
-            os_code: None,
-            message: format!("could not finish the Run trace archive: {error}"),
-        })?;
-    }
-    Ok(buffer.into_inner())
-}
-
-/// Packages `<folder>/trace/` into a deterministic ZIP stored atomically under
-/// `<folder>/trace-copies/<sha256>`, or returns `Ok(None)` when no trace files exist.
 fn build_trace_copy(
     args: TraceCopyArgs<'_>,
-) -> Result<Option<goodfetch_protocol::run_trace::RunTrace>, KeepError> {
+) -> Result<Option<goodfetch_protocol::run_trace::RunTrace>, TraceCopyError> {
     use std::io::Cursor;
 
     let TraceCopyArgs {
@@ -10744,7 +10797,14 @@ fn build_trace_copy(
         plan_only,
         max_size,
         gaps,
+        ended,
+        no_trace,
+        masking_state,
     } = args;
+
+    // Fail closed before reading or packaging any trace bytes when capture-time
+    // masking cannot be verified.
+    run_trace::verify_run_trace_masking(folder, masking_state)?;
 
     let trace_dir = folder.join("trace");
     let mut files = Vec::new();
@@ -10755,8 +10815,12 @@ fn build_trace_copy(
         }
         None
     } else {
-        collect_trace_files(&trace_dir, &trace_dir, &mut files)
+        run_trace::archive::collect_trace_files(&trace_dir, &trace_dir, &mut files)
             .map_err(|error| KeepError::io(&error, "read the Run trace folder"))?;
+        files.retain(|(name, _)| {
+            name != run_trace::TRACE_MANIFEST_FILE
+                && !name.split('/').any(|part| part.starts_with('.'))
+        });
         run_trace::har::build_har(folder)
             .map_err(|error| KeepError::io(&error, "synthesize trace.har from the Run trace"))?
     };
@@ -10767,16 +10831,37 @@ fn build_trace_copy(
         .storage_at(folder)
         .is_some_and(|filesystem| filesystem.is_critical())
     {
-        return Err(KeepError::Storage {
+        return Err(TraceCopyError::Keep(KeepError::Storage {
             reason: "storage_full",
             os_code: None,
             message: format!(
                 "the filesystem of `{}` is at the critical storage level",
                 folder.display()
             ),
-        });
+        }));
     }
-    let bytes = write_trace_archive(files, synthesized_har, gaps, plan_only)?;
+
+    let mut members: Vec<(String, Vec<u8>)> = Vec::with_capacity(files.len() + 1);
+    let has_har = files.iter().any(|(name, _)| name == "trace.har");
+    for (name, path) in files {
+        let bytes =
+            std::fs::read(&path).map_err(|error| KeepError::io(&error, "read a Run trace file"))?;
+        members.push((name, bytes));
+    }
+    if !has_har && let Some(har_bytes) = synthesized_har {
+        members.push(("trace.har".to_owned(), har_bytes));
+    }
+
+    let (bytes, _manifest) = run_trace::build_trace_archive(run_trace::ArchiveBuildInput {
+        run_id: run_id.clone(),
+        ended,
+        plan_only,
+        masking_status: goodfetch_protocol::run_trace::TraceMaskingStatus::CaptureMasked,
+        redaction_enabled: true,
+        gaps: gaps.to_vec(),
+        no_trace,
+        members,
+    })?;
     let mut cursor = Cursor::new(bytes);
     let (digest, size) = run_files::store_trace(folder, &mut cursor)
         .map_err(|error| KeepError::io(&error, "write the Run trace copy in the Run's folder"))?;

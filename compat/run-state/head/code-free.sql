@@ -575,6 +575,14 @@ CREATE TABLE trace_gaps (
             evicted_bytes INTEGER,
             recorded_at TEXT
         ) STRICT;
+CREATE TABLE trace_mask_map (
+            path TEXT NOT NULL PRIMARY KEY,
+            masking_status TEXT NOT NULL,
+            sha256 TEXT NOT NULL,
+            bytes INTEGER NOT NULL,
+            scope TEXT NOT NULL
+        ) STRICT;
+INSERT INTO "trace_mask_map" VALUES('provenance.jsonl','capture_masked','e0f721a78bb160f55633a12875512441a415c4de6b11b855ea473a79a5446cdb',266,'kept_output');
 CREATE TABLE trace_meta (
             id INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
             trace_keep TEXT NOT NULL,
@@ -584,9 +592,11 @@ CREATE TABLE trace_meta (
             no_trace_stopped_at TEXT,
             had_takeover INTEGER NOT NULL DEFAULT 0,
             had_effect INTEGER NOT NULL DEFAULT 0,
-            retained INTEGER NOT NULL DEFAULT 1
+            retained INTEGER NOT NULL DEFAULT 1,
+            redaction_enabled INTEGER NOT NULL DEFAULT 1,
+            mask_map_digest TEXT
         ) STRICT;
-INSERT INTO "trace_meta" VALUES(1,'when_needed','no_trace','not_needed',NULL,NULL,0,0,0);
+INSERT INTO "trace_meta" VALUES(1,'when_needed','no_trace','not_needed',NULL,NULL,0,0,0,1,'9049087d0eda4eebd77ea5d80d8b0f3574658e4de746e230660d320299837007');
 CREATE TABLE trace_segments (
             segment_id INTEGER NOT NULL PRIMARY KEY,
             filename TEXT NOT NULL,

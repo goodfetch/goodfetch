@@ -7,7 +7,9 @@
 
 use std::path::Path;
 
-use goodfetch_protocol::run_trace::{NoTraceMark, TraceGap, TraceGapReason, TraceKeep};
+use goodfetch_protocol::run_trace::{
+    NoTraceMark, TraceGap, TraceGapReason, TraceKeep, TraceMaskingStatus,
+};
 use rusqlite::{Connection, OptionalExtension as _, params};
 
 use super::segments::SegmentMeta;
@@ -46,10 +48,35 @@ pub const TABLES: RunStateTables = RunStateTables {
             no_trace_stopped_at TEXT,
             had_takeover INTEGER NOT NULL DEFAULT 0,
             had_effect INTEGER NOT NULL DEFAULT 0,
-            retained INTEGER NOT NULL DEFAULT 1
+            retained INTEGER NOT NULL DEFAULT 1,
+            redaction_enabled INTEGER NOT NULL DEFAULT 1,
+            mask_map_digest TEXT
+        ) STRICT",
+        "CREATE TABLE IF NOT EXISTS trace_mask_map (
+            path TEXT NOT NULL PRIMARY KEY,
+            masking_status TEXT NOT NULL,
+            sha256 TEXT NOT NULL,
+            bytes INTEGER NOT NULL,
+            scope TEXT NOT NULL
         ) STRICT",
     ],
 };
+
+/// Durable capture-time masking attestation for one file under `trace/`
+/// persisted in `trace_mask_map` (ADRs 0014, 0016, 0031 and 0102).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TraceMaskEntry {
+    /// POSIX path relative to `trace/` (for example `segment-000001.jsonl`).
+    pub path: String,
+    /// Capture-time masking status (`CaptureMasked` or `UnmaskedRaw`).
+    pub masking_status: TraceMaskingStatus,
+    /// Lowercase SHA-256 hex digest of the attested file bytes.
+    pub sha256: String,
+    /// Exact byte length of the attested file.
+    pub bytes: u64,
+    /// Masking scope applied when captured (`"kept_output"` or `"unmasked"`).
+    pub scope: String,
+}
 
 /// Full metadata persisted in `trace_meta`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,6 +91,11 @@ pub struct TraceMetaRecord {
     pub had_effect: bool,
     /// Whether diagnostic trace segments were retained at Run end.
     pub retained: bool,
+    /// Whether `security.redaction` stayed enabled across every epoch of the Run.
+    pub redaction_enabled: bool,
+    /// Lowercase SHA-256 hex digest of the canonical sorted `trace_mask_map`
+    /// entries attested at Run end, or `None` when not attested / unmasked.
+    pub mask_map_digest: Option<String>,
 }
 
 /// Inserts or updates one segment row in `trace_segments`.
@@ -194,9 +226,11 @@ pub fn apply_segment_update(
     Ok(())
 }
 
-/// Records initial `trace_meta` at Run start or when `trace.keep` changes on
-/// resume (preserving any existing `had_takeover`, `had_effect`, or permanent
-/// mid-Run `storage_critical` / `write_failed` stop reason).
+/// Records initial `trace_meta` at Run start or when `trace.keep` /
+/// `security.redaction` changes on resume (preserving any existing
+/// `had_takeover`, `had_effect`, or permanent mid-Run `storage_critical` /
+/// `write_failed` stop reason, and keeping `redaction_enabled` false-sticky
+/// if any epoch ran with `security.redaction = false`).
 ///
 /// # Errors
 ///
@@ -205,6 +239,7 @@ pub fn record_initial_meta(
     connection: &Connection,
     keep: TraceKeep,
     no_trace: Option<&NoTraceMark>,
+    redaction_enabled: bool,
 ) -> rusqlite::Result<()> {
     if !has_table(connection, "trace_meta")? {
         return Ok(());
@@ -213,8 +248,9 @@ pub fn record_initial_meta(
     let mut statement = connection.prepare_cached(
         "INSERT INTO trace_meta (
              id, trace_keep, no_trace_mark, no_trace_reason, no_trace_folder,
-             no_trace_stopped_at, had_takeover, had_effect, retained
-         ) VALUES (1, ?1, ?2, ?3, ?4, ?5, 0, 0, ?6)
+             no_trace_stopped_at, had_takeover, had_effect, retained,
+             redaction_enabled, mask_map_digest
+         ) VALUES (1, ?1, ?2, ?3, ?4, ?5, 0, 0, ?6, ?7, NULL)
          ON CONFLICT(id) DO UPDATE SET
              trace_keep = excluded.trace_keep,
              no_trace_mark = CASE
@@ -237,7 +273,8 @@ pub fn record_initial_meta(
                      THEN trace_meta.no_trace_stopped_at
                  ELSE excluded.no_trace_stopped_at
              END,
-             retained = excluded.retained",
+             retained = excluded.retained,
+             redaction_enabled = MIN(trace_meta.redaction_enabled, excluded.redaction_enabled)",
     )?;
     statement.execute(params![
         keep.as_str(),
@@ -246,6 +283,7 @@ pub fn record_initial_meta(
         no_trace.and_then(|mark| mark.folder.as_deref()),
         no_trace.and_then(|mark| mark.stopped_at.as_deref()),
         i64::from(retained),
+        i64::from(redaction_enabled),
     ])?;
     Ok(())
 }
@@ -340,10 +378,48 @@ pub fn record_no_trace(
     Ok(())
 }
 
+/// Replaces `trace_mask_map` rows with `mask_entries` and updates
+/// `trace_meta.mask_map_digest` inside an existing SQLite transaction.
+///
+/// # Errors
+///
+/// Returns a SQLite error if any statement fails.
+pub fn replace_mask_map(
+    connection: &Connection,
+    mask_entries: &[TraceMaskEntry],
+    mask_map_digest: Option<&str>,
+) -> rusqlite::Result<()> {
+    if has_table(connection, "trace_mask_map")? {
+        connection
+            .prepare_cached("DELETE FROM trace_mask_map")?
+            .execute([])?;
+        let mut insert = connection.prepare_cached(
+            "INSERT INTO trace_mask_map (path, masking_status, sha256, bytes, scope)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        for entry in mask_entries {
+            insert.execute(params![
+                &entry.path,
+                entry.masking_status.as_str(),
+                &entry.sha256,
+                i64::try_from(entry.bytes).unwrap_or(i64::MAX),
+                &entry.scope,
+            ])?;
+        }
+    }
+    if has_table(connection, "trace_meta")? {
+        connection
+            .prepare_cached("UPDATE trace_meta SET mask_map_digest = ?1 WHERE id = 1")?
+            .execute(params![mask_map_digest])?;
+    }
+    Ok(())
+}
+
 /// Writes final segment rows (optionally replacing `trace_segments` when
 /// retention or cap eviction changed them), replaces `trace_gaps` with the
-/// merged deduplicated `gaps`, and updates full `trace_meta` inside the Run's
-/// existing end transaction so `F2.syncs.run` stays unchanged.
+/// merged deduplicated `gaps`, replaces `trace_mask_map` with `mask_entries`,
+/// and updates full `trace_meta` inside the Run's existing end transaction so
+/// `F2.syncs.run` stays unchanged.
 ///
 /// # Errors
 ///
@@ -353,6 +429,7 @@ pub fn write_run_end_index(
     segments: &[SegmentMeta],
     gaps: &[TraceGap],
     meta: &TraceMetaRecord,
+    mask_entries: &[TraceMaskEntry],
     replace_segments: bool,
 ) -> rusqlite::Result<()> {
     if has_table(connection, "trace_segments")? {
@@ -377,6 +454,24 @@ pub fn write_run_end_index(
             insert_gap(connection, gap)?;
         }
     }
+    if has_table(connection, "trace_mask_map")? {
+        connection
+            .prepare_cached("DELETE FROM trace_mask_map")?
+            .execute([])?;
+        let mut insert = connection.prepare_cached(
+            "INSERT INTO trace_mask_map (path, masking_status, sha256, bytes, scope)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        for entry in mask_entries {
+            insert.execute(params![
+                &entry.path,
+                entry.masking_status.as_str(),
+                &entry.sha256,
+                i64::try_from(entry.bytes).unwrap_or(i64::MAX),
+                &entry.scope,
+            ])?;
+        }
+    }
     if !has_table(connection, "trace_meta")? {
         return Ok(());
     }
@@ -384,8 +479,9 @@ pub fn write_run_end_index(
     let mut statement = connection.prepare_cached(
         "INSERT INTO trace_meta (
              id, trace_keep, no_trace_mark, no_trace_reason, no_trace_folder,
-             no_trace_stopped_at, had_takeover, had_effect, retained
-         ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             no_trace_stopped_at, had_takeover, had_effect, retained,
+             redaction_enabled, mask_map_digest
+         ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
          ON CONFLICT(id) DO UPDATE SET
              trace_keep = excluded.trace_keep,
              no_trace_mark = excluded.no_trace_mark,
@@ -394,7 +490,9 @@ pub fn write_run_end_index(
              no_trace_stopped_at = excluded.no_trace_stopped_at,
              had_takeover = excluded.had_takeover,
              had_effect = excluded.had_effect,
-             retained = excluded.retained",
+             retained = excluded.retained,
+             redaction_enabled = excluded.redaction_enabled,
+             mask_map_digest = excluded.mask_map_digest",
     )?;
     statement.execute(params![
         meta.keep.as_str(),
@@ -405,6 +503,8 @@ pub fn write_run_end_index(
         i64::from(meta.had_takeover),
         i64::from(meta.had_effect),
         i64::from(meta.retained),
+        i64::from(meta.redaction_enabled),
+        meta.mask_map_digest.as_deref(),
     ])?;
     Ok(())
 }
@@ -556,11 +656,14 @@ fn parse_meta_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TraceMetaRecord> 
         had_takeover: row.get::<_, i64>(5)? != 0,
         had_effect: row.get::<_, i64>(6)? != 0,
         retained: row.get::<_, i64>(7)? != 0,
+        redaction_enabled: row.get::<_, i64>(8)? != 0,
+        mask_map_digest: row.get(9)?,
     })
 }
 
 /// Reads full `trace_meta` (`trace.keep`, `no_trace`, takeover/effect flags,
-/// retention status) from the run file if present.
+/// retention status, redaction status, mask-map digest) from the run file if
+/// present.
 ///
 /// # Errors
 ///
@@ -571,9 +674,43 @@ pub fn read_meta(connection: &Connection) -> rusqlite::Result<Option<TraceMetaRe
     }
     let mut statement = connection.prepare_cached(
         "SELECT trace_keep, no_trace_mark, no_trace_reason, no_trace_folder,
-                no_trace_stopped_at, had_takeover, had_effect, retained
+                no_trace_stopped_at, had_takeover, had_effect, retained,
+                redaction_enabled, mask_map_digest
          FROM trace_meta
          WHERE id = 1",
     )?;
     statement.query_row([], parse_meta_row).optional()
+}
+
+/// Reads durable capture-time masking attestations from `trace_mask_map`
+/// ordered by `path` ascending. Returns an empty list if the table is absent.
+///
+/// # Errors
+///
+/// Returns a SQLite error if querying fails.
+pub fn read_mask_map(connection: &Connection) -> rusqlite::Result<Vec<TraceMaskEntry>> {
+    if !has_table(connection, "trace_mask_map")? {
+        return Ok(Vec::new());
+    }
+    let mut statement = connection.prepare_cached(
+        "SELECT path, masking_status, sha256, bytes, scope
+         FROM trace_mask_map
+         ORDER BY path ASC",
+    )?;
+    let rows = statement.query_map([], |row| {
+        let status_raw: String = row.get(1)?;
+        let masking_status = if status_raw == TraceMaskingStatus::CaptureMasked.as_str() {
+            TraceMaskingStatus::CaptureMasked
+        } else {
+            TraceMaskingStatus::UnmaskedRaw
+        };
+        Ok(TraceMaskEntry {
+            path: row.get(0)?,
+            masking_status,
+            sha256: row.get(2)?,
+            bytes: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
+            scope: row.get(4)?,
+        })
+    })?;
+    rows.collect()
 }

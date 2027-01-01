@@ -1199,7 +1199,10 @@ fn timeline_segments_index_read_step_artifact_and_har_round_trip() {
             had_takeover: false,
             had_effect: false,
             retained: true,
+            redaction_enabled: true,
+            mask_map_digest: None,
         },
+        &[],
         false,
     )
     .unwrap();
@@ -4548,4 +4551,514 @@ fn normalize_gaps_preserves_outer_recorded_at_on_contained_range_fold() {
         Some("2026-01-01T00:00:01Z"),
         "contained-range fold must fill recorded_at when outer is None: {folded_fallback:?}"
     );
+}
+
+/// Registered `run-trace` archive roundtrip: building an archive from a real
+/// masked `RunTrace` and reading it back via `read_archive_timeline` and
+/// `read_archive_step_artifact` returns the exact same steps, handles,
+/// decoded artifact bytes, gaps, pagination, kind filtering, and masking as
+/// direct Run-folder reads.
+///
+/// Covers: `format:run-trace`
+#[test]
+fn archive_roundtrip_matches_direct_timeline_steps_handles_artifacts_and_gaps() {
+    use goodfetch_protocol::run::RunId;
+    use goodfetch_protocol::run_trace::{
+        NoTraceMark, TimelineKind, TraceGap, TraceGapReason, TraceMaskingStatus,
+    };
+
+    let env = TestEnv::new();
+    let canary = "gf-secret-trace-canary-value-987654";
+    let mask = Masks::new().for_run(Redaction::On);
+    mask.join(
+        "api_token",
+        &SecretString::from(canary.to_owned()),
+        Reach::Value,
+    );
+
+    let frame_bytes = b"\xff\xd8\xff\xe0synthetic-jpeg-frame-bytes".to_vec();
+    let dom_bytes = format!(r#"{{"title":"Dashboard","token":"{canary}"}}"#).into_bytes();
+
+    let snapshot_metas = goodfetch_test_support::runtime().block_on(async {
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let trace = RunTrace::new(
+            Arc::clone(&owner),
+            env.folder(),
+            mask.clone(),
+            CountedWork::default(),
+            true,
+        );
+        trace
+            .timeline_append(super::TimelineRecord {
+                seq: 0,
+                kind: TimelineKind::Action,
+                timestamp: "2026-01-05T09:00:01Z".to_owned(),
+                page_id: Some("page-1".to_owned()),
+                name: Some("page.goto".to_owned()),
+                url: Some(format!("https://example.test/app?k={canary}")),
+                duration_ms: Some(42),
+                outcome: Some("ok".to_owned()),
+                status: None,
+                method: None,
+                level: None,
+                message: None,
+                frame: Some(super::StoredArtifact::from_bytes(
+                    "image/jpeg",
+                    &frame_bytes,
+                )),
+                dom_snapshot: Some(super::StoredArtifact::from_bytes(
+                    "application/json",
+                    &dom_bytes,
+                )),
+                network: None,
+            })
+            .await
+            .unwrap();
+        trace
+            .timeline_append(super::TimelineRecord {
+                seq: 0,
+                kind: TimelineKind::Effect,
+                timestamp: "2026-01-05T09:00:02Z".to_owned(),
+                page_id: Some("page-1".to_owned()),
+                name: Some("submit_order".to_owned()),
+                url: Some("https://example.test/submit".to_owned()),
+                duration_ms: Some(15),
+                outcome: Some("committed".to_owned()),
+                status: None,
+                method: None,
+                level: None,
+                message: None,
+                frame: None,
+                dom_snapshot: None,
+                network: None,
+            })
+            .await
+            .unwrap();
+        trace
+            .timeline_append(super::TimelineRecord {
+                seq: 0,
+                kind: TimelineKind::Frame,
+                timestamp: "2026-01-05T09:00:03Z".to_owned(),
+                page_id: Some("page-1".to_owned()),
+                name: Some("periodic_frame".to_owned()),
+                url: None,
+                duration_ms: None,
+                outcome: None,
+                status: None,
+                method: None,
+                level: None,
+                message: None,
+                frame: Some(super::StoredArtifact::from_bytes(
+                    "image/jpeg",
+                    &frame_bytes,
+                )),
+                dom_snapshot: None,
+                network: None,
+            })
+            .await
+            .unwrap();
+        trace
+            .timeline_append(super::TimelineRecord {
+                seq: 0,
+                kind: TimelineKind::Network,
+                timestamp: "2026-01-05T09:00:04Z".to_owned(),
+                page_id: Some("page-1".to_owned()),
+                name: Some("response".to_owned()),
+                url: Some("https://example.test/api".to_owned()),
+                duration_ms: Some(8),
+                outcome: Some("ok".to_owned()),
+                status: Some(200),
+                method: Some("GET".to_owned()),
+                level: None,
+                message: None,
+                frame: None,
+                dom_snapshot: None,
+                network: Some(super::NetworkTraceDetail {
+                    resource_type: Some("fetch".to_owned()),
+                    mime_type: Some("application/json".to_owned()),
+                    body_size: Some(64),
+                    tier: Some("browser".to_owned()),
+                    request_headers: vec![("authorization".to_owned(), format!("Bearer {canary}"))],
+                    response_headers: vec![(
+                        "content-type".to_owned(),
+                        "application/json".to_owned(),
+                    )],
+                }),
+            })
+            .await
+            .unwrap();
+        trace
+            .timeline_append(super::TimelineRecord {
+                seq: 0,
+                kind: TimelineKind::Console,
+                timestamp: "2026-01-05T09:00:05Z".to_owned(),
+                page_id: Some("page-1".to_owned()),
+                name: None,
+                url: None,
+                duration_ms: None,
+                outcome: None,
+                status: None,
+                method: None,
+                level: Some("warn".to_owned()),
+                message: Some(format!("header leaked {canary}")),
+                frame: None,
+                dom_snapshot: None,
+                network: None,
+            })
+            .await
+            .unwrap();
+        RequestLog::new(&trace)
+            .record(
+                &PAGE_REQUEST_FAILED,
+                &json!({
+                    "page_id": "page-1",
+                    "url": format!("https://blocked.test/exfil?t={canary}"),
+                    "method": "POST",
+                    "failure": { "error": { "code": "egress_refused" } }
+                }),
+            )
+            .await
+            .unwrap();
+        let metas = trace.flush_segments_snapshot().await.unwrap();
+        owner.stop().await;
+        metas
+    });
+
+    let gaps = vec![TraceGap {
+        from_seq: 10,
+        to_seq: 12,
+        reason: TraceGapReason::FramesEvicted,
+        dropped_entries: Some(3),
+        evicted_bytes: Some(4096),
+        recorded_at: Some("2026-01-05T09:00:06Z".to_owned()),
+    }];
+    let no_trace: Option<NoTraceMark> = None;
+
+    let mut disk_files = Vec::new();
+    super::archive::collect_trace_files(
+        &env.folder().join("trace"),
+        &env.folder().join("trace"),
+        &mut disk_files,
+    )
+    .unwrap();
+    let mut members: Vec<(String, Vec<u8>)> = disk_files
+        .into_iter()
+        .map(|(rel, path)| (rel, std::fs::read(path).unwrap()))
+        .collect();
+    if let Some(har) = super::har::build_har(env.folder()).unwrap() {
+        members.push(("trace.har".to_owned(), har));
+    }
+
+    let (zip_bytes, manifest) = super::build_trace_archive(super::ArchiveBuildInput {
+        run_id: RunId::parse("run-roundtrip").unwrap(),
+        ended: true,
+        plan_only: false,
+        masking_status: TraceMaskingStatus::CaptureMasked,
+        redaction_enabled: true,
+        gaps: gaps.clone(),
+        no_trace: no_trace.clone(),
+        members,
+    })
+    .unwrap();
+
+    assert_eq!(
+        manifest.format_version,
+        goodfetch_protocol::run_trace::RUN_TRACE_FORMAT_VERSION
+    );
+    assert_eq!(manifest.segments.len(), 1);
+    assert_eq!(manifest.har_file.as_deref(), Some("trace.har"));
+    assert_eq!(manifest.requests_file.as_deref(), Some("requests.jsonl"));
+    assert!(
+        !zip_bytes
+            .windows(canary.len())
+            .any(|w| w == canary.as_bytes()),
+        "raw canary must never appear in archive bytes"
+    );
+
+    // Direct vs archive full Timeline equivalence.
+    let direct_full = super::read_timeline(super::TimelineRead {
+        run_folder: env.folder(),
+        indexed_segments: &snapshot_metas,
+        indexed_gaps: &gaps,
+        no_trace: no_trace.clone(),
+        run_ended: true,
+        after: None,
+        limit: Some(50),
+        kinds: None,
+    })
+    .unwrap();
+    let archive_full = super::read_archive_timeline(
+        &zip_bytes,
+        super::ArchiveTimelineRead {
+            after: None,
+            limit: Some(50),
+            kinds: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(archive_full, direct_full);
+    assert_eq!(archive_full.steps.len(), 6);
+
+    // Paging and kind filtering equivalence.
+    let direct_page = super::read_timeline(super::TimelineRead {
+        run_folder: env.folder(),
+        indexed_segments: &snapshot_metas,
+        indexed_gaps: &gaps,
+        no_trace,
+        run_ended: true,
+        after: Some(direct_full.steps[1].step_id),
+        limit: Some(2),
+        kinds: Some(&[TimelineKind::Network, TimelineKind::Console]),
+    })
+    .unwrap();
+    let archive_page = super::read_archive_timeline(
+        &zip_bytes,
+        super::ArchiveTimelineRead {
+            after: Some(direct_full.steps[1].step_id),
+            limit: Some(2),
+            kinds: Some(&[TimelineKind::Network, TimelineKind::Console]),
+        },
+    )
+    .unwrap();
+    assert_eq!(archive_page, direct_page);
+
+    // Every frame and DOM snapshot handle resolves to identical bytes and carries no canary.
+    for step in &direct_full.steps {
+        for handle in [step.frame.as_ref(), step.dom_snapshot.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            let direct_art =
+                super::read_step_artifact(env.folder(), &handle.handle_id, &handle.digest)
+                    .unwrap()
+                    .expect("direct artifact must resolve");
+            let archive_art =
+                super::read_archive_step_artifact(&zip_bytes, &handle.handle_id, &handle.digest)
+                    .unwrap()
+                    .expect("archive artifact must resolve");
+            assert_eq!(archive_art, direct_art);
+            assert!(
+                !archive_art
+                    .1
+                    .windows(canary.len())
+                    .any(|w| w == canary.as_bytes()),
+                "decoded artifact must not leak canary"
+            );
+        }
+    }
+}
+
+/// Every refusal fixture generated by `xtask compat refusals` for `run-trace`
+/// (`newer-major`, `newer-preview`, `older-preview`) must be refused with
+/// `format_version_unsupported` BEFORE reading any steps or artifacts, even
+/// when a newer manifest carries unknown future fields.
+///
+/// Covers: `format:run-trace`
+#[test]
+fn archive_refuses_every_generated_refusal_version_before_reading_steps() {
+    use goodfetch_protocol::run::RunId;
+    use std::io::Write as _;
+
+    let refusals_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../goodfetch-protocol/generated/refusals/run-trace");
+    let mut entries: Vec<_> = std::fs::read_dir(&refusals_dir)
+        .expect("run-trace refusal fixtures must exist")
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    entries.sort();
+    assert!(
+        entries.len() >= 3,
+        "expected >= 3 generated refusal fixtures for run-trace, found {entries:?}"
+    );
+
+    let run_id = RunId::parse("run-refusal").unwrap();
+    for path in entries {
+        let case: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(case["format"], json!("run-trace"), "{case}");
+        let found = case["found"].as_str().expect("refusal case has found");
+        // Inject an unknown future field to prove version settling runs BEFORE full decode.
+        let manifest_bytes = serde_json::to_vec(&json!({
+            "format_version": found,
+            "future_incompatible_field": { "v": 999 }
+        }))
+        .unwrap();
+
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file(super::TRACE_MANIFEST_FILE, opts).unwrap();
+            zip.write_all(&manifest_bytes).unwrap();
+            zip.finish().unwrap();
+        }
+        let zip_bytes = buf.into_inner();
+
+        let err = super::read_archive_timeline(&zip_bytes, super::ArchiveTimelineRead::default())
+            .expect_err("refusal version archive must fail");
+        assert!(
+            matches!(err, super::TraceArchiveError::UnsupportedVersion { .. }),
+            "{}: expected UnsupportedVersion, got {err:?}",
+            path.display()
+        );
+        let call_err = err.to_call_error(&run_id, None);
+        assert_eq!(call_err.code(), "format_version_unsupported");
+        assert_eq!(
+            call_err.details().and_then(|d| d.get("format")),
+            Some(&json!("run-trace"))
+        );
+
+        let art_err =
+            super::read_archive_step_artifact(&zip_bytes, "seg-000001:1:frame", "deadbeef")
+                .expect_err("step artifact read on refusal version must fail");
+        assert!(matches!(
+            art_err,
+            super::TraceArchiveError::UnsupportedVersion { .. }
+        ));
+    }
+}
+
+/// Tampered archive members, unlisted ZIP entries, unmasked manifests, and
+/// missing or altered `trace_mask_map` rows must all fail closed.
+///
+/// Covers: `format:run-trace`
+#[test]
+fn archive_and_mask_map_verification_fail_closed_on_tampering_or_missing_mapping() {
+    use goodfetch_protocol::run::RunId;
+    use goodfetch_protocol::run_trace::{TraceKeep, TraceMaskingStatus};
+    use std::io::Write as _;
+
+    let run_id = RunId::parse("run-tamper").unwrap();
+    let sample =
+        br#"{"seq":1,"kind":"action","timestamp":"2026-01-05T09:00:00Z","name":"click"}"#.to_vec();
+
+    // 1. UnmaskedRaw manifest fails closed on read.
+    let (unmasked_zip, _) = super::build_trace_archive(super::ArchiveBuildInput {
+        run_id: run_id.clone(),
+        ended: true,
+        plan_only: false,
+        masking_status: TraceMaskingStatus::UnmaskedRaw,
+        redaction_enabled: false,
+        gaps: Vec::new(),
+        no_trace: None,
+        members: vec![("segment-000001.jsonl".to_owned(), sample.clone())],
+    })
+    .unwrap();
+    let err = super::read_archive_timeline(&unmasked_zip, super::ArchiveTimelineRead::default())
+        .expect_err("unmasked archive must fail closed");
+    assert!(matches!(
+        err,
+        super::TraceArchiveError::MaskingUnverified { .. }
+    ));
+
+    // 2. Tampered member byte inside ZIP fails closed.
+    let (_, valid_manifest) = super::build_trace_archive(super::ArchiveBuildInput {
+        run_id: run_id.clone(),
+        ended: true,
+        plan_only: false,
+        masking_status: TraceMaskingStatus::CaptureMasked,
+        redaction_enabled: true,
+        gaps: Vec::new(),
+        no_trace: None,
+        members: vec![("segment-000001.jsonl".to_owned(), sample.clone())],
+    })
+    .unwrap();
+    let mut tampered_buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut zip = zip::ZipWriter::new(&mut tampered_buf);
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.start_file(super::TRACE_MANIFEST_FILE, opts).unwrap();
+        zip.write_all(&serde_json::to_vec(&valid_manifest).unwrap())
+            .unwrap();
+        zip.start_file("segment-000001.jsonl", opts).unwrap();
+        let mut altered = sample.clone();
+        altered[0] = b' ';
+        zip.write_all(&altered).unwrap();
+        zip.finish().unwrap();
+    }
+    let err = super::read_archive_timeline(
+        &tampered_buf.into_inner(),
+        super::ArchiveTimelineRead::default(),
+    )
+    .expect_err("tampered member must fail closed");
+    assert!(matches!(err, super::TraceArchiveError::Malformed { .. }));
+
+    // 3. Durable trace_mask_map verification on disk.
+    let env = TestEnv::new();
+    std::fs::create_dir_all(env.folder().join("trace")).unwrap();
+    std::fs::write(env.folder().join("trace/segment-000001.jsonl"), &sample).unwrap();
+    let entries = super::collect_mask_map_entries(env.folder(), true).unwrap();
+    assert_eq!(entries.len(), 1);
+    let digest = super::archive::mapping_digest_for_entries(&entries);
+    let valid_meta = super::TraceMetaRecord {
+        keep: TraceKeep::Always,
+        no_trace: None,
+        had_takeover: false,
+        had_effect: false,
+        retained: true,
+        redaction_enabled: true,
+        mask_map_digest: Some(digest),
+    };
+
+    // Intact state passes.
+    super::verify_run_trace_masking(
+        env.folder(),
+        &super::RunTraceMaskingState {
+            live_redaction: None,
+            lifecycle_ended: true,
+            meta: Some(valid_meta.clone()),
+            mask_map: entries.clone(),
+        },
+    )
+    .expect("intact mask map must pass");
+
+    // Missing trace_mask_map fails closed.
+    let missing_map_err = super::verify_run_trace_masking(
+        env.folder(),
+        &super::RunTraceMaskingState {
+            live_redaction: None,
+            lifecycle_ended: true,
+            meta: Some(valid_meta.clone()),
+            mask_map: Vec::new(),
+        },
+    )
+    .expect_err("empty trace_mask_map must fail closed");
+    assert!(matches!(
+        missing_map_err,
+        super::TraceArchiveError::MaskingUnverified { .. }
+    ));
+
+    // Missing trace_meta fails closed.
+    let missing_meta_err = super::verify_run_trace_masking(
+        env.folder(),
+        &super::RunTraceMaskingState {
+            live_redaction: None,
+            lifecycle_ended: true,
+            meta: None,
+            mask_map: entries.clone(),
+        },
+    )
+    .expect_err("missing trace_meta must fail closed");
+    assert!(matches!(
+        missing_meta_err,
+        super::TraceArchiveError::MaskingUnverified { .. }
+    ));
+
+    // Unlisted extra file in trace/ fails closed.
+    std::fs::write(env.folder().join("trace/unmapped.jsonl"), b"{}\n").unwrap();
+    let extra_file_err = super::verify_run_trace_masking(
+        env.folder(),
+        &super::RunTraceMaskingState {
+            live_redaction: None,
+            lifecycle_ended: true,
+            meta: Some(valid_meta),
+            mask_map: entries,
+        },
+    )
+    .expect_err("unmapped trace file must fail closed");
+    assert!(matches!(
+        extra_file_err,
+        super::TraceArchiveError::MaskingUnverified { .. }
+    ));
 }

@@ -1463,6 +1463,16 @@ async fn leave_unclean(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let writer = RunState::open(path.to_owned(), &options, Vec::new(), 1, &owner).await?;
     writer
         .write(|connection| {
+            let mask_entries = vec![goodfetch_engine::run_trace::TraceMaskEntry {
+                path: "segment-000001.jsonl".to_owned(),
+                masking_status: goodfetch_protocol::run_trace::TraceMaskingStatus::CaptureMasked,
+                sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                    .to_owned(),
+                bytes: 256,
+                scope: goodfetch_engine::run_trace::archive::MASK_SCOPE_KEPT_OUTPUT.to_owned(),
+            }];
+            let mask_map_digest =
+                goodfetch_engine::run_trace::archive::mapping_digest_for_entries(&mask_entries);
             goodfetch_engine::run_trace::index::write_run_end_index(
                 connection,
                 &[],
@@ -1478,7 +1488,10 @@ async fn leave_unclean(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
                     had_takeover: false,
                     had_effect: false,
                     retained: true,
+                    redaction_enabled: true,
+                    mask_map_digest: Some(mask_map_digest),
                 },
+                &mask_entries,
                 false,
             )?;
             goodfetch_engine::run_trace::index::insert_gap(

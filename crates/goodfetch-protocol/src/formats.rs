@@ -29,6 +29,7 @@ use crate::published_catalog::{PUBLISHED_CATALOG_VERSION, PublishedCatalog};
 use crate::recipe::{RECIPE_MANIFEST_VERSION, RecipeManifest};
 use crate::response_cache::ResponseCacheEntry;
 use crate::run::{RunIndexRow, RunStateRow};
+use crate::run_trace::{RUN_TRACE_FORMAT_VERSION, RunTraceManifest};
 use crate::session_export::SessionExport;
 use crate::tls::CertificatePin;
 use crate::usage::Limit;
@@ -584,6 +585,21 @@ pub const GROUP_BACKUP: Format = Format {
     schema: schema_of::<GroupBackupDocument>,
 };
 
+/// A Run trace archive (ADRs 0031, 0066 and 0102): the packaged trace format
+/// `run.trace` writes and the Timeline reader reads, carrying a versioned
+/// `manifest.json` beside its Timeline segments, request log, synthesized
+/// HAR, declared gaps, and optional stop/plan markers. An engine reads its own
+/// major up to its own minor and refuses any newer version before delivering
+/// steps or bytes.
+pub const RUN_TRACE: Format = Format {
+    name: "run-trace",
+    version: RUN_TRACE_FORMAT_VERSION,
+    storage: Storage::Json,
+    rule: Rule::Default,
+    hello_from: &[],
+    schema: schema_of::<RunTraceManifest>,
+};
+
 /// Every registered format.
 pub const FORMATS: &[&Format] = &[
     &PROTOCOL,
@@ -592,6 +608,7 @@ pub const FORMATS: &[&Format] = &[
     &RUN_INDEX,
     &ACCOUNTS_STORE,
     &RUN_STATE,
+    &RUN_TRACE,
     &INSTALLED_EXECUTABLES,
     &USAGE_LEDGER,
     &POLITENESS_FILE,

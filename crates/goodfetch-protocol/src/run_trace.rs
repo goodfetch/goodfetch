@@ -14,6 +14,158 @@ use crate::run::{RunId, RunParams};
 
 const ARRIVED_IN: ProtocolVersion = ProtocolVersion { major: 0, minor: 1 };
 
+/// Current format version of the registered `run-trace` archive contract
+/// (ADRs 0031, 0066 and 0102).
+pub const RUN_TRACE_FORMAT_VERSION: ProtocolVersion = ProtocolVersion { major: 0, minor: 1 };
+
+/// Capture-time masking status of a registered `run-trace` archive
+/// (ADRs 0014, 0016, 0031 and 0092).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TraceMaskingStatus {
+    /// Every diagnostic entry, DOM snapshot, and artifact in this trace was
+    /// masked at capture time under `Scope::KeptOutput` (`security.redaction = true`).
+    CaptureMasked,
+    /// Raw retention (`security.redaction = false`) was active when recorded;
+    /// this representation is not proven masked for post-restart delivery.
+    UnmaskedRaw,
+}
+
+impl TraceMaskingStatus {
+    /// Wire name of this masking status.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CaptureMasked => "capture_masked",
+            Self::UnmaskedRaw => "unmasked_raw",
+        }
+    }
+}
+
+/// Durable masking provenance carried by a registered `run-trace` manifest.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TraceMasking {
+    /// Capture-time masking status of the recorded diagnostic trace.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub status: TraceMaskingStatus,
+    /// Whether `security.redaction` was enabled for the Run.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub redaction_enabled: bool,
+    /// Lowercase SHA-256 hex digest of the canonical sorted `(path, sha256, size)`
+    /// member mapping attested as masked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub mapping_digest: Option<String>,
+}
+
+/// One Timeline segment listed in a registered `run-trace` manifest.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TraceSegmentEntry {
+    /// 1-based monotonic segment number.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub segment_id: u64,
+    /// Archive-relative POSIX path (`segment-000001.jsonl`).
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub file: String,
+    /// First Timeline sequence number in this segment.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub first_seq: u64,
+    /// Last Timeline sequence number in this segment.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub last_seq: u64,
+    /// Number of records in this segment.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub entry_count: u64,
+    /// Exact byte length of this segment file.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub bytes: u64,
+    /// Lowercase SHA-256 hex digest of the segment file bytes.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub digest: String,
+    /// Whether this segment contains visual frame steps or frame artifacts.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub has_frames: bool,
+}
+
+/// One member file inside a registered `run-trace` archive (excluding `manifest.json`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TraceArchiveFile {
+    /// Archive-relative POSIX path (for example `segment-000001.jsonl` or `trace.har`).
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub path: String,
+    /// Exact byte length of the member file.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub size: u64,
+    /// Lowercase SHA-256 hex digest of the member bytes.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub digest: String,
+}
+
+/// Registered `run-trace` contract format manifest (`manifest.json`, ADRs 0031,
+/// 0066 and 0102): packaged inside every Run trace archive `run.trace` writes
+/// and read before any step or artifact bytes are delivered.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RunTraceManifest {
+    /// The `run-trace` format version this archive was written in.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub format_version: ProtocolVersion,
+    /// The Run's ID.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub run_id: RunId,
+    /// Capture-time masking provenance and verified member-mapping digest.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub masking: TraceMasking,
+    /// Whether the Run had ended when this trace archive was captured.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub ended: bool,
+    /// Whether this archive carries only required Plan evidence (`plan.json`).
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub plan_only: bool,
+    /// Ordered Timeline segments included in this archive.
+    #[serde(default)]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub segments: Vec<TraceSegmentEntry>,
+    /// Every archive member file (excluding `manifest.json`), sorted by path.
+    #[serde(default)]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub files: Vec<TraceArchiveFile>,
+    /// Declared missing or degraded Timeline ranges for this trace.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub gaps: Vec<TraceGap>,
+    /// Optional `no_trace` stop mark (for example `storage_critical` or `write_failed`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub no_trace: Option<NoTraceMark>,
+    /// Archive-relative path to the synthesized HAR 1.2 log (`trace.har`), when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub har_file: Option<String>,
+    /// Archive-relative path to the request log (`requests.jsonl`), when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub requests_file: Option<String>,
+}
+
+impl RunTraceManifest {
+    /// Reads `format_version` from raw `manifest.json` bytes before full
+    /// deserialization so a reader refuses newer or incompatible versions with
+    /// `format_version_unsupported` even when a newer version adds fields
+    /// (ADRs 0030 and 0066).
+    ///
+    /// # Errors
+    ///
+    /// Returns a JSON decoding error when `bytes` is malformed or lacks a valid
+    /// `format_version`.
+    pub fn version_of(bytes: &[u8]) -> Result<ProtocolVersion, serde_json::Error> {
+        #[derive(Deserialize)]
+        struct Header {
+            format_version: ProtocolVersion,
+        }
+        serde_json::from_slice::<Header>(bytes).map(|header| header.format_version)
+    }
+}
+
 /// Default page size for `run.timeline`.
 pub const TIMELINE_PAGE_DEFAULT: u32 = 100;
 

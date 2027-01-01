@@ -5944,6 +5944,17 @@
       ]
     },
     {
+      "id": "format:run-trace",
+      "kind": "format",
+      "area": 3,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "format:session-export",
       "kind": "format",
       "area": 4,
@@ -25372,6 +25383,17 @@
     },
     {
       "id": "story:12-72",
+      "kind": "story",
+      "area": 12,
+      "milestone": "M3 Browser automation",
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "story:12-74",
       "kind": "story",
       "area": 12,
       "milestone": "M3 Browser automation",

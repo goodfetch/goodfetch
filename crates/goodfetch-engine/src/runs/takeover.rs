@@ -324,16 +324,26 @@ impl TakeOver {
                 .as_str()
                 .to_owned()
         });
-        let scan_folder = self.folder.clone();
-        let disk_trace = self
-            .owner
-            .blocking(move || run_trace::scan_disk_resume_state(&scan_folder))
-            .await;
-        let trace_folder = self.folder.join("trace");
         let weakened_never = recorded
             .weakened
             .iter()
             .any(|w| w.key == TRACE_KEEP.name && w.value.as_str() == Some("never"));
+        let weakened_redaction_off = recorded.weakened.iter().any(|w| {
+            w.key == goodfetch_protocol::security::SECURITY_REDACTION.name
+                && w.value.as_bool() == Some(false)
+        });
+        let scan_folder = self.folder.clone();
+        let (disk_trace, mask_entries) = self
+            .owner
+            .blocking(move || {
+                let disk_trace = run_trace::scan_disk_resume_state(&scan_folder);
+                let mask_entries =
+                    run_trace::collect_mask_map_entries(&scan_folder, !weakened_redaction_off)
+                        .unwrap_or_default();
+                (disk_trace, mask_entries)
+            })
+            .await;
+        let trace_folder = self.folder.join("trace");
         let facts = EndFacts {
             run_id: self.run_id.clone(),
             kind: recorded.kind,
@@ -360,7 +370,9 @@ impl TakeOver {
                     &parts,
                     &trace_folder,
                     weakened_never,
+                    !weakened_redaction_off,
                     disk_trace,
+                    mask_entries,
                 )
             })
             .await;
@@ -401,13 +413,19 @@ impl TakeOver {
 /// or `write_failed`), assembles and writes its final report, and commits
 /// `trace_meta` / `trace_segments` / `trace_gaps` in the same SQLite
 /// transaction so `run.report` and `run.timeline` agree.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "takeover abort end commits report, trace index, and durable mask map in one transaction"
+)]
 fn commit_takeover_abort_end(
     connection: &rusqlite::Connection,
     mut facts: EndFacts,
     parts: &[Arc<dyn ReportPart>],
     trace_folder: &Path,
     weakened_never: bool,
+    redaction_enabled: bool,
     disk_trace: run_trace::DiskResumeState,
+    mask_entries: Vec<run_trace::TraceMaskEntry>,
 ) -> rusqlite::Result<RunReport> {
     let prior_meta = run_trace::index::read_meta(connection)?;
     let keep = prior_meta.as_ref().map_or_else(
@@ -482,6 +500,8 @@ fn commit_takeover_abort_end(
         no_trace: no_trace.as_ref().map(TraceStopped::to_no_trace_mark),
         had_takeover: prior_meta.as_ref().is_some_and(|meta| meta.had_takeover),
         had_effect: prior_meta.as_ref().is_some_and(|meta| meta.had_effect),
+        redaction_enabled,
+        mask_entries,
     };
     let _ = commit_run_end_trace_index(connection, &report, &trace_end)?;
     Ok(report)

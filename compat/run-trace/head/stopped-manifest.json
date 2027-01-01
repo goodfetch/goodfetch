@@ -1,0 +1,61 @@
+{
+  "format_version": "0.1",
+  "run_id": "run-trace-stopped-compat",
+  "masking": {
+    "status": "capture_masked",
+    "redaction_enabled": true,
+    "mapping_digest": "df382d8a2c31c4da5eb22b9a827da30a423f9fed7ec8ffa430471b7c7141af80"
+  },
+  "ended": true,
+  "plan_only": false,
+  "segments": [
+    {
+      "segment_id": 1,
+      "file": "segment-000001.jsonl",
+      "first_seq": 1,
+      "last_seq": 1,
+      "entry_count": 1,
+      "bytes": 173,
+      "digest": "168cb030355f94517844a81b7756555f56cff8801d32d085ca925fe240a429d6",
+      "has_frames": false
+    }
+  ],
+  "files": [
+    {
+      "path": "gaps.json",
+      "size": 173,
+      "digest": "c877f8803c8fb36f43e8efa1112a83664e7a8ff4c8eec87144bbff189c0aafc5"
+    },
+    {
+      "path": "plan.json",
+      "size": 53,
+      "digest": "b73a2321f034c3da93510761e202aa00fd3c63118e68c7922894bbbc806f017d"
+    },
+    {
+      "path": "segment-000001.jsonl",
+      "size": 173,
+      "digest": "168cb030355f94517844a81b7756555f56cff8801d32d085ca925fe240a429d6"
+    },
+    {
+      "path": "stopped.json",
+      "size": 201,
+      "digest": "fc170025d804eb6b5fc2f7f542f7c6da0cfa4eab91a787605361b9e4f087af42"
+    }
+  ],
+  "gaps": [
+    {
+      "from_seq": 2,
+      "to_seq": 2,
+      "reason": "critical_storage",
+      "dropped_entries": 1,
+      "evicted_bytes": 0,
+      "recorded_at": "2026-01-05T09:00:02Z"
+    }
+  ],
+  "no_trace": {
+    "mark": "no_trace",
+    "reason": "storage_critical",
+    "folder": "runs/run-trace-stopped-compat/trace",
+    "stopped_at": "2026-01-05T09:00:02Z"
+  }
+}

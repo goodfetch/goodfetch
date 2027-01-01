@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{self, BufRead as _, BufReader};
+use std::io::{self, BufRead as _, BufReader, Cursor};
 use std::path::{Path, PathBuf};
 
 use goodfetch_protocol::home::{RUN_TRACE_REQUESTS, RUN_TRACE_STOPPED};
@@ -107,10 +107,24 @@ pub(super) fn parse_request_log_value(value: &Value) -> Option<ParsedRequestLogE
     })
 }
 
-/// Streaming reader over `trace/requests.jsonl`, yielding network-relevant
-/// entries line-by-line without materializing the file in memory.
+enum LineSource {
+    File(io::Lines<BufReader<File>>),
+    Memory(io::Lines<BufReader<Cursor<Vec<u8>>>>),
+}
+
+impl LineSource {
+    fn next_line(&mut self) -> Option<io::Result<String>> {
+        match self {
+            Self::File(lines) => lines.next(),
+            Self::Memory(lines) => lines.next(),
+        }
+    }
+}
+
+/// Streaming reader over `trace/requests.jsonl` (from disk or archive bytes),
+/// yielding network-relevant entries line-by-line without duplicating parse logic.
 pub(super) struct RequestLogReader {
-    lines: Option<io::Lines<BufReader<File>>>,
+    lines: Option<LineSource>,
 }
 
 impl RequestLogReader {
@@ -121,7 +135,12 @@ impl RequestLogReader {
     pub(super) fn open(run_folder: &Path) -> Self {
         let lines = File::open(run_folder.join(RUN_TRACE_REQUESTS))
             .ok()
-            .map(|file| BufReader::new(file).lines());
+            .map(|file| LineSource::File(BufReader::new(file).lines()));
+        Self { lines }
+    }
+
+    pub(super) fn from_bytes(bytes: Option<Vec<u8>>) -> Self {
+        let lines = bytes.map(|data| LineSource::Memory(BufReader::new(Cursor::new(data)).lines()));
         Self { lines }
     }
 
@@ -129,7 +148,7 @@ impl RequestLogReader {
         let Some(lines) = self.lines.as_mut() else {
             return Ok(None);
         };
-        for line in lines {
+        while let Some(line) = lines.next_line() {
             let line = line?;
             if line.trim().is_empty() {
                 continue;
@@ -146,17 +165,23 @@ impl RequestLogReader {
     }
 }
 
-/// Streaming reader over ordered `trace/segment-NNNNNN.jsonl` files, yielding
+/// Backing storage for one ordered Timeline segment stream.
+pub(super) enum SegmentSource {
+    Disk(PathBuf),
+    Memory(Vec<u8>),
+}
+
+/// Streaming reader over ordered `trace/segment-NNNNNN.jsonl` sources, yielding
 /// `(segment_id, record)` pairs lazily line-by-line.
 struct SegmentReader {
-    files: std::vec::IntoIter<(u64, PathBuf)>,
-    current: Option<(u64, io::Lines<BufReader<File>>)>,
+    sources: std::vec::IntoIter<(u64, SegmentSource)>,
+    current: Option<(u64, LineSource)>,
 }
 
 impl SegmentReader {
-    fn new(files: Vec<(u64, PathBuf)>) -> Self {
+    fn new(sources: Vec<(u64, SegmentSource)>) -> Self {
         Self {
-            files: files.into_iter(),
+            sources: sources.into_iter(),
             current: None,
         }
     }
@@ -168,7 +193,7 @@ impl SegmentReader {
     fn next_record(&mut self) -> io::Result<Option<(u64, TimelineRecord)>> {
         loop {
             if let Some((segment_id, lines)) = self.current.as_mut() {
-                for line in lines {
+                while let Some(line) = lines.next_line() {
                     let line = line?;
                     if line.trim().is_empty() {
                         continue;
@@ -180,11 +205,22 @@ impl SegmentReader {
                 }
                 self.current = None;
             }
-            let Some((segment_id, path)) = self.files.next() else {
+            let Some((segment_id, source)) = self.sources.next() else {
                 return Ok(None);
             };
-            if let Ok(file) = File::open(&path) {
-                self.current = Some((segment_id, BufReader::new(file).lines()));
+            match source {
+                SegmentSource::Disk(path) => {
+                    if let Ok(file) = File::open(&path) {
+                        self.current =
+                            Some((segment_id, LineSource::File(BufReader::new(file).lines())));
+                    }
+                }
+                SegmentSource::Memory(bytes) => {
+                    self.current = Some((
+                        segment_id,
+                        LineSource::Memory(BufReader::new(Cursor::new(bytes)).lines()),
+                    ));
+                }
             }
         }
     }
@@ -458,10 +494,11 @@ struct TimelineMerge {
 }
 
 impl TimelineMerge {
-    fn open(run_folder: &Path, indexed_segments: &[SegmentMeta]) -> io::Result<Self> {
-        let segment_files = collect_segment_files(run_folder, indexed_segments)?;
-        let mut seg_reader = SegmentReader::new(segment_files);
-        let mut req_reader = RequestLogReader::open(run_folder);
+    fn from_sources(
+        segment_sources: Vec<(u64, SegmentSource)>,
+        mut req_reader: RequestLogReader,
+    ) -> io::Result<Self> {
+        let mut seg_reader = SegmentReader::new(segment_sources);
         let next_seg = seg_reader.next_record()?;
         let next_req = req_reader.next_entry()?;
         Ok(Self {
@@ -511,14 +548,24 @@ impl TimelineMerge {
     }
 }
 
-/// Reads one paged slice of the Run's Timeline from segments + `requests.jsonl`.
-///
-/// # Errors
-///
-/// Returns an I/O error if reading trace files fails unexpectedly.
-pub fn read_timeline(args: TimelineRead<'_>) -> io::Result<RunTimelineResult> {
-    let no_trace = args.no_trace.or_else(|| read_stopped_mark(args.run_folder));
-    if let Some(mark) = &no_trace
+/// Source-independent inputs for [`read_timeline_core`], shared between direct
+/// Run-folder reads and registered `run-trace` archive reads.
+pub(super) struct TimelineCoreArgs<'a> {
+    pub(super) segment_sources: Vec<(u64, SegmentSource)>,
+    pub(super) request_log: RequestLogReader,
+    pub(super) max_indexed_segment_seq: u64,
+    pub(super) indexed_gaps: &'a [TraceGap],
+    pub(super) no_trace: Option<NoTraceMark>,
+    pub(super) run_ended: bool,
+    pub(super) after: Option<u64>,
+    pub(super) limit: Option<u32>,
+    pub(super) kinds: Option<&'a [TimelineKind]>,
+}
+
+/// Core Timeline merge, pagination, kind filtering, and gap-synthesis engine
+/// shared by direct folder reads and registered `run-trace` archive reads.
+pub(super) fn read_timeline_core(args: TimelineCoreArgs<'_>) -> io::Result<RunTimelineResult> {
+    if let Some(mark) = &args.no_trace
         && matches!(mark.reason.as_str(), "never" | "not_needed")
     {
         return Ok(RunTimelineResult {
@@ -538,7 +585,7 @@ pub fn read_timeline(args: TimelineRead<'_>) -> io::Result<RunTimelineResult> {
     .unwrap_or(100);
     let after = args.after.unwrap_or(0);
 
-    let mut merge = TimelineMerge::open(args.run_folder, args.indexed_segments)?;
+    let mut merge = TimelineMerge::from_sources(args.segment_sources, args.request_log)?;
     let mut matched: Vec<TimelineStep> = Vec::with_capacity(limit.saturating_add(1));
 
     while matched.len() <= limit {
@@ -565,7 +612,8 @@ pub fn read_timeline(args: TimelineRead<'_>) -> io::Result<RunTimelineResult> {
         None
     };
     let ended = !has_more && args.run_ended;
-    let missing_stop_gap = no_trace
+    let missing_stop_gap = args
+        .no_trace
         .as_ref()
         .and_then(|mark| super::stop_gap_reason(&mark.reason))
         .is_some_and(|reason| !args.indexed_gaps.iter().any(|g| g.reason == reason));
@@ -574,18 +622,12 @@ pub fn read_timeline(args: TimelineRead<'_>) -> io::Result<RunTimelineResult> {
         if has_more {
             stop_fallback_seq = merge.drain_max_step_id()?;
         }
-        let seg_max = args
-            .indexed_segments
-            .iter()
-            .map(|s| s.last_seq)
-            .max()
-            .unwrap_or(0);
-        stop_fallback_seq = stop_fallback_seq.max(seg_max);
+        stop_fallback_seq = stop_fallback_seq.max(args.max_indexed_segment_seq);
     }
-    let gaps = merge_gaps(args.indexed_gaps, no_trace.as_ref(), stop_fallback_seq);
+    let gaps = merge_gaps(args.indexed_gaps, args.no_trace.as_ref(), stop_fallback_seq);
 
     Ok(RunTimelineResult {
-        no_trace,
+        no_trace: args.no_trace,
         steps: matched,
         gaps,
         next_after,
@@ -593,32 +635,55 @@ pub fn read_timeline(args: TimelineRead<'_>) -> io::Result<RunTimelineResult> {
     })
 }
 
-/// Resolves and verifies one content-bound step artifact from its segment file.
-/// Returns `Ok(Some((content_type, bytes, digest)))` when found and verified,
-/// or `Ok(None)` when absent or digest-mismatched (fail closed).
+/// Reads one paged slice of the Run's Timeline from segments + `requests.jsonl`.
 ///
 /// # Errors
 ///
-/// Returns an I/O error if reading the segment file fails.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "runs on the engine TaskOwner blocking policy"
-)]
-pub fn read_step_artifact(
-    run_folder: &Path,
-    handle_id: &str,
+/// Returns an I/O error if reading trace files fails unexpectedly.
+pub fn read_timeline(args: TimelineRead<'_>) -> io::Result<RunTimelineResult> {
+    let no_trace = args.no_trace.or_else(|| read_stopped_mark(args.run_folder));
+    if let Some(mark) = &no_trace
+        && matches!(mark.reason.as_str(), "never" | "not_needed")
+    {
+        return Ok(RunTimelineResult {
+            no_trace: Some(mark.clone()),
+            steps: Vec::new(),
+            gaps: Vec::new(),
+            next_after: None,
+            ended: true,
+        });
+    }
+    let segment_sources = collect_segment_files(args.run_folder, args.indexed_segments)?
+        .into_iter()
+        .map(|(id, path)| (id, SegmentSource::Disk(path)))
+        .collect();
+    let max_indexed_segment_seq = args
+        .indexed_segments
+        .iter()
+        .map(|s| s.last_seq)
+        .max()
+        .unwrap_or(0);
+    read_timeline_core(TimelineCoreArgs {
+        segment_sources,
+        request_log: RequestLogReader::open(args.run_folder),
+        max_indexed_segment_seq,
+        indexed_gaps: args.indexed_gaps,
+        no_trace,
+        run_ended: args.run_ended,
+        after: args.after,
+        limit: args.limit,
+        kinds: args.kinds,
+    })
+}
+
+/// Resolves and verifies one content-bound step artifact from any buffered
+/// JSONL segment reader. Shared between direct folder reads and registered
+/// `run-trace` archive reads.
+pub(super) fn read_step_artifact_from_reader<R: io::BufRead>(
+    reader: R,
+    parsed: ParsedHandle,
     expected_digest: &str,
 ) -> io::Result<Option<(String, Vec<u8>, String)>> {
-    let Some(parsed) = parse_handle(handle_id) else {
-        return Ok(None);
-    };
-    let path = run_folder.join(segment_filename(parsed.segment_id));
-    let file = match File::open(&path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    let reader = BufReader::new(file);
     for line in reader.lines() {
         let line = line?;
         if line.trim().is_empty() {
@@ -647,6 +712,34 @@ pub fn read_step_artifact(
         )));
     }
     Ok(None)
+}
+
+/// Resolves and verifies one content-bound step artifact from its segment file.
+/// Returns `Ok(Some((content_type, bytes, digest)))` when found and verified,
+/// or `Ok(None)` when absent or digest-mismatched (fail closed).
+///
+/// # Errors
+///
+/// Returns an I/O error if reading the segment file fails.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "runs on the engine TaskOwner blocking policy"
+)]
+pub fn read_step_artifact(
+    run_folder: &Path,
+    handle_id: &str,
+    expected_digest: &str,
+) -> io::Result<Option<(String, Vec<u8>, String)>> {
+    let Some(parsed) = parse_handle(handle_id) else {
+        return Ok(None);
+    };
+    let path = run_folder.join(segment_filename(parsed.segment_id));
+    let file = match File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    read_step_artifact_from_reader(BufReader::new(file), parsed, expected_digest)
 }
 
 #[expect(

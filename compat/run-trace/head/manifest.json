@@ -1,0 +1,57 @@
+{
+  "format_version": "0.1",
+  "run_id": "run-trace-compat",
+  "masking": {
+    "status": "capture_masked",
+    "redaction_enabled": true,
+    "mapping_digest": "0ae8bd1ac3041e23515eb1e80f87ca5191a68b25a808eccfbe0faf9d27fc05d6"
+  },
+  "ended": true,
+  "plan_only": false,
+  "segments": [
+    {
+      "segment_id": 1,
+      "file": "segment-000001.jsonl",
+      "first_seq": 1,
+      "last_seq": 5,
+      "entry_count": 5,
+      "bytes": 1629,
+      "digest": "892abe29f9cae0e620995c8dfb342271e658df61eaf65afefb3ebad662acc9e5",
+      "has_frames": true
+    }
+  ],
+  "files": [
+    {
+      "path": "gaps.json",
+      "size": 176,
+      "digest": "037006a93a0b43e5bd4750c21fba4fb49d6d81f1db0bb324e306ecd4dace642b"
+    },
+    {
+      "path": "requests.jsonl",
+      "size": 228,
+      "digest": "3695dac1abfa3dc9230fa2de52651cf9e59a6a7fa1af8e92fe726b0b02dab707"
+    },
+    {
+      "path": "segment-000001.jsonl",
+      "size": 1629,
+      "digest": "892abe29f9cae0e620995c8dfb342271e658df61eaf65afefb3ebad662acc9e5"
+    },
+    {
+      "path": "trace.har",
+      "size": 2321,
+      "digest": "7c1bc92c9768f820b6885f410bab5b25c48021d51933bbd6713a3bbd31921ffb"
+    }
+  ],
+  "gaps": [
+    {
+      "from_seq": 10,
+      "to_seq": 11,
+      "reason": "frames_evicted",
+      "dropped_entries": 2,
+      "evicted_bytes": 4096,
+      "recorded_at": "2026-01-05T09:00:07Z"
+    }
+  ],
+  "har_file": "trace.har",
+  "requests_file": "requests.jsonl"
+}

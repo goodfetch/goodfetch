@@ -177,6 +177,7 @@ impl TraceMirror {
     }
 }
 
+pub mod archive;
 pub mod cap;
 pub mod har;
 pub mod index;
@@ -184,10 +185,16 @@ pub mod segments;
 pub mod timeline;
 mod warc;
 
+pub use archive::{
+    ArchiveBuildInput, ArchiveTimelineRead, RunTraceMaskingState, TRACE_MANIFEST_FILE,
+    TraceArchiveError, build_trace_archive, collect_mask_map_entries, read_archive_manifest,
+    read_archive_step_artifact, read_archive_timeline, verify_archive_file,
+    verify_run_trace_masking,
+};
 pub use cap::{
     CapOutcome, prune_trace_copies_to_cap, prune_unretained_trace, total_diagnostic_trace_bytes,
 };
-pub use index::{TABLES, TraceMetaRecord};
+pub use index::{TABLES, TraceMaskEntry, TraceMetaRecord};
 pub use segments::{
     NetworkTraceDetail, SEGMENT_MAX_BYTES, SegmentMeta, StoredArtifact, TimelineRecord,
     parse_segment_id, segment_filename,
@@ -1015,6 +1022,12 @@ impl RunTrace {
     #[must_use]
     pub fn keep(&self) -> TraceKeep {
         self.0.keep
+    }
+
+    /// Whether `security.redaction` is enabled on this Run's `Mask`.
+    #[must_use]
+    pub fn redaction(&self) -> crate::mask::Redaction {
+        self.0.mask.redaction()
     }
 
     /// Diagnostic size cap (`trace.max_size`) configured for this Run.

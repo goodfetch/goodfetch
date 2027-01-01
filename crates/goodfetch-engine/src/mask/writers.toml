@@ -374,7 +374,7 @@ how = "masked: `write_lines_atomically` rewrites only already-masked `trace/segm
 
 [[writer]]
 path = "crates/goodfetch-engine/src/run_trace/index.rs"
-how = "holds no value: `trace_segments` holds only segment numbers, fixed `trace/segment-NNNNNN.jsonl` filenames, sequence bounds, counts, byte lengths, frame flags and closed flags; `trace_gaps` holds only sequence bounds, bounded gap reasons, counts, byte counts and UTC timestamps; `trace_meta` holds only `trace.keep` policy, retention/takeover/effect flags and optional `no_trace` mark, bounded reason, folder path and UTC timestamp, never a resolved Secret value"
+how = "holds no value: `trace_segments` holds only segment numbers, fixed `trace/segment-NNNNNN.jsonl` filenames, sequence bounds, counts, byte lengths, frame flags and closed flags; `trace_gaps` holds only sequence bounds, bounded gap reasons, counts, byte counts and UTC timestamps; `trace_meta` holds only `trace.keep` policy, retention/takeover/effect/redaction flags, canonical mask-mapping SHA-256 digest, and optional `no_trace` mark, bounded reason, folder path and UTC timestamp; `trace_mask_map` holds only trace-relative paths, masking status enum strings, SHA-256 digests, byte lengths and scope names, never a resolved Secret value"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/run_trace/segments.rs"

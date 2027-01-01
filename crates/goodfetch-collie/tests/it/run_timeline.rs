@@ -107,7 +107,7 @@ fn has_no_trace_warning(report: &Value) -> bool {
     })
 }
 
-/// Covers: `story:12-65`, `story:12-69`, `story:12-146`, `operation:run.timeline`, `operation:trace.step_artifact`, `setting:trace.keep`, `setting:trace.frame_interval`, `command:run.timeline`
+/// Covers: `story:12-65`, `story:12-69`, `story:12-74`, `story:12-146`, `format:run-trace`, `operation:run.timeline`, `operation:run.trace`, `operation:trace.stream`, `operation:trace.step_artifact`, `setting:trace.keep`, `setting:trace.frame_interval`, `command:run.timeline`
 #[test]
 fn browser_run_records_timeline_without_runtime_enable_streams_artifacts_and_cli_extracts_step_files()
  {
@@ -472,9 +472,34 @@ fn browser_run_records_timeline_without_runtime_enable_streams_artifacts_and_cli
                 .unwrap()
                 .expect("expected RunTrace for trace.keep=always");
 
-            // Verify HAR 1.2 synthesized inside the exported `run.trace` ZIP.
+            // Verify HAR 1.2 synthesized inside the exported `run.trace` ZIP
+            // AND verify the registered `run-trace` archive read back as a
+            // Timeline gives the exact same steps and handles as direct `view.timeline()`.
             let zip_bytes = collect_stream(trace.stream()).await;
-            let mut archive = ZipArchive::new(Cursor::new(zip_bytes)).expect("valid trace ZIP");
+            let archive_manifest =
+                goodfetch_engine::run_trace::read_archive_manifest(&zip_bytes)
+                    .expect("exported run.trace must carry a valid run-trace manifest");
+            assert_eq!(
+                archive_manifest.format_version,
+                goodfetch_protocol::run_trace::RUN_TRACE_FORMAT_VERSION
+            );
+            assert_eq!(archive_manifest.run_id, run_id);
+            assert!(archive_manifest.ended);
+            let archive_timeline = goodfetch_engine::run_trace::read_archive_timeline(
+                &zip_bytes,
+                goodfetch_engine::run_trace::ArchiveTimelineRead {
+                    after: None,
+                    limit: Some(500),
+                    kinds: None,
+                },
+            )
+            .expect("exported run.trace archive must read back as a Timeline");
+            assert_eq!(
+                archive_timeline, full,
+                "trace obtained by run.trace() and read as a Timeline must yield the same steps, handles, and gaps as direct run.timeline()"
+            );
+
+            let mut archive = ZipArchive::new(Cursor::new(&zip_bytes)).expect("valid trace ZIP");
             let mut har_text = String::new();
             archive
                 .by_name("trace.har")
@@ -538,6 +563,26 @@ fn browser_run_records_timeline_without_runtime_enable_streams_artifacts_and_cli
             assert!(eff_frame_bytes.starts_with(&[0xff, 0xd8]));
             assert_eq!(sha256_hex(&eff_frame_bytes), effect_frame.digest);
             assert_eq!(sha256_hex(&eff_dom_bytes), effect_dom.digest);
+
+            // Every action and Effect step artifact resolved from the `run.trace()`
+            // archive matches the bytes streamed directly by `trace.step_artifact`.
+            for (handle, direct_bytes) in [
+                (&frame, &frame_bytes),
+                (&dom, &dom_bytes),
+                (&effect_frame, &eff_frame_bytes),
+                (&effect_dom, &eff_dom_bytes),
+            ] {
+                let archive_art = goodfetch_engine::run_trace::read_archive_step_artifact(
+                    &zip_bytes,
+                    &handle.handle_id,
+                    &handle.digest,
+                )
+                .expect("archive artifact read must succeed")
+                .expect("archive artifact handle must resolve");
+                assert_eq!(archive_art.0, handle.content_type);
+                assert_eq!(archive_art.1, *direct_bytes);
+                assert_eq!(archive_art.2, handle.digest);
+            }
 
             view.close();
             collie.close().await.unwrap();

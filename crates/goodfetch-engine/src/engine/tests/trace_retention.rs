@@ -414,8 +414,12 @@ fn retention_matrix_honours_verdict_takeover_effect_always_and_never(
             "{timeline}"
         );
         assert_eq!(timeline["result"]["steps"], json!([]), "{timeline}");
-        // Plan-only archive must contain ONLY `plan.json` (no segments, no HAR).
-        assert_eq!(members, vec!["plan.json".to_owned()]);
+        // Plan-only registered `run-trace` archive must contain ONLY
+        // `manifest.json` and `plan.json` (no segments, no HAR).
+        assert_eq!(
+            members,
+            vec!["manifest.json".to_owned(), "plan.json".to_owned()]
+        );
     }
 
     if keep == "never" {

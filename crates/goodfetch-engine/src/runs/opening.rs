@@ -927,8 +927,17 @@ impl Opening {
                 )
             })
             .unwrap_or(goodfetch_protocol::run_trace::TraceKeep::WhenNeeded);
-        self.write_initial_rows(&state, syncing, row, &tags, initialize, trace_keep)
-            .await?;
+        let redaction_enabled = keys.secrets.mask().redaction() == crate::mask::Redaction::On;
+        self.write_initial_rows(
+            &state,
+            syncing,
+            row,
+            &tags,
+            initialize,
+            trace_keep,
+            redaction_enabled,
+        )
+        .await?;
         let run = self
             .host
             .activate_started(StartedActivation {
@@ -1253,6 +1262,10 @@ impl Opening {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Run opening bundles initial row, tags, plugin hook, and trace metadata in one SQLite transaction"
+    )]
     async fn write_initial_rows(
         &self,
         state: &RunState,
@@ -1261,6 +1274,7 @@ impl Opening {
         tags: &goodfetch_protocol::run::Tags,
         initialize: Option<super::Initialize>,
         trace_keep: goodfetch_protocol::run_trace::TraceKeep,
+        redaction_enabled: bool,
     ) -> Result<(), StartError> {
         let written = tags.clone();
         let trace_folder = self.folder.join("trace");
@@ -1272,18 +1286,16 @@ impl Opening {
                         .prepare_cached("INSERT INTO tags (position, tag) VALUES (?1, ?2)")?
                         .execute((i64::try_from(position).unwrap_or(i64::MAX), tag.as_str()))?;
                 }
-                if trace_keep != goodfetch_protocol::run_trace::TraceKeep::WhenNeeded {
-                    let no_trace = (trace_keep == goodfetch_protocol::run_trace::TraceKeep::Never)
-                        .then(|| {
-                            crate::run_trace::TraceStopped::kept_never(&trace_folder)
-                                .to_no_trace_mark()
-                        });
-                    crate::run_trace::index::record_initial_meta(
-                        connection,
-                        trace_keep,
-                        no_trace.as_ref(),
-                    )?;
-                }
+                let no_trace = (trace_keep == goodfetch_protocol::run_trace::TraceKeep::Never)
+                    .then(|| {
+                        crate::run_trace::TraceStopped::kept_never(&trace_folder).to_no_trace_mark()
+                    });
+                crate::run_trace::index::record_initial_meta(
+                    connection,
+                    trace_keep,
+                    no_trace.as_ref(),
+                    redaction_enabled,
+                )?;
                 match initialize {
                     Some(initialize) => initialize(connection),
                     None => Ok(()),

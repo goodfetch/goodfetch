@@ -589,3 +589,364 @@ fn run_abort_and_migrate_emit_lifecycle_and_checkpoint_events() {
         "{migrate_events:?}"
     );
 }
+
+/// Registered `run-trace` contract over Collie's real executable (`#1048`):
+/// 1. Committed `compat/run-trace/head/` archives read cleanly as Timelines
+///    (preserving all step kinds, handles, decoded artifacts, gaps, and masking)
+///    and newer-version refusal manifests fail with `format_version_unsupported`.
+/// 2. Across real process restarts, `run.timeline`, `run.trace`, `trace.save_as`,
+///    and `trace.stream` retain equivalent evidence and capture-time masking.
+/// 3. Forcing a missing mask mapping (`DELETE FROM trace_mask_map`) after
+///    restart fails closed before delivering any bytes or replacing a file.
+///
+/// Covers: `story:12-74`, `format:run-trace`, `operation:run.trace`, `operation:trace.save_as`, `operation:trace.stream`, `operation:run.timeline`
+#[test]
+fn registered_trace_contract_head_corpus_and_post_restart_missing_mask_map_fail_closed() {
+    use std::io::Write as _;
+    use std::time::Duration;
+
+    use data_encoding::BASE64;
+    use goodfetch_engine::run_trace::{
+        ArchiveTimelineRead, TRACE_MANIFEST_FILE, TraceArchiveError, read_archive_manifest,
+        read_archive_step_artifact, read_archive_timeline,
+    };
+    use goodfetch_protocol::run::RunId;
+    use goodfetch_protocol::run_trace::{
+        RUN_TRACE_FORMAT_VERSION, RunTimelineResult, TimelineKind, TraceGapReason,
+        TraceMaskingStatus,
+    };
+    use goodfetch_test_support::{Canaries, SecretKind};
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+
+    // 1. Committed `compat/run-trace/head/` archives read cleanly as Timelines.
+    let head_zip = std::fs::read(repo_root.join("compat/run-trace/head/trace.zip"))
+        .expect("compat/run-trace/head/trace.zip must exist");
+    let head_manifest = read_archive_manifest(&head_zip).expect("head trace manifest must verify");
+    assert_eq!(head_manifest.format_version, RUN_TRACE_FORMAT_VERSION);
+    assert_eq!(
+        head_manifest.masking.status,
+        TraceMaskingStatus::CaptureMasked
+    );
+    let head_tl = read_archive_timeline(&head_zip, ArchiveTimelineRead::default())
+        .expect("head trace archive must read as a Timeline");
+    assert!(head_tl.ended);
+    assert!(head_tl.no_trace.is_none());
+    assert!(head_tl.steps.iter().any(|s| s.kind == TimelineKind::Action));
+    assert!(head_tl.steps.iter().any(|s| s.kind == TimelineKind::Effect));
+    assert!(head_tl.steps.iter().any(|s| s.kind == TimelineKind::Frame));
+    assert!(
+        head_tl
+            .steps
+            .iter()
+            .any(|s| s.kind == TimelineKind::Network)
+    );
+    assert!(
+        head_tl
+            .steps
+            .iter()
+            .any(|s| s.kind == TimelineKind::Console)
+    );
+    assert!(
+        head_tl
+            .gaps
+            .iter()
+            .any(|g| g.reason == TraceGapReason::FramesEvicted),
+        "head trace archive must retain declared gaps: {head_tl:?}"
+    );
+    let action_step = head_tl
+        .steps
+        .iter()
+        .find(|s| s.kind == TimelineKind::Action)
+        .expect("head trace has action step");
+    let frame_handle = action_step.frame.as_ref().expect("action step has frame");
+    let frame_art =
+        read_archive_step_artifact(&head_zip, &frame_handle.handle_id, &frame_handle.digest)
+            .expect("head frame artifact must verify")
+            .expect("head frame artifact must exist");
+    assert!(frame_art.1.starts_with(&[0xff, 0xd8]));
+    let dom_handle = action_step
+        .dom_snapshot
+        .as_ref()
+        .expect("action step has dom_snapshot");
+    let dom_art = read_archive_step_artifact(&head_zip, &dom_handle.handle_id, &dom_handle.digest)
+        .expect("head DOM artifact must verify")
+        .expect("head DOM artifact must exist");
+    assert!(String::from_utf8_lossy(&dom_art.1).contains("%api_token%"));
+
+    let stopped_zip = std::fs::read(repo_root.join("compat/run-trace/head/stopped-trace.zip"))
+        .expect("compat/run-trace/head/stopped-trace.zip must exist");
+    let stopped_tl = read_archive_timeline(&stopped_zip, ArchiveTimelineRead::default())
+        .expect("head stopped trace archive must read as a Timeline");
+    assert_eq!(
+        stopped_tl
+            .no_trace
+            .as_ref()
+            .map(|mark| mark.reason.as_str()),
+        Some("storage_critical")
+    );
+    assert_eq!(stopped_tl.steps.len(), 1);
+
+    // 2. Generated newer-version refusal manifests fail with `format_version_unsupported`.
+    for refusal_file in ["newer-major.json", "newer-preview.json"] {
+        let case: Value = serde_json::from_slice(
+            &std::fs::read(
+                repo_root
+                    .join("crates/goodfetch-protocol/generated/refusals/run-trace")
+                    .join(refusal_file),
+            )
+            .expect("generated run-trace refusal fixture must exist"),
+        )
+        .unwrap();
+        assert_eq!(case["format"], json!("run-trace"), "{case}");
+        let found = case["found"].as_str().expect("refusal case has found");
+        let refusal_manifest = serde_json::to_vec(&json!({
+            "format_version": found,
+            "future_unknown_field": true,
+        }))
+        .unwrap();
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file(TRACE_MANIFEST_FILE, opts).unwrap();
+            zip.write_all(&refusal_manifest).unwrap();
+            zip.finish().unwrap();
+        }
+        let err = read_archive_timeline(&buf.into_inner(), ArchiveTimelineRead::default())
+            .expect_err("newer-version refusal archive must fail");
+        assert!(
+            matches!(err, TraceArchiveError::UnsupportedVersion { .. }),
+            "{refusal_file}: expected UnsupportedVersion, got {err:?}"
+        );
+        let call_err = err.to_call_error(&RunId::parse("refusal-1048").unwrap(), None);
+        assert_eq!(call_err.code(), "format_version_unsupported");
+        assert_eq!(
+            call_err.details().and_then(|d| d.get("format")),
+            Some(&json!("run-trace"))
+        );
+    }
+
+    // 3. Real COLLIE executable: record masked trace, restart, verify direct == saved == streamed.
+    let env = TestEnv::new();
+    let mut canaries = Canaries::new(env.seed());
+    let canary = canaries.plant(SecretKind::RunDataKey).value().to_owned();
+    env.user_configuration("run_state.key_reference = \"env:GF_COLLIE_TRACE_KEY\"\n");
+    let run_id = "trace-contract-1048";
+    let deadline = Duration::from_secs(30);
+
+    let mut engine = Attached::start_with(&env, COLLIE, deadline, |command| {
+        command.env("GF_COLLIE_TRACE_KEY", &canary);
+    });
+    engine.send(&hello(Product::Collie));
+    let _ = engine.next();
+    let started = engine.ask(
+        1,
+        "run.start",
+        &json!({ "run_id": run_id, "settings": { "trace": { "keep": "always" } } }),
+    );
+    assert!(started.get("result").is_some(), "{started}");
+    let opened = engine.ask(
+        2,
+        "effect.open",
+        &json!({ "run_id": run_id, "key": format!("order-{canary}") }),
+    );
+    assert_eq!(opened["result"]["answer"], json!("perform"), "{opened}");
+    let entry = opened["result"]["entry"].as_str().unwrap().to_owned();
+    let closed = engine.ask(
+        3,
+        "effect.close",
+        &json!({ "run_id": run_id, "entry": entry, "outcome": { "ended": "returned", "output": 1 } }),
+    );
+    assert_eq!(closed["result"]["judged"], json!("done"), "{closed}");
+    let finished = engine.ask(4, "run.finish", &json!({ "run_id": run_id }));
+    assert_eq!(
+        finished["result"]["lifecycle"],
+        json!("finished"),
+        "{finished}"
+    );
+    let _ = engine.finish();
+
+    // Restart #1: direct `run.timeline`, `run.trace`, `trace.save_as`, and `trace.stream`.
+    let saved_path = env.folder().join("copied/run-trace.zip");
+    let saved_str = saved_path.display().to_string();
+    let mut engine = Attached::start_with(&env, COLLIE, deadline, |command| {
+        command.env("GF_COLLIE_TRACE_KEY", &canary);
+    });
+    engine.send(&hello(Product::Collie));
+    let _ = engine.next();
+    let direct_tl_msg = engine.ask(
+        1,
+        "run.timeline",
+        &json!({ "run_id": run_id, "limit": 100 }),
+    );
+    assert!(direct_tl_msg.get("result").is_some(), "{direct_tl_msg}");
+    let direct_tl: RunTimelineResult =
+        serde_json::from_value(direct_tl_msg["result"].clone()).unwrap();
+    assert!(!direct_tl.steps.is_empty(), "{direct_tl:?}");
+    assert!(
+        direct_tl.steps.iter().any(|step| {
+            step.message
+                .as_deref()
+                .is_some_and(|m| m.contains("%run_state.key_reference%") && !m.contains(&canary))
+        }),
+        "Timeline step must retain masked placeholder without leaking canary: {direct_tl:?}"
+    );
+
+    let trace_msg = engine.ask(2, "run.trace", &json!({ "run_id": run_id }));
+    let location = trace_msg["result"]["trace"]["location"]
+        .as_str()
+        .expect("run.trace must return a location")
+        .to_owned();
+    let saved_msg = engine.ask(
+        3,
+        "trace.save_as",
+        &json!({ "run_id": run_id, "location": location, "path": saved_str }),
+    );
+    assert_eq!(saved_msg["result"]["written"], json!(true), "{saved_msg}");
+
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "trace.stream",
+        "params": { "run_id": run_id, "location": location },
+    }));
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "$/credit",
+        "params": { "id": 4, "credits": 64 },
+    }));
+    let mut streamed_bytes = Vec::new();
+    let mut stream_chunks = 0_usize;
+    let stream_reply = loop {
+        let msg = engine.next().expect("engine closed during trace.stream");
+        if msg.get("method").and_then(Value::as_str) == Some("$/chunk") {
+            let chunk = BASE64
+                .decode(msg["params"]["data"].as_str().unwrap().as_bytes())
+                .unwrap();
+            streamed_bytes.extend_from_slice(&chunk);
+            stream_chunks += 1;
+            continue;
+        }
+        if msg["id"] == json!(4) {
+            break msg;
+        }
+    };
+    assert!(stream_reply.get("result").is_some(), "{stream_reply}");
+    assert!(stream_chunks >= 1);
+    let _ = engine.finish();
+
+    let saved_bytes = std::fs::read(&saved_path).unwrap();
+    assert_eq!(saved_bytes, streamed_bytes);
+    assert!(
+        !saved_bytes
+            .windows(canary.len())
+            .any(|w| w == canary.as_bytes()),
+        "archive must never contain raw Secret canary"
+    );
+    let archive_tl = read_archive_timeline(&saved_bytes, ArchiveTimelineRead::default())
+        .expect("saved archive must read as a Timeline");
+    assert_eq!(archive_tl, direct_tl);
+
+    // 4. Force a missing mask mapping after restart: fail closed before delivering
+    //    bytes or replacing an existing destination file.
+    let run_db = HomeLayout::of(env.home()).run_file(run_id);
+    let deleted = Connection::open(&run_db)
+        .unwrap()
+        .execute("DELETE FROM trace_mask_map", [])
+        .unwrap();
+    assert!(deleted >= 1, "expected rows in trace_mask_map");
+
+    let sentinel_dir = env.folder().join("sentinel-1048");
+    std::fs::create_dir_all(&sentinel_dir).unwrap();
+    let sentinel_path = sentinel_dir.join("existing.zip");
+    let sentinel_bytes = b"existing-file-must-not-be-replaced";
+    std::fs::write(&sentinel_path, sentinel_bytes).unwrap();
+    let sentinel_str = sentinel_path.display().to_string();
+
+    let mut engine = Attached::start_with(&env, COLLIE, deadline, |command| {
+        command.env("GF_COLLIE_TRACE_KEY", &canary);
+    });
+    engine.send(&hello(Product::Collie));
+    let _ = engine.next();
+
+    let tl_fail = engine.ask(
+        1,
+        "run.timeline",
+        &json!({ "run_id": run_id, "limit": 100 }),
+    );
+    assert_eq!(
+        tl_fail["error"]["data"]["code"],
+        json!("run_state_unavailable"),
+        "{tl_fail}"
+    );
+    let tr_fail = engine.ask(2, "run.trace", &json!({ "run_id": run_id }));
+    assert_eq!(
+        tr_fail["error"]["data"]["code"],
+        json!("run_state_unavailable"),
+        "{tr_fail}"
+    );
+    let save_fail = engine.ask(
+        3,
+        "trace.save_as",
+        &json!({ "run_id": run_id, "location": location, "path": sentinel_str }),
+    );
+    assert_eq!(
+        save_fail["error"]["data"]["code"],
+        json!("run_state_unavailable"),
+        "{save_fail}"
+    );
+
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "trace.stream",
+        "params": { "run_id": run_id, "location": location },
+    }));
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "$/credit",
+        "params": { "id": 4, "credits": 64 },
+    }));
+    let mut fail_chunks = 0_usize;
+    let stream_fail = loop {
+        let msg = engine
+            .next()
+            .expect("engine closed during fail-closed trace.stream");
+        if msg.get("method").and_then(Value::as_str) == Some("$/chunk") {
+            fail_chunks += 1;
+            continue;
+        }
+        if msg["id"] == json!(4) {
+            break msg;
+        }
+    };
+    let _ = engine.finish();
+
+    assert_eq!(
+        stream_fail["error"]["data"]["code"],
+        json!("run_state_unavailable"),
+        "{stream_fail}"
+    );
+    assert_eq!(
+        fail_chunks, 0,
+        "must deliver zero chunks on fail-closed error"
+    );
+    assert_eq!(
+        std::fs::read(&sentinel_path).unwrap(),
+        sentinel_bytes,
+        "existing destination file must remain untouched"
+    );
+    let hidden: Vec<String> = std::fs::read_dir(&sentinel_dir)
+        .unwrap()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.starts_with('.').then_some(name)
+        })
+        .collect();
+    assert!(
+        hidden.is_empty(),
+        "must leave zero .partial files: {hidden:?}"
+    );
+}

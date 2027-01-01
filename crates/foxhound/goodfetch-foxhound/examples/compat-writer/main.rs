@@ -1,6 +1,6 @@
 //! Consolidated Compatibility corpus writer (ADR 0066; spec #4185, issue 4198):
-//! dispatches all 25 product format writers from a single binary so `xtask compat`
-//! builds and links once instead of 25 separate example executables.
+//! dispatches all 26 product format writers from a single binary so `xtask compat`
+//! builds and links once instead of 26 separate example executables.
 //!
 //! Usage:
 //! - `compat-writer --list` prints every supported format name, one per line.
@@ -33,6 +33,7 @@ mod recipe_manifest;
 mod response_cache;
 mod run_index;
 mod run_state;
+mod run_trace;
 mod session_export;
 mod usage_ledger;
 mod user_configuration;
@@ -62,6 +63,7 @@ const FORMATS: &[&str] = &[
     "response-cache",
     "run-index",
     "run-state",
+    "run-trace",
     "session-export",
     "usage-ledger",
     "user-configuration",
@@ -147,6 +149,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "response-cache" => response_cache::run(output),
         "run-index" => run_index::run(output),
         "run-state" => run_state::run(output),
+        "run-trace" => {
+            run_trace::run(output);
+            Ok(())
+        }
         "session-export" => {
             session_export::run(output);
             Ok(())

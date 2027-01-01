@@ -6,12 +6,13 @@ use serde_json::{Value, json};
 use super::RefusalCase;
 use crate::catalog::{PROTOCOL_VERSION, Product, ProtocolVersion};
 use crate::error_code::ErrorCode;
-use crate::formats::{Compatibility, PLUGIN_MANIFEST, PUBLISHED_CATALOG};
+use crate::formats::{Compatibility, PLUGIN_MANIFEST, PUBLISHED_CATALOG, RUN_TRACE};
 use crate::plugin::{
     DeclaredKind, HelloRefusal, MANIFEST_VERSION, NetworkLevel, PLUGIN_PROTOCOL, PluginHelloResult,
     PluginKindName, PluginManifest, PluginProtocolRange, check_hello,
 };
 use crate::published_catalog::{PublishedCatalog, PublishedCatalogError, SCHEMA_DRAFT};
+use crate::run_trace::RunTraceManifest;
 
 /// Each generated case, every registered format's among them, against the
 /// compatibility function of the rule it names: a function that disagrees
@@ -228,5 +229,35 @@ fn published_catalog_head_and_generated_file_parse_with_both_product_marks() {
             .iter()
             .any(|op| op["product"] == Product::Foxhound.as_str()),
         "generated catalog must carry Foxhound operations"
+    );
+}
+
+/// Each generated refusal case of the Run trace format (ADR 0066; #1048):
+/// `manifest.json`'s `format_version` is read before any field added by a newer
+/// version, and `RUN_TRACE`'s rule settles every incompatible version.
+///
+/// Covers: `format:run-trace`
+#[rstest]
+fn each_generated_refusal_of_the_run_trace_format_is_settled_by_its_version(
+    #[files("generated/refusals/run-trace/*.json")]
+    #[mode = str]
+    case: &str,
+) {
+    let case: RefusalCase = serde_json::from_str(case).unwrap();
+    let manifest = json!({
+        "format_version": case.found.to_string(),
+        "run_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "added_in_a_newer_version": true,
+    })
+    .to_string();
+    assert_eq!(case.reader, RUN_TRACE.version, "{case:#?}");
+
+    let found = RunTraceManifest::version_of(manifest.as_bytes()).unwrap();
+
+    assert_eq!(found, case.found, "{case:#?}");
+    assert_eq!(
+        RUN_TRACE.rule.compatibility(RUN_TRACE.version, found),
+        case.compatibility,
+        "{case:#?}"
     );
 }

@@ -172,7 +172,12 @@ pairs prevent confirmation.
 Service APIs, alternative engines and command or server interfaces carry
 separate execution and delivery costs. Their descriptive observations stay in
 the ledger. The Puppeteer compatibility entry resolves to the same arm as
-Puppeteer. Spider's allocator variants have distinct identities. Only the
+Puppeteer. Stagehand starts a fresh browser for each job, including jobs in
+one warm driver. On Linux the adapter asks that Chrome process to shut down
+its children before the SDK releases the browser. The job includes this
+cleanup. A failed shutdown cannot earn a successful delivery.
+
+Spider's allocator variants have distinct identities. Only the
 declared primary allocator for the workload can represent its Peak result in
 the overall comparison. Spider uses its native Website crawler for `raw` and
 `realistic`. Its `polite` and `handled` adapters schedule Spider Pages to
@@ -228,10 +233,10 @@ request timeout applies to the client's request or hop. The controller also
 bounds the whole job, including redirects and processing. The same number
 of milliseconds does not make these intervals interchangeable.
 Foxhound applies the Matched budget to both the response head and the
-entire hop. Its HTTP controls stay unknown if preparation, process startup
-or connection setup fails before the crawl reaches the engine. A rejected
-seed after submission retains the settings for that job. A warm process
-cannot supply settings from an earlier job.
+entire hop. Its HTTP controls stay unknown until the engine replies to the
+crawl request. Preparation, process startup and a lost reply provide no
+such evidence. A seed rejected by the engine retains the settings for that
+job. A warm process cannot supply settings from an earlier job.
 Crawlee Python shares its navigation budget with the robots
 hook. Crawl4AI applies the full Matched request deadline without rounding
 or adding shorter connect and read limits. The originating job clock

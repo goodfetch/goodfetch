@@ -6,10 +6,9 @@
 //! inside a sentence, and a relative link to a manual. No task lists it;
 //! a test seeds it by its path.
 
-/// The path of the page.
 pub(super) const PATH: &str = "/values";
 
-const PAGE: &str = r#"<!doctype html>
+pub(super) const PAGE: &str = r#"<!doctype html>
 <html lang="de-DE">
 <head><meta charset="utf-8"><title>Delta-Drachen | Northwind</title></head>
 <body>
@@ -29,8 +28,3 @@ const PAGE: &str = r#"<!doctype html>
 </body>
 </html>
 "#;
-
-/// The page at `path`; `None` for any other path.
-pub(super) fn page(path: &str) -> Option<String> {
-    (path == PATH).then(|| PAGE.to_owned())
-}

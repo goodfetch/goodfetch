@@ -42,12 +42,6 @@ impl InFlightCap {
         matches!(self, Self::Holding)
     }
 
-    /// Returns `true` when the engine announced exactly one in-flight slot.
-    #[must_use]
-    pub const fn is_single_slot(&self) -> bool {
-        matches!(self, Self::Capped { limit: 1, .. })
-    }
-
     /// Returns `true` when at least one in-flight slot is currently available.
     #[must_use]
     pub fn has_place(&self) -> bool {
@@ -95,7 +89,7 @@ mod tests {
         let mut cap = InFlightCap::on_link(None);
         assert!(cap.has_place());
         assert!(!cap.holding());
-        assert!(!cap.is_single_slot());
+        assert!(cap.has_places(2));
         cap.sent(1);
         cap.sent(2);
         assert!(!cap.answered(1));
@@ -105,7 +99,7 @@ mod tests {
     #[test]
     fn capped_and_holding_enforce_slots_until_answered() {
         let mut single = InFlightCap::on_link(NonZeroU64::new(1));
-        assert!(single.is_single_slot());
+        assert!(!single.has_places(2));
         assert!(single.has_place());
         single.sent(10);
         assert!(!single.has_place());
@@ -116,6 +110,6 @@ mod tests {
         let holding = InFlightCap::Holding;
         assert!(holding.holding());
         assert!(!holding.has_place());
-        assert!(!holding.is_single_slot());
+        assert!(!holding.has_places(2));
     }
 }

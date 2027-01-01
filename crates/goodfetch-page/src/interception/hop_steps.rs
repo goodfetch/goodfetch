@@ -239,10 +239,7 @@ pub(crate) fn recorded_response_head(head: ResponseHead, truncated: bool) -> Res
     if truncated {
         head
     } else {
-        ResponseHead {
-            status: head.status,
-            headers: cdp_response::strip_decoded_headers(head.headers),
-        }
+        head.for_decoded_body()
     }
 }
 

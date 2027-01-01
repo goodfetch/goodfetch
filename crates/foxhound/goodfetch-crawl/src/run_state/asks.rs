@@ -274,19 +274,6 @@ pub(crate) struct Escalated {
 
 /// A question the run file answers.
 pub(crate) enum Ask {
-    /// A seed added to the running crawl with no attempt. `None` once the
-    /// crawl closed its intake.
-    Seed {
-        seed: Seed,
-        answer: Written<Option<Result<Enqueued, CallError>>>,
-    },
-    /// A seed a handler's attempt adds, staged with it. `None` once the
-    /// crawl closed its intake.
-    StagedSeed {
-        seed: Seed,
-        attempt: SeedAttempt,
-        answer: Answering<Option<Staged<Enqueued>>>,
-    },
     /// A batch of seeds added to the running crawl, admitted together.
     /// `None` once the crawl closed its intake.
     Seeds {
@@ -385,7 +372,7 @@ impl Question {
     pub(crate) fn is_seeding(&self) -> bool {
         matches!(
             self,
-            Self::Stored(ask) if matches!(ask.as_ref(), Ask::Seed { .. } | Ask::Seeds { .. })
+            Self::Stored(ask) if matches!(ask.as_ref(), Ask::Seeds { .. })
         )
     }
 }
@@ -442,39 +429,13 @@ impl Asking {
         answered.await.map_err(|_| StateError::Closed)?
     }
 
-    /// Adds `seed` to the running crawl, staged with `attempt` when a
-    /// handler's attempt adds it; `None` once the crawl closed its intake.
+    /// Adds `seeds` to the running crawl in one job, staged with `attempt`
+    /// when named. The outer option tracks the crawl's intake and the
+    /// inner one tracks the attempt's lease.
     ///
     /// # Errors
     ///
     /// `Closed` once the crawl ended, else the run file's.
-    pub(crate) async fn seed(
-        &self,
-        seed: Seed,
-        attempt: Option<SeedAttempt>,
-    ) -> Result<Option<Staged<Enqueued>>, StateError> {
-        match attempt {
-            Some(attempt) => {
-                self.staged(|answer| Ask::StagedSeed {
-                    seed,
-                    attempt,
-                    answer,
-                })
-                .await
-            }
-            None => Ok(self
-                .written(|answer| Ask::Seed { seed, answer })
-                .await?
-                .map(Some)),
-        }
-    }
-
-    /// Adds `seeds` to the running crawl in one job (staged with `attempt`
-    /// when named); `None` once the crawl closed its intake.
-    ///
-    /// # Errors
-    ///
-    /// As [`Asking::seed`]'s.
     pub(crate) async fn seeds(
         &self,
         seeds: Vec<Seed>,
@@ -500,7 +461,7 @@ impl Asking {
     ///
     /// # Errors
     ///
-    /// As [`Asking::seed`]'s.
+    /// As [`Asking::seeds`]'s.
     pub(crate) async fn enqueue(&self, enqueue: Enqueue) -> Result<Staged<Enqueued>, StateError> {
         self.staged(|answer| Ask::Enqueue { enqueue, answer }).await
     }
@@ -509,7 +470,7 @@ impl Asking {
     ///
     /// # Errors
     ///
-    /// As [`Asking::seed`]'s.
+    /// As [`Asking::seeds`]'s.
     pub(crate) async fn links(
         &self,
         links: LinksBatch,
@@ -524,7 +485,7 @@ impl Asking {
     ///
     /// # Errors
     ///
-    /// As [`Asking::seed`]'s.
+    /// As [`Asking::seeds`]'s.
     pub(crate) async fn readmit(
         &self,
         blocked: bool,
@@ -538,7 +499,7 @@ impl Asking {
     ///
     /// # Errors
     ///
-    /// As [`Asking::seed`]'s.
+    /// As [`Asking::seeds`]'s.
     pub(crate) async fn batch_append(
         &self,
         run_id: RunId,
@@ -559,7 +520,7 @@ impl Asking {
     ///
     /// # Errors
     ///
-    /// As [`Asking::seed`]'s.
+    /// As [`Asking::seeds`]'s.
     pub(crate) async fn batch_retry(
         &self,
         run_id: RunId,

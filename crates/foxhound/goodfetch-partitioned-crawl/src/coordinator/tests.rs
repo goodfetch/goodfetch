@@ -1310,11 +1310,11 @@ async fn run_resume_guard_caches_settings_without_spawning_duplicate_forwarder_a
             "resuming missing run must fail: {missing_resp}"
         );
         assert!(
-            !state_driver
+            state_driver
                 .registry
                 .read()
-                .active_forwarders
-                .contains_key(&missing_part),
+                .active_forwarder(&missing_part)
+                .is_none(),
             "build_run_ops_guard must NOT spawn a forwarder before the resume driver runs"
         );
         assert_eq!(
@@ -1413,8 +1413,7 @@ async fn run_resume_guard_caches_settings_without_spawning_duplicate_forwarder_a
         let first_handle = state_driver
             .registry
             .read()
-            .active_forwarders
-            .get(&live_part)
+            .active_forwarder(&live_part)
             .cloned()
             .expect("start_prepared_partition must attach initial forwarder");
         assert!(!first_handle.is_finished());
@@ -1462,20 +1461,14 @@ async fn run_resume_guard_caches_settings_without_spawning_duplicate_forwarder_a
         );
 
         assert_resumed_budget(&state_driver, &live_record.crawl_id, 17).await;
-        // Prior forwarder MUST have been cancelled by `attach_forwarder` on resume.
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while !first_handle.is_finished() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("prior forwarder handle must exit after attach_forwarder cancels it on resume");
+        tokio::time::timeout(Duration::from_secs(2), first_handle.wait_for_exit())
+            .await
+            .expect("prior forwarder handle must exit after attach_forwarder cancels it on resume");
 
         let second_handle = state_driver
             .registry
             .read()
-            .active_forwarders
-            .get(&live_part)
+            .active_forwarder(&live_part)
             .cloned()
             .expect("resumed partition must have one active forwarder");
         assert!(
@@ -1869,11 +1862,11 @@ async fn eviction_protects_active_crawls_stamps_wall_created_at_and_never_cancel
         fwd_rec.map.slots[0].run_id.clone(),
     );
     assert_eq!(live_fwd.crawl_id(), &fwd_rec.crawl_id);
-    state
-        .registry
-        .write()
-        .active_forwarders
-        .insert(fwd_rec.map.slots[0].run_id.clone(), Arc::clone(&live_fwd));
+    state.registry.write().insert_forwarder(
+        fwd_rec.map.slots[0].run_id.clone(),
+        Arc::clone(&live_fwd),
+        None,
+    );
 
     // 2c: active reconciler
     let recon_rec = make_record("prot-reconciler", 3);
@@ -1953,9 +1946,10 @@ async fn eviction_protects_active_crawls_stamps_wall_created_at_and_never_cancel
     );
     drop(finished_fwd_rx);
     assert!(finished_fwd.is_finished());
-    state.registry.write().active_forwarders.insert(
+    state.registry.write().insert_forwarder(
         evict_completed_rec.map.slots[0].run_id.clone(),
         finished_fwd,
+        None,
     );
 
     // 4. Publish an unknown crawl via PublishMapHandler: MUST stamp wall `created_at` (not 0)
@@ -2035,8 +2029,8 @@ async fn eviction_protects_active_crawls_stamps_wall_created_at_and_never_cancel
         state
             .registry
             .read()
-            .active_forwarders
-            .contains_key(&fwd_rec.map.slots[0].run_id),
+            .active_forwarder(&fwd_rec.map.slots[0].run_id)
+            .is_some(),
         "live forwarder must remain registered"
     );
 
@@ -2047,11 +2041,11 @@ async fn eviction_protects_active_crawls_stamps_wall_created_at_and_never_cancel
         "inactive crawl with only Completed outbound_handoffs + finished forwarder must be evicted"
     );
     assert!(
-        !state
+        state
             .registry
             .read()
-            .active_forwarders
-            .contains_key(&evict_completed_rec.map.slots[0].run_id),
+            .active_forwarder(&evict_completed_rec.map.slots[0].run_id)
+            .is_none(),
         "finished forwarder for evicted crawl must be pruned"
     );
     assert!(
@@ -2069,11 +2063,11 @@ async fn eviction_protects_active_crawls_stamps_wall_created_at_and_never_cancel
         oldest_protected.crawl_id.clone(),
         oldest_protected.map.slots[0].run_id.clone(),
     );
-    all_protected_state
-        .registry
-        .write()
-        .active_forwarders
-        .insert(oldest_protected.map.slots[0].run_id.clone(), oldest_fwd);
+    all_protected_state.registry.write().insert_forwarder(
+        oldest_protected.map.slots[0].run_id.clone(),
+        oldest_fwd,
+        None,
+    );
     for idx in 1..MAX_KNOWN_CRAWLS {
         let rec = make_record(&format!("all-prot-{idx}"), 1 + i64::try_from(idx).unwrap());
         all_protected_state.cache_record(rec.clone());
@@ -2978,15 +2972,17 @@ async fn run_resume_replaces_forwarder_with_pending_outbox_without_poisoning_inc
         let first_handle = state_driver
             .registry
             .read()
-            .active_forwarders
-            .get(&p0)
+            .active_forwarder(&p0)
             .cloned()
             .expect("initial forwarder must be attached");
 
-        // Wait until `stay.test/1` has discovered all 3 `beta.test` links
-        // and the first forwarder has persisted + attempted delivery.
+        let expected = BTreeSet::from([
+            "https://beta.test/1".to_owned(),
+            "https://beta.test/2".to_owned(),
+            "https://beta.test/3".to_owned(),
+        ]);
         tokio::time::timeout(Duration::from_secs(3), async {
-            while *failed_attempts.lock() == 0 || first_handle.pending_count() < 3 {
+            while *failed_attempts.lock() == 0 || first_handle.pending_count() < expected.len() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
@@ -3035,7 +3031,7 @@ async fn run_resume_replaces_forwarder_with_pending_outbox_without_poisoning_inc
         .await;
         assert_eq!(stopped["result"]["lifecycle"], "stopped", "{stopped}");
         assert!(Arc::ptr_eq(
-            &state_driver.registry.read().active_forwarders[&p0],
+            state_driver.registry.read().active_forwarder(&p0).unwrap(),
             &first_handle
         ));
         assert!(delivered.lock().is_empty());
@@ -3052,34 +3048,29 @@ async fn run_resume_replaces_forwarder_with_pending_outbox_without_poisoning_inc
         );
         assert_resumed_budget(&state_driver, &crawl_id, 0).await;
 
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while !first_handle.is_finished() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("replaced forwarder must exit promptly");
+        tokio::time::timeout(Duration::from_secs(3), first_handle.wait_for_exit())
+            .await
+            .expect("replaced forwarder must exit promptly");
 
         *allow_delivery.lock() = true;
 
         let second_handle = state_driver
             .registry
             .read()
-            .active_forwarders
-            .get(&p0)
+            .active_forwarder(&p0)
             .cloned()
             .expect("replacement forwarder must be active");
         assert!(!Arc::ptr_eq(&first_handle, &second_handle));
 
         tokio::time::timeout(Duration::from_secs(3), async {
-            while delivered.lock().len() < 3 || second_handle.pending_count() > 0 {
+            while delivered.lock().len() < expected.len() || second_handle.pending_count() > 0 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
         .expect("replacement forwarder must recover and deliver all 3 outbox links");
 
-        assert_eq!(delivered.lock().len(), 3);
+        assert_eq!(*delivered.lock(), expected);
         assert!(
             first_handle.status().incomplete.is_none(),
             "replaced forwarder must not record a cancelled terminal error: {:?}",

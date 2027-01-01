@@ -314,8 +314,32 @@ pub(crate) fn said() -> serde_json::Value {
 }
 
 /// What a scripted peer's engine answers `engine.info` with.
-fn info() -> serde_json::Value {
+pub(crate) fn info() -> serde_json::Value {
     serde_json::json!({"product": "collie", "product_version": "0.0.0", "protocol_version": "0.1", "product_major": 0})
+}
+
+/// A new Collie Run on this peer.
+pub(crate) fn started(run_id: &str) -> serde_json::Value {
+    serde_json::json!({"run_id": run_id, "lifecycle": "running", "needs": "collie", "started_as": "new"})
+}
+
+/// The Run's report once its abort stopped it.
+pub(crate) fn stopped(run_id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "run_id": run_id,
+        "lifecycle": "stopped",
+        "verdict": "verified",
+        "completeness": "incomplete",
+        "stop_reason": {"kind": "abort", "by": "client"},
+        "started_at": "2026-01-01T00:00:00Z",
+        "ended_at": "2026-01-01T00:00:00Z",
+        "usage": {
+            "model": {"calls": 0, "tokens": 0, "input_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0, "price": null},
+            "browser_time": 0,
+            "proxy_bytes": 0,
+            "requests": 0,
+        },
+    })
 }
 
 /// A call's `timeout` left out is not sent, `no_timeout` sends null, and a
@@ -328,7 +352,7 @@ fn a_call_sends_its_timeout_left_out_null_or_in_milliseconds_rounded_up() {
     use tokio::io::AsyncWriteExt as _;
     let (network, incoming) = scripted();
     let said = said();
-    let started = serde_json::json!({"run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc", "lifecycle": "running", "needs": "collie", "started_as": "new"});
+    let started = started("01ke6p4ym0j8x3v5wq2rtbn7hc");
     let report = serde_json::json!({
         "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
         "lifecycle": "finished",

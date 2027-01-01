@@ -103,6 +103,10 @@ use crate::wire;
 /// host back to its engine's Run trace (ticket #753).
 pub const RUN_TRACE_NOTIFICATION: &str = "$/run_trace";
 
+/// Callers of [`RunTrace::provenance_with`] report failed writes under
+/// their own tracing targets so operators can filter by the source.
+pub const PROVENANCE_WRITE_FAILURE: &str = "a Provenance entry of the Run trace cannot be written";
+
 type AttachedMirror = Option<(mpsc::Sender<wire::Line>, TaskStarter)>;
 
 /// Forwards a Browser host's Run trace lines over its active JSON-RPC
@@ -956,11 +960,8 @@ impl RunTrace {
     ///
     /// Dropping the future never stops a line being written once it was
     /// sent to the writer.
-    pub async fn provenance(&self, mut entry: serde_json::Value) -> io::Result<()> {
-        if !self.logs_provenance() {
-            return Ok(());
-        }
-        self.written_masked(Log::Provenance, &mut entry).await
+    pub async fn provenance(&self, entry: serde_json::Value) -> io::Result<()> {
+        self.provenance_with(|| entry).await
     }
 
     /// Appends `entry`, one Human pause record (ADRs 0102 and 0113), as a line

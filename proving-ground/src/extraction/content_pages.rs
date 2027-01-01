@@ -3,20 +3,13 @@
 //! (`pages/content_modes.toml`), served under `/content-modes/` and listed
 //! by `/content-modes`.
 
-use std::fmt::Write as _;
 use std::sync::LazyLock;
 
 use serde::Deserialize;
 
+use super::listed::{Collection, Format, ListedPage, read};
 use crate::task::Record;
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Pages {
-    pages: Vec<Page>,
-}
-
-/// One page: its path under `/content-modes/`, its HTML and each form.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Page {
@@ -29,60 +22,39 @@ struct Page {
     text: String,
 }
 
-static PAGES: LazyLock<Pages> = LazyLock::new(|| {
-    toml::from_str(include_str!("../../pages/content_modes.toml"))
-        .expect("invariant: the committed content-mode pages parse, which the tests check")
-});
-
-/// The path of the index that lists every page.
-pub(super) const INDEX: &str = "/content-modes";
-
-/// The page at `path`: the index, or one page's HTML.
-pub(super) fn page(path: &str) -> Option<String> {
-    if path == INDEX {
-        return Some(index());
-    }
-    let path = path.strip_prefix(INDEX)?.strip_prefix('/')?;
-    PAGES
-        .pages
-        .iter()
-        .find(|page| page.path == path)
-        .map(|page| page.html.clone())
-}
-
-fn index() -> String {
-    let mut html = String::from(
-        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>Content-mode pages</title>\n</head>\n<body>\n<ul>\n",
-    );
-    for page in &PAGES.pages {
-        writeln!(
-            html,
-            "<li><a href=\"{INDEX}/{path}\">{path}</a></li>",
-            path = page.path
+pub(super) static PAGES: Collection = Collection {
+    ordinal: 8,
+    index: "/content-modes",
+    title: "Content-mode pages",
+    description: "Crawl every page the index links and return one Record per page with \
+        the fields `id` (the page's path); `markdown`, the page's main content as \
+        Markdown; `markdown_full`, the whole body as Markdown; `markdown_fit`, the main \
+        content as Markdown without its link-dense blocks (more than half their text in \
+        links), its image-only blocks and the navigation lists the page repeats; \
+        `html_raw`, the page's HTML as it stands; `html_cleaned`, its HTML with what ad \
+        and annoyance filter lists hide taken out; `html_main`, the main content's HTML; \
+        and `text`, the main content's text. Markdown is judged by its structure, HTML \
+        by the text of its blocks and text white space aside, whatever syntax writes \
+        each.",
+    format: Format::Markup,
+    pages: LazyLock::new(|| {
+        read(
+            include_str!("../../pages/content_modes.toml"),
+            |page: Page| ListedPage {
+                path: page.path,
+                moves_to: None,
+                fields: Record::from([
+                    ("markdown", page.markdown),
+                    ("markdown_full", page.markdown_full),
+                    ("markdown_fit", page.markdown_fit),
+                    // No cosmetic rule matches these pages, so the cleaned HTML is unchanged.
+                    ("html_raw", page.html.clone()),
+                    ("html_cleaned", page.html.clone()),
+                    ("html_main", page.html_main),
+                    ("text", page.text),
+                ]),
+                html: page.html,
+            },
         )
-        .expect("invariant: writing to a String succeeds");
-    }
-    html.push_str("</ul>\n</body>\n</html>\n");
-    html
-}
-
-/// One Record per page: its path as `id`, and each form. No cosmetic rule
-/// matches these pages, so their raw and cleaned HTML are the page's own.
-pub(super) fn records() -> Vec<Record> {
-    PAGES
-        .pages
-        .iter()
-        .map(|page| {
-            Record::from([
-                ("id", format!("{INDEX}/{}", page.path)),
-                ("markdown", page.markdown.clone()),
-                ("markdown_full", page.markdown_full.clone()),
-                ("markdown_fit", page.markdown_fit.clone()),
-                ("html_raw", page.html.clone()),
-                ("html_cleaned", page.html.clone()),
-                ("html_main", page.html_main.clone()),
-                ("text", page.text.clone()),
-            ])
-        })
-        .collect()
-}
+    }),
+};

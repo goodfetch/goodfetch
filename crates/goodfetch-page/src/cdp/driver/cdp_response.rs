@@ -115,18 +115,6 @@ pub(crate) fn headers_of_list(entries: &[(String, String)]) -> BTreeMap<String, 
     )
 }
 
-/// Drops `content-encoding` and `content-length` (case-insensitively) from
-/// `headers`, which a decoded response body no longer matches.
-pub(crate) fn strip_decoded_headers(headers: Vec<(String, String)>) -> Vec<(String, String)> {
-    headers
-        .into_iter()
-        .filter(|(name, _)| {
-            !name.eq_ignore_ascii_case("content-encoding")
-                && !name.eq_ignore_ascii_case("content-length")
-        })
-        .collect()
-}
-
 /// The `Content-Length` that `headers`, by lower-cased name, declare.
 pub(crate) fn declared_length(headers: &BTreeMap<String, String>) -> Option<u64> {
     headers

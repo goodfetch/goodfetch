@@ -11,6 +11,7 @@
 //! folder via `keep_export`, and either switches `path` atomically on an
 //! Attached engine or streams the bundle via `static_export.save_as`.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{Cursor, Read as _};
@@ -19,6 +20,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use goodfetch_counted_work::CountedWork;
+use goodfetch_engine::call_error::cancelled_by_client;
 use goodfetch_engine::response_limits::Decoding;
 use goodfetch_engine::run::{run_error, state_unavailable, through_owner};
 use goodfetch_engine::run_files::export_file;
@@ -28,12 +30,12 @@ use goodfetch_engine::run_trace::CommittedWarcFile;
 use goodfetch_engine::runs::RunError;
 use goodfetch_engine::warc::{self, HttpRequest, HttpResponse, Record, RecordType};
 use goodfetch_engine::{CallContext, CallError, Handler};
-use goodfetch_protocol::connection::{CALL_CANCELLED, CallCancelledDetails, CancelledBy};
 use goodfetch_protocol::foxhound::export::ExportId;
 use goodfetch_protocol::foxhound::static_export::{
     RUN_EXPORT_STATIC, RunExportStaticParams, STATIC_EXPORT_SAVE_AS, StaticExport,
     StaticExportSaveAsParams, StaticExportSaved, StaticExportedFile, StaticMissingResource,
 };
+use goodfetch_protocol::foxhound::warc::WARC_FOLDER;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::response_limits::DEFAULT_MAX_DECOMPRESSION_RATIO;
 use goodfetch_protocol::run::{RECORDING_INVALID, RecordingInvalidDetails, RunId};
@@ -79,10 +81,36 @@ struct RecordedRow {
 struct CapturedItem {
     url: String,
     content_type: String,
-    is_html: bool,
-    is_css: bool,
-    is_svg: bool,
+    kind: CaptureKind,
     raw_body: Vec<u8>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptureKind {
+    Document(DocumentKind),
+    Stylesheet,
+    Verbatim,
+}
+
+impl CaptureKind {
+    fn from_content_type(content_type: &str) -> Self {
+        let mime = content_type.split(';').next().unwrap_or_default().trim();
+        if mime.eq_ignore_ascii_case("text/html")
+            || mime.eq_ignore_ascii_case("application/xhtml+xml")
+        {
+            Self::Document(DocumentKind::Html)
+        } else if mime.eq_ignore_ascii_case("image/svg+xml") {
+            Self::Document(DocumentKind::Svg)
+        } else if mime.eq_ignore_ascii_case("text/css") {
+            Self::Stylesheet
+        } else {
+            Self::Verbatim
+        }
+    }
+
+    fn is_html(self) -> bool {
+        self == Self::Document(DocumentKind::Html)
+    }
 }
 
 /// Extracted captures, redirects, and excluded URLs from the bounded snapshot.
@@ -144,9 +172,7 @@ async fn export_static(
     {
         return Ok(answer);
     }
-    if context.is_cancelled() {
-        return Err(cancelled_error());
-    }
+    context.check_cancelled()?;
 
     let failed = |error: RunError| run_error(error, &context);
     let run_folder = context
@@ -173,9 +199,7 @@ async fn export_static(
         .await
         .map_err(failed)?;
 
-    if context.is_cancelled() {
-        return Err(cancelled_error());
-    }
+    context.check_cancelled()?;
 
     let token = context.child_cancellation();
     let work = context.runs().counted_work();
@@ -195,9 +219,7 @@ async fn export_static(
         .await
         .map_err(|failure| build_failure_to_call_error(failure, &params.run_id))?;
 
-    if context.is_cancelled() {
-        return Err(cancelled_error());
-    }
+    context.check_cancelled()?;
 
     let kept = context
         .runs()
@@ -308,9 +330,11 @@ fn read_snapshot_plan(
 ) -> rusqlite::Result<SnapshotPlan> {
     let tx = connection.unchecked_transaction()?;
     let run_epoch = run_row::epoch(&tx)?;
-    let warc_folder = run_row::fixed_setting(&tx, "warc.folder")?
-        .and_then(|value| value.as_str().filter(|s| !s.is_empty()).map(PathBuf::from))
-        .unwrap_or_else(|| run_folder.join("warc"));
+    let configured = run_row::fixed_setting(&tx, WARC_FOLDER.name)?;
+    let warc_folder = crate::warc::resolve_folder(
+        run_folder,
+        configured.as_ref().and_then(serde_json::Value::as_str),
+    );
     let warc_files = crate::warc::read_committed(&tx)?;
     let recorded = if warc_files.is_empty() {
         read_recorded_responses(&tx)?
@@ -363,6 +387,7 @@ fn load_snapshot(
     }
     let mut builder = SnapshotAccumulator::default();
     let (snapshot_sequence, captured_files) = if !plan.warc_files.is_empty() {
+        let mut index = WarcIndex::default();
         let mut max_seq = 0_u64;
         let mut count = 0_u64;
         for committed in &plan.warc_files {
@@ -396,7 +421,7 @@ fn load_snapshot(
                     ))
                 },
             )?;
-            builder.ingest_warc_records(&records);
+            index.ingest(&mut builder, &records);
             max_seq = max_seq.max(committed.sequence);
             count += 1;
         }
@@ -411,8 +436,8 @@ fn load_snapshot(
                 &row.method,
                 &row.url,
                 row.status,
-                row.headers,
-                row.body,
+                &row.headers,
+                Cow::Owned(row.body),
                 row.truncated,
             );
         }
@@ -424,7 +449,6 @@ fn load_snapshot(
     Ok(builder.finish(plan.run_epoch, snapshot_sequence, captured_files))
 }
 
-#[derive(Clone)]
 struct StoredResponse {
     headers: Vec<(String, String)>,
     body: Vec<u8>,
@@ -437,14 +461,17 @@ struct SnapshotAccumulator {
     captures: BTreeMap<String, CapturedItem>,
     redirects: BTreeMap<String, String>,
     excluded: BTreeSet<String>,
-    /// `WARC-Record-ID` -> request method for concurrent request/response pairs.
+}
+
+/// Record references can span the Run's WARC files.
+#[derive(Default)]
+struct WarcIndex {
     request_methods: BTreeMap<String, String>,
-    /// `WARC-Record-ID` -> parsed HTTP response for resolving `revisit` records.
     by_record_id: BTreeMap<String, StoredResponse>,
 }
 
-impl SnapshotAccumulator {
-    fn ingest_warc_records(&mut self, records: &[Record]) {
+impl WarcIndex {
+    fn ingest(&mut self, snapshot: &mut SnapshotAccumulator, records: &[Record]) {
         for record in records {
             if !record.holds_http() {
                 continue;
@@ -458,76 +485,81 @@ impl SnapshotAccumulator {
                     }
                 }
                 RecordType::Response => {
-                    self.ingest_warc_response(record);
+                    self.response(snapshot, record);
                 }
                 RecordType::Revisit => {
-                    self.ingest_warc_revisit(record);
+                    self.revisit(snapshot, record);
                 }
                 RecordType::Warcinfo | RecordType::Other(_) => {}
             }
         }
     }
 
-    fn ingest_warc_response(&mut self, record: &Record) {
+    fn method(&self, record: &Record) -> &str {
+        record
+            .header("WARC-Concurrent-To")
+            .and_then(|id| self.request_methods.get(id))
+            .map_or("GET", String::as_str)
+    }
+
+    fn response(&mut self, snapshot: &mut SnapshotAccumulator, record: &Record) {
         let Some(target_uri) = record.target_uri() else {
             return;
         };
         let Ok(resp) = HttpResponse::parse(record.block()) else {
             return;
         };
-        let method = record
-            .header("WARC-Concurrent-To")
-            .and_then(|id| self.request_methods.get(id))
-            .cloned()
-            .unwrap_or_else(|| "GET".to_owned());
         let truncated = resp.cut || record.header("WARC-Truncated").is_some();
-        let body = resp.body.to_vec();
+        snapshot.ingest_exchange(
+            self.method(record),
+            target_uri,
+            resp.status,
+            &resp.headers,
+            Cow::Borrowed(&resp.body),
+            truncated,
+        );
         if let Some(id) = record.record_id() {
             self.by_record_id.insert(
                 id.to_owned(),
                 StoredResponse {
-                    headers: resp.headers.clone(),
-                    body: body.clone(),
+                    headers: resp.headers,
+                    body: resp.body.to_vec(),
                     truncated,
                 },
             );
         }
-        self.ingest_exchange(
-            &method,
-            target_uri,
-            resp.status,
-            resp.headers,
-            body,
-            truncated,
-        );
     }
 
-    fn ingest_warc_revisit(&mut self, record: &Record) {
+    fn revisit(&self, snapshot: &mut SnapshotAccumulator, record: &Record) {
         let Some(target_uri) = record.target_uri() else {
             return;
         };
         let Some(refers_to) = record.header("WARC-Refers-To") else {
             return;
         };
-        let Some(orig) = self.by_record_id.get(refers_to).cloned() else {
+        let Some(orig) = self.by_record_id.get(refers_to) else {
             return;
         };
-        let method = record
-            .header("WARC-Concurrent-To")
-            .and_then(|id| self.request_methods.get(id))
-            .cloned()
-            .unwrap_or_else(|| "GET".to_owned());
         let truncated = orig.truncated || record.header("WARC-Truncated").is_some();
-        self.ingest_exchange(&method, target_uri, 200, orig.headers, orig.body, truncated);
+        snapshot.ingest_exchange(
+            self.method(record),
+            target_uri,
+            200,
+            &orig.headers,
+            Cow::Borrowed(&orig.body),
+            truncated,
+        );
     }
+}
 
+impl SnapshotAccumulator {
     fn ingest_exchange(
         &mut self,
         method: &str,
         raw_url: &str,
         status: u16,
-        headers: Vec<(String, String)>,
-        body: Vec<u8>,
+        headers: &[(String, String)],
+        body: Cow<'_, [u8]>,
         truncated: bool,
     ) {
         if !method.eq_ignore_ascii_case("GET") {
@@ -560,17 +592,10 @@ impl SnapshotAccumulator {
             return;
         }
 
-        let (headers, decoded_body) = decode_body_if_encoded(headers, body);
-        let content_type = detect_content_type(&headers, &decoded_body);
-        let mime = content_type
-            .split(';')
-            .next()
-            .map(str::trim)
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let is_html = matches!(mime.as_str(), "text/html" | "application/xhtml+xml");
-        let is_css = mime == "text/css";
-        let is_svg = mime == "image/svg+xml";
+        let decoded_body =
+            Decoding::decode_body_from_headers(headers, &body).unwrap_or_else(|| body.into_owned());
+        let content_type = detect_content_type(headers, &decoded_body);
+        let kind = CaptureKind::from_content_type(&content_type);
 
         if !self.captures.contains_key(&canon) {
             self.order.push(canon.clone());
@@ -581,9 +606,7 @@ impl SnapshotAccumulator {
             CapturedItem {
                 url: canon,
                 content_type,
-                is_html,
-                is_css,
-                is_svg,
+                kind,
                 raw_body: decoded_body,
             },
         );
@@ -610,20 +633,6 @@ impl SnapshotAccumulator {
             excluded: self.excluded,
         }
     }
-}
-
-fn decode_body_if_encoded(
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
-) -> (Vec<(String, String)>, Vec<u8>) {
-    let Some(decoded) = Decoding::decode_body_from_headers(&headers, &body) else {
-        return (headers, body);
-    };
-    let stripped = headers
-        .into_iter()
-        .filter(|(name, _)| !name.eq_ignore_ascii_case("content-encoding"))
-        .collect();
-    (stripped, decoded)
 }
 
 fn detect_content_type(headers: &[(String, String)], body: &[u8]) -> String {
@@ -654,34 +663,23 @@ fn select_bounded_items(
     let mut selected = Vec::new();
     let mut page_count = 0_u64;
     let mut byte_count = 0_u64;
-    let (html_items, asset_items): (Vec<_>, Vec<_>) =
-        items.into_iter().partition(|item| item.is_html);
+    let (pages, assets): (Vec<_>, Vec<_>) = items.into_iter().partition(|item| item.kind.is_html());
 
-    for item in html_items {
+    for item in pages.into_iter().chain(assets) {
+        let page = item.kind.is_html();
+        let wanted = if page {
+            options.max_pages.is_none_or(|cap| page_count < cap)
+        } else {
+            options.include_assets
+        };
         let len = u64::try_from(item.raw_body.len()).unwrap_or(u64::MAX);
-        let over_pages = options.max_pages.is_some_and(|cap| page_count >= cap);
-        let over_bytes = options
-            .max_bytes
-            .is_some_and(|cap| byte_count.saturating_add(len) > cap);
-        if over_pages || over_bytes {
+        let next_bytes = byte_count.saturating_add(len);
+        if !wanted || options.max_bytes.is_some_and(|cap| next_bytes > cap) {
             excluded.insert(item.url);
             continue;
         }
-        page_count += 1;
-        byte_count = byte_count.saturating_add(len);
-        selected.push(item);
-    }
-
-    for item in asset_items {
-        let len = u64::try_from(item.raw_body.len()).unwrap_or(u64::MAX);
-        let over_bytes = options
-            .max_bytes
-            .is_some_and(|cap| byte_count.saturating_add(len) > cap);
-        if !options.include_assets || over_bytes {
-            excluded.insert(item.url);
-            continue;
-        }
-        byte_count = byte_count.saturating_add(len);
+        page_count += u64::from(page);
+        byte_count = next_bytes;
         selected.push(item);
     }
     selected
@@ -699,12 +697,12 @@ fn build_export(
         return Err(BuildFailure::Empty);
     }
 
-    let specs: Vec<ResourceSpec> = selected
+    let specs: Vec<_> = selected
         .iter()
         .map(|item| ResourceSpec {
-            url: item.url.clone(),
-            content_type: item.content_type.clone(),
-            is_html: item.is_html,
+            url: &item.url,
+            content_type: &item.content_type,
+            is_html: item.kind.is_html(),
         })
         .collect();
     let ns = Arc::new(Namespace::build(
@@ -717,7 +715,7 @@ fn build_export(
     let mut exported_files = Vec::with_capacity(selected.len());
     let mut disk_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
 
-    for mut item in selected {
+    for item in selected {
         if cancelled() {
             return Err(BuildFailure::Cancelled);
         }
@@ -725,14 +723,11 @@ fn build_export(
             continue;
         };
         let source_sha256 = sha256_hex(&item.raw_body);
-        let rewritten_bytes = rewrite_snapshot_item(
-            &mut item,
-            &local_path,
-            &ns,
-            &sanitizer,
-            &mut missing_collector,
-        )?;
-        let rewritten_sha256 = sha256_hex(&rewritten_bytes);
+        let rewritten =
+            rewrite_snapshot_item(&item, &local_path, &ns, &sanitizer, &mut missing_collector)?;
+        let rewritten_sha256 = rewritten
+            .as_deref()
+            .map_or_else(|| source_sha256.clone(), sha256_hex);
         let redirect_from = ns.redirect_sources_for(&item.url);
 
         exported_files.push(StaticExportedFile {
@@ -743,7 +738,7 @@ fn build_export(
             rewritten_sha256,
             redirect_from,
         });
-        disk_files.insert(local_path, rewritten_bytes);
+        disk_files.insert(local_path, rewritten.unwrap_or(item.raw_body));
     }
 
     if cancelled() {
@@ -792,25 +787,23 @@ fn build_export(
 }
 
 fn rewrite_snapshot_item(
-    item: &mut CapturedItem,
+    item: &CapturedItem,
     local_path: &str,
     ns: &Arc<Namespace>,
     sanitizer: &HtmlSanitizer,
     missing: &mut MissingCollector,
-) -> Result<Vec<u8>, BuildFailure> {
-    let raw_body = std::mem::take(&mut item.raw_body);
-    if item.is_html || item.is_svg {
-        let kind = if item.is_svg {
-            DocumentKind::Svg
-        } else {
-            DocumentKind::Html
-        };
-        sanitizer.rewrite_document(&raw_body, &item.url, local_path, ns, kind, missing)
-    } else if item.is_css {
-        let css = String::from_utf8_lossy(&raw_body);
-        Ok(rewrite_css_text(&css, &item.url, local_path, ns, missing).into_bytes())
-    } else {
-        Ok(raw_body)
+) -> Result<Option<Vec<u8>>, BuildFailure> {
+    match item.kind {
+        CaptureKind::Document(kind) => sanitizer
+            .rewrite_document(&item.raw_body, &item.url, local_path, ns, kind, missing)
+            .map(Some),
+        CaptureKind::Stylesheet => {
+            let css = String::from_utf8_lossy(&item.raw_body);
+            Ok(Some(
+                rewrite_css_text(&css, &item.url, local_path, ns, missing).into_bytes(),
+            ))
+        }
+        CaptureKind::Verbatim => Ok(None),
     }
 }
 
@@ -839,7 +832,7 @@ fn no_static_export(export_id: &ExportId) -> CallError {
 
 fn build_failure_to_call_error(failure: BuildFailure, run_id: &RunId) -> CallError {
     match failure {
-        BuildFailure::Cancelled => cancelled_error(),
+        BuildFailure::Cancelled => cancelled_by_client(),
         BuildFailure::Empty => CallError::new(
             &RECORDING_INVALID,
             format!(
@@ -861,22 +854,97 @@ fn build_failure_to_call_error(failure: BuildFailure, run_id: &RunId) -> CallErr
     }
 }
 
-fn cancelled_error() -> CallError {
-    CallError::new(
-        &CALL_CANCELLED,
-        "The call was cancelled by its Client.",
-        &CallCancelledDetails {
-            by: CancelledBy::Client,
-            closed: None,
-            person: None,
-        },
-    )
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use goodfetch_saved_file::unpack_bundle_to_folder;
+    use goodfetch_engine::run_state::RunStateOptions;
+    use goodfetch_engine::run_trace::CommittedWarcFile;
+    use goodfetch_engine::warc;
+    use goodfetch_protocol::foxhound::static_export::StaticExport;
+    use goodfetch_test_support::TestEnv;
+    use serde_json::{Value, json};
+    use sha2::{Digest as _, Sha256};
+
+    use crate::start::tests::{Reply, crawl, default_dependencies, run_file, run_folder, seeds};
+    use crate::warc::record_committed;
+
+    const RUN: &str = "static-export";
+
+    fn captures(responses: &[(&str, u16, &str, &[u8])]) -> warc::Writer<Vec<u8>> {
+        let mut writer = warc::Writer::new(Vec::new(), false);
+        let date = "2026-01-01T00:00:00Z".parse().unwrap();
+        for (index, &(path, status, mime, body)) in responses.iter().enumerate() {
+            writer
+                .write_response(&warc::ResponseRecord {
+                    record_id: &format!("urn:capture-{index}"),
+                    concurrent_to: None,
+                    target_uri: &format!("https://example.test/{path}"),
+                    date,
+                    status,
+                    headers: &[("content-type".to_owned(), mime.to_owned())],
+                    body,
+                    truncated: None,
+                })
+                .unwrap();
+        }
+        writer
+    }
+
+    /// Install the captures on a finished Run before a fresh engine takes the snapshot.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "synchronous fixture setup between two in-memory engine sessions"
+    )]
+    fn export(
+        env: &TestEnv,
+        captures: impl IntoIterator<Item = warc::Writer<Vec<u8>>>,
+        mut params: Value,
+    ) -> StaticExport {
+        let dependencies = || default_dependencies(env, RunStateOptions::default());
+        crawl(dependencies, async |client| {
+            let started = client
+                .call(
+                    "crawl.start",
+                    json!({"run_id": RUN, "seeds": seeds(1), "labels": {"page": {}}}),
+                    &mut |_| Reply::Records(Vec::new()),
+                )
+                .await;
+            assert_eq!(started["result"]["run_id"], RUN, "{started}");
+            let finished = client
+                .call("run.finish", json!({"run_id": RUN}), &mut |_| {
+                    Reply::Records(Vec::new())
+                })
+                .await;
+            assert_eq!(finished["result"]["lifecycle"], "finished", "{finished}");
+        });
+
+        let dir = run_folder(env, RUN).join("warc");
+        std::fs::create_dir_all(&dir).unwrap();
+        let files: Vec<_> = captures
+            .into_iter()
+            .enumerate()
+            .map(|(index, writer)| {
+                let sequence = u64::try_from(index).unwrap() + 1;
+                let filename = format!("captures-{sequence}.warc");
+                let bytes = writer.into_inner();
+                std::fs::write(dir.join(&filename), &bytes).unwrap();
+                CommittedWarcFile {
+                    sequence,
+                    filename,
+                    committed_length: u64::try_from(bytes.len()).unwrap(),
+                }
+            })
+            .collect();
+        record_committed(&run_file(env, RUN), &files).unwrap();
+
+        params["run_id"] = json!(RUN);
+        let mut reply = crawl(dependencies, async |client| {
+            client
+                .call("run.export_static", params, &mut |_| Reply::Silent)
+                .await
+        });
+        assert!(reply.get("error").is_none(), "{reply}");
+        serde_json::from_value(reply["result"].take()).unwrap()
+    }
 
     #[expect(
         clippy::disallowed_methods,
@@ -884,106 +952,142 @@ mod tests {
     )]
     #[test]
     fn build_export_reports_separate_source_and_rewritten_hashes_and_unpacks_bundle() {
-        let mut acc = SnapshotAccumulator::default();
-        acc.ingest_exchange(
-            "GET",
-            "https://example.test/",
-            200,
-            vec![("content-type".to_owned(), "text/html".to_owned())],
-            b"<html><body><script>alert(1)</script><img src=\"/logo.png\"><img src=\"/gone.png\"></body></html>".to_vec(),
-            false,
-        );
-        acc.ingest_exchange(
-            "GET",
-            "https://example.test/logo.png",
-            200,
-            vec![("content-type".to_owned(), "image/png".to_owned())],
-            b"\x89PNG\r\n\x1a\nBODY".to_vec(),
-            false,
-        );
-        acc.ingest_exchange(
-            "GET",
-            "https://example.test/secret",
-            403,
-            vec![("content-type".to_owned(), "text/html".to_owned())],
-            b"forbidden".to_vec(),
-            false,
-        );
-
-        let snapshot = acc.finish(2, 5, 1);
-        let work = CountedWork::default();
-        let run_id: RunId = serde_json::from_str("\"run-static-test\"").unwrap();
-        let built = build_export(
-            &run_id,
-            snapshot,
-            BuildOptions {
-                include_assets: true,
-                max_pages: None,
-                max_bytes: None,
-            },
-            &work,
-            &|| false,
-        )
-        .unwrap_or_else(|_| panic!("build_export should succeed"));
-
+        let html = b"<html><body><script>alert(1)</script><img src=\"/logo.png\"><img src=\"/gone.png\"></body></html>";
+        let png = b"\x89PNG\r\n\x1a\nBODY";
+        let env = TestEnv::new();
+        let out = env.folder().join("published");
+        let archive = captures(&[
+            ("", 200, "text/html", html),
+            ("logo.png", 200, "image/png", png),
+            ("secret", 403, "text/html", b"forbidden"),
+        ]);
+        let built = export(&env, [archive], json!({"path": out}));
+        assert!(built.written);
         assert_eq!(built.entry_point, "index.html");
         assert_eq!(built.files.len(), 2);
-
         let page = built
             .files
             .iter()
             .find(|f| f.local_path == "index.html")
             .unwrap();
-        // HTML had `<script>` stripped and `<img>` rewritten -> distinct hashes!
+        assert_eq!(
+            page.source_sha256,
+            "016caedd6aabecd3f33528f083095445065901cadff9153a7f3152597a62fa9c"
+        );
         assert_ne!(page.source_sha256, page.rewritten_sha256);
-
         let logo = built
             .files
             .iter()
             .find(|f| f.url == "https://example.test/logo.png")
             .unwrap();
-        // Binary PNG written verbatim -> matching hashes!
+        assert_eq!(
+            logo.source_sha256,
+            "c20afeb8f0757cbb43ad0b3b46deda23f9c1337f1006a0221e62af2ddc8d6b55"
+        );
         assert_eq!(logo.source_sha256, logo.rewritten_sha256);
 
-        // Unpack the `GFSE` bundle into a real `PartialFolder` and verify files.
-        let env = goodfetch_test_support::TestEnv::new();
-        let out = env.folder().join("published");
-        let mut cursor = Cursor::new(&built.bundle_bytes);
-        unpack_bundle_to_folder(&mut cursor, &out, &|| false).unwrap();
-
-        let manifest_bytes = std::fs::read(out.join("manifest.json")).unwrap();
-        assert_eq!(sha256_hex(&manifest_bytes), built.manifest_sha256);
+        let manifest = std::fs::read(out.join("manifest.json")).unwrap();
+        assert_eq!(
+            format!("{:x}", Sha256::digest(manifest)),
+            built.manifest_sha256
+        );
         let index_html = std::fs::read_to_string(out.join("index.html")).unwrap();
+        assert_eq!(
+            page.rewritten_sha256,
+            format!("{:x}", Sha256::digest(index_html.as_bytes()))
+        );
+        assert_eq!(std::fs::read(out.join(&logo.local_path)).unwrap(), png);
         assert!(!index_html.contains("<script"));
         assert!(index_html.contains("assets/example.test/logo.png"));
         assert!(index_html.contains("data-goodfetch-missing=\"https://example.test/gone.png\""));
     }
 
     #[test]
-    fn head_response_after_get_does_not_overwrite_captured_body() {
-        let mut acc = SnapshotAccumulator::default();
-        acc.ingest_exchange(
-            "GET",
-            "https://example.test/",
-            200,
-            vec![("content-type".to_owned(), "text/html".to_owned())],
-            b"<html><body><h1>Full Body</h1></body></html>".to_vec(),
-            false,
+    fn static_export_reserves_room_for_pages_and_skips_assets_that_do_not_fit() {
+        let archive = captures(&[
+            ("large.png", 200, "image/png", b"abc"),
+            ("first", 200, "text/html", b"<p>A</p>"),
+            ("second", 200, "text/html", b"B"),
+            ("small.png", 200, "image/png", b"xy"),
+        ]);
+        let built = export(
+            &TestEnv::new(),
+            [archive],
+            json!({"max_pages": 1, "max_bytes": 10}),
         );
-        acc.ingest_exchange(
-            "HEAD",
-            "https://example.test/",
-            200,
-            vec![("content-type".to_owned(), "text/html".to_owned())],
-            Vec::new(),
-            false,
-        );
-
-        let snapshot = acc.finish(1, 2, 1);
-        assert_eq!(snapshot.items.len(), 1);
+        let urls: Vec<_> = built.files.iter().map(|file| file.url.as_str()).collect();
         assert_eq!(
-            snapshot.items[0].raw_body,
-            b"<html><body><h1>Full Body</h1></body></html>"
+            urls,
+            [
+                "https://example.test/first",
+                "https://example.test/small.png"
+            ]
+        );
+    }
+
+    #[test]
+    fn head_response_after_get_does_not_overwrite_captured_body() {
+        let date = "2026-01-01T00:00:00Z".parse().unwrap();
+        let target_uri = "https://example.test/";
+        let response = warc::ResponseRecord {
+            record_id: "urn:original",
+            concurrent_to: None,
+            target_uri,
+            date,
+            status: 200,
+            headers: &[("content-type".to_owned(), "text/html".to_owned())],
+            body: b"<html><body><h1>Full Body</h1></body></html>",
+            truncated: None,
+        };
+        let mut first = warc::Writer::new(Vec::new(), false);
+        first.write_response(&response).unwrap();
+        first
+            .write_request(&warc::RequestRecord {
+                record_id: "urn:head",
+                concurrent_to: Some("urn:empty"),
+                target_uri,
+                date,
+                method: "HEAD",
+                headers: &[],
+                body: &[],
+            })
+            .unwrap();
+
+        let mut second = warc::Writer::new(Vec::new(), false);
+        second
+            .write_response(&warc::ResponseRecord {
+                record_id: "urn:empty",
+                concurrent_to: Some("urn:head"),
+                body: &[],
+                ..response
+            })
+            .unwrap();
+        let revisit = warc::RevisitRecord {
+            record_id: "urn:copy",
+            concurrent_to: None,
+            target_uri: "https://example.test/copy",
+            date,
+            refers_to: response.record_id,
+            refers_to_target_uri: Some(target_uri),
+            refers_to_date: Some(date),
+            payload_digest: &warc::sha256_digest(response.body),
+            status: 304,
+            headers: &[],
+        };
+        second.write_revisit(&revisit).unwrap();
+
+        let result = export(&TestEnv::new(), [first, second], json!({}));
+        assert_eq!(result.captured_files, 2);
+        assert_eq!(result.snapshot_sequence, 2);
+        let full_body = "0881b2725398359d6b3d468b6873eaff9dcb1b16166f4d8ab1af16d6c4c7e430";
+        let sources: Vec<_> = result
+            .files
+            .iter()
+            .map(|file| (file.url.as_str(), file.source_sha256.as_str()))
+            .collect();
+        assert_eq!(
+            sources,
+            [(target_uri, full_body), (revisit.target_uri, full_body)]
         );
     }
 }

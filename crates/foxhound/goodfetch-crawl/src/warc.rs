@@ -40,6 +40,12 @@ pub(crate) struct WarcSettings {
     compression: WarcCompression,
 }
 
+pub(crate) fn resolve_folder(run_folder: &Path, configured: Option<&str>) -> PathBuf {
+    configured
+        .filter(|text| !text.is_empty())
+        .map_or_else(|| run_folder.join("warc"), PathBuf::from)
+}
+
 impl WarcSettings {
     /// Resolves WARC settings for a Run whose folder is `run_folder`; returns
     /// `None` when `warc.enabled` is false.
@@ -57,10 +63,7 @@ impl WarcSettings {
             _ => WarcCompression::Gzip,
         };
         let max_file_size = settings.get::<u64>(&WARC_MAX_FILE_SIZE);
-        let folder = settings
-            .get::<Option<&str>>(&WARC_FOLDER)
-            .filter(|text| !text.is_empty())
-            .map_or_else(|| run_folder.join("warc"), PathBuf::from);
+        let folder = resolve_folder(run_folder, settings.get::<Option<&str>>(&WARC_FOLDER));
         Some(Self {
             folder,
             content,

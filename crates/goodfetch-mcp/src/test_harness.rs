@@ -1,12 +1,17 @@
 //! Shared in-memory duplex `FakeEngine` and paused-clock test helpers for
 //! `goodfetch-mcp` unit and integration tests.
 
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::task::Poll;
 
 use goodfetch_protocol::catalog::Product;
+use goodfetch_protocol::connection::{CANCEL, CancelParams, ProductVersion};
+use goodfetch_protocol::events::{CREDIT, CreditParams, EVENTS_SUBSCRIBE};
 use goodfetch_protocol::jsonrpc::{ErrorObject, Message, Request, RequestId};
+use goodfetch_protocol::log::{LOG, LogEvent, LogLevel};
+use rmcp::service::{RoleClient, RunningService, Service, ServiceExt as _};
 use serde_json::{Map, Value, json};
 use tokio::io::{
     AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader, DuplexStream,
@@ -16,6 +21,78 @@ use tokio::task::JoinHandle;
 use tokio_util::task::TaskTracker;
 
 use crate::engine::{EngineLink, EngineLinkBounds, EngineLinkConfig};
+use crate::profiles::ResolvedProfile;
+use crate::resources::ResourceStore;
+use crate::server::{McpServer, ServerOptions};
+use crate::transports;
+
+pub(crate) const PRODUCT_VERSION: &str = "0.1.0";
+
+pub(crate) fn server_options(product: Product, profile: ResolvedProfile) -> ServerOptions {
+    ServerOptions {
+        product,
+        profile,
+        version: PRODUCT_VERSION.to_owned(),
+        resources: ResourceStore::default(),
+        continuation: None,
+    }
+}
+
+/// Hold both test tasks until their results have been checked. A dropped
+/// engine task can otherwise turn a failed assertion into an expected EOF.
+pub(crate) struct InMemoryServer<C: Service<RoleClient>> {
+    pub(crate) client: RunningService<RoleClient, C>,
+    engine: JoinHandle<()>,
+    server: JoinHandle<Result<(), transports::TransportError>>,
+}
+
+impl<C: Service<RoleClient>> InMemoryServer<C> {
+    pub(crate) async fn start<Fut>(
+        handler: C,
+        options: ServerOptions,
+        live_view_base_url: Option<String>,
+        engine_fn: impl FnOnce(DuplexStream) -> Fut,
+    ) -> Self
+    where
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let tasks = TaskTracker::new();
+        let (engine_io, peer) = tokio::io::duplex(DUPLEX_BUF_BYTES);
+        let engine = tasks.spawn(engine_fn(peer));
+        let config = EngineLinkConfig {
+            live_view_base_url,
+            ..link_config(options.product)
+        };
+        let (link, _) = EngineLink::connect(engine_io, config)
+            .await
+            .expect("engine link hello succeeded");
+
+        let (client_io, server_io) = tokio::io::duplex(DUPLEX_BUF_BYTES);
+        let (read, write) = tokio::io::split(server_io);
+        let server = tasks.spawn(transports::serve_io(
+            McpServer::new(options, link),
+            read,
+            write,
+        ));
+        tasks.close();
+        let client = handler
+            .serve(tokio::io::split(client_io))
+            .await
+            .expect("rmcp client initialized");
+        Self {
+            client,
+            engine,
+            server,
+        }
+    }
+
+    pub(crate) async fn shutdown(self) {
+        self.client.cancel().await.expect("client task");
+        let (engine, server) = tokio::join!(self.engine, self.server);
+        engine.expect("scripted engine task");
+        server.expect("MCP server task").expect("MCP transport");
+    }
+}
 
 /// Default duplex buffer size for in-memory MCP <-> `FakeEngine` connections.
 pub(crate) const DUPLEX_BUF_BYTES: usize = 64 * 1024;
@@ -77,7 +154,7 @@ pub(crate) fn hello_ok_value(
     let mut result = Map::new();
     result.insert("protocol_version".to_owned(), json!("0.1"));
     result.insert("product".to_owned(), json!(product.as_str()));
-    result.insert("product_version".to_owned(), json!("0.1.0"));
+    result.insert("product_version".to_owned(), json!(PRODUCT_VERSION));
     result.insert("engine_instance".to_owned(), json!(engine_instance));
     if let Some(cap) = max_calls_in_flight {
         result.insert("max_calls_in_flight".to_owned(), json!(cap));
@@ -92,6 +169,17 @@ pub(crate) fn hello_ok_value(
     })
 }
 
+pub(crate) fn untargeted_warning(message: impl Into<String>) -> Value {
+    let event = LogEvent {
+        level: LogLevel::Warn,
+        target: "goodfetch::run".to_owned(),
+        message: message.into(),
+        fields: Map::new(),
+        dropped: 0,
+    };
+    json!({ "jsonrpc": "2.0", "method": LOG, "params": event })
+}
+
 /// Encodes `value` as a newline-delimited JSON-RPC frame and flushes `writer`.
 pub(crate) async fn write_json_line<W: AsyncWrite + Unpin>(writer: &mut W, value: &Value) {
     let mut bytes = serde_json::to_vec(value).expect("JSON value serializes");
@@ -103,51 +191,110 @@ pub(crate) async fn write_json_line<W: AsyncWrite + Unpin>(writer: &mut W, value
     writer.flush().await.expect("duplex flush succeeds");
 }
 
-/// Reads the next JSON-RPC message from `lines`, returning `None` on EOF or parse error.
-pub(crate) async fn try_read_json_message<R: AsyncRead + Unpin>(
+/// Only a clean end of stream terminates a scripted engine loop.
+async fn next_json_message<R: AsyncRead + Unpin>(
     lines: &mut tokio::io::Lines<BufReader<R>>,
 ) -> Option<Message> {
-    let line = lines.next_line().await.ok()??;
-    serde_json::from_str(&line).ok()
+    let line = lines.next_line().await.expect("duplex read succeeds")?;
+    Some(serde_json::from_str(&line).expect("valid JSON-RPC message"))
 }
 
-/// Reads the next JSON-RPC message from `lines`, panicking on EOF or invalid JSON.
 pub(crate) async fn read_json_message<R: AsyncRead + Unpin>(
     lines: &mut tokio::io::Lines<BufReader<R>>,
 ) -> Message {
-    let line = lines
-        .next_line()
+    next_json_message(lines)
         .await
-        .expect("duplex read succeeds")
-        .expect("expected JSON-RPC message before EOF");
-    serde_json::from_str(&line).expect("valid JSON-RPC message")
+        .expect("expected JSON-RPC message before EOF")
 }
 
-/// Reads messages from `lines` until a non-subscription JSON-RPC request arrives.
-pub(crate) async fn read_tool_request_from_lines<R: AsyncRead + Unpin>(
+#[derive(Debug)]
+enum ClientFrame {
+    Tool(Request),
+    Subscribe(RequestId),
+    Credit(CreditParams),
+    Cancel(RequestId),
+}
+
+fn subscription(request: &Request) -> bool {
+    request.method == EVENTS_SUBSCRIBE.name
+}
+
+fn client_frame(message: Message) -> ClientFrame {
+    match message {
+        Message::Request(request) if subscription(&request) => ClientFrame::Subscribe(request.id),
+        Message::Request(request) => ClientFrame::Tool(request),
+        Message::Notification(frame) if frame.method == CREDIT => {
+            let grant: CreditParams =
+                serde_json::from_value(frame.params.expect("$/credit params"))
+                    .expect("valid $/credit params");
+            assert!(grant.credits > 0, "empty credit grant for {:?}", grant.id);
+            ClientFrame::Credit(grant)
+        }
+        Message::Notification(frame) if frame.method == CANCEL => {
+            let cancel: CancelParams =
+                serde_json::from_value(frame.params.expect("$/cancel params"))
+                    .expect("valid $/cancel params");
+            ClientFrame::Cancel(cancel.id)
+        }
+        other => panic!("unexpected Client message: {other:?}"),
+    }
+}
+
+fn tool_request(message: Message, subscriptions: &mut BTreeSet<RequestId>) -> Option<Request> {
+    match client_frame(message) {
+        ClientFrame::Tool(request) => return Some(request),
+        ClientFrame::Subscribe(id) => {
+            assert!(subscriptions.insert(id), "duplicate subscription ID");
+        }
+        ClientFrame::Credit(_) => {}
+        ClientFrame::Cancel(id) => {
+            assert!(
+                subscriptions.remove(&id),
+                "unexpected cancellation of {id:?} before a tool request"
+            );
+        }
+    }
+    None
+}
+
+fn expect_request(message: Message) -> Request {
+    match message {
+        Message::Request(req) => req,
+        other => panic!("expected JSON-RPC request, got {other:?}"),
+    }
+}
+
+fn cancel_id(message: Message) -> RequestId {
+    match client_frame(message) {
+        ClientFrame::Cancel(id) => id,
+        other => panic!("expected $/cancel, got {other:?}"),
+    }
+}
+
+/// Credits can still arrive for the call before its cancellation.
+pub(crate) async fn expect_tool_cancel<R: AsyncRead + Unpin>(
     lines: &mut tokio::io::Lines<BufReader<R>>,
-) -> Request {
+    expected: &RequestId,
+) {
     loop {
-        match read_json_message(lines).await {
-            Message::Request(req) if req.method == "events.subscribe" => {}
-            Message::Notification(notif) if notif.method == "$/credit" => {}
-            Message::Request(req) => return req,
-            other => panic!("unexpected engine message: {other:?}"),
+        match client_frame(read_json_message(lines).await) {
+            ClientFrame::Credit(_) => {}
+            ClientFrame::Cancel(id) => {
+                assert_eq!(id, *expected);
+                return;
+            }
+            other => panic!("expected cancellation of {expected:?}, got {other:?}"),
         }
     }
 }
 
-/// Reads messages from `lines` until a non-subscription JSON-RPC request arrives
-/// or the stream closes.
-pub(crate) async fn try_read_tool_request_from_lines<R: AsyncRead + Unpin>(
+pub(crate) async fn read_tool_request_from_lines<R: AsyncRead + Unpin>(
     lines: &mut tokio::io::Lines<BufReader<R>>,
-) -> Option<Request> {
+) -> Request {
+    let mut subscriptions = BTreeSet::new();
     loop {
-        match try_read_json_message(lines).await? {
-            Message::Request(req) if req.method == "events.subscribe" => {}
-            Message::Notification(notif) if notif.method == "$/credit" => {}
-            Message::Request(req) => return Some(req),
-            Message::Notification(_) | Message::Response(_) | Message::Error(_) => {}
+        if let Some(request) = tool_request(read_json_message(lines).await, &mut subscriptions) {
+            return request;
         }
     }
 }
@@ -156,6 +303,7 @@ pub(crate) async fn try_read_tool_request_from_lines<R: AsyncRead + Unpin>(
 pub(crate) struct FakeEngine {
     lines: tokio::io::Lines<BufReader<ReadHalf<DuplexStream>>>,
     write: WriteHalf<DuplexStream>,
+    subscriptions: BTreeSet<RequestId>,
 }
 
 impl FakeEngine {
@@ -164,6 +312,7 @@ impl FakeEngine {
         Self {
             lines: BufReader::new(read).lines(),
             write,
+            subscriptions: BTreeSet::new(),
         }
     }
 
@@ -172,143 +321,125 @@ impl FakeEngine {
         (mcp_io, Self::new(engine_io))
     }
 
-    /// Reads the next message without advancing a paused Tokio clock, returning
-    /// `None` on EOF.
-    pub(crate) async fn next_message(&mut self) -> Option<Message> {
-        for _ in 0..800 {
-            if let Some(outcome) = poll_once(Box::pin(self.lines.next_line())).await {
-                return outcome
-                    .expect("engine read error")
-                    .map(|line| serde_json::from_str(&line).expect("valid JSON-RPC message"));
+    // A standard read would let Tokio advance to the next call deadline
+    // while the peer checks that the wire is still idle.
+    async fn poll_message(&mut self, turns: usize) -> Poll<Option<Message>> {
+        let mut next = std::pin::pin!(next_json_message(&mut self.lines));
+        for _ in 0..turns {
+            if let Some(frame) = poll_once(next.as_mut()).await {
+                return Poll::Ready(frame);
             }
             tokio::task::yield_now().await;
         }
-        panic!("expected a JSON-RPC message from MCP link, but none arrived within 800 yields");
+        Poll::Pending
     }
 
-    /// Reads the next message without advancing a paused Tokio clock, panicking on EOF.
+    fn observe(&mut self, message: Message) -> Message {
+        if let Message::Request(req) = &message
+            && subscription(req)
+        {
+            self.subscriptions.insert(req.id.clone());
+        }
+        message
+    }
+
+    async fn next_message(&mut self) -> Option<Message> {
+        match self.poll_message(800).await {
+            Poll::Ready(frame) => frame,
+            Poll::Pending => panic!("expected a JSON-RPC message or EOF within 800 yields"),
+        }
+    }
+
     pub(crate) async fn read_message(&mut self) -> Message {
-        self.next_message()
+        let message = self
+            .next_message()
             .await
-            .expect("engine stream closed unexpectedly")
+            .expect("engine stream closed unexpectedly");
+        self.observe(message)
     }
 
-    /// Polls briefly without advancing a paused clock; returns `None` if idle or closed.
-    pub(crate) async fn try_read_message(&mut self) -> Option<Message> {
-        for _ in 0..40 {
-            if let Some(outcome) = poll_once(Box::pin(self.lines.next_line())).await {
-                return outcome
-                    .expect("engine read error")
-                    .map(|line| serde_json::from_str(&line).expect("valid JSON-RPC message"));
-            }
-            tokio::task::yield_now().await;
-        }
-        None
-    }
-
-    /// Awaits the next message via standard `.await` (for real-clock or actor tests).
     pub(crate) async fn read_message_blocking(&mut self) -> Message {
-        read_json_message(&mut self.lines).await
+        let message = read_json_message(&mut self.lines).await;
+        self.observe(message)
     }
 
-    /// Awaits the next JSON-RPC request via standard `.await`, skipping notifications.
     pub(crate) async fn read_request_blocking(&mut self) -> Request {
-        loop {
-            if let Message::Request(req) = self.read_message_blocking().await {
-                return req;
-            }
-        }
+        expect_request(self.read_message_blocking().await)
     }
 
     pub(crate) async fn read_request(&mut self) -> Request {
-        match self.read_message().await {
-            Message::Request(req) => req,
-            other => panic!("expected JSON-RPC request, got {other:?}"),
-        }
+        expect_request(self.read_message().await)
     }
 
     /// Reads messages on a paused clock until a non-subscription tool request arrives.
     pub(crate) async fn read_tool_request(&mut self) -> Request {
         loop {
-            match self.read_message().await {
-                Message::Request(req) if req.method == "events.subscribe" => {}
-                Message::Notification(notif) if notif.method == "$/credit" => {}
-                Message::Request(req) => return req,
-                Message::Notification(_) | Message::Response(_) | Message::Error(_) => {}
+            let message = self
+                .next_message()
+                .await
+                .expect("expected a tool request before EOF");
+            if let Some(request) = tool_request(message, &mut self.subscriptions) {
+                return request;
             }
         }
     }
 
-    pub(crate) async fn expect_credit(&mut self, id: &RequestId, expected_credits: u64) {
-        let Message::Notification(notif) = self.read_message().await else {
+    /// The peer in a live server loop stops only at a clean EOF.
+    pub(crate) async fn next_tool_request_blocking(&mut self) -> Option<Request> {
+        loop {
+            let message = next_json_message(&mut self.lines).await?;
+            if let Some(request) = tool_request(message, &mut self.subscriptions) {
+                return Some(request);
+            }
+        }
+    }
+
+    pub(crate) async fn expect_tool_cancel_blocking(&mut self, expected: &RequestId) {
+        expect_tool_cancel(&mut self.lines, expected).await;
+    }
+
+    pub(crate) async fn expect_credit(&mut self, id: &RequestId, expected_credits: u32) {
+        let ClientFrame::Credit(grant) = client_frame(self.read_message().await) else {
             panic!("expected $/credit notification");
         };
-        assert_eq!(notif.method, "$/credit");
-        let params = notif.params.expect("$/credit params");
-        assert_eq!(params["id"], json!(id));
-        assert_eq!(params["credits"], expected_credits);
+        assert_eq!(grant.id, *id);
+        assert_eq!(grant.credits, expected_credits);
     }
 
     pub(crate) async fn expect_cancel(&mut self, id: &RequestId) {
-        let Message::Notification(notif) = self.read_message().await else {
-            panic!("expected $/cancel notification");
-        };
-        assert_eq!(notif.method, "$/cancel");
-        let params = notif.params.expect("$/cancel params");
-        assert_eq!(params["id"], json!(id));
+        assert_eq!(cancel_id(self.read_message().await), *id);
+        self.subscriptions.remove(id);
     }
 
-    /// Waits for `$/cancel` targeting `expected_id`, skipping any cancellation
-    /// of the internal `events.subscribe` stream (`id = 2`).
-    pub(crate) async fn expect_cancel_ignoring_sub(&mut self, expected_id: &RequestId) {
+    pub(crate) async fn expect_cancel_ignoring_sub(&mut self, expected: &RequestId) {
         loop {
-            let msg = self
-                .next_message()
-                .await
-                .expect("$/cancel expected before EOF");
-            let Message::Notification(notif) = msg else {
-                panic!("expected $/cancel notification, got {msg:?}");
-            };
-            assert_eq!(notif.method, "$/cancel");
-            let id = notif.params.unwrap()["id"].clone();
-            if id == json!(2) && *expected_id != RequestId::Number(2) {
-                continue;
+            let id = cancel_id(self.read_message().await);
+            if !self.subscriptions.remove(&id) {
+                assert_eq!(id, *expected);
+                return;
             }
-            assert_eq!(id, json!(expected_id));
-            return;
         }
     }
 
-    /// Waits for EOF on a paused clock, ignoring trailing `$/credit` and
-    /// `events.subscribe` (`id = 2`) cancellation frames.
+    /// The peer may still receive replenishment credits and cancellation
+    /// of subscriptions opened on this link.
     pub(crate) async fn expect_eof(&mut self) {
-        for _ in 0..800 {
-            if let Some(outcome) = poll_once(Box::pin(self.lines.next_line())).await {
-                match outcome.expect("duplex read ok") {
-                    None => return,
-                    Some(line) => {
-                        let msg: Message = serde_json::from_str(&line).expect("valid json");
-                        if matches!(
-                            msg,
-                            Message::Notification(ref n)
-                                if n.method == "$/credit"
-                                    || (n.method == "$/cancel"
-                                        && n.params.as_ref().and_then(|p| p.get("id"))
-                                            == Some(&json!(2)))
-                        ) {
-                            continue;
-                        }
-                        panic!("expected EOF, got message: {msg:?}");
-                    }
+        while let Some(message) = self.next_message().await {
+            match client_frame(message) {
+                ClientFrame::Credit(_) => {}
+                ClientFrame::Cancel(id) => {
+                    assert!(
+                        self.subscriptions.remove(&id),
+                        "unexpected cancellation of {id:?} before EOF"
+                    );
                 }
+                other => panic!("unexpected Client message before EOF: {other:?}"),
             }
-            tokio::task::yield_now().await;
         }
-        panic!("expected peer EOF within 800 yields");
     }
 
     pub(crate) async fn assert_no_message(&mut self, context: &str) {
-        if let Some(msg) = self.try_read_message().await {
+        if let Poll::Ready(Some(msg)) = self.poll_message(40).await {
             panic!("expected no engine message ({context}), got {msg:?}");
         }
     }
@@ -407,6 +538,17 @@ impl FakeEngine {
             }
         }))
         .await;
+    }
+}
+
+pub(crate) fn link_config(product: Product) -> EngineLinkConfig {
+    EngineLinkConfig {
+        product,
+        product_version: ProductVersion::parse(PRODUCT_VERSION).unwrap(),
+        token: None,
+        live_view_base_url: None,
+        redirect_dialer: None,
+        connect_timeout: None,
     }
 }
 

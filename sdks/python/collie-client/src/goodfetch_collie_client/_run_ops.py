@@ -1,9 +1,4 @@
-"""Shared internal Run operation helpers for `AsyncRun` and `AsyncRunView`.
-
-Deduplicates `save_recording` and `progress` wire-parameter construction and
-response decoding without changing any public signatures or AST-visible
-docstrings.
-"""
+"""Run progress and recording for live Runs and Run views."""
 
 from __future__ import annotations
 

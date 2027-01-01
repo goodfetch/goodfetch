@@ -26,16 +26,17 @@
 
 use goodfetch_engine::{CallContext, CallError, Handler};
 use goodfetch_protocol::events::{CREDIT, CreditParams};
-use goodfetch_protocol::foxhound::crawl::ATTEMPT_ENDED;
+use goodfetch_protocol::foxhound::crawl::{ATTEMPT_ENDED, Seed};
 use goodfetch_protocol::foxhound::frontier::{
     ENQUEUED, Enqueued, EnqueuedBatch, RUN_ADD_SEED, RUN_ADD_SEEDS, RunAddSeedParams,
-    RunAddSeedsParams, RunSeedsAdded, SEED_CREDITS, SEEDS, SeedBatch,
+    RunAddSeedsParams, RunSeedsAdded, SEED_CREDITS, SEEDS, SeedAttempt, SeedBatch,
 };
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::run::{RUN_NOT_FOUND, RUN_STATE_UNAVAILABLE, RunDetails, RunId};
 
-use crate::run_state::StateError;
+use crate::run_state::{Asking, StateError};
 use crate::serving::{Crawls, LiveCrawl};
+use crate::staging::Staging;
 
 /// The most `$/seeds` batches a `run.add_seeds` call leaves unread: a
 /// Client honouring its credits has at most [`SEED_CREDITS`] seeds
@@ -89,43 +90,80 @@ fn untaken(run_id: &RunId, error: &StateError) -> CallError {
     )
 }
 
+/// Bind a call to one live crawl. A stream must never send a later
+/// batch to a new crawl that happens to reuse the Run ID.
+struct LiveSeeds {
+    run_id: RunId,
+    attempt: Option<SeedAttempt>,
+    asking: Asking,
+    staging: Staging,
+}
+
+impl LiveSeeds {
+    async fn bind(
+        crawls: &Crawls,
+        run_id: RunId,
+        attempt: Option<SeedAttempt>,
+    ) -> Result<Self, CallError> {
+        let LiveCrawl {
+            asking, staging, ..
+        } = crawls
+            .live(&run_id)
+            .await
+            .ok_or_else(|| not_live(&run_id))?;
+        Ok(Self {
+            run_id,
+            attempt,
+            asking,
+            staging,
+        })
+    }
+
+    async fn admit(
+        &self,
+        seeds: Vec<Seed>,
+        outcome: &'static str,
+    ) -> Result<Vec<Enqueued>, CallError> {
+        let answered = self
+            .asking
+            .seeds(seeds, self.attempt.clone())
+            .await
+            .map_err(|error| untaken(&self.run_id, &error))?
+            .ok_or_else(|| not_live(&self.run_id))?;
+        if let Some(result) = answered {
+            return result;
+        }
+        let attempt = self
+            .attempt
+            .as_ref()
+            .expect("invariant: only an attempt ends");
+        let reason = self
+            .staging
+            .ended_reason(&attempt.crawl_request_id, attempt.lease_epoch);
+        Err(CallError::new(
+            &ATTEMPT_ENDED,
+            format!(
+                "Attempt {} of crawl request `{}` of the crawl `{}` already ended ({reason}), so {outcome}.",
+                attempt.lease_epoch, attempt.crawl_request_id, self.run_id
+            ),
+            &serde_json::json!({
+                "crawl_request_id": &attempt.crawl_request_id,
+                "reason": reason,
+            }),
+        ))
+    }
+}
+
 async fn add_seed(
     params: RunAddSeedParams,
     _context: CallContext,
     crawls: Crawls,
 ) -> Result<Enqueued, CallError> {
-    let Some(LiveCrawl {
-        asking, staging, ..
-    }) = crawls.live(&params.run_id).await
-    else {
-        return Err(not_live(&params.run_id));
-    };
-    let RunAddSeedParams {
-        run_id,
-        seed,
-        attempt,
-    } = params;
-    let answered = asking
-        .seed(seed, attempt.clone())
-        .await
-        .map_err(|error| untaken(&run_id, &error))?
-        .ok_or_else(|| not_live(&run_id))?;
-    if let Some(answer) = answered {
-        return answer;
-    }
-    let attempt = attempt.expect("invariant: only an attempt ends");
-    let reason = staging.ended_reason(&attempt.crawl_request_id, attempt.lease_epoch);
-    Err(CallError::new(
-        &ATTEMPT_ENDED,
-        format!(
-            "Attempt {} of crawl request `{}` of the crawl `{run_id}` already ended ({reason}), so no seed was added.",
-            attempt.lease_epoch, attempt.crawl_request_id
-        ),
-        &serde_json::json!({
-            "crawl_request_id": &attempt.crawl_request_id,
-            "reason": reason,
-        }),
-    ))
+    let live = LiveSeeds::bind(&crawls, params.run_id, params.attempt).await?;
+    let mut answers = live.admit(vec![params.seed], "no seed was added").await?;
+    Ok(answers
+        .pop()
+        .expect("invariant: the Frontier answers each seed"))
 }
 
 async fn add_seeds(
@@ -133,12 +171,7 @@ async fn add_seeds(
     context: CallContext,
     crawls: Crawls,
 ) -> Result<RunSeedsAdded, CallError> {
-    let Some(LiveCrawl {
-        asking, staging, ..
-    }) = crawls.live(&params.run_id).await
-    else {
-        return Err(not_live(&params.run_id));
-    };
+    let live = LiveSeeds::bind(&crawls, params.run_id, params.attempt).await?;
     let input = context.input();
     let mut added = RunSeedsAdded::default();
     let mut credits = SEED_CREDITS;
@@ -165,35 +198,10 @@ async fn add_seeds(
             ));
         }
         credits -= taken;
-        // The batch is admitted in one job, none of it when one's Payload
-        // does not fit its Label's schema or the cap.
         let answers = if batch.seeds.is_empty() {
             Vec::new()
         } else {
-            let answered = asking
-                .seeds(batch.seeds, params.attempt.clone())
-                .await
-                .map_err(|error| untaken(&params.run_id, &error))?
-                .ok_or_else(|| not_live(&params.run_id))?;
-            let Some(result) = answered else {
-                let attempt = params
-                    .attempt
-                    .as_ref()
-                    .expect("invariant: only an attempt ends");
-                let reason = staging.ended_reason(&attempt.crawl_request_id, attempt.lease_epoch);
-                return Err(CallError::new(
-                    &ATTEMPT_ENDED,
-                    format!(
-                        "Attempt {} of crawl request `{}` of the crawl `{}` already ended ({reason}), so no seeds were added.",
-                        attempt.lease_epoch, attempt.crawl_request_id, params.run_id
-                    ),
-                    &serde_json::json!({
-                        "crawl_request_id": &attempt.crawl_request_id,
-                        "reason": reason,
-                    }),
-                ));
-            };
-            result?
+            live.admit(batch.seeds, "no seeds were added").await?
         };
         for answer in &answers {
             match answer {

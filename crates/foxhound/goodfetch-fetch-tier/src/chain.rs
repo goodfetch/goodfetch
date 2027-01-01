@@ -44,6 +44,7 @@ use goodfetch_counted_work::CountedWork;
 use goodfetch_engine::CallError;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::retry_after::{self, RetryAfter};
+use goodfetch_engine::robots_txt::{Answer, MAX_REDIRECTS};
 use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::tasks::TaskStarter;
 use goodfetch_page::page_value::Permit;
@@ -61,6 +62,50 @@ use crate::driver::{FetchFailure, Fetched, Hop};
 use crate::pending_bytes::PendingBytesGuard;
 pub(crate) use crate::redirects::{self, Next, next as next_redirect};
 use crate::refresh::{self, Refresh};
+
+/// Follows a robots.txt redirect chain (RFC 9309 §2.3.1.2). Every 3xx
+/// needs a valid Location, including the final response at the hop limit.
+/// The caller applies its access policy, replay rules and body limits to
+/// each hop and can end the chain with a robots.txt answer on failure.
+///
+/// # Cancel safety
+///
+/// Dropping the future drops the current hop's fetch.
+pub async fn follow_robots_txt<Fut>(location: &Url, mut fetch_hop: impl FnMut(Hop) -> Fut) -> Answer
+where
+    Fut: Future<Output = Result<Fetched, Answer>>,
+{
+    let mut url = location.clone();
+    let mut redirects = 0;
+    loop {
+        let fetched = match fetch_hop(Hop::get(url.clone())).await {
+            Ok(fetched) => fetched,
+            Err(answer) => return answer,
+        };
+        let status = fetched.status;
+        if !(300..400).contains(&status) {
+            return Answer::Response {
+                status,
+                body: fetched.body.to_vec(),
+            };
+        }
+        let Some(next) = fetched
+            .headers
+            .get("location")
+            .and_then(|to| url.join(to).ok())
+        else {
+            return Answer::Unreachable(format!("answered {status}"));
+        };
+        if redirects == MAX_REDIRECTS {
+            return Answer::Response {
+                status,
+                body: Vec::new(),
+            };
+        }
+        redirects += 1;
+        url = next;
+    }
+}
 
 /// What a crawl request's chain follows under: its crawl's settings.
 #[derive(Clone, Debug, PartialEq, Eq)]

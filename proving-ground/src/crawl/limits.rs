@@ -24,12 +24,14 @@ use std::time::Duration;
 
 use hyper::StatusCode;
 
-use super::{Page, Visit, crawl_task, document, name, numbered};
+use super::{Page, Visit, crawl_task, document, name};
+use crate::route::NumberedId;
 use crate::sync::Mutex;
 use crate::task::{Finding, Record, Task};
 
 pub(super) const HOST: &str = "limits.test";
 pub(super) const FAMILY: &str = "limits";
+const ITEM_ID: NumberedId = NumberedId::new("L-", 4);
 
 /// The generator place of the family's values.
 const FAMILY_PLACE: u64 = 23;
@@ -194,10 +196,6 @@ impl State {
     }
 }
 
-fn item_id(number: u64) -> String {
-    format!("L-{number:04}")
-}
-
 fn item_name(seed: u64, number: u64) -> String {
     name(seed, &[FAMILY_PLACE, number])
 }
@@ -265,7 +263,7 @@ fn page(seed: u64, path: &str) -> Option<String> {
             writeln!(
                 body,
                 "<li><a href=\"/items/{}\">{}</a></li>",
-                item_id(number),
+                ITEM_ID.format(number),
                 item_name(seed, number)
             )
             .expect("invariant: writing to a String succeeds");
@@ -273,8 +271,8 @@ fn page(seed: u64, path: &str) -> Option<String> {
         body.push_str("</ul>\n</main>\n");
         return Some(document("Items", &body));
     }
-    let number = numbered(path.strip_prefix("/items/")?, "L-", 4, ITEMS)?;
-    let (id, name) = (item_id(number), item_name(seed, number));
+    let number = ITEM_ID.parse(path.strip_prefix("/items/")?, 1..=ITEMS)?;
+    let (id, name) = (ITEM_ID.format(number), item_name(seed, number));
     Some(document(
         &name,
         &format!(
@@ -287,7 +285,10 @@ pub(super) fn tasks(seed: u64, port: Option<u16>) -> Vec<Task> {
     let records = || -> Vec<Record> {
         (1..=ITEMS)
             .map(|number| {
-                Record::from([("id", item_id(number)), ("name", item_name(seed, number))])
+                Record::from([
+                    ("id", ITEM_ID.format(number)),
+                    ("name", item_name(seed, number)),
+                ])
             })
             .collect()
     };

@@ -960,7 +960,6 @@ pub(super) mod tests {
         );
         map.domain_overrides.insert("beta.test".to_owned(), 2);
 
-        // 1. Partial-spill budget bounds in-memory bytes and spills excess to SQLite.
         let env_partial = TestEnv::new();
         let partial_policy = ForwardDurabilityPolicy::from_run_state(Durability::BATCH, 2048);
         {
@@ -977,7 +976,6 @@ pub(super) mod tests {
             assert!(outbox_p.spilled_count > 0);
             assert_eq!(outbox_p.total_unacked_count(), 65);
         }
-        // 2. Restart recovery under memory budget reloads all 65 into memory.
         let mem_policy = ForwardDurabilityPolicy::from_run_state(Durability::BATCH, MEMORY_BUDGET);
         let mut recovered_mem = ForwardOutbox::new(
             Some(env_partial.folder()),
@@ -989,7 +987,6 @@ pub(super) mod tests {
         assert_eq!(recovered_mem.total_unacked_count(), 65);
         assert_eq!(recovered_mem.spilled_count, 0);
 
-        // 3. `durability: off` within memory budget does not write SQLite.
         let env_off = TestEnv::new();
         let off_policy = ForwardDurabilityPolicy::from_run_state(Durability::OFF, MEMORY_BUDGET);
         let mut outbox_off =
@@ -1078,7 +1075,6 @@ pub(super) mod tests {
         map.domain_overrides.insert("beta.test".to_owned(), 1);
         map.domain_overrides.insert("gamma.test".to_owned(), 1);
 
-        // 1. Persist, spill under zero budget, reload batch, and acknowledge cleanly.
         let env_spill = TestEnv::new();
         let spill_policy = ForwardDurabilityPolicy::from_run_state(Durability::FULL, 0);
         let mut outbox = ForwardOutbox::new(
@@ -1102,7 +1098,6 @@ pub(super) mod tests {
         assert_eq!(outbox.acknowledge_batch(1, 3).await.unwrap(), 3);
         assert!(!outbox.has_unacked());
 
-        // 2. Delete failure while other links wait returns DeleteFailure and retains rows.
         let env_del = TestEnv::new();
         let batch_policy =
             ForwardDurabilityPolicy::from_run_state(Durability::BATCH, MEMORY_BUDGET);
@@ -1152,7 +1147,6 @@ pub(super) mod tests {
             del_err.detail
         );
 
-        // 3. Replacement flush under `durability: off` persists unpersisted + extra items.
         let env_flush = TestEnv::new();
         let off_policy = ForwardDurabilityPolicy::from_run_state(Durability::OFF, MEMORY_BUDGET);
         let mut flush_outbox = ForwardOutbox::new(
@@ -1184,7 +1178,6 @@ pub(super) mod tests {
             vec!["beta.test".to_owned(), "gamma.test".to_owned()]
         );
 
-        // 4. Replacement flush without a run folder fails closed with SpillFailure.
         let mut no_folder = ForwardOutbox::new(None, off_policy, owner.blocking_threads());
         let _ = no_folder
             .enqueue(forwarded_items(2, "beta.test", 1), &map, 0)

@@ -4,23 +4,23 @@ use crate::static_export::namespace::ResourceSpec;
 fn sample_namespace() -> Arc<Namespace> {
     let resources = vec![
         ResourceSpec {
-            url: "https://example.test/blog/post.html".to_owned(),
-            content_type: "text/html".to_owned(),
+            url: "https://example.test/blog/post.html",
+            content_type: "text/html",
             is_html: true,
         },
         ResourceSpec {
-            url: "https://example.test/sub/next.html".to_owned(),
-            content_type: "text/html".to_owned(),
+            url: "https://example.test/sub/next.html",
+            content_type: "text/html",
             is_html: true,
         },
         ResourceSpec {
-            url: "https://example.test/sub/app.css".to_owned(),
-            content_type: "text/css".to_owned(),
+            url: "https://example.test/sub/app.css",
+            content_type: "text/css",
             is_html: false,
         },
         ResourceSpec {
-            url: "https://example.test/sub/logo.png".to_owned(),
-            content_type: "image/png".to_owned(),
+            url: "https://example.test/sub/logo.png",
+            content_type: "image/png",
             is_html: false,
         },
     ];

@@ -546,9 +546,8 @@ impl Interrupts {
     }
 }
 
-/// Resolves once the signal `listening` waits for arrives; never when the
-/// CLI cannot listen for it.
-async fn received(listening: Option<impl Future<Output = Option<()>>>) {
+/// Closed or unavailable listeners must never win the signal selection.
+pub(super) async fn received(listening: Option<impl Future<Output = Option<()>>>) {
     let arrived = match listening {
         Some(listening) => listening.await.is_some(),
         None => false,

@@ -897,6 +897,17 @@ async fn permit_take_failure_withholds_initial_and_redirect_hops_unsent() {
     }
 }
 
+async fn assert_waiting(mut request: std::pin::Pin<&mut impl Future>) {
+    std::future::poll_fn(|cx| {
+        assert!(
+            request.as_mut().poll(cx).is_pending(),
+            "request finished while the account Permit was held"
+        );
+        std::task::Poll::Ready(())
+    })
+    .await;
+}
+
 /// Two Sessions sharing one proxy account (`politeness.proxy.concurrency: 1`)
 /// serialize cleanly through the controlled proxy (max in-flight == 1),
 /// ordinary grants succeed, and cancelling a waiting Session returns
@@ -934,34 +945,33 @@ async fn two_sessions_share_proxy_account_capacity_and_cancellation_contrasts_gr
     let session_b = proxies.of(&SessionId("session-b".to_owned()), None, None, None);
     let bounds = fetch_bounds();
 
-    // 1. Session A starts a slow hop; Session B waits for the shared account Permit.
-    let slow_url = Url::parse(&format!("http://proxied.test:{}/slow", origin.addr.port())).unwrap();
-    let ok_url = Url::parse(&format!("http://proxied.test:{}/ok", origin.addr.port())).unwrap();
+    let (capacity, holder) = run.politeness.open(&settings).await.unwrap();
+    let mut wakes = capacity.wakes();
+    session_b.ensure_open().await.unwrap();
+
+    let hop = |path: &str| {
+        Hop::get(Url::parse(&format!("http://proxied.test:{}{path}", origin.addr.port())).unwrap())
+    };
+    let slow = hop("/slow");
+    let ok = hop("/ok");
+    let cancelled = hop("/cancelled");
     let clock = run.identity.clock();
-    let slow_hop = Hop::get(slow_url.clone());
-    let a_fut = fetch(session_a.as_ref(), &slow_hop, &bounds, &clock);
+    let hold_a = || fetch(session_a.as_ref(), &slow, &bounds, &clock);
 
     let (a_res, b_res) = tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::join!(a_fut, async {
+        tokio::join!(hold_a(), async {
             origin.slow_entered.notified().await;
-            // While Session A is in flight at the proxy, start Session B and verify it waits.
-            let b_handle = tokio::spawn({
-                let session_b = Arc::clone(&session_b);
-                let bounds = fetch_bounds();
-                async move { fetch(session_b.as_ref(), &Hop::get(ok_url), &bounds, &clock).await }
-            });
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            assert_eq!(
-                proxy.hits(),
-                1,
-                "Session B must wait while Session A holds the sole account Permit"
-            );
+            let mut waiting = std::pin::pin!(fetch(session_b.as_ref(), &ok, &bounds, &clock));
+            assert_waiting(waiting.as_mut()).await;
+            assert_eq!(proxy.hits(), 1);
             origin.slow_release.notify_one();
-            b_handle.await.unwrap()
+            waiting.await
         })
     })
     .await
-    .expect("step 1 (shared account serialization) timed out");
+    .expect("shared account serialization timed out");
+    let wake = wakes.try_recv().expect("releasing A wakes the waiting Run");
+    assert_eq!(wake.run_id, holder.run_id);
     assert_eq!(a_res.expect("Session A succeeds").status, 200);
     assert_eq!(
         b_res.expect("Session B succeeds after Session A").status,
@@ -971,36 +981,25 @@ async fn two_sessions_share_proxy_account_capacity_and_cancellation_contrasts_gr
     assert_eq!(proxy.max_in_flight(), 1);
     assert_eq!(direct.calls(), 0);
 
-    // 2. Cancellation contrast: hold Session A in flight, wait on Session B, then
-    //    cancel the Run's owner -> Session B returns `call_cancelled` with 0 leaked sends.
-    let a_hold = tokio::spawn({
-        let session_a = Arc::clone(&session_a);
-        let bounds = fetch_bounds();
-        async move { fetch(session_a.as_ref(), &Hop::get(slow_url), &bounds, &clock).await }
-    });
-    tokio::time::timeout(Duration::from_secs(5), origin.slow_entered.notified())
-        .await
-        .expect("step 2 (hold Session A at /slow) timed out");
-    let b_cancel_url = Url::parse(&format!(
-        "http://proxied.test:{}/cancelled",
-        origin.addr.port()
-    ))
-    .unwrap();
-    let b_wait = tokio::spawn({
-        let session_b = Arc::clone(&session_b);
-        let bounds = fetch_bounds();
-        async move { fetch(session_b.as_ref(), &Hop::get(b_cancel_url), &bounds, &clock).await }
-    });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    session_owner.cancel();
-    let cancel_err = tokio::time::timeout(Duration::from_secs(5), b_wait)
-        .await
-        .expect("cancelled Session B wait must return immediately")
-        .unwrap()
-        .unwrap_err();
+    let (held, cancel_err) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(hold_a(), async {
+            origin.slow_entered.notified().await;
+            let mut waiting =
+                std::pin::pin!(fetch(session_b.as_ref(), &cancelled, &bounds, &clock));
+            assert_waiting(waiting.as_mut()).await;
+            session_owner.cancel();
+            let error = waiting.await.unwrap_err();
+            origin.slow_release.notify_one();
+            error
+        })
+    })
+    .await
+    .expect("both Sessions must settle after cancellation");
     assert_eq!(cancel_err.error().code(), CALL_CANCELLED.name);
-    origin.slow_release.notify_one();
-    let _ = tokio::time::timeout(Duration::from_secs(5), a_hold).await;
+    match held {
+        Ok(response) => assert_eq!(response.status, 200),
+        Err(error) => assert_eq!(error.error().code(), CALL_CANCELLED.name),
+    }
     assert_eq!(
         proxy.hits(),
         3,

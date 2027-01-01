@@ -24,7 +24,6 @@ use goodfetch_engine::settings::{Opening, Resolved};
 use goodfetch_engine::settings_error::settings_error;
 use goodfetch_engine::{CallContext, CallError, Handler};
 use goodfetch_protocol::catalog::Setting;
-use goodfetch_protocol::connection::{CALL_CANCELLED, CallCancelledDetails, CancelledBy};
 use goodfetch_protocol::foxhound::export::{
     EXPORT_CSV_BOM, EXPORT_CSV_DELIMITER, EXPORT_CSV_NESTED, EXPORT_FEED_LINK,
     EXPORT_FEED_PUBLISHED, EXPORT_FEED_SUMMARY, EXPORT_FEED_TITLE, EXPORT_JSON_INDENT,
@@ -224,6 +223,12 @@ async fn capture_selection(
         .map_err(|error| run_error(error, context))?
 }
 
+/// At each page boundary, a revoked grant takes precedence over cancellation.
+fn check_export(context: &CallContext) -> Result<(), CallError> {
+    context.check_authority()?;
+    context.check_cancelled()
+}
+
 /// Runs column discovery across the bounded selection, returning a SHA-256
 /// digest of the observed Records so Pass 2 proves it encoded the exact same
 /// selection.
@@ -238,10 +243,7 @@ async fn discover_columns(
     let mut seen = 0_u64;
     let mut hasher = Sha256::new();
     loop {
-        context.check_authority()?;
-        if context.is_cancelled() {
-            return Err(call_cancelled());
-        }
+        check_export(context)?;
         let page = match pages.next_values_checked(reader, snapshot, false).await {
             Ok(ExportPage::Page { records, full }) => (records, full),
             Ok(ExportPage::Changed(reason)) => {
@@ -314,18 +316,6 @@ enum EncodeFailure {
     Call(CallError),
     Read(RunError),
     Encode(EncodingError),
-}
-
-fn call_cancelled() -> CallError {
-    CallError::new(
-        &CALL_CANCELLED,
-        "The call was cancelled by its Client.",
-        &CallCancelledDetails {
-            by: CancelledBy::Client,
-            closed: None,
-            person: None,
-        },
-    )
 }
 
 fn selection_changed(
@@ -425,12 +415,7 @@ async fn encode(
 ) -> Result<(u64, u64), EncodeFailure> {
     let mut pass2_hasher = target.pass1_digest.map(|_| Sha256::new());
     loop {
-        if let Err(error) = context.check_authority() {
-            return Err(EncodeFailure::Call(error));
-        }
-        if context.is_cancelled() {
-            return Err(EncodeFailure::Call(call_cancelled()));
-        }
+        check_export(context).map_err(EncodeFailure::Call)?;
         let (page, full) = match pages
             .next_values_checked(reader, target.snapshot, true)
             .await
@@ -459,12 +444,7 @@ async fn encode(
             return Ok((encoding.records(), pages.after()));
         }
     }
-    if let Err(error) = context.check_authority() {
-        return Err(EncodeFailure::Call(error));
-    }
-    if context.is_cancelled() {
-        return Err(EncodeFailure::Call(call_cancelled()));
-    }
+    check_export(context).map_err(EncodeFailure::Call)?;
     let encoded = (encoding.records(), pages.after());
     if encoded.0 != target.snapshot.bounds.count || encoded.1 != target.snapshot.bounds.last_number
     {

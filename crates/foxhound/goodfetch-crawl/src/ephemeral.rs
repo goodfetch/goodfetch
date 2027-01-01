@@ -27,7 +27,7 @@ use goodfetch_protocol::effect::EffectAttempt;
 use goodfetch_protocol::foxhound::crawl::{ATTEMPT_ENDED, Seed};
 use goodfetch_protocol::foxhound::fetch::{FETCH_STRICT_HTTP, FETCH_TIER, FetchTier};
 use goodfetch_protocol::foxhound::frontier::{
-    Enqueued, EnqueuedLink, PAYLOAD_INVALID, PayloadInvalidDetails,
+    Enqueued, EnqueuedLink, EnqueuedLinks, PAYLOAD_INVALID, PayloadInvalidDetails, SeedAttempt,
 };
 use goodfetch_protocol::foxhound::run_handler::{
     PriorEffectAnswer, SavedResponse, StagedEnqueue, StagedSeed,
@@ -49,8 +49,8 @@ use crate::delivery::{self, SavedDocument};
 use crate::invariants::Invariants;
 use crate::labels;
 use crate::policy::crawl_domain_policy;
-use crate::run_state::admission::{self, Enqueue, Link};
-use crate::run_state::{Ask, LendPhase, Message, Question};
+use crate::run_state::admission::{self, AdmissionContext, Enqueue, Link, LinksBatch};
+use crate::run_state::{Ask, LendPhase, Message, Question, Staged, StateError};
 use crate::serving::{Crawls, Opened};
 use crate::sync::{Ordering, StaticAtomicU64};
 
@@ -611,345 +611,231 @@ pub(crate) struct EphemeralAskDrain<'a> {
 }
 
 impl delivery::SingleAskDrain for EphemeralAskDrain<'_> {
+    /// Replay and navigation can wait for the handler's own admissions.
+    /// Keep answering them until the work they unblock has finished.
     async fn drive<F>(&mut self, future: F) -> F::Output
     where
         F: std::future::Future + Send,
         F::Output: Send,
     {
-        drive_with_asks(
-            self.run,
-            self.opened,
-            self.request_id,
-            self.session_id,
-            future,
-            self.enqueued,
-            self.seeds,
-        )
-        .await
-    }
-}
-
-/// Polls `future` to completion while draining `opened.asked` through
-/// [`handle_ask`] so `ctx.run.addSeed`/`addSeeds` and `Ask::Hop` during replay
-/// or browser navigation never deadlock.
-async fn drive_with_asks<T>(
-    run: &Arc<CrawlRun>,
-    opened: &mut Opened,
-    request_id: &str,
-    session_id: &SessionId,
-    future: impl std::future::Future<Output = T>,
-    enqueued_log: &mut Vec<StagedEnqueue>,
-    seeds_log: &mut Vec<StagedSeed>,
-) -> T {
-    let mut fut = std::pin::pin!(future);
-    loop {
-        tokio::select! {
-            biased;
-            output = &mut fut => return output,
-            maybe_msg = opened.asked.next() => {
-                let Some(msg) = maybe_msg else {
-                    return fut.await;
-                };
-                handle_ask(run, opened, request_id, session_id, msg, enqueued_log, seeds_log).await;
-            }
-        }
-    }
-}
-
-#[expect(
-    clippy::too_many_lines,
-    reason = "single dispatch match handling every Crawl Ask variant during an ephemeral Run"
-)]
-pub(crate) async fn handle_ask(
-    run: &Arc<CrawlRun>,
-    opened: &Opened,
-    request_id: &str,
-    session_id: &SessionId,
-    message: Message,
-    enqueued_log: &mut Vec<StagedEnqueue>,
-    seeds_log: &mut Vec<StagedSeed>,
-) {
-    let ask = match message {
-        Message::Question(Question::Stored(ask)) => ask,
-        Message::Question(Question::Lend { request, phase }) => {
-            // ADR 0105 has a single attempt and no reusable pool or commit.
-            // Only its active browser Page can authorize either handoff.
-            if let Some(caller) = request.upgrade()
-                && caller.attempt.work_item == request_id
-                && caller.attempt.lease_epoch == SYNTHETIC_LEASE_EPOCH
-                && caller.session.as_ref().is_none_or(|s| s == session_id)
-                && caller.lease.check().is_ok()
-                && opened
-                    .staging
-                    .active_page(request_id, SYNTHETIC_LEASE_EPOCH)
-                    .is_some_and(|active| active.tier == FetchTier::Browser)
-            {
-                match phase {
-                    LendPhase::Reserve(ready) => {
-                        let _ = ready.send(());
-                    }
-                    LendPhase::Bound(answer) => {
-                        let _ = answer.send(Ok(()));
-                    }
+        let mut future = std::pin::pin!(future);
+        loop {
+            tokio::select! {
+                biased;
+                output = &mut future => return output,
+                message = self.opened.asked.next() => {
+                    let Some(message) = message else {
+                        return future.await;
+                    };
+                    self.handle_ask(message).await;
                 }
             }
-            return;
         }
-        Message::ReleaseLeadPermit { answer, .. } => {
-            let _ = answer.send(());
-            return;
-        }
-        Message::Question(Question::Escalated { .. })
-        | Message::Permit(_)
-        | Message::Partition(_) => return,
-    };
-    let state = run.state();
-    let work = run.identity().metrics().counted_work().clone();
-    let egress = Arc::clone(&opened.egress);
-    let invariants = opened.invariants.clone();
-    let staging = opened.staging.clone();
+    }
+}
 
-    match *ask {
-        Ask::Enqueue { enqueue, answer } => {
-            let label = enqueue.request.label.clone();
-            let payload_val = enqueue.payload.as_ref().map(|p| p.value().clone());
-            let method_str = enqueue.request.method.as_str().to_owned();
-            let Enqueue {
-                request,
+/// A direct submission still appears in the saved handler's output,
+/// but only a handler-bound submission carries a lease to verify.
+enum SeedOrigin {
+    Direct(String),
+    Handler(SeedAttempt),
+}
+
+impl EphemeralAskDrain<'_> {
+    async fn handle_ask(&mut self, message: Message) {
+        let request_id = self.request_id;
+        let session_id = self.session_id;
+        let opened = &*self.opened;
+        let ask = match message {
+            Message::Question(Question::Stored(ask)) => ask,
+            Message::Question(Question::Lend { request, phase }) => {
+                // ADR 0105 has a single attempt and no reusable pool or commit.
+                // Only its active browser Page can authorize either handoff.
+                if let Some(caller) = request.upgrade()
+                    && caller.attempt.work_item == request_id
+                    && caller.attempt.lease_epoch == SYNTHETIC_LEASE_EPOCH
+                    && caller.session.as_ref().is_none_or(|s| s == session_id)
+                    && caller.lease.check().is_ok()
+                    && opened
+                        .staging
+                        .active_page(request_id, SYNTHETIC_LEASE_EPOCH)
+                        .is_some_and(|active| active.tier == FetchTier::Browser)
+                {
+                    match phase {
+                        LendPhase::Reserve(ready) => {
+                            let _ = ready.send(());
+                        }
+                        LendPhase::Bound(answer) => {
+                            let _ = answer.send(Ok(()));
+                        }
+                    }
+                }
+                return;
+            }
+            Message::ReleaseLeadPermit { answer, .. } => {
+                let _ = answer.send(());
+                return;
+            }
+            Message::Question(Question::Escalated { .. })
+            | Message::Permit(_)
+            | Message::Partition(_) => return,
+        };
+        match *ask {
+            Ask::Enqueue { enqueue, answer } => {
+                let result = self.enqueue(enqueue).await;
+                let _ = answer.send(Box::pin(std::future::ready(result)));
+            }
+            Ask::Links { links, answer } => {
+                let result = self.links(links).await;
+                let _ = answer.send(Box::pin(std::future::ready(result)));
+            }
+            Ask::StagedSeeds {
+                seeds,
+                attempt,
+                answer,
+            } => {
+                let result = self
+                    .add_seeds(seeds, SeedOrigin::Handler(attempt))
+                    .await
+                    .map(Some);
+                let _ = answer.send(Box::pin(std::future::ready(result)));
+            }
+            Ask::Seeds { seeds, answer } => {
+                let result = self
+                    .add_seeds(seeds, SeedOrigin::Direct(request_id.to_owned()))
+                    .await;
+                let _ = answer.send(result);
+            }
+            Ask::Forwarded { answer, .. } => {
+                let _ = answer.send(Ok(None));
+            }
+            Ask::Readmit { answer, .. } => {
+                let _ = answer.send(Ok(None));
+            }
+            Ask::BatchAppend { answer, .. } => {
+                let _ = answer.send(Ok(None));
+            }
+            Ask::BatchRetry { answer, .. } => {
+                let _ = answer.send(Ok(None));
+            }
+            Ask::Hop { answer, .. } => {
+                let _ = answer.send(Box::pin(std::future::ready(Ok(
+                    goodfetch_frontier::Hop::Follow,
+                ))));
+            }
+        }
+    }
+
+    async fn enqueue(&mut self, enqueue: Enqueue) -> Result<Staged<Enqueued>, StateError> {
+        let work = self.run.identity().metrics().counted_work().clone();
+        let egress = Arc::clone(&self.opened.egress);
+        let invariants = self.opened.invariants.clone();
+        let staging = self.opened.staging.clone();
+        let label = enqueue.request.label.clone();
+        let payload = enqueue.payload.as_ref().map(|p| p.value().clone());
+        let method = enqueue.request.method.as_str().to_owned();
+
+        let result = self
+            .run
+            .state()
+            .write(move |conn| {
+                enqueue.stage(
+                    conn,
+                    &staging,
+                    AdmissionContext {
+                        egress: &egress,
+                        invariants: &invariants,
+                        work: &work,
+                    },
+                )
+            })
+            .await?;
+        if let Some(Ok(enqueued)) = &result {
+            self.enqueued.push(StagedEnqueue {
+                answer: enqueued_to_link(enqueued),
+                label: Some(label),
                 payload,
-                document,
-                from,
-            } = enqueue;
-            let res = state
-                .write(move |conn| {
-                    staging.admit(
-                        conn,
-                        &request.crawl_request_id,
-                        request.lease_epoch,
-                        |conn, positions| {
-                            admission::enqueue(
-                                conn,
-                                positions,
-                                admission::AdmissionContext {
-                                    egress: &egress,
-                                    invariants: &invariants,
-                                    work: &work,
-                                },
-                                admission::EnqueueInput {
-                                    params: &request,
-                                    payload: payload.as_ref(),
-                                    document: document.as_ref(),
-                                    known_from: from.as_ref(),
-                                },
-                            )
-                        },
-                    )
-                })
-                .await
-                .map_err(crate::run_state::StateError::from);
-            if let Ok(Some(Ok(ref enqueued))) = res {
-                enqueued_log.push(StagedEnqueue {
-                    answer: enqueued_to_link(enqueued),
-                    label: Some(label),
-                    payload: payload_val,
-                    method: Some(method_str),
+                method: Some(method),
+            });
+        }
+        Ok(result)
+    }
+
+    async fn links(&mut self, links: LinksBatch) -> Result<Staged<EnqueuedLinks>, StateError> {
+        let staging = self.opened.staging.clone();
+        let label = links.request.label.clone();
+        let payloads: Vec<_> = links
+            .links
+            .iter()
+            .map(|link| match link {
+                Link::Keyed { payload, .. } => payload.as_ref().map(|p| p.value().clone()),
+                Link::NoHref | Link::Trap { .. } | Link::Skipped { .. } => None,
+            })
+            .collect();
+
+        let result = self
+            .run
+            .state()
+            .write(move |conn| links.stage(conn, &staging))
+            .await?;
+        let result = result.map(|inner| inner.map(|admitted| admitted.links));
+        if let Some(Ok(linked)) = &result {
+            let mut payloads = payloads.into_iter();
+            for link in &linked.links {
+                self.enqueued.push(StagedEnqueue {
+                    answer: link.clone(),
+                    label: Some(label.clone()),
+                    payload: payloads.next().flatten(),
+                    method: None,
                 });
             }
-            let _ = answer.send(Box::pin(std::future::ready(res)));
         }
-        Ask::Links { links, answer } => {
-            let label = links.request.label.clone();
-            let per_payloads: Vec<Option<Value>> = links
-                .links
-                .iter()
-                .map(|link| match link {
-                    Link::Keyed { payload, .. } => payload.as_ref().map(|p| p.value().clone()),
-                    Link::NoHref | Link::Trap { .. } | Link::Skipped { .. } => None,
-                })
-                .collect();
-            let res = state
-                .write(move |conn| {
-                    let req_id = links.request.crawl_request_id.clone();
-                    let epoch = links.request.lease_epoch;
-                    staging.admit(conn, &req_id, epoch, |conn, positions| {
-                        admission::links(conn, positions, &links)
-                    })
-                })
-                .await
-                .map_err(crate::run_state::StateError::from);
-            let mapped = res.map(|opt| opt.map(|inner| inner.map(|admitted| admitted.links)));
-            if let Ok(Some(Ok(ref linked))) = mapped {
-                for (idx, link) in linked.links.iter().enumerate() {
-                    let payload = per_payloads.get(idx).cloned().flatten();
-                    enqueued_log.push(StagedEnqueue {
-                        answer: link.clone(),
-                        label: Some(label.clone()),
-                        payload,
-                        method: None,
-                    });
-                }
-            }
-            let _ = answer.send(Box::pin(std::future::ready(mapped)));
-        }
-        Ask::StagedSeed {
-            seed,
-            attempt,
-            answer,
-        } => {
-            let (label, payload) = seed_meta(&seed);
-            let res = state
-                .write(move |conn| {
-                    staging.admit(
+        Ok(result)
+    }
+
+    async fn add_seeds(
+        &mut self,
+        seeds: Vec<Seed>,
+        origin: SeedOrigin,
+    ) -> Result<Staged<Vec<Enqueued>>, StateError> {
+        let work = self.run.identity().metrics().counted_work().clone();
+        let egress = Arc::clone(&self.opened.egress);
+        let invariants = self.opened.invariants.clone();
+        let staging = self.opened.staging.clone();
+        let metadata: Vec<_> = seeds.iter().map(seed_meta).collect();
+
+        let result = self
+            .run
+            .state()
+            .write(move |conn| {
+                let ctx = AdmissionContext {
+                    egress: &egress,
+                    invariants: &invariants,
+                    work: &work,
+                };
+                match origin {
+                    SeedOrigin::Handler(attempt) => {
+                        admission::stage_seeds(conn, &staging, ctx, &attempt, seeds)
+                    }
+                    SeedOrigin::Direct(request_id) => staging.admit(
                         conn,
-                        &attempt.crawl_request_id,
-                        attempt.lease_epoch,
-                        |conn, positions| {
-                            admission::seed(
-                                conn,
-                                positions,
-                                admission::AdmissionContext {
-                                    egress: &egress,
-                                    invariants: &invariants,
-                                    work: &work,
-                                },
-                                &seed,
-                                Some(&attempt),
-                            )
-                        },
-                    )
-                })
-                .await
-                .map_err(crate::run_state::StateError::from)
-                .map(Some);
-            if let Ok(Some(Some(Ok(ref enqueued)))) = res {
-                seeds_log.push(StagedSeed {
-                    answer: enqueued.clone(),
+                        &request_id,
+                        SYNTHETIC_LEASE_EPOCH,
+                        |conn, positions| admission::seeds(conn, positions, ctx, seeds).map(Some),
+                    ),
+                }
+            })
+            .await?;
+        if let Some(Ok(answers)) = &result {
+            for (answer, (label, payload)) in answers.iter().zip(metadata) {
+                self.seeds.push(StagedSeed {
+                    answer: answer.clone(),
                     label,
                     payload,
                 });
             }
-            let _ = answer.send(Box::pin(std::future::ready(res)));
         }
-        Ask::StagedSeeds {
-            seeds,
-            attempt,
-            answer,
-        } => {
-            let metas: Vec<(Option<String>, Option<Value>)> = seeds.iter().map(seed_meta).collect();
-            let res = state
-                .write(move |conn| {
-                    staging.admit(
-                        conn,
-                        &attempt.crawl_request_id,
-                        attempt.lease_epoch,
-                        |conn, positions| {
-                            admission::seeds(
-                                conn,
-                                positions,
-                                admission::AdmissionContext {
-                                    egress: &egress,
-                                    invariants: &invariants,
-                                    work: &work,
-                                },
-                                seeds,
-                            )
-                            .map(Some)
-                        },
-                    )
-                })
-                .await
-                .map_err(crate::run_state::StateError::from)
-                .map(Some);
-            if let Ok(Some(Some(Ok(ref list)))) = res {
-                for (enqueued, (label, payload)) in list.iter().zip(metas) {
-                    seeds_log.push(StagedSeed {
-                        answer: enqueued.clone(),
-                        label,
-                        payload,
-                    });
-                }
-            }
-            let _ = answer.send(Box::pin(std::future::ready(res)));
-        }
-        Ask::Seed { seed, answer } => {
-            let (label, payload) = seed_meta(&seed);
-            let req_id = request_id.to_owned();
-            let res = state
-                .write(move |conn| {
-                    staging.admit(conn, &req_id, SYNTHETIC_LEASE_EPOCH, |conn, positions| {
-                        admission::seed(
-                            conn,
-                            positions,
-                            admission::AdmissionContext {
-                                egress: &egress,
-                                invariants: &invariants,
-                                work: &work,
-                            },
-                            &seed,
-                            None,
-                        )
-                    })
-                })
-                .await
-                .map_err(crate::run_state::StateError::from);
-            if let Ok(Some(Ok(ref enqueued))) = res {
-                seeds_log.push(StagedSeed {
-                    answer: enqueued.clone(),
-                    label,
-                    payload,
-                });
-            }
-            let _ = answer.send(res);
-        }
-        Ask::Seeds { seeds, answer } => {
-            let metas: Vec<(Option<String>, Option<Value>)> = seeds.iter().map(seed_meta).collect();
-            let req_id = request_id.to_owned();
-            let res = state
-                .write(move |conn| {
-                    staging.admit(conn, &req_id, SYNTHETIC_LEASE_EPOCH, |conn, positions| {
-                        admission::seeds(
-                            conn,
-                            positions,
-                            admission::AdmissionContext {
-                                egress: &egress,
-                                invariants: &invariants,
-                                work: &work,
-                            },
-                            seeds,
-                        )
-                        .map(Some)
-                    })
-                })
-                .await
-                .map_err(crate::run_state::StateError::from);
-            if let Ok(Some(Ok(ref list))) = res {
-                for (enqueued, (label, payload)) in list.iter().zip(metas) {
-                    seeds_log.push(StagedSeed {
-                        answer: enqueued.clone(),
-                        label,
-                        payload,
-                    });
-                }
-            }
-            let _ = answer.send(res);
-        }
-        Ask::Forwarded { answer, .. } => {
-            let _ = answer.send(Ok(None));
-        }
-        Ask::Readmit { answer, .. } => {
-            let _ = answer.send(Ok(None));
-        }
-        Ask::BatchAppend { answer, .. } => {
-            let _ = answer.send(Ok(None));
-        }
-        Ask::BatchRetry { answer, .. } => {
-            let _ = answer.send(Ok(None));
-        }
-        Ask::Hop { answer, .. } => {
-            let _ = answer.send(Box::pin(std::future::ready(Ok(
-                goodfetch_frontier::Hop::Follow,
-            ))));
-        }
+        Ok(result)
     }
 }
 

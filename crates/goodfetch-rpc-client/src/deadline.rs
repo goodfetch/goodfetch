@@ -16,6 +16,7 @@
 
 use std::collections::BTreeMap;
 use std::future::poll_fn;
+use std::sync::Arc;
 use std::time::Duration;
 
 use goodfetch_protocol::catalog::wire_millis;
@@ -111,27 +112,6 @@ impl SubmittedDeadline {
             admitted_at: now_on(runtime),
         }
     }
-
-    /// Pairs `deadline` with an already-captured admission instant.
-    #[must_use]
-    pub const fn at(deadline: Deadline, admitted_at: Instant) -> Self {
-        Self {
-            deadline,
-            admitted_at,
-        }
-    }
-
-    /// Returns the underlying caller deadline.
-    #[must_use]
-    pub const fn deadline(self) -> Deadline {
-        self.deadline
-    }
-
-    /// Returns the instant at which the call was admitted.
-    #[must_use]
-    pub const fn admitted_at(self) -> Instant {
-        self.admitted_at
-    }
 }
 
 /// Who keeps an active deadline once the call is sent; until then, the
@@ -162,18 +142,6 @@ pub struct ActiveDeadline {
 }
 
 impl ActiveDeadline {
-    /// Returns the original timeout duration.
-    #[must_use]
-    pub const fn after(&self) -> Duration {
-        self.after
-    }
-
-    /// Returns `true` when this deadline came from an explicit caller timeout.
-    #[must_use]
-    pub const fn is_explicit(&self) -> bool {
-        self.own
-    }
-
     /// Returns `true` if `at` is at or past `self.expires_at`.
     #[must_use]
     pub fn is_expired(&self, at: Instant) -> bool {
@@ -184,14 +152,6 @@ impl ActiveDeadline {
     #[must_use]
     pub fn elapsed_ms(&self, at: Instant) -> u64 {
         elapsed_millis(self.started_at, at)
-    }
-
-    /// Remaining wall budget (`expires_at - at`, floored at 1 ms) for a
-    /// [`KeptBy::Client`] deadline, or `None` once already expired
-    /// (`at >= expires_at`).
-    #[must_use]
-    pub fn remaining_client_budget(&self, at: Instant) -> Option<Duration> {
-        remaining_client_budget(self.expires_at, at)
     }
 
     /// Builds a typed [`QueueDeadlineError`] for an unsent call expiring at `at`.
@@ -242,7 +202,7 @@ pub fn resolve_expires_at(started_at: Instant, after: Duration) -> Option<Instan
 /// Resolved `timeout.*` settings from `hello` and bounded local call timers
 /// owned by a Connection's Tokio runtime.
 pub struct Deadlines<T> {
-    timeouts: BTreeMap<String, SettingLimit>,
+    timeouts: Arc<BTreeMap<String, SettingLimit>>,
     timers: DelayQueue<T>,
     wheel_start: Option<Instant>,
 }
@@ -259,7 +219,7 @@ impl<T> Deadlines<T> {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            timeouts: BTreeMap::new(),
+            timeouts: Arc::default(),
             timers: DelayQueue::new(),
             wheel_start: None,
         }
@@ -267,16 +227,18 @@ impl<T> Deadlines<T> {
 
     /// Replaces the resolved `hello.timeouts` map.
     pub fn set_timeouts(&mut self, timeouts: Vec<SettingLimit>) {
-        self.timeouts = timeouts
-            .into_iter()
-            .map(|limit| (limit.key.clone(), limit))
-            .collect();
+        self.timeouts = Arc::new(
+            timeouts
+                .into_iter()
+                .map(|limit| (limit.key.clone(), limit))
+                .collect(),
+        );
     }
 
-    /// Returns the resolved `hello.timeouts` map.
+    /// Shares this link's resolved settings with callers outside the timer task.
     #[must_use]
-    pub const fn timeouts(&self) -> &BTreeMap<String, SettingLimit> {
-        &self.timeouts
+    pub fn timeouts(&self) -> Arc<BTreeMap<String, SettingLimit>> {
+        Arc::clone(&self.timeouts)
     }
 
     /// Resolves `timeout` at `started_at` against `hello.timeouts`, returning
@@ -352,35 +314,10 @@ impl<T> Deadlines<T> {
         Some(self.timers.insert_at(item, expires_at))
     }
 
-    /// Resolves `timeout` at `started_at` and arms a local timer for `item`.
-    /// Returns `None` when untimed locally (above [`MAX_LOCAL_DEADLINE_MS`],
-    /// `Instant` overflow, or beyond the live wheel horizon).
-    pub fn arm(
-        &mut self,
-        item: T,
-        timeout: Deadline,
-        started_at: Instant,
-    ) -> Option<(Key, ActiveDeadline)> {
-        let deadline = self.resolve(timeout, started_at)?;
-        let key = self.insert_bounded(item, deadline.expires_at)?;
-        Some((key, deadline))
-    }
-
-    /// Resolves a submission-stamped `submitted` deadline against
-    /// `hello.timeouts` using `submitted.admitted_at()`.
+    /// Resolves the timeout at admission so time in the actor inbox counts.
     #[must_use]
     pub fn resolve_submitted(&self, submitted: SubmittedDeadline) -> Option<ActiveDeadline> {
-        self.resolve(submitted.deadline(), submitted.admitted_at())
-    }
-
-    /// Resolves a submission-stamped `submitted` deadline and arms a local
-    /// timer for `item`.
-    pub fn arm_submitted(
-        &mut self,
-        item: T,
-        submitted: SubmittedDeadline,
-    ) -> Option<(Key, ActiveDeadline)> {
-        self.arm(item, submitted.deadline(), submitted.admitted_at())
+        self.resolve(submitted.deadline, submitted.admitted_at)
     }
 
     /// Arms a timer for an already-resolved [`ActiveDeadline`], returning
@@ -463,6 +400,23 @@ pub fn now() -> Instant {
 pub fn now_on(runtime: &tokio::runtime::Handle) -> Instant {
     let _entered = runtime.enter();
     now()
+}
+
+/// Shares one bounded expiry across opening a transport and exchanging `hello`.
+#[must_use]
+pub fn bounded_expiry(runtime: &tokio::runtime::Handle, after: Duration) -> Option<Instant> {
+    resolve_expires_at(now_on(runtime), after)
+}
+
+/// Construct the timer on the Connection's runtime even when the caller
+/// polls the handshake on a different executor (ADR 0081).
+pub fn timeout_on<F: std::future::IntoFuture>(
+    runtime: &tokio::runtime::Handle,
+    expiry: Instant,
+    future: F,
+) -> tokio::time::Timeout<F::IntoFuture> {
+    let _entered = runtime.enter();
+    tokio::time::timeout_at(expiry, future.into_future())
 }
 
 /// Computes remaining wall budget (`expires_at - at`) for a Client-kept
@@ -562,6 +516,59 @@ mod tests {
     use crate::wire::encode_request_line;
     use crate::write_queue::Unwritten;
 
+    fn assert_untimed(timeout: Deadline) {
+        let deadlines = Deadlines::<()>::new();
+        assert!(deadlines.resolve(timeout, now()).is_none());
+    }
+
+    #[test]
+    fn client_deadline_one_ms_over_the_horizon_is_untimed() {
+        assert_untimed(Deadline::Client(Duration::from_millis(
+            MAX_LOCAL_DEADLINE_MS + 1,
+        )));
+    }
+
+    #[test]
+    fn maximum_client_duration_does_not_wrap() {
+        assert_untimed(Deadline::Client(Duration::MAX));
+    }
+
+    #[test]
+    fn explicit_engine_deadline_beyond_the_horizon_is_untimed() {
+        assert_untimed(Deadline::ExplicitEngine {
+            setting: "timeout.navigation",
+            after: Duration::from_secs(100_000_000),
+        });
+    }
+
+    #[test]
+    fn maximum_explicit_engine_timeout_does_not_wrap() {
+        assert_untimed(Deadline::ExplicitEngine {
+            setting: "timeout.navigation",
+            after: Duration::from_millis(u64::MAX),
+        });
+    }
+
+    fn navigation_limit(ms: u64) -> SettingLimit {
+        SettingLimit {
+            key: "timeout.navigation".to_owned(),
+            value: Value::from(ms),
+            layer: SettingsLayer::Run,
+            origin: None,
+        }
+    }
+
+    #[test]
+    fn maximum_resolved_engine_timeout_does_not_wrap() {
+        let mut deadlines = Deadlines::<()>::new();
+        deadlines.set_timeouts(vec![navigation_limit(u64::MAX)]);
+        assert!(
+            deadlines
+                .resolve(Deadline::ResolvedSetting("timeout.navigation"), now())
+                .is_none()
+        );
+    }
+
     #[test]
     fn timeouts_above_max_local_deadline_stay_untimed_without_panicking() {
         let rt = goodfetch_runtime::current_thread()
@@ -571,84 +578,19 @@ mod tests {
             .unwrap();
         rt.block_on(async {
             let mut deadlines: Deadlines<i64> = Deadlines::new();
-            deadlines.set_timeouts(vec![
-                SettingLimit {
-                    key: "timeout.huge".to_owned(),
-                    value: Value::from(100_000_000_000_u64),
-                    layer: SettingsLayer::Run,
-                    origin: None,
-                },
-                SettingLimit {
-                    key: "timeout.max".to_owned(),
-                    value: Value::from(u64::MAX),
-                    layer: SettingsLayer::Run,
-                    origin: None,
-                },
-                SettingLimit {
-                    key: "timeout.boundary".to_owned(),
-                    value: Value::from(MAX_LOCAL_DEADLINE_MS),
-                    layer: SettingsLayer::Run,
-                    origin: None,
-                },
-            ]);
-            let started = now();
+            let timeout = Deadline::ResolvedSetting("timeout.navigation");
+            deadlines.set_timeouts(vec![navigation_limit(100_000_000_000)]);
+            let above = SubmittedDeadline::stamp(timeout, rt.handle());
+            assert!(deadlines.resolve_submitted(above).is_none());
 
-            // Above MAX_LOCAL_DEADLINE_MS (Client, ExplicitEngine, ResolvedSetting) -> untimed locally.
-            assert!(
-                deadlines
-                    .arm(
-                        1,
-                        Deadline::Client(Duration::from_millis(MAX_LOCAL_DEADLINE_MS + 1)),
-                        started
-                    )
-                    .is_none()
-            );
-            assert!(
-                deadlines
-                    .arm(2, Deadline::Client(Duration::MAX), started)
-                    .is_none()
-            );
-            assert!(
-                deadlines
-                    .arm(
-                        3,
-                        Deadline::ExplicitEngine {
-                            setting: "timeout.navigation",
-                            after: Duration::from_secs(100_000_000),
-                        },
-                        started
-                    )
-                    .is_none()
-            );
-            assert!(
-                deadlines
-                    .arm(
-                        4,
-                        Deadline::ExplicitEngine {
-                            setting: "timeout.navigation",
-                            after: Duration::from_millis(u64::MAX),
-                        },
-                        started
-                    )
-                    .is_none()
-            );
-            assert!(
-                deadlines
-                    .arm(5, Deadline::ResolvedSetting("timeout.huge"), started)
-                    .is_none()
-            );
-            assert!(
-                deadlines
-                    .arm(6, Deadline::ResolvedSetting("timeout.max"), started)
-                    .is_none()
-            );
-            assert!(deadlines.is_empty());
-
-            // Exact MAX_LOCAL_DEADLINE_MS boundary IS armed safely without panicking.
-            let (key, active) = deadlines
-                .arm(7, Deadline::ResolvedSetting("timeout.boundary"), started)
-                .expect("exact MAX_LOCAL_DEADLINE_MS must arm");
+            deadlines.set_timeouts(vec![navigation_limit(MAX_LOCAL_DEADLINE_MS)]);
+            let boundary = SubmittedDeadline::stamp(timeout, rt.handle());
+            let active = deadlines.resolve_submitted(boundary).unwrap();
             assert_eq!(active.kept_by, KeptBy::Engine);
+            let key = deadlines
+                .arm_resolved(7, &active)
+                .expect("exact MAX_LOCAL_DEADLINE_MS must arm");
+            assert!(!deadlines.is_empty());
             deadlines.stop(Some(key));
             assert!(deadlines.is_empty());
         });
@@ -670,10 +612,13 @@ mod tests {
                 origin: None,
             }]);
 
-            // Arm and expire one initial call to establish an early wheel epoch.
-            let (k1, kept) = deadlines
-                .arm(1, Deadline::ResolvedSetting("timeout.navigation"), now())
+            let kept = deadlines
+                .resolve_submitted(SubmittedDeadline::stamp(
+                    Deadline::ResolvedSetting("timeout.navigation"),
+                    rt.handle(),
+                ))
                 .unwrap();
+            let k1 = deadlines.arm_resolved(1, &kept).unwrap();
             deadlines.stop(Some(k1));
             assert!(deadlines.is_empty());
 
@@ -681,9 +626,14 @@ mod tests {
             let past_horizon = Duration::from_millis((1_u64 << 36) + 60_000);
             tokio::time::advance(past_horizon).await;
 
-            // Fresh arm after empty queue must reset DelayQueue::new() and fire cleanly.
-            let (_k2, _d2) = deadlines
-                .arm(2, Deadline::Client(Duration::from_millis(50)), now())
+            let active = deadlines
+                .resolve_submitted(SubmittedDeadline::stamp(
+                    Deadline::Client(Duration::from_millis(50)),
+                    rt.handle(),
+                ))
+                .unwrap();
+            deadlines
+                .arm_resolved(2, &active)
                 .expect("wheel reset allows arming after multi-year uptime");
             tokio::time::advance(Duration::from_millis(50)).await;
             assert_eq!(deadlines.next_expired().await, Some(2));
@@ -803,9 +753,6 @@ mod tests {
         .join()
         .expect("non-Tokio thread must not panic");
 
-        assert_eq!(submitted_explicit.admitted_at(), t0);
-        assert_eq!(submitted_client.admitted_at(), t0);
-
         rt.block_on(async {
             let mut deadlines: Deadlines<i64> = Deadlines::new();
             let active_explicit = deadlines
@@ -834,13 +781,15 @@ mod tests {
                 .expect("second non-Tokio read succeeds");
             assert_eq!(elapsed_millis(t0, t1), 150);
 
-            // Arm the 250 ms client deadline stamped at t0: only 100 ms remain.
-            let (_key, active_client) = deadlines
-                .arm_submitted(42, submitted_client)
-                .expect("arm_submitted arms from admitted_at");
+            let active_client = deadlines.resolve_submitted(submitted_client).unwrap();
             assert_eq!(active_client.started_at, t0);
-            tokio::time::advance(Duration::from_millis(100)).await;
+            assert_eq!(
+                active_client.expires_at.duration_since(now()),
+                Duration::from_millis(100)
+            );
+            deadlines.arm_resolved(42, &active_client).unwrap();
             assert_eq!(deadlines.next_expired().await, Some(42));
+            assert!((250..=251).contains(&elapsed_millis(t0, now())));
         });
     }
 

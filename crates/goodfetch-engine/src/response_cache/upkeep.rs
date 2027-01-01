@@ -494,7 +494,7 @@ impl CacheFile {
             .map_err(|error| self.failed(&error))?;
         let cleared: rusqlite::Result<(usize, Vec<(String, u64)>)> =
             sqlite_store::immediate(connection, |connection| {
-                self.flush(connection)?;
+                self.uses.flush(connection)?;
                 let entries = delete_entries(connection)?;
                 Ok((entries, let_go(connection)?))
             });

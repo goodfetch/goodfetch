@@ -16,18 +16,18 @@ pub(super) fn build_field_coverage(
     current: &ScannedRun,
     comparable_history: &[&ScannedRun],
 ) -> Vec<FieldCoverage> {
-    let fields: Vec<String> = if requested_fields.is_empty() {
-        let mut all = current.observed_fields.clone();
-        for hist in comparable_history {
-            all.extend(hist.observed_fields.iter().cloned());
-        }
-        all.into_iter().collect()
+    let fields: Vec<&String> = if requested_fields.is_empty() {
+        std::iter::once(current)
+            .chain(comparable_history.iter().copied())
+            .flat_map(|run| run.field_counts.keys())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
     } else {
         let mut seen = BTreeSet::new();
         requested_fields
             .iter()
-            .filter(|f| seen.insert((*f).clone()))
-            .cloned()
+            .filter(|field| seen.insert(*field))
             .collect()
     };
 
@@ -41,12 +41,12 @@ pub(super) fn build_field_coverage(
     fields
         .into_iter()
         .map(|field| {
-            let num = current.field_counts.get(&field).copied().unwrap_or(0);
+            let num = current.field_counts.get(field).copied().unwrap_or(0);
             let cov = ratio_bps(num, current_den);
             let (base_num, base_den, base_cov, delta) = if has_baseline {
                 let b_num: u64 = comparable_history
                     .iter()
-                    .map(|h| h.field_counts.get(&field).copied().unwrap_or(0))
+                    .map(|h| h.field_counts.get(field).copied().unwrap_or(0))
                     .sum();
                 let b_cov = ratio_bps(b_num, baseline_den);
                 let delta = match (cov, b_cov) {
@@ -60,7 +60,7 @@ pub(super) fn build_field_coverage(
                 (None, None, None, None)
             };
             FieldCoverage {
-                field,
+                field: field.clone(),
                 numerator: num,
                 denominator: current_den,
                 coverage_bps: cov,

@@ -21,9 +21,9 @@ const MAX_REDIRECT_HOPS: usize = 20;
 
 /// Input item for namespace allocation.
 #[derive(Clone, Debug)]
-pub(super) struct ResourceSpec {
-    pub(super) url: String,
-    pub(super) content_type: String,
+pub(super) struct ResourceSpec<'a> {
+    pub(super) url: &'a str,
+    pub(super) content_type: &'a str,
     pub(super) is_html: bool,
 }
 
@@ -48,7 +48,7 @@ impl Namespace {
     /// Allocates deterministic, collision-safe local paths for `resources` and
     /// wires `redirects` and `excluded` URLs.
     pub(super) fn build(
-        resources: &[ResourceSpec],
+        resources: &[ResourceSpec<'_>],
         redirects: BTreeMap<String, String>,
         excluded: BTreeSet<String>,
     ) -> Self {
@@ -61,7 +61,7 @@ impl Namespace {
         // if captured, else the first HTML capture).
         let entry_index = resources
             .iter()
-            .position(|res| res.is_html && is_root_path(&res.url))
+            .position(|res| res.is_html && is_root_path(res.url))
             .or_else(|| resources.iter().position(|res| res.is_html));
 
         let entry_point = if entry_index.is_some() {
@@ -71,7 +71,7 @@ impl Namespace {
         };
 
         for (index, resource) in resources.iter().enumerate() {
-            if url_to_path.contains_key(&resource.url) {
+            if url_to_path.contains_key(resource.url) {
                 continue;
             }
             let local_path = if Some(index) == entry_index {
@@ -80,7 +80,7 @@ impl Namespace {
             } else {
                 allocate_path(resource, &mut used_lower, &mut used_dirs)
             };
-            url_to_path.insert(resource.url.clone(), local_path);
+            url_to_path.insert(resource.url.to_owned(), local_path);
         }
 
         let mut redirect_from: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -222,12 +222,12 @@ fn is_root_path(url: &str) -> bool {
 }
 
 fn allocate_path(
-    resource: &ResourceSpec,
+    resource: &ResourceSpec<'_>,
     used_lower: &mut BTreeSet<String>,
     used_dirs: &mut BTreeSet<String>,
 ) -> String {
     let root_dir = if resource.is_html { "pages" } else { "assets" };
-    let parsed = Url::parse(&resource.url).ok();
+    let parsed = Url::parse(resource.url).ok();
     let host_raw = parsed
         .as_ref()
         .and_then(|u| match (u.host_str(), u.port()) {
@@ -301,7 +301,7 @@ fn allocate_path(
     fallback
 }
 
-fn split_url_path(raw_path: &str, resource: &ResourceSpec) -> (Vec<String>, String, String) {
+fn split_url_path(raw_path: &str, resource: &ResourceSpec<'_>) -> (Vec<String>, String, String) {
     let trailing_slash = raw_path.ends_with('/');
     let mut parts: Vec<String> = raw_path
         .split('/')
@@ -314,7 +314,7 @@ fn split_url_path(raw_path: &str, resource: &ResourceSpec) -> (Vec<String>, Stri
         let ext = if resource.is_html {
             ".html".to_owned()
         } else {
-            extension_for_content_type(&resource.content_type).to_owned()
+            extension_for_content_type(resource.content_type).to_owned()
         };
         return (parts, "index".to_owned(), ext);
     }
@@ -326,7 +326,7 @@ fn split_url_path(raw_path: &str, resource: &ResourceSpec) -> (Vec<String>, Stri
     } else if !raw_ext.is_empty() {
         raw_ext
     } else {
-        extension_for_content_type(&resource.content_type).to_owned()
+        extension_for_content_type(resource.content_type).to_owned()
     };
     let stem = if raw_stem.is_empty() {
         "index".to_owned()
@@ -453,10 +453,10 @@ fn sanitize_segment(raw: &str) -> String {
 mod tests {
     use super::*;
 
-    fn html(url: &str) -> ResourceSpec {
+    fn html(url: &str) -> ResourceSpec<'_> {
         ResourceSpec {
-            url: url.to_owned(),
-            content_type: "text/html".to_owned(),
+            url,
+            content_type: "text/html",
             is_html: true,
         }
     }
@@ -485,7 +485,7 @@ mod tests {
 
     #[test]
     fn allocates_query_variants_unsafe_names_case_collisions_and_redirects() {
-        let long_seg = "a".repeat(300);
+        let long_url = format!("https://example.test/{}", "a".repeat(300));
         let resources = vec![
             html("https://example.test/"),
             html("https://example.test/page?v=1"),
@@ -493,7 +493,7 @@ mod tests {
             html("https://example.test/CON"),
             html("https://example.test/Case"),
             html("https://example.test/case"),
-            html(&format!("https://example.test/{long_seg}")),
+            html(&long_url),
             html("https://example.test/final-target"),
         ];
         let redirects = BTreeMap::from([
@@ -527,9 +527,7 @@ mod tests {
         let lower = ns.local_path_for("https://example.test/case").unwrap();
         assert_ne!(upper.to_ascii_lowercase(), lower.to_ascii_lowercase());
 
-        let long_path = ns
-            .local_path_for(&format!("https://example.test/{long_seg}"))
-            .unwrap();
+        let long_path = ns.local_path_for(&long_url).unwrap();
         assert_eq!(
             check_path(Path::new(long_path), PathShape::RelativePath),
             Ok(())

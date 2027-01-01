@@ -47,7 +47,7 @@ use goodfetch_protocol::response_limits::{
     MAX_JSON_DEPTH_CEILING, NETWORK_MAX_BODY_SIZE, NETWORK_MAX_DECOMPRESSION_RATIO,
     NETWORK_MAX_JSON_DEPTH, RESPONSE_LIMIT_EXCEEDED, ResponseLimitExceededDetails,
 };
-use goodfetch_protocol::settings::{SETTING_INVALID, SettingInvalidDetails, SettingsLayer};
+use goodfetch_protocol::settings::{SETTING_INVALID, SettingInvalidDetails};
 
 use crate::call_error::{CallError, named};
 use crate::settings::{Resolved, RunSettings};
@@ -135,75 +135,59 @@ impl Limits {
 ///
 /// `setting_invalid` naming the offending settings and their effective layers.
 pub fn check_analysis_budget(resolved: &Resolved) -> Result<(), CallError> {
-    let Some(scope_effective) = resolved.effective(ANALYSIS_BUDGET_RULE.scope) else {
+    let rule = ANALYSIS_BUDGET_RULE;
+    let Some(scope) = resolved.effective(rule.scope) else {
         return Ok(());
     };
-    if scope_effective.value.as_str() != Some(ANALYSIS_BUDGET_RULE.all_bodies) {
+    if scope.value.as_str() != Some(rule.all_bodies) {
         return Ok(());
     }
-    let scope_layer = scope_effective.layer;
-    let budget: Option<u64> = resolved.get(ANALYSIS_BUDGET_RULE.max_pending_bytes);
-    let budget_layer = resolved
-        .effective(ANALYSIS_BUDGET_RULE.max_pending_bytes)
-        .map_or(SettingsLayer::Default, |effective| effective.layer);
-    let Some(budget) = budget else {
-        let reason = format!(
-            "`{}` (`{}`, set by `{}`) requires `{}` (unset by `{}`) to be set",
-            ANALYSIS_BUDGET_RULE.scope.name,
-            ANALYSIS_BUDGET_RULE.all_bodies,
-            scope_layer.as_str(),
-            ANALYSIS_BUDGET_RULE.max_pending_bytes.name,
-            budget_layer.as_str(),
-        );
-        return Err(CallError::new(
+    let invalid = |reason: String, fix: String| {
+        CallError::new(
             &SETTING_INVALID,
             reason.clone(),
             &SettingInvalidDetails {
-                key: ANALYSIS_BUDGET_RULE.scope.name.to_owned(),
-                layer: Some(scope_layer),
+                key: rule.scope.name.to_owned(),
+                layer: Some(scope.layer),
                 reason,
                 limit: None,
-                fix: Some(format!(
-                    "Set `{}` to at least `{}`, or leave `{}` at `{}`.",
-                    ANALYSIS_BUDGET_RULE.max_pending_bytes.name,
-                    ANALYSIS_BUDGET_RULE.max_body_size.name,
-                    ANALYSIS_BUDGET_RULE.scope.name,
-                    ANALYSIS_BUDGET_RULE.waiting,
-                )),
+                fix: Some(fix),
             },
-        ));
+        )
     };
-    let max_body: u64 = resolved.get(ANALYSIS_BUDGET_RULE.max_body_size);
-    let max_body_layer = resolved
-        .effective(ANALYSIS_BUDGET_RULE.max_body_size)
-        .map_or(SettingsLayer::Default, |effective| effective.layer);
+    let budget_layer = resolved.layer_or_default(rule.max_pending_bytes);
+    let Some(budget) = resolved.get::<Option<u64>>(rule.max_pending_bytes) else {
+        let reason = format!(
+            "`{}` (`{}`, set by `{}`) requires `{}` (unset by `{}`) to be set",
+            rule.scope.name,
+            rule.all_bodies,
+            scope.layer.as_str(),
+            rule.max_pending_bytes.name,
+            budget_layer.as_str(),
+        );
+        let fix = format!(
+            "Set `{}` to at least `{}`, or leave `{}` at `{}`.",
+            rule.max_pending_bytes.name, rule.max_body_size.name, rule.scope.name, rule.waiting,
+        );
+        return Err(invalid(reason, fix));
+    };
+    let max_body: u64 = resolved.get(rule.max_body_size);
     if max_body > budget {
         let reason = format!(
             "`{}` (`{}`, set by `{}`) cannot start while `{}` ({max_body} bytes, set by `{}`) is larger than `{}` ({budget} bytes, set by `{}`)",
-            ANALYSIS_BUDGET_RULE.scope.name,
-            ANALYSIS_BUDGET_RULE.all_bodies,
-            scope_layer.as_str(),
-            ANALYSIS_BUDGET_RULE.max_body_size.name,
-            max_body_layer.as_str(),
-            ANALYSIS_BUDGET_RULE.max_pending_bytes.name,
+            rule.scope.name,
+            rule.all_bodies,
+            scope.layer.as_str(),
+            rule.max_body_size.name,
+            resolved.layer_or_default(rule.max_body_size).as_str(),
+            rule.max_pending_bytes.name,
             budget_layer.as_str(),
         );
-        return Err(CallError::new(
-            &SETTING_INVALID,
-            reason.clone(),
-            &SettingInvalidDetails {
-                key: ANALYSIS_BUDGET_RULE.scope.name.to_owned(),
-                layer: Some(scope_layer),
-                reason,
-                limit: None,
-                fix: Some(format!(
-                    "Lower `{}` to at most `{}` or raise `{}` to at least {max_body} bytes.",
-                    ANALYSIS_BUDGET_RULE.max_body_size.name,
-                    ANALYSIS_BUDGET_RULE.max_pending_bytes.name,
-                    ANALYSIS_BUDGET_RULE.max_pending_bytes.name,
-                )),
-            },
-        ));
+        let fix = format!(
+            "Lower `{}` to at most `{}` or raise `{}` to at least {max_body} bytes.",
+            rule.max_body_size.name, rule.max_pending_bytes.name, rule.max_pending_bytes.name,
+        );
+        return Err(invalid(reason, fix));
     }
     Ok(())
 }

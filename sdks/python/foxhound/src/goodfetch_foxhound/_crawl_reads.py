@@ -1,15 +1,10 @@
-"""Shared crawl-Run read and Export helpers (ADRs 0102, 0103).
-
-Mirrors TypeScript's `crawl-reads.ts`: owns `CrawlReadHost`,
-`CommittedRecordsReading`, `record_of`, `resumed_records`, and the six read
-and Export operations shared by `AsyncCrawlRun` and `AsyncCrawlRunView`.
-"""
+"""Read-only crawl operations and Exports (ADRs 0102, 0103)."""
 
 from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar
 
 import anyio
 from goodfetch_collie_client._runtime import (
@@ -111,20 +106,42 @@ class CrawlReadHost:
     ensure_open: Callable[[str], None] | None = None
 
 
-def record_of(method: str, params: object) -> DatasetRecord[Any] | None:
-    """The Record a `$/record` notification carries, unparsed; none for another."""
-    if method != RECORD or not isinstance(params, dict):
-        return None
-    record = cast("dict[str, object]", params).get("record")
-    return None if record is None else result_of(DatasetRecord[Any], record)
+def _record_of(method: str, params: object) -> object:
+    members = object_members(params) if method == RECORD else None
+    return None if members is None else members.get("record")
 
 
-def _record_number_of(params: object) -> int | None:
-    """The Record number a `$/record` notification carries, if present."""
-    members = object_members(params)
-    record = None if members is None else object_members(members.get("record"))
-    number = None if record is None else record.get("number")
-    return number if isinstance(number, int) and not isinstance(number, bool) else None
+def _record_reader(
+    dataset: Dataset[R],
+) -> Callable[[str, object], DatasetRecord[R] | None]:
+    def item_of(method: str, params: object) -> DatasetRecord[R] | None:
+        record = _record_of(method, params)
+        if record is None:
+            return None
+        return read_record(dataset, result_of(DatasetRecord[Any], record))
+
+    return item_of
+
+
+def _record_params(
+    run_id: str,
+    dataset: str,
+    *,
+    after: int | None,
+    fresh: bool,
+    through: int | None = None,
+    wall: bool | None = None,
+) -> dict[str, object]:
+    params: dict[str, object] = {"run_id": run_id, "dataset": dataset}
+    if after is not None:
+        params["after"] = after
+    if through is not None:
+        params["through"] = through
+    if wall is not None:
+        params["wall"] = wall
+    if fresh:
+        params["fresh"] = True
+    return params
 
 
 def resumed_records(params: Mapping[str, object]) -> ResumedStream[int]:
@@ -138,10 +155,11 @@ def resumed_records(params: Mapping[str, object]) -> ResumedStream[int]:
     initial = dict(params)
 
     def read(method: str, notification: object) -> ReadItems[int] | None:
-        if method != RECORD:
+        record = object_members(_record_of(method, notification))
+        number = None if record is None else record.get("number")
+        if not isinstance(number, int) or isinstance(number, bool):
             return None
-        number = _record_number_of(notification)
-        return None if number is None else ReadItems(count=1, last=number)
+        return ReadItems(count=1, last=number)
 
     def resend_params(last: int | None) -> Mapping[str, object]:
         if last is None:
@@ -165,17 +183,27 @@ class CommittedRecordsReading(Reading[DatasetRecord[R]]):
     def __init__(
         self,
         connection: Streams,
-        page_params: Mapping[str, object],
-        record_params: Mapping[str, object],
-        item_of: Callable[[str, object], DatasetRecord[R] | None],
         order: Order,
+        run_id: str,
+        dataset: Dataset[R],
+        *,
+        after: int | None,
+        fresh: bool,
     ) -> None:
-        """Takes the connection, snapshot/record params, item parser, and Run order."""
+        """Hold the Run's call order until the snapshot request reaches the engine."""
         super().__init__(
-            connection, "run.records committed", record_params, item_of, order
+            connection,
+            "run.records committed",
+            _record_params(run_id, dataset.name, after=after, fresh=fresh),
+            _record_reader(dataset),
+            order,
         )
-        self._page_params = page_params
-        self._record_params = record_params
+        self._page_params: dict[str, object] = {
+            "run_id": run_id,
+            "dataset": dataset.name,
+            "columns": [],
+            "limit": 1,
+        }
 
     async def _call(self) -> None:
         written = anyio.Event()
@@ -201,7 +229,7 @@ class CommittedRecordsReading(Reading[DatasetRecord[R]]):
                     if not self.closed:
                         page = result_of(DatasetPage, raw_page)
                         params: dict[str, object] = {
-                            **self._record_params,
+                            **self._params,
                             "through": page.through,
                         }
                         await self._connection.stream(
@@ -228,23 +256,19 @@ def read_crawl_records(
     acting_for_model: bool = False,
 ) -> AsyncSequence[DatasetRecord[R]]:
     """Shared `run.records` reader for `AsyncCrawlRun` and `AsyncCrawlRunView`."""
-    params: dict[str, object] = {"run_id": host.run_id.root, "dataset": dataset.name}
-    if after is not None:
-        params["after"] = after
-    if through is not None:
-        params["through"] = through
-    if wall is not None:
-        params["wall"] = wall
-    if fresh:
-        params["fresh"] = True
+    params = _record_params(
+        host.run_id.root,
+        dataset.name,
+        after=after,
+        fresh=fresh,
+        through=through,
+        wall=wall,
+    )
     if acting_for_model:
         params["_meta"] = {"form": "tool", "acting_for_model": True}
-
-    def item_of(method: str, notified: object) -> DatasetRecord[R] | None:
-        record = record_of(method, notified)
-        return None if record is None else read_record(dataset, record)
-
-    return host.read("run.records", params, item_of, resume=resumed_records(params))
+    return host.read(
+        "run.records", params, _record_reader(dataset), resume=resumed_records(params)
+    )
 
 
 def read_crawl_rejected_records(

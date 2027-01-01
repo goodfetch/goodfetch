@@ -6,17 +6,17 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
+use goodfetch_counted_work::CountedWork;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::egress::{Policy, RequestKind, judge_url};
 use goodfetch_engine::response_limits::Limits as ResponseLimits;
-use goodfetch_engine::robots_txt::{
-    self, Answer, Copies, Fetched as RobotsFetched, MAX_REDIRECTS, MAX_SIZE,
-};
+use goodfetch_engine::robots_txt::{self, Answer, Copies, Fetched as RobotsFetched, MAX_SIZE};
 use goodfetch_engine::{CallContext, CallError};
 use goodfetch_extractor::{Context as ExtractorContext, Document, Serialization, formats};
 use goodfetch_fetch_tier::{
-    FetchBounds, FollowRuntime, Following, Gating, Hop, HopGate, NotAllowed, Permit, RefusedBy,
-    Request as SiteRequest, SitePreferences, Skip, Stop, Transport, fetch, follow,
+    FetchBounds, Fetched, FollowRuntime, Following, Gating, Hop, HopGate, NotAllowed, Permit,
+    RefusedBy, Request as SiteRequest, SitePreferences, Skip, Stop, Transport, fetch, follow,
+    follow_robots_txt,
 };
 use goodfetch_frontier::map::{
     CompiledPriority, EffectiveMapLimits, EvaluatedCandidate, MapCandidateInput, MapCollector,
@@ -149,6 +149,72 @@ impl MapSession {
         Some((location, fetched))
     }
 
+    async fn source_allowed(
+        &self,
+        source: DiscoverySource,
+        url: &Url,
+        collector: &mut MapCollector,
+    ) -> bool {
+        let (kind, depth, request) = match source {
+            DiscoverySource::SeedHtml => (MapSourceKind::SeedHtml, 0, SiteRequest::CrawlRequest),
+            DiscoverySource::Sitemap { depth } => {
+                (MapSourceKind::Sitemap, depth, SiteRequest::Source)
+            }
+        };
+        if !self.egress_allowed(url) {
+            collector.record_source_policy_excluded(
+                kind,
+                url.as_str(),
+                depth,
+                "domain_policy".to_owned(),
+            );
+            return false;
+        }
+        if self.site_preferences.respects_robots_txt()
+            && let Some((_, copy)) = self.read_robots_for(url).await
+            && let Err(not_allowed) = self.site_preferences.judge_fetched(request, url, &copy)
+        {
+            record_not_allowed_source(collector, kind, url, depth, not_allowed);
+            return false;
+        }
+        true
+    }
+
+    async fn fetch_source(
+        &self,
+        source: DiscoverySource,
+        url: &Url,
+        following: &Following,
+        context: &CallContext,
+        work: &CountedWork,
+    ) -> Result<Fetched, Stop> {
+        let gate = MapHopGate {
+            session: self,
+            source,
+        };
+        let runtime = FollowRuntime {
+            clock: &self.clock,
+            owner: context.engine().owner(),
+            work,
+        };
+        follow(
+            Hop::get(url.clone()),
+            following,
+            &gate,
+            runtime,
+            |hop| async move {
+                fetch(
+                    self.transport.as_ref(),
+                    &hop,
+                    &self.fetch_bounds,
+                    &self.clock,
+                )
+                .await
+            },
+        )
+        .await
+    }
+
     async fn evaluate_with_robots(
         &self,
         input: MapCandidateInput<'_>,
@@ -227,60 +293,39 @@ async fn fetch_robots_answer(
     clock: &Clock,
     location: &Url,
 ) -> Answer {
-    let mut url = location.clone();
-    let mut redirects = 0;
-    loop {
-        if judge_url(&url, RequestKind::Fetch, policy).is_err() {
-            return Answer::Unreachable("domain_policy".to_owned());
+    follow_robots_txt(location, |hop| async move {
+        if judge_url(&hop.url, RequestKind::Fetch, policy).is_err() {
+            return Err(Answer::Unreachable("domain_policy".to_owned()));
         }
-        let fetched = match fetch(transport.as_ref(), &Hop::get(url.clone()), bounds, clock).await {
-            Ok(fetched) => fetched,
-            Err(failure) => return Answer::from_fetch_error(failure.into_error()),
-        };
-        let next = (300..400)
-            .contains(&fetched.status)
-            .then(|| {
-                fetched
-                    .headers
-                    .get("location")
-                    .and_then(|to| url.join(to).ok())
-            })
-            .flatten();
-        match next {
-            Some(next) if redirects < MAX_REDIRECTS => {
-                redirects += 1;
-                url = next;
-            }
-            Some(_) => {
-                return Answer::Response {
-                    status: fetched.status,
-                    body: Vec::new(),
-                };
-            }
-            None if (300..400).contains(&fetched.status) => {
-                return Answer::Unreachable(format!("answered {}", fetched.status));
-            }
-            None => {
-                let mut body = fetched.body.to_vec();
-                body.truncate(MAX_SIZE);
-                return Answer::Response {
-                    status: fetched.status,
-                    body,
-                };
-            }
-        }
-    }
+        let mut fetched = fetch(transport.as_ref(), &hop, bounds, clock)
+            .await
+            .map_err(|failure| Answer::from_fetch_error(failure.into_error()))?;
+        fetched.body.truncate(MAX_SIZE);
+        Ok(fetched)
+    })
+    .await
 }
 
-struct MapHopGate {
-    session: Arc<MapSession>,
-    request_kind: SiteRequest,
-    check_scope: bool,
+#[derive(Clone, Copy)]
+enum DiscoverySource {
+    SeedHtml,
+    Sitemap { depth: u32 },
 }
 
-impl HopGate for MapHopGate {
+struct MapHopGate<'a> {
+    session: &'a MapSession,
+    source: DiscoverySource,
+}
+
+impl HopGate for MapHopGate<'_> {
     fn admit<'a>(&'a self, hop: &'a Hop) -> Gating<'a, Result<Permit, Stop>> {
         Box::pin(async move {
+            // A seed's redirect is a navigation within scope. A sitemap
+            // stays a source even when it redirects to another origin.
+            let (request, check_scope) = match self.source {
+                DiscoverySource::SeedHtml => (SiteRequest::Navigation, true),
+                DiscoverySource::Sitemap { .. } => (SiteRequest::Source, false),
+            };
             let evaluated = {
                 let conn = self.session.conn.lock();
                 evaluate_redirect_hop(
@@ -288,7 +333,7 @@ impl HopGate for MapHopGate {
                     &self.session.invariants,
                     &self.session.policy,
                     &hop.url,
-                    self.check_scope,
+                    check_scope,
                 )
             };
             match evaluated {
@@ -317,10 +362,10 @@ impl HopGate for MapHopGate {
             }
             if self.session.site_preferences.respects_robots_txt()
                 && let Some((_, copy)) = self.session.read_robots_for(&hop.url).await
-                && let Err(not_allowed) =
-                    self.session
-                        .site_preferences
-                        .judge_fetched(self.request_kind, &hop.url, &copy)
+                && let Err(not_allowed) = self
+                    .session
+                    .site_preferences
+                    .judge_fetched(request, &hop.url, &copy)
             {
                 return match not_allowed {
                     NotAllowed::Refused(refusal) => match refusal.by {
@@ -378,7 +423,7 @@ pub(super) async fn execute_discovery(
 ) -> Result<CrawlMapResult, CallError> {
     let conn = open_readonly_frontier_db(&ctx.invariants, &ctx.seed_url)?;
     let clock = ctx.context.engine().clock();
-    let session = Arc::new(MapSession {
+    let session = MapSession {
         conn: Arc::new(Mutex::new(conn)),
         invariants: ctx.invariants,
         policy: ctx.policy,
@@ -388,7 +433,7 @@ pub(super) async fn execute_discovery(
         robots: ctx.robots,
         robots_cache: Arc::new(Mutex::new(BTreeMap::new())),
         clock,
-    });
+    };
     let mut collector = MapCollector::new(ctx.limits);
     let mut sitemap_queue = seed_sitemap_queue(&ctx.seed_url, &session, &mut collector).await;
     drain_sitemap_queue(
@@ -419,7 +464,7 @@ pub(super) async fn execute_discovery(
 
 async fn seed_sitemap_queue(
     seed_url: &Url,
-    session: &Arc<MapSession>,
+    session: &MapSession,
     collector: &mut MapCollector,
 ) -> VecDeque<(Url, u32, bool)> {
     let mut sitemap_queue = VecDeque::new();
@@ -511,7 +556,7 @@ async fn try_enqueue_sitemap(
     raw_url: &str,
     depth: u32,
     advertised: bool,
-    session: &Arc<MapSession>,
+    session: &MapSession,
     collector: &mut MapCollector,
     sitemap_queue: &mut VecDeque<(Url, u32, bool)>,
 ) {
@@ -534,7 +579,10 @@ async fn try_enqueue_sitemap(
         let _ = collector.try_queue_sitemap(sitemap_url.as_str(), depth);
         return;
     }
-    if !sitemap_source_allowed(&sitemap_url, depth, session, collector).await {
+    if !session
+        .source_allowed(DiscoverySource::Sitemap { depth }, &sitemap_url, collector)
+        .await
+    {
         collector.mark_sitemap_seen(sitemap_url.as_str());
         return;
     }
@@ -545,7 +593,7 @@ async fn try_enqueue_sitemap(
 
 async fn drain_sitemap_queue(
     sitemap_queue: &mut VecDeque<(Url, u32, bool)>,
-    session: &Arc<MapSession>,
+    session: &MapSession,
     following: &Following,
     response_limits: ResponseLimits,
     context: &CallContext,
@@ -578,38 +626,22 @@ async fn process_one_sitemap(
     sitemap_url: &Url,
     depth: u32,
     advertised: bool,
-    session: &Arc<MapSession>,
+    session: &MapSession,
     sitemap_following: &Following,
     response_limits: ResponseLimits,
     context: &CallContext,
     collector: &mut MapCollector,
     sitemap_queue: &mut VecDeque<(Url, u32, bool)>,
 ) -> Result<(), CallError> {
-    let clock = session.clock;
-    let gate = MapHopGate {
-        session: Arc::clone(session),
-        request_kind: SiteRequest::Source,
-        check_scope: false,
-    };
-    let runtime = FollowRuntime {
-        clock: &clock,
-        owner: context.engine().owner(),
-        work: &context.runs().counted_work(),
-    };
-    let transport = Arc::clone(&session.transport);
-    let bounds = session.fetch_bounds.clone();
-    let fetched = follow(
-        Hop::get(sitemap_url.clone()),
-        sitemap_following,
-        &gate,
-        runtime,
-        |hop| {
-            let transport = Arc::clone(&transport);
-            let bounds = bounds.clone();
-            async move { fetch(transport.as_ref(), &hop, &bounds, &clock).await }
-        },
-    )
-    .await;
+    let fetched = session
+        .fetch_source(
+            DiscoverySource::Sitemap { depth },
+            sitemap_url,
+            sitemap_following,
+            context,
+            &context.runs().counted_work(),
+        )
+        .await;
 
     match fetched {
         Ok(doc) if (200..300).contains(&doc.status) => {
@@ -643,45 +675,11 @@ async fn process_one_sitemap(
     Ok(())
 }
 
-async fn sitemap_source_allowed(
-    sitemap_url: &Url,
-    depth: u32,
-    session: &Arc<MapSession>,
-    collector: &mut MapCollector,
-) -> bool {
-    if !session.egress_allowed(sitemap_url) {
-        collector.record_source_policy_excluded(
-            MapSourceKind::Sitemap,
-            sitemap_url.as_str(),
-            depth,
-            "domain_policy".to_owned(),
-        );
-        return false;
-    }
-    if session.site_preferences.respects_robots_txt()
-        && let Some((_, copy)) = session.read_robots_for(sitemap_url).await
-        && let Err(not_allowed) =
-            session
-                .site_preferences
-                .judge_fetched(SiteRequest::Source, sitemap_url, &copy)
-    {
-        record_not_allowed_source(
-            collector,
-            MapSourceKind::Sitemap,
-            sitemap_url,
-            depth,
-            not_allowed,
-        );
-        return false;
-    }
-    true
-}
-
 async fn consume_sitemap_doc(
-    doc: &goodfetch_fetch_tier::Fetched,
+    doc: &Fetched,
     depth: u32,
     response_limits: ResponseLimits,
-    session: &Arc<MapSession>,
+    session: &MapSession,
     collector: &mut MapCollector,
     sitemap_queue: &mut VecDeque<(Url, u32, bool)>,
 ) -> Result<(), CallError> {
@@ -753,40 +751,27 @@ fn record_fetch_stop(
 
 async fn read_seed_html(
     seed_url: &Url,
-    session: &Arc<MapSession>,
+    session: &MapSession,
     following: &Following,
     context: &CallContext,
     collector: &mut MapCollector,
 ) -> Result<Option<String>, CallError> {
-    if !seed_source_allowed(seed_url, session, collector).await {
+    if !session
+        .source_allowed(DiscoverySource::SeedHtml, seed_url, collector)
+        .await
+    {
         return Ok(None);
     }
-    let clock = session.clock;
-    let gate = MapHopGate {
-        session: Arc::clone(session),
-        request_kind: SiteRequest::Navigation,
-        check_scope: true,
-    };
     let work = context.runs().counted_work();
-    let runtime = FollowRuntime {
-        clock: &clock,
-        owner: context.engine().owner(),
-        work: &work,
-    };
-    let transport = Arc::clone(&session.transport);
-    let bounds = session.fetch_bounds.clone();
-    let fetched = follow(
-        Hop::get(seed_url.clone()),
-        following,
-        &gate,
-        runtime,
-        |hop| {
-            let transport = Arc::clone(&transport);
-            let bounds = bounds.clone();
-            async move { fetch(transport.as_ref(), &hop, &bounds, &clock).await }
-        },
-    )
-    .await;
+    let fetched = session
+        .fetch_source(
+            DiscoverySource::SeedHtml,
+            seed_url,
+            following,
+            context,
+            &work,
+        )
+        .await;
 
     match fetched {
         Ok(doc) if (200..300).contains(&doc.status) => {
@@ -814,33 +799,6 @@ async fn read_seed_html(
             Ok(None)
         }
     }
-}
-
-async fn seed_source_allowed(
-    seed_url: &Url,
-    session: &Arc<MapSession>,
-    collector: &mut MapCollector,
-) -> bool {
-    if !session.egress_allowed(seed_url) {
-        collector.record_source_policy_excluded(
-            MapSourceKind::SeedHtml,
-            seed_url.as_str(),
-            0,
-            "domain_policy".to_owned(),
-        );
-        return false;
-    }
-    if session.site_preferences.respects_robots_txt()
-        && let Some((_, copy)) = session.read_robots_for(seed_url).await
-        && let Err(not_allowed) =
-            session
-                .site_preferences
-                .judge_fetched(SiteRequest::CrawlRequest, seed_url, &copy)
-    {
-        record_not_allowed_source(collector, MapSourceKind::SeedHtml, seed_url, 0, not_allowed);
-        return false;
-    }
-    true
 }
 
 fn record_not_allowed_source(
@@ -878,10 +836,10 @@ fn record_not_allowed_source(
 
 async fn consume_seed_doc(
     seed_url: &Url,
-    doc: &goodfetch_fetch_tier::Fetched,
-    session: &Arc<MapSession>,
+    doc: &Fetched,
+    session: &MapSession,
     context: &CallContext,
-    work: goodfetch_counted_work::CountedWork,
+    work: CountedWork,
     collector: &mut MapCollector,
 ) -> Result<String, CallError> {
     if doc.url != *seed_url {

@@ -44,6 +44,7 @@ use crate::run_key::sealing::{
     seal_identity_binding, seal_identity_payload,
 };
 use crate::run_state::RunStateError;
+use crate::settings::{Settings, StoreConnections};
 use crate::sqlite_store::{
     self, Access, Durability, File, Folder, KeptStore, Opening, StoreFile, Wait,
 };
@@ -390,12 +391,27 @@ impl SavedIdentityStore {
         vfs: Option<String>,
         owner: Arc<TaskOwner>,
     ) -> Self {
+        Self::with_connections(
+            path,
+            lock_path,
+            engine,
+            StoreConnections::standalone(vfs, owner),
+        )
+    }
+
+    pub(crate) fn with_connections(
+        path: PathBuf,
+        lock_path: PathBuf,
+        engine: &ProductVersion,
+        connections: StoreConnections,
+    ) -> Self {
+        let owner = connections.owner;
         let file = IdentityStoreFile {
             path,
             lock_path,
             opener: SqliteOpener::new(Opener::new(&SAVED_IDENTITY_STORE, engine.major_minor())),
-            vfs,
-            settings: None,
+            vfs: connections.vfs,
+            settings: connections.settings,
         };
         Self {
             store: Arc::new(KeptStore::of(
@@ -407,18 +423,6 @@ impl SavedIdentityStore {
             owner,
             response_cache: None,
         }
-    }
-
-    /// Attaches the engine's settings so SQLite busy timeouts derive from
-    /// `timeout.hello` (ADR 0059).
-    #[must_use]
-    pub(crate) fn with_settings(mut self, settings: crate::settings::Settings) -> Self {
-        if let Some(store) = Arc::get_mut(&mut self.store)
-            && let Some(file) = store.file_mut()
-        {
-            file.settings = Some(settings);
-        }
-        self
     }
 
     /// Attaches the Response cache of the same major and the owning `person`
@@ -1288,7 +1292,7 @@ struct IdentityStoreFile {
     lock_path: PathBuf,
     opener: SqliteOpener,
     vfs: Option<String>,
-    settings: Option<crate::settings::Settings>,
+    settings: Option<Settings>,
 }
 
 enum Failure {
@@ -1315,13 +1319,6 @@ impl From<StoreError> for Failure {
     }
 }
 impl IdentityStoreFile {
-    fn busy_timeout(&self) -> Duration {
-        self.settings.as_ref().map_or_else(
-            || crate::waits::Waits::catalog_defaults().store_busy,
-            |settings| settings.waits_now().store_busy,
-        )
-    }
-
     fn failed(&self, error: &impl std::fmt::Display) -> StoreError {
         StoreError::State(RunStateError::Sqlite {
             path: self.path.clone(),
@@ -1445,7 +1442,7 @@ impl StoreFile for IdentityStoreFile {
             .open(&Opening {
                 folder: Folder::Make,
                 access: Access::Create,
-                wait: Wait::Busy(self.busy_timeout()),
+                wait: Wait::Busy(Settings::waits_or_default(self.settings.as_ref()).store_busy),
                 durability: Durability::SYNCED,
                 counting: None,
                 schema: None,
@@ -1470,7 +1467,7 @@ impl StoreFile for IdentityStoreFile {
             .connect(Access::ReadOnly)
             .map_err(|error| self.failed(&error))?;
         connection
-            .busy_timeout(self.busy_timeout())
+            .busy_timeout(Settings::waits_or_default(self.settings.as_ref()).store_busy)
             .map_err(|error| self.failed(&error))?;
         Ok(connection)
     }

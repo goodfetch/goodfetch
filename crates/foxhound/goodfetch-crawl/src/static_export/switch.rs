@@ -14,10 +14,10 @@ use std::sync::Arc;
 
 use goodfetch_engine::CallContext;
 use goodfetch_engine::CallError;
+use goodfetch_engine::call_error::cancelled_by_client;
 use goodfetch_protocol::checkpoint::{
     FILE_WRITE_FAILED, FileWriteFailedDetails, PATH_NOT_WRITABLE, PathNotWritableDetails, WriteSide,
 };
-use goodfetch_protocol::connection::{CALL_CANCELLED, CallCancelledDetails, CancelledBy};
 use goodfetch_saved_file::{
     FOLDER_BUNDLE_MAGIC, FOLDER_BUNDLE_MAX_PATH_BYTES, FolderError, PartialFolder,
     unpack_bundle_to_folder,
@@ -238,15 +238,7 @@ pub(super) fn folder_call_error(error: FolderError, path: &str, run_folder: &Pat
                 WriteSide::Engine,
             ),
         ),
-        FolderError::Cancelled => CallError::new(
-            &CALL_CANCELLED,
-            "The call was cancelled by its Client.",
-            &CallCancelledDetails {
-                by: CancelledBy::Client,
-                closed: None,
-                person: None,
-            },
-        ),
+        FolderError::Cancelled => cancelled_by_client(),
     }
 }
 

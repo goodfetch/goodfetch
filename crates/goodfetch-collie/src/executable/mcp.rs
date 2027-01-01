@@ -46,7 +46,7 @@ use goodfetch_mcp::transports::{
     HttpServerConfig, HttpTls, HttpTlsAcceptor, SharedRefusalRecorder, SharedTlsAcceptor,
 };
 use goodfetch_protocol::audit::{Listener, RefusalReason};
-use goodfetch_protocol::catalog::{Product, Setting};
+use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::daemon::{TLS_CERT_FILE, TLS_KEY_FILE, TLS_UPSTREAM};
 use goodfetch_protocol::mcp::{
@@ -57,7 +57,6 @@ use goodfetch_protocol::mcp::{
 use goodfetch_protocol::settings::SettingsLayer;
 use secrecy::SecretString;
 use serde::Serialize;
-use signals::ShutdownSignals;
 use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
 
@@ -136,8 +135,7 @@ fn resolve_profile(
         return Ok(parsed);
     }
     let configured_explicit = settings
-        .and_then(|resolved| resolved.effective(&PROFILE))
-        .is_some_and(|effective| effective.layer != SettingsLayer::Default);
+        .is_some_and(|resolved| resolved.layer_or_default(&PROFILE) != SettingsLayer::Default);
     if configured_explicit {
         let configured: &str = get_or_default(settings, &PROFILE);
         if let Some(parsed) =
@@ -271,12 +269,6 @@ impl HttpTlsAcceptor for ServingCertificateAcceptor {
     }
 }
 
-fn setting_layer(settings: &Resolved, setting: &Setting) -> SettingsLayer {
-    settings
-        .effective(setting)
-        .map_or(SettingsLayer::Default, |effective| effective.layer)
-}
-
 fn resolve_http_security(
     bind: SocketAddr,
     settings: &Resolved,
@@ -305,7 +297,7 @@ fn resolve_http_security(
         let Some(issuer) = issuer else {
             return Err(SettingsError::Invalid {
                 key: OAUTH_ISSUER.name.to_owned(),
-                layer: Some(setting_layer(settings, &OAUTH_ISSUER)),
+                layer: Some(settings.layer_or_default(&OAUTH_ISSUER)),
                 reason: format!(
                     "`{bind}` is not a loopback address: remote `mcp --http` requires OAuth 2.1; set `{}` and `{}` in user configuration or an Operator policy",
                     OAUTH_ISSUER.name, OAUTH_AUDIENCE.name
@@ -315,7 +307,7 @@ fn resolve_http_security(
         let Some(audience) = audience else {
             return Err(SettingsError::Invalid {
                 key: OAUTH_AUDIENCE.name.to_owned(),
-                layer: Some(setting_layer(settings, &OAUTH_AUDIENCE)),
+                layer: Some(settings.layer_or_default(&OAUTH_AUDIENCE)),
                 reason: format!(
                     "`{bind}` is not a loopback address: remote `mcp --http` requires OAuth 2.1; set `{}` alongside `{}` in user configuration or an Operator policy",
                     OAUTH_AUDIENCE.name, OAUTH_ISSUER.name
@@ -330,7 +322,7 @@ fn resolve_http_security(
         (None, None) => Ok((termination, None)),
         (Some(_), None) => Err(SettingsError::Invalid {
             key: OAUTH_AUDIENCE.name.to_owned(),
-            layer: Some(setting_layer(settings, &OAUTH_AUDIENCE)),
+            layer: Some(settings.layer_or_default(&OAUTH_AUDIENCE)),
             reason: format!(
                 "`{}` is set without `{}`: set both keys or unset `{}`",
                 OAUTH_ISSUER.name, OAUTH_AUDIENCE.name, OAUTH_ISSUER.name
@@ -338,7 +330,7 @@ fn resolve_http_security(
         }),
         (None, Some(_)) => Err(SettingsError::Invalid {
             key: OAUTH_ISSUER.name.to_owned(),
-            layer: Some(setting_layer(settings, &OAUTH_ISSUER)),
+            layer: Some(settings.layer_or_default(&OAUTH_ISSUER)),
             reason: format!(
                 "`{}` is set without `{}`: set both keys or unset `{}`",
                 OAUTH_AUDIENCE.name, OAUTH_ISSUER.name, OAUTH_AUDIENCE.name
@@ -364,7 +356,7 @@ fn parse_oauth_config(
         };
         SettingsError::Invalid {
             key: err.key.to_owned(),
-            layer: Some(setting_layer(settings, setting)),
+            layer: Some(settings.layer_or_default(setting)),
             reason: err.reason,
         }
     })
@@ -738,12 +730,7 @@ fn run_http(
             activate_http_tls(termination, bind, &audit, dependencies.clock, &audit_owner).await;
 
         let shutdown = CancellationToken::new();
-        let signals = ShutdownSignals::listening();
-        let signal_ct = shutdown.clone();
-        audit_owner.spawn(async move {
-            signals.wait(signal_ct.clone()).await;
-            signal_ct.cancel();
-        });
+        audit_owner.spawn(signals::shutdown_on_interrupt(shutdown.clone()));
 
         let result = serve_http_probed_engine(
             choice,

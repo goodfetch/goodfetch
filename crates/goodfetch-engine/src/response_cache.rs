@@ -63,6 +63,7 @@ pub mod remote;
 mod scope;
 pub mod source;
 mod upkeep;
+mod uses;
 
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -93,7 +94,9 @@ pub use self::source::{
     Served, Source,
 };
 pub use self::upkeep::Clearing;
+use self::uses::{Flush, Uses};
 use crate::governor::{Held, StorageSample};
+use crate::settings::{Settings, StoreConnections};
 use crate::sqlite_store::{
     self, Access, Durability, File, Folder, FormatRefusal, FullFsync, KeptStore, OpenError,
     Opening, Schema, StoreFile, Synchronous, Wait, WalOnClose,
@@ -189,9 +192,6 @@ const OLDEST: &str = "SELECT entries.rowid, body_sha256, size, holders FROM entr
 
 /// How many entries eviction reads at a time.
 const PAGE: i64 = 64;
-
-/// Records a hit's use.
-const USED: &str = "UPDATE entries SET used_at = ?1 WHERE partition = ?2 AND person = ?3 AND country = ?4 AND language = ?5 AND device = ?6 AND method = ?7 AND url = ?8 AND vary_key = ?9 AND replay_key = ?10 AND used_at < ?1";
 
 /// A URL's entries in two partitions, the same one twice to read one,
 /// under one replay key, empty for `revalidate`'s, the newest first.
@@ -330,9 +330,6 @@ impl Drop for ErasureSyncHold {
 #[derive(Clone, Debug)]
 pub struct ResponseCache {
     store: Arc<KeptStore<CacheFile>>,
-    /// The hits' uses not written yet, shared with [`CacheFile`] and
-    /// [`FlushGuard`] so drop clears `flushing` without exposing the file.
-    uses: Arc<Mutex<Uses>>,
     /// Set once the index was found of a version this engine cannot read.
     without: Arc<OnceLock<()>>,
     /// Set while a non-lead Group member's deferred startup erasure sync is
@@ -371,46 +368,8 @@ struct CacheFile {
     /// Numbers this engine's partial body files.
     partials: Mutex<u64>,
     /// The hits' uses not written yet.
-    uses: Arc<Mutex<Uses>>,
-    settings: Option<crate::settings::Settings>,
-}
-
-/// The hits' uses not written yet, and whether a flush of them is on its
-/// way.
-#[derive(Debug, Default)]
-struct Uses {
-    pending: Vec<Use>,
-    flushing: bool,
-}
-
-/// Clears `uses.flushing` on drop unless disarmed right before
-/// `CacheFile::flush` takes `uses`: handles full/closed mailboxes,
-/// missing-index skips, open/`BEGIN IMMEDIATE` errors, and dropped unexecuted
-/// jobs without stomping on a later hit's flush.
-struct FlushGuard {
-    uses: Option<Arc<Mutex<Uses>>>,
-}
-
-impl FlushGuard {
-    fn new(uses: &Arc<Mutex<Uses>>) -> Self {
-        Self {
-            uses: Some(Arc::clone(uses)),
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.uses = None;
-    }
-}
-
-impl Drop for FlushGuard {
-    fn drop(&mut self) {
-        if let Some(uses) = self.uses.take()
-            && let Some(mut uses) = uses.lock_if_live()
-        {
-            uses.flushing = false;
-        }
-    }
+    uses: Uses,
+    settings: Option<Settings>,
 }
 
 /// A hit's use of an entry, which makes it the most recently used.
@@ -437,17 +396,25 @@ impl ResponseCache {
         owner: Arc<TaskOwner>,
         work: CountedWork,
     ) -> Self {
+        Self::with_connections(folder, StoreConnections::standalone(vfs, owner), work)
+    }
+
+    pub(crate) fn with_connections(
+        folder: PathBuf,
+        connections: StoreConnections,
+        work: CountedWork,
+    ) -> Self {
+        let owner = connections.owner;
         let state_owner = owner.state_owner();
-        let uses = Arc::new(Mutex::owned(Uses::default(), state_owner.clone()));
         let file = CacheFile {
             index: folder.join(INDEX),
             folder,
-            vfs,
+            vfs: connections.vfs,
             work,
             bodies_made: OnceLock::new(),
-            partials: Mutex::owned(0, state_owner),
-            uses: Arc::clone(&uses),
-            settings: None,
+            partials: Mutex::owned(0, state_owner.clone()),
+            uses: Uses::new(state_owner),
+            settings: connections.settings,
         };
         Self {
             store: Arc::new(KeptStore::of(
@@ -455,7 +422,6 @@ impl ResponseCache {
                 "response-cache-writer",
                 Arc::clone(&owner),
             )),
-            uses,
             without: Arc::default(),
             erasure_sync_pending: Arc::new(AtomicBool::new(false)),
             owner,
@@ -464,18 +430,6 @@ impl ResponseCache {
             has_remote: Arc::new(AtomicBool::new(false)),
             remote: Arc::new(Mutex::new(None)),
         }
-    }
-
-    /// Attaches the engine's settings so SQLite busy timeouts derive from
-    /// `timeout.hello` (ADR 0059).
-    #[must_use]
-    pub(crate) fn with_settings(mut self, settings: crate::settings::Settings) -> Self {
-        if let Some(store) = Arc::get_mut(&mut self.store)
-            && let Some(file) = store.file_mut()
-        {
-            file.settings = Some(settings);
-        }
-        self
     }
 
     /// Attaches a Browser host reverse transport so cache reads and writes
@@ -621,7 +575,7 @@ impl ResponseCache {
         );
         let looked = self
             .store
-            .read(Some((Lookup::Miss, false)), move |file, connection| {
+            .read(Some((Lookup::Miss, None)), move |file, connection| {
                 file.lookup(
                     connection,
                     &CacheQuery {
@@ -635,11 +589,7 @@ impl ResponseCache {
                 )
             })
             .await;
-        let (lookup, flush) = self.settled(looked).unwrap_or((Lookup::Miss, false));
-        if flush {
-            self.flush_uses();
-        }
-        lookup
+        self.finish_read(looked, Lookup::Miss)
     }
 
     /// The hit `head` makes of `stale` when it is a 304 answering the
@@ -803,7 +753,7 @@ impl ResponseCache {
         );
         let looked = self
             .store
-            .read(Some((None, false)), move |file, connection| {
+            .read(Some((None, None)), move |file, connection| {
                 file.replayed(
                     connection,
                     &CacheQuery {
@@ -817,11 +767,7 @@ impl ResponseCache {
                 )
             })
             .await;
-        let (hit, flush) = self.settled(looked).unwrap_or((None, false));
-        if flush {
-            self.flush_uses();
-        }
-        hit
+        self.finish_read(looked, None)
     }
 
     /// Stores `head` and `body` under `replay`, the response to `request`
@@ -963,24 +909,14 @@ impl ResponseCache {
         self.settled(stored).is_some()
     }
 
-    /// Writes the hits' uses recorded so far, in one transaction on the
-    /// writer, after the lookup that recorded the first of them answered,
-    /// without starting a task per hit (`C5.spawns`, ADR 0140).
-    fn flush_uses(&self) {
-        let cache = self.clone();
-        let mut guard = FlushGuard::new(&self.uses);
-        let _ = self.store.try_write(
-            move |file, connection| {
-                sqlite_store::immediate(connection, |connection| {
-                    guard.disarm();
-                    file.flush(connection)
-                })
-                .map_err(|error| file.failed(&error))
-            },
-            move |flushed| {
-                cache.settled(flushed);
-            },
-        );
+    fn finish_read<T>(&self, answer: Result<(T, Option<Flush>), ResponseCacheError>, miss: T) -> T {
+        let Some((result, flush)) = self.settled(answer) else {
+            return miss;
+        };
+        if let Some(flush) = flush {
+            flush.submit(self);
+        }
+        result
     }
 
     /// `answer`'s value; none for an error, which is logged, and after
@@ -1015,12 +951,12 @@ struct CacheQuery<'a> {
 impl CacheFile {
     /// What the cache holds for `query.request` at `query.now` in the
     /// partitions `query.read`, an entry past the ceiling left out, and
-    /// whether a fresh hit's use, recorded, needs a flush started.
+    /// any pending flush the caller must submit.
     fn lookup(
         &self,
         connection: &Connection,
         query: &CacheQuery<'_>,
-    ) -> Result<(Lookup, bool), ResponseCacheError> {
+    ) -> Result<(Lookup, Option<Flush>), ResponseCacheError> {
         let &CacheQuery {
             partition,
             read,
@@ -1039,7 +975,7 @@ impl CacheFile {
                 Freshness::Other => {}
                 Freshness::Fresh { age } => {
                     let Some(body) = self.body(&entry)? else {
-                        return Ok((Lookup::Miss, false));
+                        return Ok((Lookup::Miss, None));
                     };
                     let flush = self.used(&entry, now);
                     return Ok((
@@ -1061,24 +997,24 @@ impl CacheFile {
                             conditions,
                             entry: Box::new(entry),
                         }),
-                        false,
+                        None,
                     ));
                 }
             }
         }
-        Ok((Lookup::Miss, false))
+        Ok((Lookup::Miss, None))
     }
 
     /// The entry `replay` stored for `query.request` in the partitions
     /// `query.read`: its stored head, served as it is, and its body, whatever
-    /// their freshness, and whether its use, recorded, needs a flush started;
-    /// none when no entry's variant is the one `query.request` asks for, it
+    /// their freshness, and any pending flush the caller must submit.
+    /// No hit when no entry's variant is the one `query.request` asks for, it
     /// has outlived the ceiling at `query.now`, or its body is gone.
     fn replayed(
         &self,
         connection: &Connection,
         query: &CacheQuery<'_>,
-    ) -> Result<(Option<Hit>, bool), ResponseCacheError> {
+    ) -> Result<(Option<Hit>, Option<Flush>), ResponseCacheError> {
         let &CacheQuery {
             partition,
             read,
@@ -1100,7 +1036,7 @@ impl CacheFile {
                 continue;
             }
             let Some(body) = self.body(&entry)? else {
-                return Ok((None, false));
+                return Ok((None, None));
             };
             let flush = self.used(&entry, now);
             return Ok((
@@ -1113,14 +1049,11 @@ impl CacheFile {
                 flush,
             ));
         }
-        Ok((None, false))
+        Ok((None, None))
     }
 
-    /// Records `entry`'s use at `now`; whether no flush is on its way yet,
-    /// the caller then starting one.
-    fn used(&self, entry: &Entry, now: SystemTime) -> bool {
-        let mut uses = self.uses.lock();
-        uses.pending.push(Use {
+    fn used(&self, entry: &Entry, now: SystemTime) -> Option<Flush> {
+        self.uses.record(Use {
             partition: entry.partition.clone(),
             kept_in: entry.kept_in.clone(),
             method: entry.stored.method.clone(),
@@ -1128,32 +1061,7 @@ impl CacheFile {
             vary_key: entry.vary_key.clone(),
             replay_key: entry.replay_key.clone(),
             at: now,
-        });
-        !std::mem::replace(&mut uses.flushing, true)
-    }
-
-    /// Writes the uses recorded so far, each making its entry the most
-    /// recently used unless a later use did.
-    fn flush(&self, connection: &Connection) -> rusqlite::Result<()> {
-        // Cleared with the taking: a use recorded from now on starts
-        // another flush.
-        let uses = std::mem::take(&mut *self.uses.lock()).pending;
-        let mut statement = connection.prepare_cached(USED)?;
-        for used in uses {
-            statement.execute(rusqlite::params![
-                index_time(used.at),
-                used.kept_in,
-                used.partition.person,
-                used.partition.country,
-                used.partition.language,
-                used.partition.device,
-                used.method,
-                used.url,
-                used.vary_key,
-                used.replay_key,
-            ])?;
-        }
-        Ok(())
+        })
     }
 
     /// `request`'s entries in `partition` under `replay_key`, kept in
@@ -1351,7 +1259,7 @@ impl CacheFile {
     ) -> Result<(), ResponseCacheError> {
         self.write_body(&entry.body_sha256, body)?;
         let let_go = sqlite_store::immediate(connection, |connection| {
-            self.flush(connection)?;
+            self.uses.flush(connection)?;
             if let Some(oldest) = entry.stored.fetched_at.checked_sub(bounds.max_age_ceiling) {
                 connection
                     .prepare_cached("DELETE FROM entries WHERE fetched_at < ?1")?
@@ -1458,13 +1366,6 @@ impl CacheFile {
         Ok(())
     }
 
-    fn busy_timeout(&self) -> Duration {
-        self.settings.as_ref().map_or_else(
-            || crate::waits::Waits::catalog_defaults().store_busy,
-            |settings| settings.waits_now().store_busy,
-        )
-    }
-
     /// A connection to the index opened with `access`, waiting up to the
     /// derived busy timeout where SQLite answers busy.
     fn connect(&self, access: Access) -> Result<Connection, ResponseCacheError> {
@@ -1472,7 +1373,7 @@ impl CacheFile {
             .connect(access)
             .map_err(|error: rusqlite::Error| self.failed(&error))?;
         connection
-            .busy_timeout(self.busy_timeout())
+            .busy_timeout(Settings::waits_or_default(self.settings.as_ref()).store_busy)
             .map_err(|error: rusqlite::Error| self.failed(&error))?;
         Ok(connection)
     }
@@ -1500,7 +1401,7 @@ impl StoreFile for CacheFile {
             .open(&Opening {
                 folder: Folder::Make,
                 access: Access::Create,
-                wait: Wait::Busy(self.busy_timeout()),
+                wait: Wait::Busy(Settings::waits_or_default(self.settings.as_ref()).store_busy),
                 durability: DURABILITY,
                 counting: None,
                 schema: Some(Schema {

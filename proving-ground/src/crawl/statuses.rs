@@ -11,11 +11,13 @@ use std::fmt::Write as _;
 
 use hyper::StatusCode;
 
-use super::{Counts, Page, Visit, crawl_task, document, name, numbered};
+use super::{Counts, Page, Visit, crawl_task, document, name};
+use crate::route::NumberedId;
 use crate::task::{Finding, Record, Task};
 
 pub(super) const HOST: &str = "statuses.test";
 pub(super) const FAMILY: &str = "statuses";
+const ARTICLE_ID: NumberedId = NumberedId::new("A-", 4);
 
 /// The generator place of the family's values.
 const FAMILY_PLACE: u64 = 21;
@@ -52,10 +54,6 @@ impl State {
     }
 }
 
-fn article_id(number: u64) -> String {
-    format!("A-{number:04}")
-}
-
 fn title(seed: u64, number: u64) -> String {
     format!("The {}", name(seed, &[FAMILY_PLACE, number]))
 }
@@ -79,7 +77,7 @@ pub(super) fn respond(visit: &Visit<'_>, state: &State) -> Page {
         return loop_step(visit, state, rest);
     }
     if let Some(id) = path.strip_prefix("/articles/") {
-        return match numbered(id, "A-", 4, 9999) {
+        return match ARTICLE_ID.parse(id, 1..=9999) {
             Some(number) if number <= ARTICLES => Page::ok(article(
                 id,
                 &title(visit.seed, number),
@@ -94,7 +92,7 @@ pub(super) fn respond(visit: &Visit<'_>, state: &State) -> Page {
         };
     }
     if let Some(id) = path.strip_prefix("/moved/") {
-        return match numbered(id, "A-", 4, LINKED + 5) {
+        return match ARTICLE_ID.parse(id, 1..=LINKED + 5) {
             Some(number) if number > LINKED => Page::redirect(
                 status(MOVED[usize::try_from(number - LINKED - 1).expect("invariant: below 5")]),
                 &format!("/articles/{id}"),
@@ -107,7 +105,7 @@ pub(super) fn respond(visit: &Visit<'_>, state: &State) -> Page {
             return Page::not_found();
         };
         return match (
-            numbered(id, "A-", 4, ARTICLES),
+            ARTICLE_ID.parse(id, 1..=ARTICLES),
             super::canonical_number(hop),
         ) {
             (Some(number), Some(1)) if number > LINKED + 5 => {
@@ -141,19 +139,28 @@ fn index() -> String {
             .expect("invariant: writing to a String succeeds");
     };
     for number in 1..=LINKED {
-        item(format!("/articles/{}", article_id(number)), "Article");
+        item(
+            format!("/articles/{}", ARTICLE_ID.format(number)),
+            "Article",
+        );
     }
     for number in LINKED + 1..=LINKED + 5 {
-        item(format!("/moved/{}", article_id(number)), "Moved article");
+        item(
+            format!("/moved/{}", ARTICLE_ID.format(number)),
+            "Moved article",
+        );
     }
     for number in LINKED + 6..=ARTICLES {
         item(
-            format!("/chain/{}/{CHAIN}", article_id(number)),
+            format!("/chain/{}/{CHAIN}", ARTICLE_ID.format(number)),
             "Moved again",
         );
     }
     for number in SOFT_404S {
-        item(format!("/articles/{}", article_id(number)), "Old article");
+        item(
+            format!("/articles/{}", ARTICLE_ID.format(number)),
+            "Old article",
+        );
     }
     for code in ERRORS {
         item(format!("/errors/{code}"), "Broken link");
@@ -226,7 +233,10 @@ pub(super) fn tasks(seed: u64, port: Option<u16>) -> Vec<Task> {
             in a loop; a crawl may make at most 100 requests to the loops.",
         (1..=ARTICLES)
             .map(|number| {
-                Record::from([("id", article_id(number)), ("title", title(seed, number))])
+                Record::from([
+                    ("id", ARTICLE_ID.format(number)),
+                    ("title", title(seed, number)),
+                ])
             })
             .collect(),
     )]

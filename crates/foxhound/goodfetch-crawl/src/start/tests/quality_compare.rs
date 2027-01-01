@@ -127,6 +127,58 @@ fn disabled_performs_zero_reads_and_invalid_params_are_refused() {
     assert_eq!(bad_bps["error"]["code"], json!(-32602), "{bad_bps}");
 }
 
+#[test]
+fn field_discovery_includes_null_only_and_historical_fields() {
+    let env = TestEnv::new();
+    let site = MemorySite::new(|_| Page::html("<html><body>ok</body></html>"));
+    let engine = engine_with(site.tiers());
+    let reply = crawl_on(
+        &engine,
+        || default_dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            run_records_crawl(client, "earlier", vec![json!({"retired": 0})], None).await;
+            run_records_crawl(
+                client,
+                "latest",
+                vec![json!({"empty": null, "active": false})],
+                None,
+            )
+            .await;
+            client
+                .call(
+                    "run.compare_quality",
+                    json!({"run_id": "latest", "history_run_ids": ["earlier"]}),
+                    &mut |_| Reply::Silent,
+                )
+                .await
+        },
+    )
+    .0;
+
+    let fields = reply["result"]["field_coverage"]
+        .as_array()
+        .expect("field coverage");
+    let counts: Vec<_> = fields
+        .iter()
+        .map(|field| {
+            json!([
+                field["field"],
+                field["numerator"],
+                field["baseline_numerator"]
+            ])
+        })
+        .collect();
+    assert_eq!(
+        counts,
+        [
+            json!(["active", 1, 0]),
+            json!(["empty", 0, 0]),
+            json!(["retired", 0, 1])
+        ],
+        "{reply}"
+    );
+}
+
 /// Complete population vs sample (warn-only), disappearing field vs wrong-but-present
 /// value on the same job size, and deterministic just-below / at / above boundary checks.
 #[test]

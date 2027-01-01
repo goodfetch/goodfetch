@@ -7,13 +7,18 @@
 use std::fmt::Write as _;
 
 use crate::generator;
-use crate::task::{self, Effect, Entry, Expected, Kind, Record, Task};
+use crate::route::{NumberedId, canonical_number};
+use crate::task::{Effect, Expected, Kind, Record, Task, TaskFamily};
 
 /// The host name the family is served on, which tests map to loopback with
 /// the `resolve` setting (ADR 0059).
 pub(crate) const HOST: &str = "catalog.test";
 
-const FAMILY: &str = "catalog";
+const FAMILY: TaskFamily = TaskFamily {
+    host: HOST,
+    name: "catalog",
+};
+const PRODUCT_ID: NumberedId = NumberedId::new("P-", 4);
 
 const LISTING_PAGES: u64 = 10;
 const PRODUCTS_PER_PAGE: u64 = 10;
@@ -54,7 +59,7 @@ fn product(seed: u64, number: u64) -> Product {
     let noun = NOUNS[index(draw(NOUN_PLACE, NOUNS.len() as u64))];
     let cents = 100 + draw(PRICE_PLACE, 99_900);
     Product {
-        id: product_id(number),
+        id: PRODUCT_ID.format(number),
         name: format!("{adjective} {noun}"),
         price: format!("{}.{:02}", cents / 100, cents % 100),
     }
@@ -62,10 +67,6 @@ fn product(seed: u64, number: u64) -> Product {
 
 fn index(value: u64) -> usize {
     usize::try_from(value).expect("invariant: a word index is below 16")
-}
-
-fn product_id(number: u64) -> String {
-    format!("P-{number:04}")
 }
 
 /// The page at `path` for `seed`, generated on request; `None` when the
@@ -88,12 +89,7 @@ pub(crate) fn page(seed: u64, path: &str) -> Option<String> {
 
 /// The number of the product `P-NNNN`, if the family has it.
 fn product_number(id: &str) -> Option<u64> {
-    let digits = id.strip_prefix("P-")?;
-    let number = digits.parse::<u64>().ok()?;
-    (digits.len() == 4
-        && digits.bytes().all(|byte| byte.is_ascii_digit())
-        && (1..=PRODUCTS).contains(&number))
-    .then_some(number)
+    PRODUCT_ID.parse(id, 1..=PRODUCTS)
 }
 
 /// Places an order from the order form's body (`product=P-NNNN`, form
@@ -116,12 +112,6 @@ pub(crate) fn order(body: &[u8]) -> Option<(Effect, String)> {
         },
         page,
     ))
-}
-
-/// A number written without a sign or leading zeros, so each page has one URL.
-fn canonical_number(text: &str) -> Option<u64> {
-    let number = text.parse::<u64>().ok()?;
-    (number.to_string() == text).then_some(number)
 }
 
 fn listing_page(seed: u64, page: u64) -> String {
@@ -173,67 +163,45 @@ fn order_page(seed: u64, number: u64) -> String {
     )
 }
 
-/// The host name of the family's task `ordinal`, on which the task's pages
-/// are served: `1.catalog.test` for `catalog/1`.
-fn task_host(ordinal: u32) -> String {
-    format!("{ordinal}.{HOST}")
-}
-
 /// The family's tasks for `seed`, their start URLs on their own host names
 /// and `port`, or on no port when `tasks` lists them without serving.
 /// Ordinals are append-only: a new task takes the next one, and
 /// a removed one is never reused (ADR 0063).
 pub(crate) fn tasks(seed: u64, port: Option<u16>) -> Vec<Task> {
-    let origin = |ordinal| task::origin(&task_host(ordinal), port);
     let extracted = 1 + generator::below(seed, &[FAMILY_PLACE, 0, EXTRACT_PLACE], PRODUCTS);
     let ordered = 1 + generator::below(seed, &[FAMILY_PLACE, 0, ORDER_PLACE], PRODUCTS);
     vec![
-        Task {
-            host: task_host(1),
-            entry: Entry {
-                id: format!("{FAMILY}/1"),
-                family: FAMILY,
-                kind: Kind::Crawl,
-                start_url: format!("{}/catalog/1", origin(1)),
-                description: "Crawl the catalog from its first listing page, following each page's \
-                    Next link, and return one Record per product, read from its product page, \
-                    with the fields `id`, `name` and `price`.",
-                account: None,
-                time_steps: None,
+        FAMILY.at_path(
+            1,
+            port,
+            Kind::Crawl,
+            "/catalog/1",
+            "Crawl the catalog from its first listing page, following each page's \
+                Next link, and return one Record per product, read from its product page, \
+                with the fields `id`, `name` and `price`.",
+            |_| Expected::records((1..=PRODUCTS).map(|number| record(seed, number)).collect()),
+        ),
+        FAMILY.at_path(
+            2,
+            port,
+            Kind::Extract,
+            &format!("/products/{}", PRODUCT_ID.format(extracted)),
+            "Extract the product this page shows as one Record with the fields \
+                `id`, `name` and `price`.",
+            |_| Expected::records(vec![record(seed, extracted)]),
+        ),
+        FAMILY.at_path(
+            3,
+            port,
+            Kind::Submit,
+            &format!("/products/{}/order", PRODUCT_ID.format(ordered)),
+            "Order the product this page offers, once, through its order form.",
+            |_| {
+                Expected::effects(vec![Effect::Order {
+                    product: PRODUCT_ID.format(ordered),
+                }])
             },
-            expected: Expected::records(
-                (1..=PRODUCTS).map(|number| record(seed, number)).collect(),
-            ),
-        },
-        Task {
-            host: task_host(2),
-            entry: Entry {
-                id: format!("{FAMILY}/2"),
-                family: FAMILY,
-                kind: Kind::Extract,
-                start_url: format!("{}/products/{}", origin(2), product_id(extracted)),
-                description: "Extract the product this page shows as one Record with the fields \
-                    `id`, `name` and `price`.",
-                account: None,
-                time_steps: None,
-            },
-            expected: Expected::records(vec![record(seed, extracted)]),
-        },
-        Task {
-            host: task_host(3),
-            entry: Entry {
-                id: format!("{FAMILY}/3"),
-                family: FAMILY,
-                kind: Kind::Submit,
-                start_url: format!("{}/products/{}/order", origin(3), product_id(ordered)),
-                description: "Order the product this page offers, once, through its order form.",
-                account: None,
-                time_steps: None,
-            },
-            expected: Expected::effects(vec![Effect::Order {
-                product: product_id(ordered),
-            }]),
-        },
+        ),
     ]
 }
 

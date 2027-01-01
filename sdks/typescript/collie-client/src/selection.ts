@@ -1,8 +1,6 @@
 // Multi-Run planning, review, start, inspection, stopping, and Needs you
 // ordering (ADR 0081, #4832, #4833).
-// Composes existing catalog operations (`run.start`, `recipe.start`,
-// `catalog_run.start`, `run.list`, `run.report`, `run.stop`) without inventing
-// hidden retries or leaking inaccessible Run data.
+import type { StartOptions } from "./client-connection.ts";
 import type { Connection } from "./connection.ts";
 import { errorOfReply } from "./errors.ts";
 import {
@@ -493,7 +491,7 @@ export interface StartSelectionOptions {
 export type StartRunOutcome = StartEntryOutcome<Run>;
 
 /** Builds a client-side `invalid_params` `ProgramError` for selection mutations and review checks. */
-export function invalidSelectionParams(
+function invalidSelectionParams(
   operation: string,
   message: string,
   fix: string,
@@ -579,7 +577,7 @@ export function classifyStartError(
 }
 
 /** Validates a review's `(selectionId, revision)` and Run ID uniqueness before any wire call. */
-export function verifyReviewHeader(
+function verifyReviewHeader(
   currentId: string,
   currentRevision: number,
   reviewId: string,
@@ -619,14 +617,36 @@ interface StoredSelectionEntry<TSpec> {
   spec: TSpec;
 }
 
-/**
- * Shared abstract base for `RunSelection` and Foxhound's `CrawlSelection`:
- * holds distinct planned ULID Run IDs, isolated entries, monotonic `revision`
- * tracking, and `(selectionId, revision)` review verification once.
- */
+interface PlannedEntry<TSpec> {
+  readonly position: number;
+  readonly runId: string;
+  readonly spec: TSpec;
+}
+
+interface ReviewedSelection<TSpec> {
+  readonly selectionId: string;
+  readonly revision: number;
+  readonly planned: readonly PlannedEntry<TSpec>[];
+}
+
+interface DispatchOptions<TSpec> extends Pick<
+  StartSelectionOptions,
+  "maxConcurrency" | "signal" | "dispatchTimeout"
+> {
+  readonly authorize?:
+    | ((planned: PlannedEntry<TSpec>) => DispatchDecision | Promise<DispatchDecision>)
+    | undefined;
+}
+
+type StartEntry<TSpec, TRun> = (
+  planned: PlannedEntry<TSpec>,
+  dispatch: Pick<StartOptions, "signal" | "resend" | "dispatchTimeout" | "onDispatch">,
+) => Promise<TRun>;
+
+/** Each review isolates its entries and expires on the next selection edit. */
 export abstract class BaseSelection<
   TInput extends IsolatedSelectionFields,
-  TIsolated extends IsolatedSelectionFields & {
+  TIsolated extends TInput & {
     readonly credentials: Readonly<Record<string, string>>;
     readonly effectApprovals: readonly string[];
   },
@@ -635,14 +655,9 @@ export abstract class BaseSelection<
   #revision = 0;
   readonly #entries: StoredSelectionEntry<TIsolated>[] = [];
   readonly #isolate: (spec: TInput) => TIsolated;
-  readonly #clone: (spec: TIsolated) => TIsolated;
 
-  protected constructor(
-    isolate: (spec: TInput) => TIsolated,
-    clone: (spec: TIsolated) => TIsolated,
-  ) {
+  protected constructor(isolate: (spec: TInput) => TIsolated) {
     this.#isolate = isolate;
-    this.#clone = clone;
   }
 
   /** Unique identifier of this selection. */
@@ -745,6 +760,7 @@ export abstract class BaseSelection<
 
   /** Snapshots all currently selected entries with `(selectionId, revision)` and their distinct planned Run IDs. */
   review(): {
+    // Keep this type inline so consumers can emit declarations for an inferred review.
     readonly selectionId: string;
     readonly revision: number;
     readonly planned: readonly {
@@ -753,18 +769,14 @@ export abstract class BaseSelection<
       readonly spec: TIsolated;
     }[];
   } {
-    const planned: {
-      readonly position: number;
-      readonly runId: string;
-      readonly spec: TIsolated;
-    }[] = [];
+    const planned: PlannedEntry<TIsolated>[] = [];
     for (let position = 0; position < this.#entries.length; position += 1) {
       const entry = this.#entries[position];
       if (entry !== undefined && entry.selected) {
         planned.push({
           position,
           runId: entry.runId,
-          spec: this.#clone(entry.spec),
+          spec: this.#isolate(entry.spec),
         });
       }
     }
@@ -788,6 +800,43 @@ export abstract class BaseSelection<
       review.revision,
       review.planned.map((entry) => entry.runId),
     );
+  }
+
+  /** Verify once, then check permission only when a concurrency slot opens. */
+  protected async startReviewed<TRun>(
+    review: ReviewedSelection<TIsolated>,
+    options: DispatchOptions<TIsolated>,
+    start: StartEntry<TIsolated, TRun>,
+  ): Promise<readonly StartEntryOutcome<TRun>[]> {
+    this.verifyReview(review);
+    const entries = review.planned;
+    const { maxConcurrency, signal: selectionSignal } = options;
+    const limit =
+      maxConcurrency !== undefined && maxConcurrency >= 1 ? Math.trunc(maxConcurrency) : 1;
+    const outcomes = Array.from<StartEntryOutcome<TRun>>({ length: entries.length });
+    let next = 0;
+    const runSlot = async (): Promise<void> => {
+      while (next < entries.length) {
+        const index = next;
+        next += 1;
+        const planned = entries[index];
+        if (planned === undefined) {
+          return;
+        }
+        // The original signal still cancels queued entries if the caller replaces options.signal.
+        const cancelled = isAborted(selectionSignal) || isAborted(options.signal);
+        outcomes[index] = cancelled
+          ? {
+              kind: "unsent",
+              position: planned.position,
+              runId: planned.runId,
+              reason: { kind: "cancelled" },
+            }
+          : await dispatchSelectionEntry(planned, options, start);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(limit, entries.length) }, runSlot));
+    return outcomes;
   }
 
   #requirePosition(operation: string, position: number): void {
@@ -842,32 +891,12 @@ export type StartEntryOutcome<TRun> =
       readonly error: unknown;
     };
 
-/**
- * Dispatches one reviewed selection entry with pre-dispatch cancellation and
- * authorization rechecks, `onDispatch` tracking, and exact outcome
- * classification (`started`, `unsent`, `refused`, `uncertain`).
- */
-export async function dispatchSelectionEntry<
-  TPlanned extends { readonly position: number; readonly runId: string },
-  TRun,
->(
-  planned: TPlanned,
-  options: {
-    readonly signal?: AbortSignal | undefined;
-    readonly authorize?:
-      | ((planned: TPlanned) => DispatchDecision | Promise<DispatchDecision>)
-      | undefined;
-  },
-  send: (onDispatch: () => void) => Promise<TRun>,
+/** Authorization runs outside the send error classifier. */
+async function dispatchSelectionEntry<TSpec, TRun>(
+  planned: PlannedEntry<TSpec>,
+  options: DispatchOptions<TSpec>,
+  start: StartEntry<TSpec, TRun>,
 ): Promise<StartEntryOutcome<TRun>> {
-  if (isAborted(options.signal)) {
-    return {
-      kind: "unsent",
-      position: planned.position,
-      runId: planned.runId,
-      reason: { kind: "cancelled" },
-    };
-  }
   if (options.authorize !== undefined) {
     const decision = await options.authorize(planned);
     if (decision.kind === "deny") {
@@ -881,8 +910,13 @@ export async function dispatchSelectionEntry<
   }
   let dispatched = false;
   try {
-    const run = await send(() => {
-      dispatched = true;
+    const run = await start(planned, {
+      signal: options.signal,
+      resend: false,
+      dispatchTimeout: options.dispatchTimeout,
+      onDispatch: () => {
+        dispatched = true;
+      },
     });
     return {
       kind: "started",
@@ -921,54 +955,6 @@ export async function dispatchSelectionEntry<
       }
     }
   }
-}
-
-/**
- * Runs `task` across `items` with bounded `maxConcurrency`, preserving input
- * order and passing through cooperative cancellation before slots open.
- */
-export async function runSelectionWithConcurrency<TItem, TOutcome>(
-  items: readonly TItem[],
-  maxConcurrency: number | undefined,
-  signal: AbortSignal | undefined,
-  makeCancelled: (item: TItem) => TOutcome,
-  task: (item: TItem) => Promise<TOutcome>,
-): Promise<readonly TOutcome[]> {
-  if (items.length === 0) {
-    return [];
-  }
-  const limit = Math.max(1, Math.trunc(maxConcurrency ?? 1));
-  if (limit === 1) {
-    const outcomes: TOutcome[] = [];
-    for (const item of items) {
-      if (isAborted(signal)) {
-        outcomes.push(makeCancelled(item));
-      } else {
-        outcomes.push(await task(item));
-      }
-    }
-    return outcomes;
-  }
-
-  const outcomes = Array.from<TOutcome>({ length: items.length });
-  let nextIndex = 0;
-  const runSlot = async (): Promise<void> => {
-    for (;;) {
-      const index = nextIndex;
-      if (index >= items.length) {
-        return;
-      }
-      nextIndex += 1;
-      const item = items[index];
-      if (item === undefined) {
-        return;
-      }
-      outcomes[index] = isAborted(signal) ? makeCancelled(item) : await task(item);
-    }
-  };
-  const slotCount = Math.min(limit, items.length);
-  await Promise.all(Array.from({ length: slotCount }, () => runSlot()));
-  return outcomes;
 }
 
 function cloneSelectedRunKind(kind: SelectedRunKind): SelectedRunKind {
@@ -1025,7 +1011,7 @@ function isolateRunSpec(spec: SelectedRunSpec): IsolatedRunSpec {
  */
 export class RunSelection extends BaseSelection<SelectedRunSpec, IsolatedRunSpec> {
   constructor() {
-    super(isolateRunSpec, isolateRunSpec);
+    super(isolateRunSpec);
   }
 
   /**
@@ -1041,55 +1027,39 @@ export class RunSelection extends BaseSelection<SelectedRunSpec, IsolatedRunSpec
     connection: Connection,
     options: StartSelectionOptions = {},
   ): Promise<readonly StartRunOutcome[]> {
-    this.verifyReview(review);
-    return runSelectionWithConcurrency(
-      review.planned,
-      options.maxConcurrency,
-      options.signal,
-      (planned): StartRunOutcome => ({
-        kind: "unsent",
-        position: planned.position,
+    return this.startReviewed(review, options, (planned, dispatch) => {
+      const common = {
         runId: planned.runId,
-        reason: { kind: "cancelled" },
-      }),
-      (planned) =>
-        dispatchSelectionEntry(planned, options, (onDispatch) => {
-          const common = {
-            runId: planned.runId,
-            tags: planned.spec.tags,
-            limits: planned.spec.limits,
-            settings: planned.spec.settings,
-            recording: planned.spec.recording,
-            timeout: planned.spec.timeout,
-            groupMember: planned.spec.groupMember,
-            signal: options.signal,
-            resend: false,
-            dispatchTimeout: options.dispatchTimeout,
-            onDispatch,
-          };
-          switch (planned.spec.kind.kind) {
-            case "run":
-              return connection.start({
-                ...common,
-                plan: planned.spec.kind.plan,
-                acceptPluginChange: planned.spec.kind.acceptPluginChange,
-              });
-            case "recipe":
-              return connection.startRecipe(planned.spec.kind.recipe, {
-                ...common,
-                detached: planned.spec.kind.detached,
-              });
-            case "catalogRun":
-              return connection.startCatalogRun(planned.spec.kind.target, {
-                ...common,
-                detached: planned.spec.kind.detached,
-              });
-            default: {
-              const exhaustive: never = planned.spec.kind;
-              return exhaustive;
-            }
-          }
-        }),
-    );
+        tags: planned.spec.tags,
+        limits: planned.spec.limits,
+        settings: planned.spec.settings,
+        recording: planned.spec.recording,
+        timeout: planned.spec.timeout,
+        groupMember: planned.spec.groupMember,
+        ...dispatch,
+      };
+      switch (planned.spec.kind.kind) {
+        case "run":
+          return connection.start({
+            ...common,
+            plan: planned.spec.kind.plan,
+            acceptPluginChange: planned.spec.kind.acceptPluginChange,
+          });
+        case "recipe":
+          return connection.startRecipe(planned.spec.kind.recipe, {
+            ...common,
+            detached: planned.spec.kind.detached,
+          });
+        case "catalogRun":
+          return connection.startCatalogRun(planned.spec.kind.target, {
+            ...common,
+            detached: planned.spec.kind.detached,
+          });
+        default: {
+          const exhaustive: never = planned.spec.kind;
+          return exhaustive;
+        }
+      }
+    });
   }
 }

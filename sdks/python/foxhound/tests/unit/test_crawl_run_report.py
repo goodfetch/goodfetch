@@ -65,13 +65,16 @@ def _expect_idle(progress: CrawlRunProgress | None) -> None:
 def _expect_stopped(report: CrawlRunReport) -> None:
     """The report the script answers: stopped, `incomplete` by a cap, totals."""
     assert report.stop_reason is not None
+    stopped = report.stop_reason.root
+    assert stopped.kind == "abort"
+    assert stopped.by == "program"
+    assert stopped.person is None
     assert report.completeness_reasons is not None
     assert report.checkpoint is not None
     assert report.requests is not None
     assert report.records is not None
     assert (
         report.lifecycle,
-        report.stop_reason.model_dump(exclude_none=True),
         report.completeness,
         [(reason.code, reason.count) for reason in report.completeness_reasons],
         report.ended_at,
@@ -84,7 +87,6 @@ def _expect_stopped(report: CrawlRunReport) -> None:
         report.learned_rules,
     ) == (
         "stopped",
-        {"kind": "abort", "by": "program"},
         "incomplete",
         [("crawl.max_requests", 1)],
         STOPPED_AT,

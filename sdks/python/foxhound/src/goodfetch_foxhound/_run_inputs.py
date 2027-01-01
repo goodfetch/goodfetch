@@ -1,26 +1,20 @@
-"""Shared Run-input preparation for Foxhound Run-opening entry points (#5128).
-
-Normalizes common Run-level inputs for direct read (`crawl.read`), indexed
-batch start (`batch.start`), and crawl start (`crawl.start`): converts
-Checkpoint paths uniformly via `os.fspath` (rejecting `bytes` paths cleanly),
-preserves ADR 0080's three-state `timeout` semantics, encodes `limits` and
-wire `settings`, emits once-per-process deprecated-Settings warnings
-attributed to the user's call site before awaiting Response recording
-preparation, derives `record_path` when recording mode is `record`, and
-attaches the Connection's project settings and `detached` flag.
-"""
+"""Run inputs shared by direct reads, batches and crawls."""
 
 from __future__ import annotations
 
 import inspect
 import os
 import warnings
-from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
-from goodfetch_collie_client import markers as _collie_markers
-from goodfetch_collie_client.generated.models import RecordingMode
+from goodfetch_collie_client._runtime import deprecated_setting_warnings
+from goodfetch_collie_client.generated.models import (
+    RecordingMode,
+    RunFinishParams,
+    RunInstance,
+    RunStopParams,
+)
 from goodfetch_collie_client.handle import NotGiven, not_given, timeout_of
 from goodfetch_collie_client.limits import limit_list
 from goodfetch_collie_client.settings import settings_on_wire
@@ -30,14 +24,53 @@ from goodfetch_foxhound.generated.settings import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Mapping
     from datetime import timedelta
 
     from goodfetch_collie_client.connection import ClientConnection
-    from goodfetch_collie_client.generated.models import Recording
+    from goodfetch_collie_client.generated.models import Recording, RunId
     from goodfetch_collie_client.limits import Limits
+    from pydantic import BaseModel
 
     from goodfetch_foxhound.generated.settings import CrawlSettings
+
+
+FINISH_TIMEOUT_SETTING = "timeout.run"
+STOP_TIMEOUT_SETTING = "timeout.close"
+
+
+def wire_model(model: BaseModel) -> dict[str, object]:
+    """`model` as the wire spells it, a field left unset left out."""
+    return model.model_dump(
+        mode="json", by_alias=True, exclude_unset=True, warnings=False
+    )
+
+
+def finish_params(
+    run_id: RunId, timeout: timedelta | NotGiven | None
+) -> RunFinishParams:
+    """The Run lifetime bounds finish unless the caller supplied a timeout."""
+    params = RunFinishParams(run_id=run_id)
+    if not isinstance(timeout, NotGiven):
+        params.timeout = timeout_of(timeout, FINISH_TIMEOUT_SETTING)
+    return params
+
+
+def stop_params(
+    run_id: RunId,
+    timeout: timedelta | NotGiven | None,
+    *,
+    expected_instance: str | NotGiven | None = not_given,
+) -> RunStopParams:
+    """Stop has a close deadline and an optional expected Run instance."""
+    params = RunStopParams(run_id=run_id)
+    if not isinstance(timeout, NotGiven):
+        params.timeout = timeout_of(timeout, STOP_TIMEOUT_SETTING)
+    if not isinstance(expected_instance, NotGiven):
+        params.expected_instance = (
+            None if expected_instance is None else RunInstance(expected_instance)
+        )
+    return params
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,58 +111,22 @@ def capture_caller_site() -> CallerSite | None:
         del caller
 
 
-def _sets(settings: Mapping[str, object], key: str) -> bool:
-    """Whether `settings`, nested by segment, set the dotted `key`."""
-    *areas, last = key.split(".")
-    level = settings
-    for segment in areas:
-        inner = level.get(segment)
-        if not isinstance(inner, Mapping):
-            return False
-        level = cast("Mapping[str, object]", inner)
-    return last in level
-
-
 def _warn_deprecated_settings(
     settings: Mapping[str, object] | None,
     caller_site: CallerSite | None,
 ) -> None:
-    """Warns once per process for each deprecated key set, at the caller's line.
-
-    Deduplicates against `goodfetch_collie_client.markers`'s canonical process
-    registry (ADR 0099) while attributing explicitly to the user's call site so
-    Python's default `__main__` `DeprecationWarning` filter works across both
-    multi-frame async helpers and sync `PrivateLoop` thread hops without
-    altering `goodfetch_collie_client.markers` (which hardcodes `stacklevel=4`).
-    """
-    if settings is None:
-        return
-    # Share ADR 0099 once-per-process dedup with `goodfetch_collie_client.markers`
-    # so Collie and Foxhound operations never warn twice for the same setting key.
-    lock = _collie_markers._lock  # pyright: ignore[reportPrivateUsage]
-    warned = _collie_markers._warned  # pyright: ignore[reportPrivateUsage]
-    site: CallerSite | None = caller_site
-    site_resolved = caller_site is not None
-    for key, text in FOXHOUND_DEPRECATED_SETTINGS.items():
-        if not _sets(settings, key):
-            continue
-        marker_key = ("deprecated setting", key)
-        with lock:
-            if marker_key in warned:
-                continue
-            warned.add(marker_key)
-        if not site_resolved:
-            site = capture_caller_site()
-            site_resolved = True
-        message = f"The setting `{key}` is deprecated. {text}"
-        if site is not None:
+    """Keep Python's __main__ filter working across the PrivateLoop thread hop."""
+    for message in deprecated_setting_warnings(settings, FOXHOUND_DEPRECATED_SETTINGS):
+        if caller_site is None:
+            caller_site = capture_caller_site()
+        if caller_site is not None:
             warnings.warn_explicit(
                 message,
                 DeprecationWarning,
-                site.filename,
-                site.lineno,
-                module=site.module,
-                registry=site.registry,
+                caller_site.filename,
+                caller_site.lineno,
+                module=caller_site.module,
+                registry=caller_site.registry,
             )
         else:
             warnings.warn(message, DeprecationWarning, stacklevel=2)

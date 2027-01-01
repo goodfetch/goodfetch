@@ -31,6 +31,7 @@ from goodfetch_collie_client._trace_context import (
 from goodfetch_collie_client._trace_context import (
     extract as extract_trace_context,
 )
+from goodfetch_collie_client.markers import deprecated_setting_warnings
 from goodfetch_collie_client.sequence import StreamReading
 
 __all__ = [
@@ -43,6 +44,7 @@ __all__ = [
     "StreamReading",
     "TraceContext",
     "declared_handlers",
+    "deprecated_setting_warnings",
     "edit_distance",
     "extract_trace_context",
     "object_members",

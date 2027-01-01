@@ -27,7 +27,7 @@ use goodfetch_protocol::convert::{ConvertParams, ConvertResult, DOCUMENT_CONVERT
 use goodfetch_protocol::jsonrpc::META;
 use goodfetch_protocol::log::{CONNECTION_SET_LOG_LEVEL, LogLevel, LogLevelSet, SetLogLevelParams};
 use goodfetch_protocol::page::CHUNK;
-use goodfetch_protocol::settings::{ProjectSettings, TIMEOUT_CLOSE};
+use goodfetch_protocol::settings::{ProjectSettings, TIMEOUT_CLOSE_DEFAULT};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::runtime::Handle;
@@ -170,12 +170,7 @@ impl ClientConnection {
 
     /// The call of `method` with `params`, whose reply reads as `T`.
     pub fn call<T: DeserializeOwned>(&self, method: &str, params: &impl Serialize) -> Call<T> {
-        Call::new(
-            self.sender(),
-            self.redirect_slot(),
-            method,
-            typed_params(method, params),
-        )
+        self.0.call(method, params)
     }
 
     /// The raw call of `operation` (ADR 0099), its params and its result
@@ -216,14 +211,7 @@ impl ClientConnection {
         params: &impl Serialize,
         item: &'static str,
     ) -> EventStream<T> {
-        EventStream::open(
-            self.sender(),
-            self.redirect_slot(),
-            method,
-            typed_params(method, params),
-            item,
-            Box::new(|data| serde_json::from_value(data).map_err(Error::shape)),
-        )
+        self.0.stream(method, params, item)
     }
 
     /// Sends the call of `method` with `params`, a sequence whose items
@@ -469,7 +457,7 @@ impl ClientConnection {
         // any executor (ADR 0081).
         let bounded = {
             let _entered = self.0.0.handle.enter();
-            tokio::time::timeout(close_timeout(), self.close_unbounded())
+            tokio::time::timeout(TIMEOUT_CLOSE_DEFAULT, self.close_unbounded())
         };
         let closed = match bounded.await {
             Ok(closed) => closed,
@@ -776,14 +764,6 @@ impl Drop for Inner {
             self.tasks.close();
         }
     }
-}
-
-/// How long a close waits: `timeout.close`'s default (ADR 0078).
-pub(crate) fn close_timeout() -> Duration {
-    let millis = (TIMEOUT_CLOSE.default)()
-        .as_u64()
-        .expect("invariant: `timeout.close` defaults to a duration in milliseconds");
-    Duration::from_millis(millis)
 }
 
 /// `params` as the call sends them.

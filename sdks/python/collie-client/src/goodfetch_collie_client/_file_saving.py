@@ -65,7 +65,7 @@ if TYPE_CHECKING:
     from goodfetch_collie_client.connection import ClientConnection
 
 CHUNKS_AHEAD = 16
-"""How many `$/chunk` notifications the engine may send ahead of those written."""
+"""Maximum number of outstanding `$/chunk` credits per call."""
 
 BASE64_DECODE_SLICE_CHARS = 64 * 1024
 """Maximum base64 characters decoded per incremental write slice (48 KiB raw)."""
@@ -983,18 +983,15 @@ async def write_file_whole(
     await saving.finish()
 
 
-def _sole(failures: BaseExceptionGroup[BaseException]) -> BaseException:
-    """The one failure in `failures` once flattened, or the group if it has several."""
-    leaves: list[BaseException] = []
-    pending: list[BaseException] = [failures]
-    while pending:
-        failure = pending.pop()
-        if isinstance(failure, BaseExceptionGroup):
-            group = cast("BaseExceptionGroup[BaseException]", failure)
-            pending.extend(group.exceptions)
-        else:
-            leaves.append(failure)
-    return leaves[0] if len(leaves) == 1 else failures
+def stream_failure(failures: BaseExceptionGroup[BaseException]) -> BaseException:
+    """Unwrap a lone failure with its cause intact. Keep multiple failures grouped."""
+    group = failures
+    while len(group.exceptions) == 1:
+        failure = group.exceptions[0]
+        if not isinstance(failure, BaseExceptionGroup):
+            return failure
+        group = cast("BaseExceptionGroup[BaseException]", failure)
+    return failures
 
 
 def iter_decoded_base64_chunks(
@@ -1107,7 +1104,6 @@ async def _save_stream(
     sent_params: dict[str, object] = dict(params)
     if local:
         sent_params["path"] = str(await anyio.Path(given).absolute())
-    # Bounded by CHUNKS_AHEAD credits: never buffer unbounded chunks in memory.
     send, receive = anyio.create_memory_object_stream[str](max_buffer_size=CHUNKS_AHEAD)
     call_id: list[int] = []
     call_sent = anyio.Event()
@@ -1166,9 +1162,7 @@ async def _save_stream(
                 group.start_soon(write_chunks)
                 result = await make_call()
         except BaseExceptionGroup as failures:
-            # One failure ends the call and the writing both: it is raised as it was,
-            # its own cause kept.
-            failed = _sole(failures)
+            failed = stream_failure(failures)
         if failed is not None:
             raise failed
         members = object_members(result) or {}

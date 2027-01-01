@@ -549,9 +549,11 @@ impl Calls {
     /// the current link state (`relink_timed_out` while `Holding`, else
     /// `queue_timed_out`).
     fn fail_queued_deadline(&mut self, mut held: Held, expired_at: Instant, message: &'static str) {
-        let Some(deadline) = held.waiting.deadline.take() else {
-            return;
-        };
+        let deadline = held
+            .waiting
+            .deadline
+            .take()
+            .expect("invariant: a queued call expires only by its own deadline");
         self.deadlines.stop(held.waiting.timer_key.take());
         let id = held.waiting.permit.ticket.id;
         let elapsed_ms = elapsed_millis(deadline.started_at, expired_at);
@@ -606,19 +608,9 @@ impl Calls {
     fn expire(&mut self, ticket: Ticket) {
         let id = ticket.id;
         if let Some(mut held) = self.queued.remove(&ticket) {
-            tracing::debug!(target: logging::CLIENT, id, "a queued call timed out");
+            // The timer already fired, so its key can no longer be removed.
             held.waiting.timer_key = None;
-            let deadline = held
-                .waiting
-                .deadline
-                .take()
-                .expect("invariant: a queued call expires only by its own deadline");
-            let elapsed_ms = elapsed_millis(deadline.started_at, now());
-            held.waiting.fail(if self.in_flight.holding() {
-                Error::relink_timed_out(deadline.limit, elapsed_ms)
-            } else {
-                Error::queue_timed_out(deadline.limit, elapsed_ms)
-            });
+            self.fail_queued_deadline(held, now(), "a queued call timed out");
             return;
         }
         if let Some(call) = self.pending.remove(&id) {

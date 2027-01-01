@@ -1758,6 +1758,11 @@ type LockedScratch = (
 enum ExtractionCompareMockBackend {
     TitleOnly,
     FullBody,
+    Refused {
+        error: Option<&'static str>,
+        teardown_error: Option<&'static str>,
+    },
+    MissingReply,
     AfterCleanup(u32),
     CancelledAfterReply,
     #[cfg(target_os = "linux")]
@@ -1916,7 +1921,9 @@ impl goodfetch_bench::HostBackend for ExtractionCompareMockBackend {
         let pg = goodfetch_bench::proving_ground::ProvingGroundHandle::connect(pg_addr);
 
         let mut items = Vec::new();
-        if spec.scenario == "extraction" {
+        if spec.scenario == "extraction"
+            && !matches!(self, Self::Refused { .. } | Self::MissingReply)
+        {
             for idx in 1..=spec.expected_pages.max(1) {
                 let path = format!("/sites/{}/{idx}", spec.expected_pages.max(1));
                 let (status, body) = pg
@@ -1960,7 +1967,7 @@ impl goodfetch_bench::HostBackend for ExtractionCompareMockBackend {
             }
         }
 
-        let payload = goodfetch_bench::adapter::AdapterTrialOutput {
+        let mut payload = goodfetch_bench::adapter::AdapterTrialOutput {
             ok: true,
             error: None,
             pages_fetched: spec.expected_pages,
@@ -1980,11 +1987,25 @@ impl goodfetch_bench::HostBackend for ExtractionCompareMockBackend {
                 spec.timeout_ms,
             ),
         };
-        std::fs::write(
-            out_path,
-            serde_json::to_vec(&payload).expect("encode output"),
-        )
-        .expect("write adapter output");
+        if let Self::Refused {
+            error,
+            teardown_error,
+        } = self
+        {
+            payload.ok = false;
+            payload.error = error.map(str::to_owned);
+            payload.teardown_error = teardown_error.map(str::to_owned);
+            payload.pages_fetched = 0;
+            payload.browser_launched = false;
+            payload.http_client = None;
+        }
+        if !matches!(self, Self::MissingReply) {
+            std::fs::write(
+                out_path,
+                serde_json::to_vec(&payload).expect("encode output"),
+            )
+            .expect("write adapter output");
+        }
 
         #[cfg(target_os = "linux")]
         if let Self::WithReadOnlyScratch(profile) = self {

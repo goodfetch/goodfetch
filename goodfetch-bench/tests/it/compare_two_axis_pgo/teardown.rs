@@ -4,10 +4,11 @@ use std::fs;
 use std::path::Path;
 
 use goodfetch_bench::MicroError;
-use goodfetch_bench::compare::run_competitive_campaign_with_backend;
+use goodfetch_bench::compare::{CompareRequest, run_competitive_campaign_with_backend};
 #[cfg(target_os = "linux")]
 use goodfetch_bench::competitor::LifecycleKind;
 use goodfetch_bench::trial_schema::{Layer3TrialRecord, parse_ndjson};
+use goodfetch_test_support::TestEnv;
 use rstest::rstest;
 
 use super::{
@@ -25,43 +26,180 @@ pub(crate) fn retained(out: &Path) -> Vec<Layer3TrialRecord> {
     rows
 }
 
-#[rstest]
-#[case::reaped(Backend::AfterCleanup(0), 0, true)]
-#[case::still_live(Backend::AfterCleanup(2), 2, false)]
-#[case::cancelled(Backend::CancelledAfterReply, 0, false)]
-fn cold_survivor_count_after_cleanup_controls_dispatch(
-    #[case] backend: Backend,
-    #[case] remaining: u32,
-    #[case] continues: bool,
-) {
-    let tmp = tempfile::tempdir().unwrap();
-    let registry = tmp.path().join("registry");
-    write_scenario_stub_competitor(&registry, "stub-extractor", &["extraction"]);
+fn stub_request(tmp: &Path, scenario: &str) -> CompareRequest {
+    let registry = tmp.join("registry");
+    write_scenario_stub_competitor(&registry, "stub", &[scenario]);
     let mut req = make_stub_compare_request(
         &registry,
-        tmp.path(),
-        vec!["stub-extractor".to_owned()],
-        vec!["extraction".to_owned()],
+        tmp,
+        vec!["stub".to_owned()],
+        vec![scenario.to_owned()],
         Some("attempts.ndjson"),
         "attempts.lock",
     );
+    req.proving_ground_bin = goodfetch_test_support::tools().unwrap().proving_ground;
     req.blocks = 2;
+    req
+}
+
+#[rstest]
+#[case::browser("browser", "verified=0/151, missing=151")]
+#[case::extraction("extraction", "verified=0/2, missing=2")]
+fn partial_ledger_keeps_the_refusal_site_mismatch_and_worker_exit(
+    #[case] scenario: &str,
+    #[case] missing: &str,
+) {
+    let env = TestEnv::new();
+    let req = stub_request(env.folder(), scenario);
+    // The driver includes the worker shutdown in both fields.
+    let backend = Backend::Refused {
+        error: Some("opening refused; engine exited with exit status: 17"),
+        teardown_error: Some("engine exited with exit status: 17"),
+    };
+
+    let result = run_competitive_campaign_with_backend(&req, &backend);
+
+    let Err(MicroError::WorkerFailed { detail, .. }) = result else {
+        panic!("expected failed shutdown, got {:?}", result.as_ref().err())
+    };
+    assert_eq!(
+        detail,
+        "driver reported a teardown failure: engine exited with exit status: 17"
+    );
+    let rows = retained(req.ndjson_out.as_ref().unwrap());
+    let [failed] = rows.as_slice() else {
+        panic!("expected only the first dispatch");
+    };
+    assert_eq!(failed.wall_ms, 10.0);
+    assert_eq!(failed.usage.wall_seconds, 0.01);
+    assert_eq!(failed.usage.processes_observed, 1);
+    assert_eq!(failed.verified_results, 0);
+    assert_eq!(failed.false_success_count, 0);
+    assert!(!failed.oracle_ok);
+    assert!(!failed.same_work_ok);
+    let job = failed
+        .provenance
+        .as_ref()
+        .unwrap()
+        .workload
+        .as_ref()
+        .unwrap();
+    assert_eq!(job.adapter_reported_success, Some(false));
+    assert_eq!(job.traffic.as_ref().unwrap().case_requests, 0);
+    let reason = failed.failed_reason.as_deref().unwrap();
+    let witness = reason
+        .strip_prefix("opening refused; ")
+        .and_then(|rest| rest.strip_suffix(&format!("; {detail}")))
+        .unwrap_or_else(|| panic!("missing refusal or worker exit in {reason}"));
+    assert!(
+        witness.starts_with("server raw-visit witness (full log) failed: "),
+        "{reason}"
+    );
+    assert_eq!(witness.matches(missing).count(), 1, "{reason}");
+    assert_eq!(reason.matches("opening refused").count(), 1, "{reason}");
+    assert_eq!(reason.matches("exit status: 17").count(), 1, "{reason}");
+}
+
+#[rstest]
+#[case::refused(
+    Backend::Refused { error: Some("opening refused"), teardown_error: None },
+    "opening refused"
+)]
+#[case::unspecified(
+    Backend::Refused { error: None, teardown_error: None },
+    "adapter reported ok=false"
+)]
+#[case::missing(
+    Backend::MissingReply,
+    "cold adapter did not write `--out` file (termination=Exited { code: Some(0) })"
+)]
+fn ordinary_cold_failures_keep_the_job_and_site_diagnostics_and_continue(
+    #[case] backend: Backend,
+    #[case] primary: &str,
+) {
+    let env = TestEnv::new();
+    let req = stub_request(env.folder(), "extraction");
+
+    run_competitive_campaign_with_backend(&req, &backend).unwrap();
+
+    let out = req.ndjson_out.unwrap();
+    assert!(!out.with_extension("partial.ndjson").exists());
+    let rows = parse_ndjson(&fs::read_to_string(out).unwrap()).unwrap();
+    assert_eq!(rows.len(), 6, "two blocks on all three stub profiles");
+    for row in rows {
+        assert_eq!(row.verified_results, 0);
+        let reason = row.failed_reason.unwrap();
+        assert!(
+            reason.starts_with(&format!(
+                "{primary}; server raw-visit witness (full log) failed: verified=0/2, missing=2,"
+            )),
+            "{reason}"
+        );
+        assert!(!reason.contains("teardown"), "{reason}");
+    }
+}
+
+#[rstest]
+#[case::shutdown_only("exit 17", "driver reported a teardown failure: exit 17")]
+#[case::similar_text(
+    "refused before exit 17",
+    "refused before exit 17; driver reported a teardown failure: exit 17"
+)]
+fn only_the_repeated_shutdown_is_removed_from_the_driver_diagnostic(
+    #[case] error: &'static str,
+    #[case] expected: &str,
+) {
+    let env = TestEnv::new();
+    let req = stub_request(env.folder(), "raw");
+    let backend = Backend::Refused {
+        error: Some(error),
+        teardown_error: Some("exit 17"),
+    };
+
+    let result = run_competitive_campaign_with_backend(&req, &backend);
+
+    assert!(matches!(result, Err(MicroError::WorkerFailed { .. })));
+    let rows = retained(req.ndjson_out.as_ref().unwrap());
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].failed_reason.as_deref(), Some(expected));
+}
+
+#[rstest]
+#[case::reaped(Backend::AfterCleanup(0), 0, None)]
+#[case::still_live(
+    Backend::AfterCleanup(2),
+    2,
+    Some("2 surviving child process(es) after cleanup")
+)]
+#[case::cancelled(
+    Backend::CancelledAfterReply,
+    0,
+    Some("cold adapter failed after its reply: Cancelled")
+)]
+fn cold_survivor_count_after_cleanup_controls_dispatch(
+    #[case] backend: Backend,
+    #[case] remaining: u32,
+    #[case] interruption: Option<&str>,
+) {
+    let env = TestEnv::new();
+    let req = stub_request(env.folder(), "extraction");
     let result = run_competitive_campaign_with_backend(&req, &backend);
     let out = req.ndjson_out.unwrap();
-    if continues {
+    let Some(interruption) = interruption else {
         result.unwrap();
         assert!(!out.with_extension("partial.ndjson").exists());
         let rows = parse_ndjson(&fs::read_to_string(out).unwrap()).unwrap();
         assert!(rows.len() >= 2);
         assert!(rows.iter().all(|row| row.verified_results == 2));
         return;
-    }
+    };
     assert!(matches!(result, Err(MicroError::WorkerFailed { .. })));
     let rows = retained(&out);
     let [failed] = rows.as_slice() else {
         panic!("expected exactly the completed dispatch");
     };
     assert_eq!(failed.surviving_children, remaining);
+    assert_eq!(failed.failed_reason.as_deref(), Some(interruption));
     assert_eq!(failed.verified_results, 0);
     assert_eq!(failed.usage.processes_observed, 1);
     assert_eq!(failed.usage.wall_seconds, 0.01);

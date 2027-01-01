@@ -2648,10 +2648,10 @@ fn build_trial_record_with_allocator(
     let mut verified_results = w.verified;
     let mut same_work_ok = w.same_work_ok;
     let mut oracle_ok = w.oracle_ok;
-    let mut failed_reason = resolve_trial_failed_reason(exec, w.verification_err);
-    if let Some(error) = evidence.teardown_error {
+    let mut failed_reason =
+        resolve_trial_failed_reason(exec, w.verification_err.as_deref(), evidence.teardown_error);
+    if evidence.teardown_error.is_some() {
         verified_results = 0;
-        append_failed_reason(&mut failed_reason, error);
     }
     if !container_violations.is_empty() {
         verified_results = 0;
@@ -2904,21 +2904,30 @@ fn evaluate_raw_visit_if_applicable(
 
 fn resolve_trial_failed_reason(
     exec: &AdapterTrialExecution,
-    verification_err: Option<String>,
+    verification_err: Option<&str>,
+    teardown_error: Option<&str>,
 ) -> Option<String> {
-    exec.diagnostic.clone().or(verification_err).or_else(|| {
-        exec.output.as_ref().and_then(|o| {
-            if o.ok {
-                None
-            } else {
-                Some(
-                    o.error
-                        .clone()
-                        .unwrap_or_else(|| "adapter reported ok=false".to_owned()),
-                )
-            }
-        })
-    })
+    let mut reason = exec.diagnostic.clone();
+    if let Some(output) = exec.output.as_ref().filter(|output| !output.ok) {
+        let error = output
+            .error
+            .as_deref()
+            .unwrap_or("adapter reported ok=false");
+        // First-party drivers also append the worker exit to their job error.
+        // Keep the controller's labeled copy, including any other cleanup errors.
+        let repeated = teardown_error.and(output.teardown_error.as_deref());
+        if repeated != Some(error) {
+            let primary = repeated
+                .and_then(|exit| error.strip_suffix(exit))
+                .and_then(|prefix| prefix.strip_suffix("; "))
+                .unwrap_or(error);
+            append_failed_reason(&mut reason, primary);
+        }
+    }
+    for detail in [verification_err, teardown_error].into_iter().flatten() {
+        append_failed_reason(&mut reason, detail);
+    }
+    reason
 }
 
 fn project_witness_verdict(

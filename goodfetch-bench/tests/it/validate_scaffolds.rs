@@ -185,10 +185,7 @@ mod teardown {
         if !crate::can_lock_trial_directory() {
             return;
         }
-        let Some(python) = resolve_executable_on_path("python3") else {
-            crate::skip_or_fail_missing_tool("profile cleanup", "python3 unavailable");
-            return;
-        };
+        let python = resolve_executable_on_path("python3").expect("Python for the adapter");
         let env = TestEnv::new();
         install(&env, &python, life, interrupt_at);
         let report = crate::common::driver::validate(

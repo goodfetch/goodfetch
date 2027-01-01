@@ -8,7 +8,7 @@ use crate::trial_schema::Layer3TrialRecord;
 use crate::types::{SessionReuseScope, TrialWorkload};
 use crate::witness::raw_visit::NormalizedIdentity;
 use crate::witness::rendered::{expected_lifetime_condition, verify_lifecycle_sequence};
-use crate::witness::traffic::confirms_job;
+use crate::witness::traffic::{HttpJob, confirms_job};
 
 pub(super) fn validate_task(row: &Layer3TrialRecord, work: &TrialWorkload) -> Result<(), String> {
     if work.inputs.warmup_iterations != work.verified_warmups
@@ -58,6 +58,24 @@ pub(super) fn validate_task(row: &Layer3TrialRecord, work: &TrialWorkload) -> Re
     }
     if render && !row.failed_before_browser_launch() {
         verify_browser(row, work)?;
+    }
+    if let Some(client) = &work.http_client {
+        let job = HttpJob {
+            pages: size,
+            concurrency: row.key.concurrency,
+            respect_robots: robots,
+            guarantee: row.key.guarantee_axis,
+        };
+        if client.settings.document_cache
+            != row.provenance.as_ref().and_then(|p| p.document_cache_state)
+        {
+            return Err("HTTP response cache disclosures disagree".into());
+        }
+        if (row.witness_eligibility.is_eligible() || row.verified_results > 0)
+            && let Some(reason) = job.discrepancy(client, row.is_verified_delivery())
+        {
+            return Err(reason.to_owned());
+        }
     }
     // A genuine failed attempt counts against reliability even when no
     // response reached the adapter. It cannot contribute verified results.

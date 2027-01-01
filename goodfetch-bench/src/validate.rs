@@ -1384,6 +1384,12 @@ fn evaluate_smoke_trial_with_answers_and_w8(
     let oracle_ok = oracle_ok && functional_guarantees;
     let functional_smoke_ok =
         violations.is_empty() && same_work_ok && oracle_ok && exec.surviving_children == 0;
+    if let Some(client) = exec.output.as_ref().and_then(|o| o.http_client.as_deref())
+        && let Some(reason) = crate::witness::traffic::HttpJob::from(spec)
+            .discrepancy(client, same_work_ok && oracle_ok)
+    {
+        comparison_ineligible.push(reason.to_owned());
+    }
     let guarantees_ok = functional_guarantees && comparison_ineligible.is_empty();
     violations.extend(comparison_ineligible.iter().cloned());
 

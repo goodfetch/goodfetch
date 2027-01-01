@@ -29,7 +29,9 @@ use goodfetch_bench::trial_schema::{
     InvalidationState, Layer3TrialRecord, RedoInvalidationReason, apply_interleaved_redo,
     serialize_ndjson,
 };
-use goodfetch_bench::types::ExecutionClass;
+use goodfetch_bench::types::{
+    DocumentCacheState, ExecutionClass, HttpClientEvidence, HttpClientSettings, HttpScope,
+};
 use goodfetch_bench::views::{ComputeRateCard, build_views};
 
 use crate::common::{
@@ -454,6 +456,72 @@ fn publication_binds_machine_campaign_and_seed_to_measured_work(#[case] mismatch
     );
     assert!(error.to_string().contains(mismatch), "{error}");
     assert!(!root.join("bench/results").exists());
+}
+
+/// Covers: story:2-20, story:2-22
+#[rstest::rstest]
+#[case::different_workers(|c: &mut HttpClientEvidence| c.settings.worker_limit = Some(8), None)]
+#[case::unreported_warm_cache(|c: &mut HttpClientEvidence| {
+    c.settings.document_cache = Some(DocumentCacheState::Bypassed);
+}, Some(DocumentCacheState::Warm))]
+#[case::dispatch_shortfall(|c: &mut HttpClientEvidence| c.page_attempts = Some(999), None)]
+#[case::shared_policy(|c: &mut HttpClientEvidence| {
+    c.settings.policy_scope = Some(HttpScope::Process);
+}, None)]
+fn incompatible_http_controls_block_saved_claims_and_release(
+    #[case] change: fn(&mut HttpClientEvidence),
+    #[case] cache: Option<DocumentCacheState>,
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    let run = tmp.path().join("run");
+    let root = tmp.path().join("repo");
+    let git = setup_repo_competitors(&root, FakeGitInspector::standard(), VERSION_COMMIT);
+    let (report, mut trials) = build_synthetic_run(
+        &run,
+        VERSION_COMMIT,
+        12,
+        sample_host("Hetzner CCX53", ExecutionClass::StrictExclusive),
+        true,
+    );
+    let row = trials
+        .iter_mut()
+        .find(|row| row.family == "raw" && row.key.arm == "spider")
+        .unwrap();
+    let proof = row.provenance.as_mut().unwrap();
+    let mut client = HttpClientEvidence {
+        page_attempts: Some(1_000),
+        budget_rejections: None,
+        settings: HttpClientSettings {
+            worker_limit: Some(16),
+            page_budget: Some(1_000),
+            request_timeout_ms: Some(30_000),
+            retry_limit: Some(0),
+            transport_retry_limit: None,
+            client_scope: Some(HttpScope::Job),
+            policy_scope: Some(HttpScope::Disabled),
+            document_cache: None,
+        },
+    };
+    change(&mut client);
+    proof.document_cache_state = cache;
+    proof.workload.as_mut().unwrap().http_client = Some(Box::new(client));
+    write_campaign(&run, &report, &trials);
+    let mut req = PublishRequest::new(run, root.clone());
+    req.version = Some("0.2.0".to_owned());
+    assert!(matches!(
+        publish_run_with_git(&req, &git),
+        Err(PublishError::InvalidClaimsEvidence { .. })
+    ));
+    assert!(!root.join("bench/results").exists());
+    let decision =
+        evaluate_fixture_input(&release_input(&report, &trials), ReleaseGateMode::Release);
+    assert!(
+        decision
+            .blocking_reasons
+            .iter()
+            .any(|r| r.kind == "invalid_claims_manifest")
+    );
+    assert!(decision.standings.is_empty());
 }
 
 /// Covers: story:2-20, story:2-22

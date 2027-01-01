@@ -2607,6 +2607,28 @@ fn evaluate_scenario_witnesses(
     exec: &AdapterTrialExecution,
     evidence: &TrialEvidence<'_>,
 ) -> ScenarioWitnessResults {
+    let mut result = evaluate_delivery(arm_name, scenario, spec, exec, evidence);
+    if let Some(client) = exec.output.as_ref().and_then(|o| o.http_client.as_deref())
+        && let Some(message) = crate::witness::traffic::HttpJob::from(spec)
+            .discrepancy(client, result.verified == spec.expected_pages)
+    {
+        result.verified = 0;
+        result.same_work_ok = false;
+        result.witness_eligibility = crate::types::WitnessEligibility::Ineligible {
+            reason: message.to_owned(),
+        };
+        append_failed_reason(&mut result.verification_err, message);
+    }
+    result
+}
+
+fn evaluate_delivery(
+    arm_name: &str,
+    scenario: &str,
+    spec: &AdapterTrialSpec,
+    exec: &AdapterTrialExecution,
+    evidence: &TrialEvidence<'_>,
+) -> ScenarioWitnessResults {
     let observations = evidence.observations;
     let output = exec.output.as_ref();
     let adapter_ok = matches!(exec.termination, RunTermination::Exited { code: Some(0) })
@@ -3441,7 +3463,8 @@ mod tests {
     use crate::session::format_utc_now;
     use crate::trial_schema::parse_ndjson;
     use crate::types::{
-        NetworkShaperMode, OptimizationFlag, PgoDisclosure, RenderedLifetimeEvidence,
+        HttpClientEvidence, NetworkShaperMode, OptimizationFlag, PgoDisclosure,
+        RenderedLifetimeEvidence,
     };
 
     fn test_compare_request(
@@ -7026,6 +7049,80 @@ done\n",
         make_extraction_exec(full_body_items_from_answers(answers))
     }
 
+    fn http_article_client() -> Box<HttpClientEvidence> {
+        use crate::types::{DocumentCacheState, HttpClientSettings, HttpScope};
+
+        Box::new(HttpClientEvidence {
+            page_attempts: Some(2),
+            budget_rejections: Some(0),
+            settings: HttpClientSettings {
+                worker_limit: Some(1),
+                page_budget: Some(2),
+                request_timeout_ms: Some(1_500),
+                retry_limit: Some(0),
+                transport_retry_limit: None,
+                client_scope: Some(HttpScope::Job),
+                policy_scope: Some(HttpScope::Disabled),
+                document_cache: Some(DocumentCacheState::Bypassed),
+            },
+        })
+    }
+
+    #[rstest::rstest]
+    #[case::observed(|_: &mut HttpClientEvidence| {}, true)]
+    #[case::unobserved_dispatches(|c: &mut HttpClientEvidence| {
+        c.settings.page_budget = None;
+        c.page_attempts = None;
+        c.budget_rejections = None;
+    }, true)]
+    #[case::parallelism(|c: &mut HttpClientEvidence| c.settings.worker_limit = Some(2), false)]
+    #[case::insufficient_budget(|c: &mut HttpClientEvidence| c.settings.page_budget = Some(1), false)]
+    #[case::budget_exceeded(|c: &mut HttpClientEvidence| c.page_attempts = Some(3), false)]
+    #[case::too_few_dispatches(|c: &mut HttpClientEvidence| c.page_attempts = Some(1), false)]
+    #[case::retried_pages(|c: &mut HttpClientEvidence| {
+        c.settings.page_budget = None;
+        c.page_attempts = Some(3);
+    }, false)]
+    #[case::automatic_retry(|c: &mut HttpClientEvidence| c.settings.retry_limit = Some(1), false)]
+    #[case::transport_retry(|c: &mut HttpClientEvidence| c.settings.transport_retry_limit = Some(1), false)]
+    #[case::robots_on(|c: &mut HttpClientEvidence| c.settings.policy_scope = Some(crate::types::HttpScope::Job), false)]
+    #[case::warm_documents(|c: &mut HttpClientEvidence| {
+        c.settings.document_cache = Some(crate::types::DocumentCacheState::Warm);
+    }, false)]
+    fn matched_http_controls_preserve_the_oracle_and_constrain_credit(
+        #[case] change: fn(&mut HttpClientEvidence),
+        #[case] eligible: bool,
+    ) {
+        let (answers, obs) = sample_extraction_answers_and_obs();
+        let spec = article_test_spec("extraction", true);
+        let mut exec = extracted_articles(&answers);
+        let mut client = http_article_client();
+        change(&mut client);
+        exec.output.as_mut().unwrap().http_client = Some(client.clone());
+        let ws = default_workspace_root();
+        let peer = load_competitor_dir(&default_registry_dir(&ws).join("crawlee-js"), &ws)
+            .expect("pinned client");
+        let smoke = crate::validate::evaluate_smoke_trial_with_answers(
+            "crawlee-js",
+            "extraction",
+            &peer.manifest.scenarios["extraction"],
+            &spec,
+            &exec,
+            &obs,
+            Some(Ok(&answers)),
+        );
+        let row = captured_record("crawlee-js", &spec, exec, &obs, Some(&answers));
+        assert!(row.oracle_ok && smoke.oracle_ok);
+        assert_eq!(row.false_success_count, 0);
+        assert_eq!(row.witness_eligibility.is_eligible(), eligible);
+        assert_eq!(row.same_work_ok, eligible);
+        assert_eq!(row.verified_results, if eligible { 2 } else { 0 });
+        assert_eq!(row.failed_reason.is_none(), eligible);
+        assert_eq!(smoke.comparison_ineligible.is_empty(), eligible);
+        assert_eq!(smoke.passed, eligible);
+        assert_eq!(smoke.jobs[0].http_client.as_ref(), Some(&client));
+    }
+
     #[rstest::rstest]
     #[case::handled("handled", false, handled_articles)]
     #[case::extraction("extraction", true, extracted_articles)]
@@ -9510,6 +9607,10 @@ done\n",
     #[case::reply(|row: &mut Layer3TrialRecord| {
         let work = row.provenance.as_mut().unwrap().workload.as_mut().unwrap();
         work.adapter_reported_success = Some(true);
+    })]
+    #[case::client_disclosure(|row: &mut Layer3TrialRecord| {
+        let work = row.provenance.as_mut().unwrap().workload.as_mut().unwrap();
+        work.http_client = Some(http_article_client());
     })]
     #[case::missing_traffic(|row: &mut Layer3TrialRecord| {
         let work = row.provenance.as_mut().unwrap().workload.as_mut().unwrap();

@@ -7,7 +7,71 @@ use goodfetch_test_support::ReceivedRequests;
 use serde_json::Value;
 
 use super::raw_visit::{ExpectedRawGraph, POLITE_DOMAINS, PoliteSession, normalize_host};
-use crate::types::SiteTraffic;
+use crate::adapter::AdapterTrialSpec;
+use crate::competitor::GuaranteeAxis;
+use crate::types::{DocumentCacheState, HttpClientEvidence, HttpScope, SiteTraffic};
+
+/// Compare the controls a driver actually reported with this job's inputs.
+/// Missing counters remain unknown. Server receipts are checked independently.
+pub(crate) struct HttpJob {
+    pub(crate) pages: u64,
+    pub(crate) concurrency: u32,
+    pub(crate) respect_robots: bool,
+    pub(crate) guarantee: GuaranteeAxis,
+}
+
+impl From<&AdapterTrialSpec> for HttpJob {
+    fn from(spec: &AdapterTrialSpec) -> Self {
+        Self {
+            pages: spec.expected_pages,
+            concurrency: spec.concurrency,
+            respect_robots: spec.respect_robots,
+            guarantee: spec.guarantee_axis,
+        }
+    }
+}
+
+impl HttpJob {
+    pub(crate) fn discrepancy(
+        &self,
+        client: &HttpClientEvidence,
+        delivered: bool,
+    ) -> Option<&'static str> {
+        let config = &client.settings;
+        if config.worker_limit.is_some_and(|n| n != self.concurrency) {
+            return Some("HTTP worker limit differs from the assigned concurrency");
+        }
+        if let Some(budget) = config.page_budget
+            && (budget < self.pages || client.page_attempts.is_some_and(|n| n > budget))
+        {
+            return Some("HTTP attempt budget conflicts with the assigned or dispatched pages");
+        }
+        if self.guarantee != GuaranteeAxis::Matched {
+            return None;
+        }
+        if delivered && client.page_attempts.is_some_and(|n| n != self.pages) {
+            return Some("matched HTTP delivery requires one page dispatch per requested page");
+        }
+        if config.retry_limit.is_some_and(|n| n > 0)
+            || config.transport_retry_limit.is_some_and(|n| n > 0)
+        {
+            return Some("matched HTTP retries must be disabled");
+        }
+        if config.document_cache == Some(DocumentCacheState::Warm) {
+            return Some("matched HTTP job started with a populated response cache");
+        }
+        if config.policy_scope.is_some_and(|scope| {
+            if self.respect_robots {
+                !matches!(scope, HttpScope::Job | HttpScope::Request)
+            } else {
+                scope != HttpScope::Disabled
+            }
+        }) {
+            return Some("HTTP policy scope conflicts with the matched robots setting");
+        }
+        None
+    }
+}
 
 pub(crate) fn site_traffic(
     observations: &Value,

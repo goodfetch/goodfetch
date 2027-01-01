@@ -453,6 +453,7 @@ impl Layer3TrialRecord {
                 let http = crate::types::is_http_scenario(family);
                 work.adapter_reported_success.is_none()
                     && work.adapter_reported_browser_launch.is_none()
+                    && work.http_client.is_none()
                     && (matches!(family, "browser" | "rendered")
                         || (http && work.traffic.is_some()))
             })

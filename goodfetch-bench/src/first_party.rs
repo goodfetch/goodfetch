@@ -2599,7 +2599,7 @@ where
     let params = json!({ "run_id": run_id });
     let finish = rpc_call(lines, writer, finish_id, "run.finish", &params, label);
     let (finish, browser) = if drain_mode == FoxhoundCrawlDrainMode::RenderedMarker {
-        BrowserObservation::during(finish).await
+        BrowserObservation::during(finish, BrowserObservation::capture).await
     } else {
         (finish.await, BrowserObservation::default())
     };
@@ -2939,8 +2939,8 @@ fn execute_collie_browser(
     let mut settings = row.run_settings_json(&site_ip);
     settings["browser"]["viewport"] = json!(requested_viewport_from_spec(spec)?);
     let driver = current_driver_process_identity();
-    let consume = |delivery| {
-        let browser = BrowserObservation::capture();
+    let consume = async |delivery| {
+        let browser = BrowserObservation::snapshot().await;
         let item = collie_browser_item(delivery, &browser);
         let first = started.elapsed().as_secs_f64() * 1000.0;
         (item, first, browser)

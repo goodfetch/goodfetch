@@ -636,7 +636,7 @@ pub(crate) fn run_collie_page_load(
                 settings,
                 label,
                 ColliePageRead::Formats,
-                std::convert::identity,
+                async |delivery| delivery,
             )
         },
     )
@@ -683,7 +683,7 @@ pub(crate) async fn drive_collie_jsonrpc<R, W, T>(
     settings: &Value,
     label: &str,
     read: ColliePageRead,
-    consume: impl FnOnce(ColliePageDelivery) -> T,
+    consume: impl AsyncFnOnce(ColliePageDelivery) -> T,
 ) -> Result<T, MicroError>
 where
     R: AsyncRead + Unpin,
@@ -764,7 +764,8 @@ where
         ColliePageRead::Formats => &response["result"],
         ColliePageRead::BrowserDom => &response["result"]["value"],
     };
-    let delivery = consume(collie_delivery(&navigated, document, label)?);
+    // The consumer may still need the live browser to identify its process.
+    let delivery = consume(collie_delivery(&navigated, document, label)?).await;
 
     let finished = rpc_call(
         &mut lines,
@@ -894,6 +895,63 @@ mod tests {
         assert_eq!(found, cache_root);
     }
 
+    #[tokio::test]
+    async fn collie_finishes_only_after_browser_evidence_is_collected() {
+        let replies = [
+            json!({"protocol_version": PROTOCOL_VERSION.to_string(), "product": "collie", "product_version": "0.0.0", "engine_instance": "observer"}),
+            json!({"run_id":"collie-ablation","started_as":"new","lifecycle":"running","needs":"collie"}),
+            json!({"page_id":"page-1"}),
+            json!({"response":{"url":"http://page-load.test:8080/plain","status":200}}),
+            json!({"value":{"url":"http://page-load.test:8080/plain","text":"loaded"}}),
+            json!({"run_id":"collie-ablation","lifecycle":"finished"}),
+        ];
+        let replies: String = replies
+            .iter()
+            .enumerate()
+            .map(|(index, result)| {
+                let reply = json!({"jsonrpc":"2.0", "id":index + 1, "result":result});
+                format!("{reply}\n")
+            })
+            .collect();
+        let (writer, requests) = tokio::io::duplex(16 * 1024);
+        let mut requests = BufReader::new(requests).lines();
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let settings = CollieRow::Row0.run_settings_json("127.0.0.1");
+        let drive = drive_collie_jsonrpc(
+            replies.as_bytes(),
+            writer,
+            "http://page-load.test:8080/plain",
+            &settings,
+            "test/observation",
+            ColliePageRead::BrowserDom,
+            |delivery| async move {
+                wait.await.unwrap();
+                delivery
+            },
+        );
+        tokio::pin!(drive);
+
+        assert!(futures_util::poll!(&mut drive).is_pending());
+        for expected in [
+            "hello",
+            "run.start",
+            "run.new_page",
+            "page.goto",
+            "page.evaluate",
+        ] {
+            let request: Value =
+                serde_json::from_str(&requests.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(request["method"], expected);
+        }
+        assert!(futures_util::FutureExt::now_or_never(requests.next_line()).is_none());
+        release.send(()).unwrap();
+        assert_eq!(drive.await.unwrap().text, "loaded");
+        let finish: Value =
+            serde_json::from_str(&requests.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(finish["method"], "run.finish");
+        assert_eq!(requests.next_line().await.unwrap(), None);
+    }
+
     #[test]
     fn drive_collie_jsonrpc_uses_valid_page_formats_contract() {
         let runtime = build_runtime("collie-rpc-test", 2, 1).expect("runtime");
@@ -942,7 +1000,7 @@ mod tests {
                 &CollieRow::Row0.run_settings_json("127.0.0.1"),
                 "test/collie-rpc",
                 ColliePageRead::Formats,
-                std::convert::identity,
+                async |delivery| delivery,
             )
             .await
             .expect("drive_collie_jsonrpc succeeds");

@@ -1,5 +1,9 @@
 //! Browser process evidence for the isolated first-party adapter worker.
 
+use goodfetch_engine::tasks::TaskStarter;
+#[cfg(target_os = "linux")]
+use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+
 use crate::types::{ProcessStartIdentity, SandboxCondition};
 
 #[derive(Debug, Default)]
@@ -9,43 +13,96 @@ pub(super) struct BrowserObservation {
 }
 
 impl BrowserObservation {
-    /// The browser can close before the crawl's run.finish reply. Observe it
-    /// while that RPC is pending, stopping once the root has been identified.
-    pub(super) async fn during<F: Future>(operation: F) -> (F::Output, Self) {
+    /// Observe the browser while its page is still open, before Collie closes the run.
+    pub(super) async fn snapshot() -> Self {
         #[cfg(target_os = "linux")]
         {
-            tokio::pin!(operation);
-            loop {
-                tokio::select! {
-                    biased;
-                    result = &mut operation => return (result, Self::capture()),
-                    () = tokio::time::sleep(std::time::Duration::from_millis(50)) => {
-                        let observation = Self::capture();
-                        if !observation.processes.is_empty() {
-                            return (operation.await, observation);
-                        }
-                    }
-                }
-            }
+            let owner =
+                TaskOwner::root_on_cores(BlockingPolicy::Threads, std::num::NonZeroUsize::MIN);
+            let _cancel = owner.token().clone().drop_guard();
+            let observation = Self::sample(&owner, Self::capture).await;
+            owner.wait().await;
+            observation
         }
         #[cfg(not(target_os = "linux"))]
-        (operation.await, Self::default())
+        Self::default()
+    }
+
+    /// The browser can close before the crawl's run.finish reply. Observe it
+    /// while that RPC is pending, stopping once the root has been identified.
+    pub(super) async fn during<F: Future>(
+        operation: F,
+        scan: impl Fn(&TaskStarter) -> Self + Clone + Send + 'static,
+    ) -> (F::Output, Self) {
+        #[cfg(target_os = "linux")]
+        {
+            let owner =
+                TaskOwner::root_on_cores(BlockingPolicy::Threads, std::num::NonZeroUsize::MIN);
+            let _cancel = owner.token().clone().drop_guard();
+            tokio::pin!(operation);
+            let (reply, evidence) = loop {
+                tokio::select! {
+                    biased;
+                    result = &mut operation => break (result, Self::default()),
+                    () = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+                }
+                // Poll the response even while /proc is busy. An in-flight
+                // scan may be the last one that sees the root before it exits.
+                let sample = Self::sample(&owner, scan.clone());
+                tokio::pin!(sample);
+                let observation = tokio::select! {
+                    biased;
+                    result = &mut operation => break (result, sample.await),
+                    observation = &mut sample => observation,
+                };
+                if !observation.processes.is_empty() {
+                    break (operation.await, observation);
+                }
+            };
+            let evidence = if evidence.processes.is_empty() {
+                Self::sample(&owner, scan).await
+            } else {
+                evidence
+            };
+            owner.wait().await;
+            (reply, evidence)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = scan;
+            (operation.await, Self::default())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn sample(
+        owner: &TaskStarter,
+        scan: impl FnOnce(&TaskStarter) -> Self + Send + 'static,
+    ) -> Self {
+        let starter = owner.clone();
+        owner.blocking(move || scan(&starter)).await
     }
 
     #[cfg(not(target_os = "linux"))]
-    pub(super) fn capture() -> Self {
+    pub(super) fn capture(_: &TaskStarter) -> Self {
         Self::default()
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn capture() -> Self {
+    pub(super) fn capture(owner: &TaskStarter) -> Self {
         use crate::platform::linux::collect_proc_children_in_root;
         use crate::witness::rendered::read_process_start_identity;
         use std::path::Path;
 
         let root = std::process::id();
         let mut result = Self::default();
+        if owner.is_cancelled() {
+            return result;
+        }
         for pid in collect_proc_children_in_root(Path::new("/proc"), root) {
+            if owner.is_cancelled() {
+                break;
+            }
             if pid == root {
                 continue;
             }
@@ -108,6 +165,63 @@ fn root_sandbox(cmdline: &str) -> Option<SandboxCondition> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn pending_reply_progresses_during_a_scan_and_retains_its_evidence() {
+        let driver = std::thread::current().id();
+        let (ready, mut scanning) = tokio::sync::mpsc::channel(1);
+        let finish = async move {
+            let release: std::sync::mpsc::SyncSender<()> = scanning.recv().await.unwrap();
+            release.send(()).unwrap();
+            42
+        };
+        let scan = move |_: &TaskStarter| {
+            assert_ne!(std::thread::current().id(), driver);
+            let (release, resume) = std::sync::mpsc::sync_channel(1);
+            ready.try_send(release).unwrap();
+            resume
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            BrowserObservation {
+                processes: vec![ProcessStartIdentity {
+                    pid: 123,
+                    start_time_ticks: Some(456),
+                    boot_id: None,
+                }],
+                sandbox: SandboxCondition::Full,
+            }
+        };
+
+        let (reply, observed) = BrowserObservation::during(finish, scan).await;
+
+        assert_eq!(reply, 42);
+        assert_eq!(observed.processes[0].pid, 123);
+        assert_eq!(observed.processes[0].start_time_ticks, Some(456));
+        assert_eq!(observed.sandbox, SandboxCondition::Full);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cancelling_the_pending_reply_signals_the_active_scan() {
+        let (ready, mut scanning) = tokio::sync::mpsc::channel(1);
+        let scan = move |owner: &TaskStarter| {
+            let (release, resume) = std::sync::mpsc::sync_channel(1);
+            ready.try_send((owner.child_token(), release)).unwrap();
+            resume
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            BrowserObservation::default()
+        };
+
+        let (cancelled, release) = tokio::select! {
+            _ = BrowserObservation::during(std::future::pending::<()>(), scan) => unreachable!(),
+            started = scanning.recv() => started.unwrap(),
+        };
+
+        release.send(()).unwrap();
+        assert!(cancelled.is_cancelled());
+    }
 
     #[test]
     fn sandbox_uses_browser_root_arguments_only() {

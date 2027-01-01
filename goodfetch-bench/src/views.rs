@@ -1488,21 +1488,14 @@ fn aggregate_cell_view(
         summary.delivered_per_sec = per_second(summary.delivered_results);
     }
     let cost_divisor = if valid { rollup.total_verified } else { 0 };
-    let (wall_ms_per_verified, cpu_per_ver, ram_per_ver, cpu_per_1k, ram_per_1k) =
-        if cost_divisor > 0 {
-            let v = cost_divisor as f64;
-            let cpu_v = rollup.resources.total_cpu_seconds().map(|c| c / v);
-            let ram_v = rollup.resources.total_ram_gb_seconds().map(|r| r / v);
-            (
-                Some((rollup.true_window_seconds * 1000.0) / v),
-                cpu_v,
-                ram_v,
-                cpu_v.map(|c| c * 1000.0),
-                ram_v.map(|r| r * 1000.0),
-            )
-        } else {
-            (None, None, None, None, None)
-        };
+    let per_verified = |total: f64| (cost_divisor > 0).then(|| total / cost_divisor as f64);
+    let cpu_per_ver = rollup.resources.total_cpu_seconds().and_then(per_verified);
+    let ram_per_ver = rollup
+        .resources
+        .total_ram_gb_seconds()
+        .and_then(per_verified);
+    let cpu_per_1k = cpu_per_ver.map(|c| c * 1_000.0);
+    let ram_per_1k = ram_per_ver.map(|r| r * 1_000.0);
 
     Ok(CellThreePlusOneViews {
         campaign: key.campaign.to_owned(),
@@ -1550,7 +1543,7 @@ fn aggregate_cell_view(
             latency_quantiles,
         },
         view2_per_verified: PerVerifiedView {
-            wall_ms_per_verified,
+            wall_ms_per_verified: per_verified(rollup.true_window_seconds * 1_000.0),
             cpu_seconds_per_verified: cpu_per_ver,
             ram_gb_seconds_per_verified: ram_per_ver,
             peak_memory_bytes: rollup.mem.peak_memory.finalize("peak_memory_bytes"),

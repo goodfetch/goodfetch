@@ -781,10 +781,10 @@ pub(crate) fn build_level4_pareto_scopes(
             match cell.feasibility {
                 FeasibilityStatus::MeetsFloor => {}
                 FeasibilityStatus::BelowFloor => {
-                    reasons.push("below_95pct_validity_floor".to_owned())
+                    reasons.push("below_95pct_validity_floor".to_owned());
                 }
                 FeasibilityStatus::Unavailable => {
-                    reasons.push("feasibility_unavailable".to_owned())
+                    reasons.push("feasibility_unavailable".to_owned());
                 }
             }
             if cell.view1_raw.verified_results == 0 {

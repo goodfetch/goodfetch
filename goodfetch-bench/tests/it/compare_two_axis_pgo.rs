@@ -1744,7 +1744,7 @@ enum ExtractionCompareMockBackend {
     TitleOnly,
     FullBody,
     #[cfg(target_os = "linux")]
-    WithReadOnlyScratch(std::sync::Mutex<Vec<LockedScratch>>),
+    WithReadOnlyScratch(std::sync::OnceLock<LockedScratch>),
 }
 
 impl goodfetch_bench::HostBackend for ExtractionCompareMockBackend {
@@ -1945,10 +1945,13 @@ impl goodfetch_bench::HostBackend for ExtractionCompareMockBackend {
         .expect("write adapter output");
 
         #[cfg(target_os = "linux")]
-        if let Self::WithReadOnlyScratch(profiles) = self {
+        if let Self::WithReadOnlyScratch(profile) = self {
             let scratch = std::path::Path::new(out_path).parent().unwrap();
             let guard = goodfetch_test_support::ReadOnlyBrowserCache::new(scratch).unwrap();
-            profiles.lock().unwrap().push((guard, scratch.to_owned()));
+            assert!(
+                profile.set((guard, scratch.to_owned())).is_ok(),
+                "second dispatch after a failed cleanup"
+            );
         }
 
         Ok(goodfetch_bench::types::WorkloadRun {
@@ -2096,21 +2099,17 @@ fn failed_cold_cleanup_preserves_the_first_attempt_in_the_partial_ledger() {
         Some("attempts.ndjson"),
         "attempts.lock",
     );
-    let backend = ExtractionCompareMockBackend::WithReadOnlyScratch(std::sync::Mutex::default());
+    let backend = ExtractionCompareMockBackend::WithReadOnlyScratch(std::sync::OnceLock::new());
 
     let result = run_competitive_campaign_with_backend(&req, &backend);
 
-    let ExtractionCompareMockBackend::WithReadOnlyScratch(profiles) = backend else {
+    let ExtractionCompareMockBackend::WithReadOnlyScratch(profile) = backend else {
         unreachable!()
     };
-    let profiles = profiles.into_inner().unwrap();
-    let dispatched = profiles.len();
-    for (guard, scratch) in profiles {
-        drop(guard);
-        std::fs::remove_dir_all(scratch).unwrap();
-    }
+    let (guard, scratch) = profile.into_inner().expect("expected the first dispatch");
+    drop(guard);
+    std::fs::remove_dir_all(scratch).unwrap();
     assert!(matches!(result, Err(MicroError::WorkerFailed { .. })));
-    assert_eq!(dispatched, 1);
     let out = req.ndjson_out.unwrap();
     assert!(!out.exists());
     let partial = std::fs::read_to_string(out.with_extension("partial.ndjson")).unwrap();

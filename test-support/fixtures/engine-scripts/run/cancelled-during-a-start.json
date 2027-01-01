@@ -1,0 +1,59 @@
+{
+  "description": "A selected Run is cancelled after run.start reaches the engine. The Client sends no request for the next Run.",
+  "steps": [
+    {
+      "expect": {
+        "method": "hello",
+        "params": {
+          "protocol_version": "0.1",
+          "surface": "sdk_typescript",
+          "form": "typescript",
+          "needs": "collie",
+          "product_version": "0.0.0",
+          "log_level": "off"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "protocol_version": "0.1",
+          "product": "collie",
+          "product_version": "0.0.0",
+          "engine_instance": "0123456789abcdef",
+          "max_calls_in_flight": 1
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "run.start",
+        "params": {
+          "run_id": "nightly",
+          "tags": ["shop"]
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "$/cancel",
+        "params": {
+          "id": 1
+        }
+      }
+    },
+    {
+      "reply": {
+        "error": {
+          "code": -32006,
+          "message": "The call was cancelled by its Client.",
+          "data": {
+            "code": "call_cancelled",
+            "retryable": false,
+            "by": "client"
+          }
+        }
+      }
+    }
+  ]
+}

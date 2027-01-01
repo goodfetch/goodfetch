@@ -1,6 +1,12 @@
 // Multi-Run inspection, stopping with continuity & no-resend, and Needs you
 // ordering (#4833 AC1/AC2/AC3/AC4) over an in-memory controlled peer.
-import { assert, describe, expect, onTestFinished, test, vi } from "vitest";
+import {
+  playScript,
+  protocolCounts,
+  type InMemoryTransport,
+  type PlayedScript,
+} from "@goodfetch/test-support";
+import { describe, expect, onTestFinished, test, vi } from "vitest";
 import { playedEngine, type PlayedEngine } from "../tests/helpers/played-engine.ts";
 import { ClientConnection } from "./client-connection.ts";
 import { BaseConnection } from "./connection.ts";
@@ -39,28 +45,46 @@ function paramsOf(message: Record<string, unknown>): Record<string, unknown> {
   return isRecord(message["params"]) ? message["params"] : {};
 }
 
-interface OpenPlayedOptions {
-  readonly reopen?: () => Promise<PlayedEngine>;
-  readonly maxCallsInFlight?: number;
-  readonly maxPendingCalls?: number;
+const collieClient = {
+  needs: "collie",
+  errorClasses: collieErrorClasses,
+  operationNames: collieOperationNames,
+} as const;
+
+async function openScripted(
+  played: PlayedScript,
+  options: {
+    readonly readable?: InMemoryTransport["readable"];
+    readonly maxPendingCalls?: number;
+  } = {},
+): Promise<TestConnection> {
+  const client = await ClientConnection.open({
+    ...collieClient,
+    transport: {
+      readable: options.readable ?? played.transport.readable,
+      writable: played.transport.writable,
+    },
+    bounds:
+      options.maxPendingCalls === undefined
+        ? undefined
+        : { maxPendingCalls: options.maxPendingCalls },
+  });
+  const connection = TestConnection.wrap(client);
+  onTestFinished(async () => {
+    await connection.close();
+    expect(played.done()).toEqual({ kind: "finished" });
+  });
+  return connection;
 }
 
-async function openPlayed(
-  reopenOrOptions?: (() => Promise<PlayedEngine>) | OpenPlayedOptions,
-): Promise<{
+async function openPlayed(reopen?: () => Promise<PlayedEngine>): Promise<{
   readonly connection: TestConnection;
   readonly engine: PlayedEngine;
 }> {
-  const options: OpenPlayedOptions =
-    typeof reopenOrOptions === "function" ? { reopen: reopenOrOptions } : (reopenOrOptions ?? {});
-  const { reopen, maxCallsInFlight, maxPendingCalls } = options;
   const engine = playedEngine();
   const opening = ClientConnection.open({
+    ...collieClient,
     transport: engine.transport,
-    needs: "collie",
-    errorClasses: collieErrorClasses,
-    operationNames: collieOperationNames,
-    bounds: maxPendingCalls === undefined ? undefined : { maxPendingCalls },
     reconnect:
       reopen === undefined
         ? undefined
@@ -78,7 +102,6 @@ async function openPlayed(
       product: "collie",
       product_version: "0.0.0",
       engine_instance: "0123456789abcdef",
-      ...(maxCallsInFlight === undefined ? {} : { max_calls_in_flight: maxCallsInFlight }),
     },
   });
   const client = await opening;
@@ -149,7 +172,7 @@ describe("inspectRuns and stopRuns (#4833)", () => {
     const { connection, engine } = await openPlayed();
     expect(await inspectRuns(connection, [])).toEqual([]);
     expect(await stopRuns(connection, [])).toEqual([]);
-    expect(engine.written).toHaveLength(1); // Only hello
+    expect(engine.written).toHaveLength(1);
   });
 
   test("inspectRuns preserves missing/erased rows, separate axes, and reports authorization denial without leaking results", async () => {
@@ -240,7 +263,6 @@ describe("inspectRuns and stopRuns (#4833)", () => {
       },
     });
 
-    // Denied lookup reports denied per ID without leaking any row or report.
     const deniedInspect = inspectRuns(connection, ["r-secret"]);
     const deniedReq = await engine.next();
     engine.send({
@@ -353,7 +375,6 @@ describe("inspectRuns and stopRuns (#4833)", () => {
       runId: "r-000",
       report: { runId: "r-000", lifecycle: "finished" },
     });
-    // Duplicates at tail preserve order and outcomes.
     expect(outcomes[260]).toMatchObject({
       kind: "inspected",
       runId: "r-000",
@@ -370,11 +391,9 @@ describe("inspectRuns and stopRuns (#4833)", () => {
       report: { runId: "r-254" },
     });
 
-    // Zero run.report calls sent on the wire!
     expect(engine.written.filter((frame) => frame["method"] === "run.report")).toHaveLength(0);
     expect(engine.written.filter((frame) => frame["method"] === "run.list")).toHaveLength(2);
 
-    // Cancel between batches: batch 1 completes, batch 2 is never sent and classifies cancelled.
     const cancel = new AbortController();
     const origCall = connection.call.bind(connection);
     const spy = vi.spyOn(connection, "call").mockImplementation(async (operation, params, opts) => {
@@ -412,7 +431,6 @@ describe("inspectRuns and stopRuns (#4833)", () => {
     expect(Object.getOwnPropertyNames(localMarked)).not.toContain("localValidation");
     expect(isLocalValidationError(localMarked)).toBe(true);
 
-    // Preserved across inCall and withFix copies.
     const copied = withFix(inCall(localMarked, "run.start", collieOperationNames), "fix it");
     expect(isLocalValidationError(copied)).toBe(true);
     expect(classifyStartError(copied, false, false)).toEqual({
@@ -420,7 +438,6 @@ describe("inspectRuns and stopRuns (#4833)", () => {
       reason: { kind: "invalidInput" },
     });
 
-    // Edge handler refusal carries local validation marker -> unsent(invalidInput).
     let edgeError: unknown;
     try {
       refuseHandlersOnEdge({
@@ -439,14 +456,12 @@ describe("inspectRuns and stopRuns (#4833)", () => {
       reason: { kind: "invalidInput" },
     });
 
-    // Unmarked local error (even with a validation-like code) is NOT misclassified as invalidInput.
     const unmarked = new ValueInvalidError("runtime stored value mismatch", {
       details: { key: "k" },
     });
     expect(isLocalValidationError(unmarked)).toBe(false);
     expect(classifyStartError(unmarked, false, false)).toEqual({ kind: "uncertain" });
 
-    // Engine reply with setting_invalid classifies as refused, never invalidInput.
     const fromEngine = errorOfReply(
       {
         code: -32001,
@@ -558,7 +573,6 @@ describe("inspectRuns and stopRuns (#4833)", () => {
       run_id: "r-completed",
       expected_instance: "00000000000000000000000000000001",
     });
-    // Natural completion raced with stop -> preserves finished report!
     engine.send({ id: stop1["id"], result: wireReport("r-completed", "finished") });
 
     const stop2 = await engine.next();
@@ -582,7 +596,6 @@ describe("inspectRuns and stopRuns (#4833)", () => {
 
     const stop3 = await engine.next();
     expect(paramsOf(stop3)["run_id"]).toBe("r-cancelled-midway");
-    // Cancel while stop3 is in flight: stop3 becomes uncertain, stop4 is unsent!
     cancel.abort(new DOMException("operator cancelled", "AbortError"));
 
     const outcomes = await stopping;
@@ -594,7 +607,6 @@ describe("inspectRuns and stopRuns (#4833)", () => {
     ]);
     expect(outcomes[0]).toMatchObject({ kind: "stopped", report: { lifecycle: "finished" } });
     expect(outcomes[1]).toMatchObject({ kind: "refused", continuityFailed: true });
-    // Zero run.start calls and zero fourth stop calls sent on the wire!
     const methods = engine.written.map((frame) => frame["method"]);
     expect(methods.filter((method) => method === "run.start")).toEqual([]);
     expect(methods.filter((method) => method === "run.stop")).toHaveLength(3);
@@ -610,7 +622,6 @@ describe("inspectRuns and stopRuns (#4833)", () => {
 
     const stop1 = await first.next();
     expect(stop1["method"]).toBe("run.stop");
-    // Drop the link before replying to run.stop; reconnect succeeds on `second`.
     first.end();
     const secondHello = await second.next();
     expect(secondHello["method"]).toBe("hello");
@@ -627,7 +638,6 @@ describe("inspectRuns and stopRuns (#4833)", () => {
     const outcomes = await stopping;
     expect(outcomes).toHaveLength(1);
     expect(outcomes[0]?.kind).toBe("uncertain");
-    // Verify ZERO automatic resend of run.stop reached the reconnected engine!
     const secondMethods = second.written.map((frame) => frame["method"]);
     expect(secondMethods).toEqual(["hello"]);
     second.end();
@@ -653,6 +663,17 @@ function wireRunStarted(runId: string) {
   };
 }
 
+function twoSelectedRuns(): RunSelection {
+  const selection = new RunSelection();
+  selection.addWithRunId("nightly", { kind: { kind: "run" }, tags: ["shop"] });
+  selection.addWithRunId("queued", { kind: { kind: "run" } });
+  return selection;
+}
+
+function waitForStart(played: PlayedScript): Promise<void> {
+  return played.until((messages) => protocolCounts(messages).requests.includes("run.start"));
+}
+
 describe("RunSelection (#4832)", () => {
   test("newPlannedRunId emits distinct 26-char lowercase Crockford Base32 ULIDs", () => {
     const seen = new Set<string>();
@@ -670,7 +691,7 @@ describe("RunSelection (#4832)", () => {
     const empty = new RunSelection();
     const emptyReview = empty.review();
     expect(await empty.start(emptyReview, connection)).toEqual([]);
-    expect(engine.written).toHaveLength(1); // Only hello
+    expect(engine.written).toHaveLength(1);
 
     const sharedTags = ["shared"];
     const sharedCreds: Record<string, string> = { account: "a" };
@@ -698,7 +719,6 @@ describe("RunSelection (#4832)", () => {
     const p2 = selection.add({ kind: { kind: "run" }, label: "deselected" });
     selection.deselect(p2);
 
-    // Mutating caller objects after add() must not leak into the selection.
     sharedTags.push("leaked");
     sharedCreds["account"] = "mutated";
     sharedSettings.timeout.navigation = 99_999;
@@ -711,14 +731,12 @@ describe("RunSelection (#4832)", () => {
     expect(review.planned[0]?.spec.settings).toEqual({ timeout: { navigation: 15_000 } });
     expect(review.planned[1]?.spec.credentials).toEqual({ account: "b" });
 
-    // Any mutation bumps revision and rejects the earlier review with invalid_params & 0 wire calls.
     selection.setEffectApprovals(p0, ["submit-order", "send-receipt"]);
     await expect(selection.start(review, connection)).rejects.toMatchObject({
       code: "invalid_params",
     });
     expect(engine.written).toHaveLength(1); // Still only hello
 
-    // Duplicate explicit runId rejected before mutating revision.
     const revBefore = selection.revision;
     const existingId = selection.plannedRunId(p1);
     expect(existingId).toBeDefined();
@@ -817,7 +835,6 @@ describe("RunSelection (#4832)", () => {
         reason: "revoked before dispatch",
       },
     });
-    // Entry 2 was denied pre-dispatch so only recipe.start + catalog_run.start hit the wire.
     const methods = engine.written.map((frame) => frame["method"]);
     expect(methods).toEqual(["hello", "recipe.start", "catalog_run.start"]);
   });
@@ -845,7 +862,6 @@ describe("RunSelection (#4832)", () => {
     const req2 = await first.next();
     expect([req1["method"], req2["method"]]).toEqual(["run.start", "run.start"]);
 
-    // Drop the first transport before replying to either start!
     first.end();
 
     const secondHello = await second.next();
@@ -860,7 +876,6 @@ describe("RunSelection (#4832)", () => {
       },
     });
 
-    // Only the direct single start (default resend: true) is replayed on `second`!
     const replayed = await second.next();
     expect(replayed["method"]).toBe("run.start");
     expect(paramsOf(replayed)["run_id"]).toBe("01j00000000000000000000001");
@@ -875,7 +890,6 @@ describe("RunSelection (#4832)", () => {
     expect(secondStarts).toHaveLength(1);
     expect(paramsOf(secondStarts[0] ?? {})["run_id"]).toBe("01j00000000000000000000001");
 
-    // Cleanly close connection before ending the reconnected transport.
     const closing = connection.close();
     const abortReq = await second.next();
     if (abortReq["method"] === "run.abort") {
@@ -889,10 +903,11 @@ describe("RunSelection (#4832)", () => {
   });
 
   test("NaN concurrency still returns one ordered decision per reviewed Run", async () => {
-    const { connection, engine } = await openPlayed();
+    const played = playScript("connect/reached-attached.json");
+    const connection = await openScripted(played);
     const selection = new RunSelection();
-    selection.add({ kind: { kind: "run" } });
-    selection.add({ kind: { kind: "run" } });
+    selection.addWithRunId("first", { kind: { kind: "run" } });
+    selection.addWithRunId("second", { kind: { kind: "run" } });
     const review = selection.review();
 
     const outcomes = await selection.start(review, connection, {
@@ -906,35 +921,45 @@ describe("RunSelection (#4832)", () => {
     expect(outcomes).toEqual([
       {
         position: 0,
-        runId: review.planned[0]?.runId,
+        runId: "first",
         kind: "unsent",
         reason: { kind: "permissionRevoked", reason: "access expired" },
       },
       {
         position: 1,
-        runId: review.planned[1]?.runId,
+        runId: "second",
         kind: "unsent",
         reason: { kind: "permissionRevoked", reason: "access expired" },
       },
     ]);
-    expect(engine.written.map((msg) => msg["method"])).toEqual(["hello"]);
+    expect(protocolCounts(played.messages).requests).toEqual(["hello"]);
   });
 
   test.for([
-    { aborted: "original", outcome: "uncertain" },
-    { aborted: "replacement", outcome: "started" },
+    { aborted: "original", outcome: "uncertain", script: "run/cancelled-during-a-start.json" },
+    { aborted: "replacement", outcome: "started", script: "run/closed-while-running.json" },
   ] as const)(
     "cancels a queued Run before authorization when the $aborted signal aborts",
-    async ({ aborted, outcome }) => {
-      const { connection, engine } = await openPlayed();
-      const selection = new RunSelection();
-      selection.add({ kind: { kind: "run" } });
-      selection.add({ kind: { kind: "run" } });
+    async ({ aborted, outcome, script }) => {
+      const played = playScript(script);
+      const release = Promise.withResolvers<void>();
+      // The script can reply immediately, before the caller can replace the signal.
+      const readable = played.transport.readable.pipeThrough(
+        new TransformStream<Uint8Array, Uint8Array>({
+          async transform(chunk, controller) {
+            if (protocolCounts(played.messages).requests.includes("run.start")) {
+              await release.promise;
+            }
+            controller.enqueue(chunk);
+          },
+        }),
+      );
+      const connection = await openScripted(played, { readable });
+      const selection = twoSelectedRuns();
       const review = selection.review();
-      const original = new AbortController();
-      const replacement = new AbortController();
+      const signals = { original: new AbortController(), replacement: new AbortController() };
       const options = {
-        signal: original.signal,
+        signal: signals.original.signal,
         authorize: ({ position }) => {
           expect(position).toBe(0);
           return { kind: "allow" };
@@ -942,110 +967,76 @@ describe("RunSelection (#4832)", () => {
       } satisfies StartSelectionOptions;
 
       const starting = selection.start(review, connection, options);
-      const first = await engine.next();
-      expect(first["method"]).toBe("run.start");
-      options.signal = replacement.signal;
-      if (aborted === "original") {
-        original.abort();
-      } else {
-        replacement.abort();
-        const planned = review.planned[0];
-        assert.isDefined(planned);
-        engine.send({ id: first["id"], result: wireRunStarted(planned.runId) });
+      try {
+        await waitForStart(played);
+        options.signal = signals.replacement.signal;
+        signals[aborted].abort();
+      } finally {
+        release.resolve();
       }
 
       expect(await starting).toMatchObject([
-        { position: 0, kind: outcome },
-        { position: 1, kind: "unsent", reason: { kind: "cancelled" } },
+        { position: 0, runId: "nightly", kind: outcome },
+        { position: 1, runId: "queued", kind: "unsent", reason: { kind: "cancelled" } },
       ]);
-      expect(engine.written.filter((frame) => frame["method"] === "run.start")).toHaveLength(1);
+      expect(
+        protocolCounts(played.messages).requests.filter((method) => method === "run.start"),
+      ).toHaveLength(1);
     },
   );
 
-  test("#4870: queued expiry (waited_for=calls_in_flight), queued cancel, and overload classify unsent with 0 wire sends", async () => {
-    // 1. Cap=1 with maxConcurrency=2 and dispatchTimeout=80ms -> queued entry expires with waited_for=calls_in_flight.
-    const { connection: cappedConn, engine: cappedEngine } = await openPlayed({
-      maxCallsInFlight: 1,
-    });
-    const selExpiry = new RunSelection();
-    selExpiry.add({ kind: { kind: "run" } });
-    selExpiry.add({ kind: { kind: "run" } });
-    const revExpiry = selExpiry.review();
+  test("a queued Run expires while the first start occupies the only call slot", async () => {
+    const played = playScript("run/cancelled-during-a-start.json");
+    const connection = await openScripted(played);
+    const selection = twoSelectedRuns();
 
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
-    let expiryOutcomes;
     try {
-      const expiryPromise = selExpiry.start(revExpiry, cappedConn, {
+      const starting = selection.start(selection.review(), connection, {
         maxConcurrency: 2,
         dispatchTimeout: 80,
       });
-      const firstStart = await cappedEngine.next();
-      expect(firstStart["method"]).toBe("run.start");
-      // Advance fake timers deterministically past dispatchTimeout while firstStart holds the single slot.
-      await vi.advanceTimersByTimeAsync(100);
-      expiryOutcomes = await expiryPromise;
+      await waitForStart(played);
+      await vi.advanceTimersByTimeAsync(80);
+      expect(await starting).toMatchObject([
+        { runId: "nightly", kind: "uncertain" },
+        {
+          runId: "queued",
+          kind: "unsent",
+          reason: { kind: "queueExpired", waitedFor: "calls_in_flight" },
+        },
+      ]);
     } finally {
       vi.useRealTimers();
     }
-    expect(expiryOutcomes[0]?.kind).toBe("uncertain");
-    expect(expiryOutcomes[1]).toMatchObject({
-      kind: "unsent",
-      reason: { kind: "queueExpired", waitedFor: "calls_in_flight" },
-    });
-    // Only the first start was ever written to the wire!
-    expect(cappedEngine.written.filter((f) => f["method"] === "run.start")).toHaveLength(1);
+  });
 
-    // 2. Cap=1 + midway AbortSignal: in-flight becomes uncertain, queued becomes unsent (cancelled) with 0 sends.
-    const { connection: cancelConn, engine: cancelEngine } = await openPlayed({
-      maxCallsInFlight: 1,
-    });
-    const selCancel = new RunSelection();
-    selCancel.add({ kind: { kind: "run" } });
-    selCancel.add({ kind: { kind: "run" } });
-    const revCancel = selCancel.review();
+  test("cancelling an active start leaves the Run waiting for a call slot unsent", async () => {
+    const played = playScript("run/cancelled-during-a-start.json");
+    const connection = await openScripted(played);
+    const selection = twoSelectedRuns();
     const cancel = new AbortController();
-
-    const cancelPromise = selCancel.start(revCancel, cancelConn, {
+    const starting = selection.start(selection.review(), connection, {
       maxConcurrency: 2,
       signal: cancel.signal,
     });
-    const sentFirst = await cancelEngine.next();
-    expect(sentFirst["method"]).toBe("run.start");
+    await waitForStart(played);
     cancel.abort(new DOMException("operator stop", "AbortError"));
 
-    const cancelOutcomes = await cancelPromise;
-    expect(cancelOutcomes[0]?.kind).toBe("uncertain");
-    expect(cancelOutcomes[1]).toMatchObject({
-      kind: "unsent",
-      reason: { kind: "cancelled" },
-    });
-    expect(cancelEngine.written.filter((f) => f["method"] === "run.start")).toHaveLength(1);
+    expect(await starting).toMatchObject([
+      { runId: "nightly", kind: "uncertain" },
+      { runId: "queued", kind: "unsent", reason: { kind: "cancelled" } },
+    ]);
+  });
 
-    // 3. maxPendingCalls=1 -> second concurrent start rejected locally as unsent (overloaded).
-    const { connection: overloadedConn, engine: overloadedEngine } = await openPlayed({
-      maxPendingCalls: 1,
-    });
-    const selOverload = new RunSelection();
-    selOverload.add({ kind: { kind: "run" } });
-    selOverload.add({ kind: { kind: "run" } });
-    const revOverload = selOverload.review();
-
-    const overloadPromise = selOverload.start(revOverload, overloadedConn, {
-      maxConcurrency: 2,
-    });
-    const firstOverload = await overloadedEngine.next();
-    expect(firstOverload["method"]).toBe("run.start");
-    overloadedEngine.send({
-      id: firstOverload["id"],
-      result: wireRunStarted(revOverload.planned[0]?.runId ?? ""),
-    });
-
-    const overloadOutcomes = await overloadPromise;
-    expect(overloadOutcomes[0]?.kind).toBe("started");
-    expect(overloadOutcomes[1]).toMatchObject({
-      kind: "unsent",
-      reason: { kind: "overloaded" },
-    });
-    expect(overloadedEngine.written.filter((f) => f["method"] === "run.start")).toHaveLength(1);
+  test("the pending call limit leaves the second selected Run unsent", async () => {
+    const played = playScript("run/closed-while-running.json");
+    const connection = await openScripted(played, { maxPendingCalls: 1 });
+    const selection = twoSelectedRuns();
+    const outcomes = await selection.start(selection.review(), connection, { maxConcurrency: 2 });
+    expect(outcomes).toMatchObject([
+      { runId: "nightly", kind: "started" },
+      { runId: "queued", kind: "unsent", reason: { kind: "overloaded" } },
+    ]);
   });
 });

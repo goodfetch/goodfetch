@@ -4,7 +4,7 @@
 
 mod foxhound_http;
 mod targets;
-mod teardown;
+pub(crate) mod teardown;
 #[cfg(unix)]
 mod warm_interruption;
 

@@ -15,7 +15,7 @@ use super::{
     write_scenario_stub_competitor,
 };
 
-fn retained(out: &Path) -> Vec<Layer3TrialRecord> {
+pub(crate) fn retained(out: &Path) -> Vec<Layer3TrialRecord> {
     assert!(!out.exists());
     let partial = fs::read_to_string(out.with_extension("partial.ndjson")).unwrap();
     let rows = parse_ndjson(&partial).unwrap();
@@ -85,6 +85,18 @@ fn shutdown_request(tmp: &Path) -> goodfetch_bench::compare::CompareRequest {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) fn run_shutdown_campaign(
+    tmp: &Path,
+    lifecycle: LifecycleKind,
+    warmups: u32,
+) -> Result<(), MicroError> {
+    let mut req = shutdown_request(tmp);
+    req.lifecycle = lifecycle;
+    req.warmup_iterations = warmups;
+    run_competitive_campaign_with_backend(&req, &Backend::NativeDriver).map(drop)
+}
+
+#[cfg(target_os = "linux")]
 #[rstest]
 #[case::cold_success(LifecycleKind::Cold, 0, "cleanup", true, 1)]
 #[case::cold_negative(LifecycleKind::Cold, 0, "negative_cleanup", false, 1)]
@@ -111,13 +123,10 @@ fn job_cleanup_controls_campaign_dispatch(
         let arm = tmp.join("registry/shutdown");
         let python = PathBuf::from(std::env::var_os(PYTHON).unwrap());
         install_at(&arm, &python, lifecycle, reply, warmups + 1);
-        let mut req = shutdown_request(&tmp);
-        req.lifecycle = lifecycle;
-        req.warmup_iterations = warmups;
 
-        let result = run_competitive_campaign_with_backend(&req, &Backend::NativeDriver);
+        let result = run_shutdown_campaign(&tmp, lifecycle, warmups);
 
-        let out = req.ndjson_out.unwrap();
+        let out = tmp.join("trial.ndjson");
         let jobs = fs::read_to_string(arm.join("jobs")).unwrap();
         assert_eq!(jobs.lines().count(), dispatches, "{jobs}");
         assert!(jobs.lines().all(|job| job == lifecycle.label()));

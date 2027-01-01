@@ -1543,10 +1543,9 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                     warmup_iterations_discarded = warmup_iterations_discarded.saturating_add(1);
                     let key = warm_session_key(&row.arm, &row.profile.allocator);
                     let observations = pg.observations()?;
-                    let outcome = evaluate_job_witnesses(
+                    if workload::verified_warmup(
                         row.comp,
                         &row.arm,
-                        scenario,
                         &row.spec,
                         &discarded,
                         &TrialEvidence {
@@ -1555,10 +1554,6 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                             previous_policies: policies.get(&key).map(|cache| (cache, began)),
                             ..TrialEvidence::default()
                         },
-                    );
-                    if outcome.verifies_warmup(
-                        scenario,
-                        &discarded,
                         row.descriptive_reason.is_some(),
                     ) {
                         *verified_warmups.entry(key.clone()).or_default() += 1;
@@ -2431,27 +2426,6 @@ struct ScenarioWitnessResults {
     collie_actions: Option<collie::CollieActionSummary>,
     action_witness: Option<collie::ActionTrialVerdict>,
     antibot_w8: Option<crate::antibot_w8::AntibotW8TrialEvidence>,
-}
-
-impl ScenarioWitnessResults {
-    fn verifies_warmup(
-        &self,
-        scenario: &str,
-        exec: &AdapterTrialExecution,
-        descriptive: bool,
-    ) -> bool {
-        let matched = self.same_work_ok && self.verified > 0;
-        // A discarded descriptive job warms the observed engine even if
-        // its profile cannot earn comparative credit.
-        let delivered_under_own_profile = descriptive
-            && matches!(scenario, "browser" | "rendered")
-            && !self.witness_eligibility.is_eligible()
-            && self.false_success == 0
-            && self.verification_err.is_none();
-        self.oracle_ok
-            && (matched || delivered_under_own_profile)
-            && exec.output.as_ref().is_some_and(|o| o.ok)
-    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -6864,6 +6838,27 @@ done\n",
         }
     }
 
+    fn browser_warmup(
+        arm: &str,
+        spec: &AdapterTrialSpec,
+        mut exec: AdapterTrialExecution,
+        observations: &serde_json::Value,
+        descriptive: bool,
+    ) -> bool {
+        let comp = fixture_competitor(arm, &mut exec);
+        workload::verified_warmup(
+            &comp,
+            arm,
+            spec,
+            &exec,
+            &TrialEvidence {
+                observations: Some(observations),
+                ..TrialEvidence::default()
+            },
+            descriptive,
+        )
+    }
+
     fn browser_record(
         arm: &str,
         spec: &AdapterTrialSpec,
@@ -6871,6 +6866,15 @@ done\n",
         observations: &serde_json::Value,
     ) -> Layer3TrialRecord {
         captured_record(arm, spec, exec, observations, None)
+    }
+
+    fn fixture_competitor(arm: &str, exec: &mut AdapterTrialExecution) -> LoadedCompetitor {
+        let ws = default_workspace_root();
+        let comp = load_competitor_dir(&default_registry_dir(&ws).join(arm), &ws).unwrap();
+        if let Some(manifest) = &comp.manifest.container {
+            exec.output.as_mut().unwrap().container_pod = Some(fixture_pod(manifest));
+        }
+        comp
     }
 
     fn captured_record(
@@ -6881,10 +6885,7 @@ done\n",
         answers: Option<&goodfetch_test_support::ArticleAnswers>,
     ) -> Layer3TrialRecord {
         let ws = default_workspace_root();
-        let comp = load_competitor_dir(&default_registry_dir(&ws).join(arm), &ws).unwrap();
-        if let Some(manifest) = &comp.manifest.container {
-            exec.output.as_mut().unwrap().container_pod = Some(fixture_pod(manifest));
-        }
+        let comp = fixture_competitor(arm, &mut exec);
         let mut req = test_compare_request(ws, arm, &spec.scenario, spec.expected_pages, 91);
         req.lifecycle = exec.lifecycle;
         build_trial_record(
@@ -7286,6 +7287,43 @@ done\n",
     }
 
     #[rstest::rstest]
+    #[case::observed(|_: &mut AdapterTrialExecution| {}, true)]
+    #[case::no_pod(|e: &mut AdapterTrialExecution| e.output.as_mut().unwrap().container_pod = None, false)]
+    #[case::omission(|e: &mut AdapterTrialExecution| {
+        let pod = e.output.as_mut().unwrap().container_pod.as_mut().unwrap();
+        pod.missing_required_services.push("api".into());
+    }, false)]
+    #[case::different_image(|e: &mut AdapterTrialExecution| {
+        let pod = e.output.as_mut().unwrap().container_pod.as_mut().unwrap();
+        pod.image_digest.clear();
+    }, false)]
+    #[case::live_container(|e: &mut AdapterTrialExecution| {
+        let pod = e.output.as_mut().unwrap().container_pod.as_mut().unwrap();
+        pod.surviving_containers = 1;
+    }, false)]
+    #[case::live_child(|e: &mut AdapterTrialExecution| e.surviving_children = 1, false)]
+    fn discarded_service_job_requires_the_declared_deployment(
+        #[case] change: fn(&mut AdapterTrialExecution),
+        #[case] verified: bool,
+    ) {
+        let ws = default_workspace_root();
+        let comp = load_competitor_dir(&default_registry_dir(&ws).join("firecrawl"), &ws)
+            .expect("pinned deployment");
+        let (spec, mut exec, observations) = alternative_browser_work("firecrawl", "rendered");
+        exec.output.as_mut().unwrap().container_pod =
+            Some(fixture_pod(comp.manifest.container.as_ref().unwrap()));
+        change(&mut exec);
+        let evidence = TrialEvidence {
+            observations: Some(&observations),
+            ..TrialEvidence::default()
+        };
+        assert_eq!(
+            workload::verified_warmup(&comp, "firecrawl", &spec, &exec, &evidence, true),
+            verified
+        );
+    }
+
+    #[rstest::rstest]
     #[case("lightpanda", "browser")]
     #[case("camoufox", "browser")]
     #[case("lightpanda", "rendered")]
@@ -7296,25 +7334,15 @@ done\n",
         #[case] scenario: &str,
     ) {
         let (spec, mut exec, obs) = alternative_browser_work(arm, scenario);
-        let evaluate = |exec: &AdapterTrialExecution| {
-            evaluate_scenario_witnesses(
-                arm,
-                scenario,
-                &spec,
-                exec,
-                &TrialEvidence {
-                    observations: Some(&obs),
-                    ..TrialEvidence::default()
-                },
-            )
-        };
+        let evaluate =
+            |exec: &AdapterTrialExecution| captured_record(arm, &spec, exec.clone(), &obs, None);
         let clean = evaluate(&exec);
-        assert!(clean.oracle_ok, "{:?}", clean.verification_err);
+        assert!(clean.oracle_ok, "{:?}", clean.failed_reason);
         assert!(!clean.same_work_ok);
         assert!(!clean.witness_eligibility.is_eligible());
-        assert_eq!((clean.verified, clean.false_success), (0, 0));
-        assert!(!clean.verifies_warmup(scenario, &exec, false));
-        assert!(clean.verifies_warmup(scenario, &exec, true));
+        assert_eq!((clean.verified_results, clean.false_success_count), (0, 0));
+        assert!(!browser_warmup(arm, &spec, exec.clone(), &obs, false));
+        assert!(browser_warmup(arm, &spec, exec.clone(), &obs, true));
         exec.output
             .as_mut()
             .expect("output")
@@ -7324,20 +7352,37 @@ done\n",
             .script_marker = None;
         let broken = evaluate(&exec);
         assert!(!broken.oracle_ok);
-        assert!(!broken.verifies_warmup(scenario, &exec, true));
+        assert!(!browser_warmup(arm, &spec, exec.clone(), &obs, true));
         assert!(broken.witness_eligibility.is_eligible());
-        assert_eq!(broken.false_success, 1, "{:?}", broken.verification_err);
+        assert_eq!(broken.false_success_count, 1, "{:?}", broken.failed_reason);
     }
 
     #[rstest::rstest]
-    #[case("lightpanda", "browser")]
-    #[case("camoufox", "browser")]
-    #[case("lightpanda", "rendered")]
-    #[case("camoufox", "rendered")]
-    #[case("firecrawl", "rendered")]
+    #[case::lightpanda_browser(
+        "lightpanda",
+        "browser",
+        crate::types::SessionReuseScope::SharedWithinJob
+    )]
+    #[case::camoufox_browser(
+        "camoufox",
+        "browser",
+        crate::types::SessionReuseScope::SharedWithinJob
+    )]
+    #[case::lightpanda_rendered(
+        "lightpanda",
+        "rendered",
+        crate::types::SessionReuseScope::SharedWithinJob
+    )]
+    #[case::camoufox_rendered(
+        "camoufox",
+        "rendered",
+        crate::types::SessionReuseScope::SharedWithinJob
+    )]
+    #[case::isolated_service("firecrawl", "rendered", crate::types::SessionReuseScope::FreshPerJob)]
     fn alternative_browser_smoke_distinguishes_comparison_requirements(
         #[case] arm: &str,
         #[case] scenario: &str,
+        #[case] session: crate::types::SessionReuseScope,
     ) {
         let (spec, mut exec, obs) = alternative_browser_work(arm, scenario);
         let ws = default_workspace_root();
@@ -7359,9 +7404,8 @@ done\n",
         assert!(clean.same_work_ok && clean.oracle_ok);
         assert!(!clean.passed && !clean.guarantees_ok);
         assert_eq!(clean.comparison_ineligible.len(), 1);
-        if arm == "firecrawl" {
-            assert!(clean.comparison_ineligible[0].contains("shared public Session"));
-        }
+        let life = clean.jobs[0].rendered_lifetime.as_ref().expect("lifetime");
+        assert_eq!(life.session_reuse, session);
         exec.output.as_mut().expect("output").items[0].status = 500;
         let broken = validate(&exec);
         assert!(!broken.functional_smoke_ok);
@@ -7400,19 +7444,10 @@ done\n",
             "missing" => page.viewport = None,
             _ => unreachable!("unexpected mismatch"),
         }
-        let broken = evaluate_scenario_witnesses(
-            arm,
-            scenario,
-            &spec,
-            &exec,
-            &TrialEvidence {
-                observations: Some(&obs),
-                ..TrialEvidence::default()
-            },
-        );
+        let broken = browser_record(arm, &spec, exec, &obs);
         assert!(!broken.oracle_ok);
         assert!(broken.witness_eligibility.is_eligible());
-        assert_eq!(broken.false_success, 1, "{:?}", broken.verification_err);
+        assert_eq!(broken.false_success_count, 1, "{:?}", broken.failed_reason);
     }
 
     #[test]
@@ -7438,23 +7473,13 @@ done\n",
         assert!(!report.same_work_ok && !report.oracle_ok);
         assert!(!report.functional_smoke_ok && !report.passed);
         assert_eq!(report.comparison_ineligible, Vec::<String>::new());
-        assert!(
-            report
-                .violations
-                .iter()
-                .any(|message| message.contains("verified=41/151"))
+        let traffic = report.jobs[0].traffic.as_ref().expect("site observations");
+        assert_eq!(traffic.case_requests, 41);
+        let result = browser_record("lightpanda", &spec, exec, &obs);
+        assert_eq!(
+            (result.verified_results, result.false_success_count),
+            (0, 1)
         );
-        let result = evaluate_scenario_witnesses(
-            "lightpanda",
-            "browser",
-            &spec,
-            &exec,
-            &TrialEvidence {
-                observations: Some(&obs),
-                ..TrialEvidence::default()
-            },
-        );
-        assert_eq!((result.verified, result.false_success), (0, 1));
         assert!(result.witness_eligibility.is_eligible());
     }
 
@@ -7463,27 +7488,17 @@ done\n",
     #[case("rendered")]
     fn ordinary_chromium_cannot_claim_a_diagnostic_sandbox(#[case] scenario: &str) {
         let (mut spec, exec, obs) = alternative_browser_work("camoufox", scenario);
-        let evaluate = |spec: &AdapterTrialSpec| {
-            evaluate_scenario_witnesses(
-                "playwright",
-                scenario,
-                spec,
-                &exec,
-                &TrialEvidence {
-                    observations: Some(&obs),
-                    ..TrialEvidence::default()
-                },
-            )
-        };
+        let evaluate =
+            |spec: &AdapterTrialSpec| captured_record("playwright", spec, exec.clone(), &obs, None);
         let strict = evaluate(&spec);
         assert!(!strict.oracle_ok && !strict.same_work_ok);
         assert!(strict.witness_eligibility.is_eligible());
-        assert_eq!(strict.false_success, spec.expected_pages);
+        assert_eq!(strict.false_success_count, spec.expected_pages);
         spec.extra
             .insert("require_sandbox".into(), serde_json::json!(false));
         let explicit = evaluate(&spec);
         assert!(explicit.oracle_ok && explicit.same_work_ok);
-        assert_eq!(explicit.verified, spec.expected_pages);
+        assert_eq!(explicit.verified_results, spec.expected_pages);
     }
 
     #[rstest::rstest]
@@ -7518,18 +7533,9 @@ done\n",
             "account" => page.account = None,
             _ => {}
         }
-        let verdict = evaluate_scenario_witnesses(
-            "collie",
-            "browser",
-            &spec,
-            &exec,
-            &TrialEvidence {
-                observations: Some(&obs),
-                ..TrialEvidence::default()
-            },
-        );
-        assert_eq!(verdict.same_work_ok, pass, "{:?}", verdict.verification_err);
-        assert_eq!(verdict.verified, u64::from(pass));
+        let verdict = browser_record("collie", &spec, exec, &obs);
+        assert_eq!(verdict.same_work_ok, pass, "{:?}", verdict.failed_reason);
+        assert_eq!(verdict.verified_results, u64::from(pass));
     }
 
     #[rstest::rstest]
@@ -7641,49 +7647,54 @@ done\n",
         assert!(invalidate_mislabeled_lifecycle_records(&mut rows));
     }
 
-    #[test]
-    fn browser_counts_only_the_requested_document_with_its_loaded_resources_and_dom_text() {
+    #[rstest::rstest]
+    #[case::complete(|_: &mut AdapterTrialOutput, _: &mut serde_json::Value| {}, 1, 0, true, true)]
+    #[case::duplicate_asset(|_: &mut AdapterTrialOutput, obs: &mut serde_json::Value| {
+        obs["requests"][2] = obs["requests"][1].clone();
+    }, 0, 1, false, true)]
+    #[case::missing_script(|o: &mut AdapterTrialOutput, _: &mut serde_json::Value| {
+        o.items[0].script_marker = None;
+    }, 0, 1, false, true)]
+    #[case::incomplete_log(|_: &mut AdapterTrialOutput, obs: &mut serde_json::Value| {
+        obs["unrecorded_requests"] = serde_json::json!(1);
+    }, 0, 0, false, false)]
+    fn browser_counts_only_the_requested_document_with_its_loaded_resources_and_dom_text(
+        #[case] change: fn(&mut AdapterTrialOutput, &mut serde_json::Value),
+        #[case] verified: u64,
+        #[case] false_success: u64,
+        #[case] same_work: bool,
+        #[case] eligible: bool,
+    ) {
         let (spec, mut exec, mut observations) = browser_work();
-        let evaluate = |exec: &AdapterTrialExecution, obs: &serde_json::Value| {
-            evaluate_scenario_witnesses(
-                "collie",
-                "browser",
-                &spec,
-                exec,
-                &TrialEvidence {
-                    observations: Some(obs),
-                    ..TrialEvidence::default()
-                },
-            )
-        };
-        let complete = evaluate(&exec, &observations);
-        assert_eq!(complete.verified, 1);
-        assert!(complete.verifies_warmup("browser", &exec, false));
-        assert!(complete.verifies_warmup("browser", &exec, true));
-        let mut partial = observations.clone();
-        partial["requests"][2] = partial["requests"][1].clone();
-        let missing = evaluate(&exec, &partial);
-        assert_eq!(missing.verified, 0);
-        assert_eq!(missing.false_success, 1);
-        assert!(!missing.verifies_warmup("browser", &exec, false));
-        assert!(!missing.verifies_warmup("browser", &exec, true));
-        let item = &mut exec.output.as_mut().expect("output").items[0];
-        item.script_marker = None;
-        assert!(!evaluate(&exec, &observations).same_work_ok);
-        observations["unrecorded_requests"] = serde_json::json!(1);
-        assert!(
-            !evaluate(&exec, &observations)
-                .witness_eligibility
-                .is_eligible()
+        change(exec.output.as_mut().expect("output"), &mut observations);
+        let row = browser_record("collie", &spec, exec.clone(), &observations);
+        assert_eq!(row.verified_results, verified, "{:?}", row.failed_reason);
+        assert_eq!(row.false_success_count, false_success);
+        assert_eq!(row.same_work_ok, same_work);
+        assert_eq!(row.witness_eligibility.is_eligible(), eligible);
+        assert_eq!(
+            browser_warmup("collie", &spec, exec.clone(), &observations, false),
+            same_work
+        );
+        assert_eq!(
+            browser_warmup("collie", &spec, exec, &observations, true),
+            same_work
         );
     }
 
-    #[test]
-    fn static_comparison_rejects_a_browser_even_when_http_counts_match() {
+    #[rstest::rstest]
+    #[case::http(false, true, 1)]
+    #[case::browser(true, false, 0)]
+    fn static_comparison_rejects_a_browser_even_when_http_counts_match(
+        #[case] browser_launched: bool,
+        #[case] same_work: bool,
+        #[case] verified: u64,
+    ) {
         let (mut spec, mut exec) = test_minimal_ok_spec_and_exec();
         spec.seed_url = "http://realistic.localhost:8080/sites/1/1".to_owned();
         let output = exec.output.as_mut().expect("trial output");
-        output.browser_launched = true;
+        output.http_client = Some(HttpClientEvidence::fixture(1, 10_000));
+        output.browser_launched = browser_launched;
         output.items.push(
             serde_json::from_value(serde_json::json!({
                 "url": spec.seed_url, "status": 200
@@ -7693,18 +7704,13 @@ done\n",
         let obs = serde_json::json!({"requests": [
             test_observed_request(1, "realistic.localhost", "/sites/1/1", 200)
         ]});
-        let result = evaluate_scenario_witnesses(
-            "foxhound",
-            "raw",
-            &spec,
-            &exec,
-            &TrialEvidence {
-                observations: Some(&obs),
-                ..TrialEvidence::default()
-            },
+        let result = captured_record("foxhound", &spec, exec, &obs, None);
+        assert_eq!(
+            result.verified_results, verified,
+            "{:?}",
+            result.failed_reason
         );
-        assert_eq!(result.verified, 0);
-        assert!(!result.same_work_ok);
+        assert_eq!(result.same_work_ok, same_work);
     }
 
     #[test]
@@ -7716,17 +7722,8 @@ done\n",
         let obs = serde_json::json!({"requests": [
             test_observed_request(1, "realistic.localhost", "/sites/1/1", 200)
         ]});
-        let result = evaluate_scenario_witnesses(
-            "foxhound",
-            "auto",
-            &spec,
-            &exec,
-            &TrialEvidence {
-                observations: Some(&obs),
-                ..TrialEvidence::default()
-            },
-        );
-        assert_eq!(result.verified, 0);
+        let result = captured_record("foxhound", &spec, exec, &obs, None);
+        assert_eq!(result.verified_results, 0);
         assert!(!result.same_work_ok);
     }
 

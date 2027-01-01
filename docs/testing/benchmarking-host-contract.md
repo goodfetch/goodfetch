@@ -102,6 +102,12 @@ retains unmatched observations as diagnostics. `compare` still defaults to
 warm jobs and admits only lifecycle-compatible pairs.
 
 `compare` fixes the profile selection, claims and paired blocks before warmup.
+Every discarded warmup must complete its workload. The same deployment,
+image and service checks apply to warmups and recorded container jobs.
+A failed warmup invalidates the block even if the next job succeeds.
+An incompatible browser profile can warm its own descriptive row only
+when the site and client both confirm delivery.
+
 For publication, run `compare` with `--json <run>/report.json --ndjson <run>/trials.ndjson`.
 Keep `trials.profiles.json` and `trials.claims.json` alongside both files.
 `publish` also accepts `trials.json` in place of `trials.ndjson` and still

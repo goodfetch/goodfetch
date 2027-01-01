@@ -8,6 +8,36 @@ use crate::types::{JobInputs, TrialWorkload};
 use crate::witness::raw_visit::NormalizedIdentity;
 use crate::witness::traffic::site_traffic;
 
+/// Count a discarded job only when the declared deployment and the
+/// delivered work are both attested, just as for recorded trials.
+pub(super) fn verified_warmup(
+    comp: &super::LoadedCompetitor,
+    arm: &str,
+    spec: &AdapterTrialSpec,
+    exec: &AdapterTrialExecution,
+    evidence: &super::TrialEvidence<'_>,
+    descriptive: bool,
+) -> bool {
+    if exec.surviving_children != 0
+        || !exec.output.as_ref().is_some_and(|o| o.ok)
+        || !super::evaluate_container_pod_contract(comp, exec, &spec.scenario)
+            .0
+            .is_empty()
+    {
+        return false;
+    }
+    let outcome = super::evaluate_job_witnesses(comp, arm, &spec.scenario, spec, exec, evidence);
+    // A discarded descriptive job warms the observed engine even if
+    // its profile cannot earn comparative credit.
+    let delivered_under_own_profile = descriptive
+        && matches!(spec.scenario.as_str(), "browser" | "rendered")
+        && !outcome.witness_eligibility.is_eligible()
+        && outcome.false_success == 0
+        && outcome.verification_err.is_none();
+    outcome.oracle_ok
+        && ((outcome.same_work_ok && outcome.verified > 0) || delivered_under_own_profile)
+}
+
 fn normalized_target(spec: &AdapterTrialSpec) -> String {
     NormalizedIdentity::parse_url(&spec.seed_url)
         .map_or_else(|_| spec.seed_url.clone(), |id| id.display_key())

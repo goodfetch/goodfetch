@@ -9,9 +9,10 @@ use goodfetch_protocol::error_code::ErrorCode;
 use goodfetch_protocol::log::LogLevel;
 use goodfetch_protocol::settings::ProjectSettings;
 use goodfetch_rpc_client::call_bounds::CallBounds;
+use goodfetch_rpc_client::deadline::{bounded_expiry, timeout_on};
 use tokio_util::task::TaskTracker;
 
-use super::runtime::{enter_sleep_deadline, open_transport, timeout_on};
+use super::runtime::open_transport;
 use super::{ClientConnection, ConnectionRuntime, Core, Inner};
 use crate::connect_timeout::{self, ConnectTimeout};
 use crate::error::Error;
@@ -68,11 +69,9 @@ impl ClientConnection {
         let deadline = timeout.deadline();
         // One expiry for the transport's opening and `hello`'s answer: an
         // Exposed Daemon's WebSocket handshake can hang as `hello` can.
-        // Enter the Connection's runtime so the timer works on any executor
-        // (ADR 0081).
         let expiry = deadline
             .as_ref()
-            .and_then(|deadline| enter_sleep_deadline(&handle, deadline.remaining));
+            .and_then(|deadline| bounded_expiry(&handle, deadline.remaining));
         let opened = open_transport(
             &tasks,
             &handle,

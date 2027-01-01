@@ -20,10 +20,9 @@ use serde_json::Value;
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
-use tokio::time::Instant;
 use tokio_util::task::TaskTracker;
 
-use crate::deadline::{now, resolve_expires_at};
+use crate::deadline::{bounded_expiry, timeout_on};
 use crate::error::{RedirectDialError, RedirectError};
 use crate::wire;
 
@@ -157,31 +156,6 @@ pub fn stream_redirect_error_object(
     ErrorObject::from_definition(&RUN_MOVED, message, details)
 }
 
-/// Returns the tighter of `connect_timeout` and `call_timeout` for bounding a
-/// redirect dial + `hello` handshake.
-#[must_use]
-pub fn handshake_timeout(
-    connect_timeout: Option<Duration>,
-    call_timeout: Option<Duration>,
-) -> Option<Duration> {
-    match (connect_timeout, call_timeout) {
-        (Some(connect), Some(call)) => Some(connect.min(call)),
-        (Some(connect), None) => Some(connect),
-        (None, Some(call)) => Some(call),
-        (None, None) => None,
-    }
-}
-
-/// Converts an optional handshake budget into a Tokio [`Instant`] on `runtime`,
-/// returning `None` (skipping `timeout_at` without panicking) when `timeout`
-/// exceeds [`crate::deadline::MAX_LOCAL_DEADLINE_MS`] or overflows [`Instant`].
-#[must_use]
-pub fn bounded_expiry(runtime: &Handle, timeout: Option<Duration>) -> Option<Instant> {
-    let after = timeout?;
-    let _entered = runtime.enter();
-    resolve_expires_at(now(), after)
-}
-
 /// Shared single-hop `run_moved` redirect orchestrator holding a
 /// [`SharedRedirectDialer`] and optional `timeout.connect`.
 #[derive(Clone, Debug)]
@@ -199,19 +173,6 @@ impl RedirectOrchestrator {
             dialer,
             connect_timeout,
         }
-    }
-
-    /// Returns the configured `timeout.connect`, if any.
-    #[must_use]
-    pub const fn connect_timeout(&self) -> Option<Duration> {
-        self.connect_timeout
-    }
-
-    /// Computes the handshake timeout clamping `connect_timeout` against
-    /// `call_timeout`.
-    #[must_use]
-    pub fn handshake_timeout(&self, call_timeout: Option<Duration>) -> Option<Duration> {
-        handshake_timeout(self.connect_timeout, call_timeout)
     }
 
     /// Dials `advertise_url` on `runtime` (tracked in `tracker`, aborted on
@@ -240,8 +201,11 @@ impl RedirectOrchestrator {
         if trimmed.is_empty() {
             return Err(RedirectError::InvalidAdvertiseUrl);
         }
-        let budget = self.handshake_timeout(call_timeout);
-        let expiry = bounded_expiry(runtime, budget);
+        let budget = match (self.connect_timeout, call_timeout) {
+            (Some(connect), Some(call)) => Some(connect.min(call)),
+            (timeout, None) | (None, timeout) => timeout,
+        };
+        let expiry = budget.and_then(|after| bounded_expiry(runtime, after));
 
         let dialer = self.dialer.clone();
         let target_url = trimmed.to_owned();
@@ -281,13 +245,9 @@ impl RedirectOrchestrator {
 
         let greet_fut = perform_hello(reader, writer, hello, on_log);
         match expiry {
-            Some(expiry) => {
-                let timed = {
-                    let _entered = runtime.enter();
-                    tokio::time::timeout_at(expiry, greet_fut)
-                };
-                timed.await.map_err(|_| RedirectError::TimedOut)?
-            }
+            Some(expiry) => timeout_on(runtime, expiry, greet_fut)
+                .await
+                .map_err(|_| RedirectError::TimedOut)?,
             None => greet_fut.await,
         }
     }
@@ -445,9 +405,9 @@ mod tests {
 
     use super::{
         DialFuture, HELLO_ID, RedirectDialer, RedirectOrchestrator, SharedRedirectDialer,
-        handshake_timeout, run_moved_advertise_url,
+        run_moved_advertise_url,
     };
-    use crate::deadline::MAX_LOCAL_DEADLINE_MS;
+    use crate::deadline::{MAX_LOCAL_DEADLINE_MS, bounded_expiry, now_on};
     use crate::error::{RedirectDialError, RedirectError};
     use crate::sync::{AtomicUsize, Ordering};
     use crate::wire;
@@ -547,7 +507,6 @@ mod tests {
                         server_w.write_all(&combined).await.unwrap();
                         server_w.flush().await.unwrap();
 
-                        // Wait until the client drops the temporary GreetedRedirect.
                         assert!(lines.next_line().await.unwrap().is_none());
                         eof.notify_one();
                     });
@@ -570,16 +529,21 @@ mod tests {
             assert_eq!(dials.load(Ordering::Acquire), 1);
             assert_eq!(greeted.hello.engine_instance.as_str(), "eng-target");
 
-            // Buffered post-hello bytes must still be readable through `greeted.reader`.
-            let mut post_hello = String::new();
-            let mut buf = [0_u8; 64];
-            let n = greeted.reader.read(&mut buf).await.unwrap();
-            post_hello.push_str(std::str::from_utf8(&buf[..n]).unwrap());
-            assert_eq!(post_hello, "{\"pipelined\":true}\n");
+            let expected = b"{\"pipelined\":true}\n";
+            let mut post_hello = vec![0; expected.len()];
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                greeted.reader.read_exact(&mut post_hello),
+            )
+            .await
+            .expect("pipelined bytes must be available before closing the link")
+            .unwrap();
+            assert_eq!(post_hello.as_slice(), expected);
 
-            // Dropping the temporary redirect closes the peer's stream.
             drop(greeted);
-            peer_eof.notified().await;
+            tokio::time::timeout(Duration::from_secs(1), peer_eof.notified())
+                .await
+                .expect("closing the redirected link must signal EOF");
             tracker.close();
             tracker.wait().await;
         });
@@ -609,28 +573,15 @@ mod tests {
 
     #[test]
     fn handshake_budget_clamps_timeout_and_skips_timer_above_max_local_deadline() {
-        assert_eq!(
-            handshake_timeout(Some(Duration::from_secs(5)), Some(Duration::from_secs(2))),
-            Some(Duration::from_secs(2))
-        );
-        assert_eq!(
-            handshake_timeout(Some(Duration::from_secs(5)), Some(Duration::from_secs(10))),
-            Some(Duration::from_secs(5))
-        );
-
         let rt = goodfetch_runtime::current_thread()
             .enable_all()
             .start_paused(true)
             .build()
             .unwrap();
         rt.block_on(async {
-            // Huge timeout above MAX_LOCAL_DEADLINE_MS must not panic timeout_at.
+            let runtime = rt.handle();
             assert!(
-                super::bounded_expiry(
-                    &tokio::runtime::Handle::current(),
-                    Some(Duration::from_millis(MAX_LOCAL_DEADLINE_MS + 1)),
-                )
-                .is_none()
+                bounded_expiry(runtime, Duration::from_millis(MAX_LOCAL_DEADLINE_MS + 1)).is_none()
             );
 
             let tracker = TaskTracker::new();
@@ -641,45 +592,41 @@ mod tests {
                 }),
                 Some(Duration::from_secs(5)),
             );
-
-            // 1) Timeout clamps to call_timeout (50ms < 5s).
-            let err = orchestrator
-                .open_greeted(
+            let hello = sample_hello_params();
+            let dial = |call_timeout| {
+                orchestrator.open_greeted(
                     "ws://127.0.0.1:9999",
-                    &sample_hello_params(),
-                    Some(Duration::from_millis(50)),
-                    &tokio::runtime::Handle::current(),
+                    &hello,
+                    call_timeout,
+                    runtime,
                     &tracker,
                     None,
                 )
-                .await
-                .unwrap_err();
-            assert_eq!(err, RedirectError::TimedOut);
-
-            // 2) Dropping the future mid-dial aborts the spawned dial task.
-            let prev_drops = dropped.load(Ordering::Acquire);
-            {
-                let hello = sample_hello_params();
-                let handle = tokio::runtime::Handle::current();
-                let fut = orchestrator.open_greeted(
-                    "ws://127.0.0.1:9999",
-                    &hello,
-                    None,
-                    &handle,
-                    &tracker,
-                    None,
-                );
-                let mut pinned = std::pin::pin!(fut);
-                let _ = tokio::time::timeout(Duration::from_millis(10), &mut pinned).await;
+            };
+            for (call_timeout, expected) in [
+                (Duration::from_millis(50), Duration::from_millis(50)),
+                (Duration::from_secs(10), Duration::from_secs(5)),
+            ] {
+                let started = now_on(runtime);
+                let error = tokio::time::timeout(Duration::from_secs(11), dial(Some(call_timeout)))
+                    .await
+                    .expect("redirect did not enforce either budget")
+                    .unwrap_err();
+                assert_eq!(error, RedirectError::TimedOut);
+                assert_eq!(now_on(runtime).duration_since(started), expected);
             }
-            tokio::task::yield_now().await;
-            assert!(
-                dropped.load(Ordering::Acquire) > prev_drops,
-                "dropping open_greeted must abort the spawned dial task"
-            );
+            assert_eq!(dropped.load(Ordering::Acquire), 2);
 
+            assert!(
+                tokio::time::timeout(Duration::from_millis(10), dial(None))
+                    .await
+                    .is_err()
+            );
             tracker.close();
-            tracker.wait().await;
+            tokio::time::timeout(Duration::from_secs(1), tracker.wait())
+                .await
+                .expect("dropping open_greeted must abort the pending dial before its 5 s timeout");
+            assert_eq!(dropped.load(Ordering::Acquire), 3);
         });
     }
 

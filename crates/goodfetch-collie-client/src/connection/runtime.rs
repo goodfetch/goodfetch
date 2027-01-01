@@ -1,12 +1,11 @@
-//! Runtime ownership, timer entry, transport opening, and blocking dispatch
+//! Runtime ownership, transport opening, and blocking dispatch
 //! helpers backing [`crate::ClientConnection`].
 
-use std::future::{Future, IntoFuture};
+use std::future::Future;
 use std::panic;
 use std::pin::pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
-use std::time::Duration;
 
 use tokio::runtime::{Handle, Runtime};
 use tokio::task::JoinError;
@@ -17,27 +16,6 @@ use crate::error::Error;
 use crate::rpc::Sender;
 use crate::trace_context;
 use crate::transport::{self, Endpoint, Network};
-
-/// Bounds `future` to `expiry` on `handle`'s timer so it runs on any
-/// executor (ADR 0081).
-pub(super) fn timeout_on<F: IntoFuture>(
-    handle: &Handle,
-    expiry: tokio::time::Instant,
-    future: F,
-) -> tokio::time::Timeout<F::IntoFuture> {
-    let _entered = handle.enter();
-    tokio::time::timeout_at(expiry, future.into_future())
-}
-
-/// Computes a sleep deadline `after` from now under `handle`'s reactor so it
-/// runs on any executor (ADR 0081).
-pub(super) fn enter_sleep_deadline(
-    handle: &Handle,
-    after: Duration,
-) -> Option<tokio::time::Instant> {
-    let now = goodfetch_rpc_client::deadline::now_on(handle);
-    goodfetch_rpc_client::deadline::resolve_expires_at(now, after)
-}
 
 /// The runtime a Connection's tasks run on. Cloning it shares the runtime:
 /// one the Connection owns shuts down once every clone, and every

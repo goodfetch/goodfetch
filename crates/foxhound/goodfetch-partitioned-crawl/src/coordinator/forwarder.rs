@@ -47,7 +47,7 @@ use crate::handoff::{
 };
 use crate::rendezvous::PartitionMap;
 use crate::store::{ForwardingIncompleteReason, ForwardingIncompleteRecord, ForwardingSettlement};
-use crate::sync::{AtomicU64, Mutex, Ordering, RwLock};
+use crate::sync::{Mutex, RwLock};
 
 /// Retry backoff when forwarding links to a peer fails transiently.
 pub(super) const FORWARD_RETRY_DELAY: Duration = Duration::from_millis(50);
@@ -240,7 +240,6 @@ struct LateReporter {
 pub(super) struct ForwarderHandle {
     state: Mutex<ForwarderHandleState>,
     start_waiter: Mutex<Option<StartWaiter>>,
-    attached_seq: AtomicU64,
     stop_tx: watch::Sender<ForwarderStop>,
     exit_tx: watch::Sender<bool>,
     overflow_notify: Notify,
@@ -290,14 +289,6 @@ impl ForwarderHandle {
         *self.start_waiter.lock() = None;
     }
 
-    pub(super) fn attached_seq(&self) -> u64 {
-        self.attached_seq.load(Ordering::Acquire)
-    }
-
-    pub(super) fn set_attached_seq(&self, seq: u64) {
-        self.attached_seq.store(seq, Ordering::Release);
-    }
-
     pub(super) fn for_target(
         crawl_id: RunId,
         source_partition: u32,
@@ -320,7 +311,6 @@ impl ForwarderHandle {
             Arc::new(Self {
                 state: Mutex::new(ForwarderHandleState::default()),
                 start_waiter: Mutex::new(None),
-                attached_seq: AtomicU64::new(0),
                 stop_tx,
                 exit_tx,
                 overflow_notify: Notify::new(),
@@ -4418,12 +4408,11 @@ mod tests {
         let id = &fixture.original.crawl_id;
         let run = &fixture.original.map.slots[0].run_id;
         let router = Arc::clone(fixture.prepared.router());
-        fixture
-            .state
-            .registry
-            .write()
-            .active_forwarders
-            .insert(run.clone(), Arc::clone(fixture.prepared.handle()));
+        fixture.state.registry.write().insert_forwarder(
+            run.clone(),
+            Arc::clone(fixture.prepared.handle()),
+            None,
+        );
         drop(fixture.prepared);
         fixture
             .state
@@ -5013,8 +5002,7 @@ mod tests {
         state
             .registry
             .write()
-            .active_forwarders
-            .insert(run.clone(), handle);
+            .insert_forwarder(run.clone(), handle, None);
         ForwardStatusHandler(Arc::clone(state))
             .handle(
                 crate::coordinator::test_support::test_ext_ctx(
@@ -6449,8 +6437,7 @@ mod tests {
                 state
                     .registry
                     .read()
-                    .active_forwarders
-                    .get(id)
+                    .active_forwarder(id)
                     .expect("waiting start forwarder must be attached"),
             );
             let decision_rx = handle

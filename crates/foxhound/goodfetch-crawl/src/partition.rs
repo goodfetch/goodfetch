@@ -20,8 +20,10 @@ use goodfetch_protocol::foxhound::frontier::{HttpBody, HttpMethod};
 use goodfetch_protocol::page::request::SecretHeader;
 use goodfetch_protocol::run::{LimitScope, RunId};
 use rusqlite::Connection;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::work_item_row;
 
 /// Prefix written to `visited.crawl_request` for fingerprints transferred into
 /// a Partition during domain handoff or `runs adopt` (`handoff:<domain_key>`,
@@ -267,32 +269,6 @@ pub fn distinct_handoff_visited_domains(connection: &Connection) -> rusqlite::Re
         .collect()
 }
 
-fn read_http_method(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<HttpMethod> {
-    HttpMethod::parse(&row.get::<_, String>(column)?).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(
-            column,
-            rusqlite::types::Type::Text,
-            Box::new(error),
-        )
-    })
-}
-
-fn decode_optional_sql_json<T: DeserializeOwned + Default>(
-    row: &rusqlite::Row<'_>,
-    column: usize,
-) -> rusqlite::Result<T> {
-    let Some(raw) = row.get::<_, Option<String>>(column)? else {
-        return Ok(T::default());
-    };
-    serde_json::from_str(&raw).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(
-            column,
-            rusqlite::types::Type::Text,
-            Box::new(error),
-        )
-    })
-}
-
 struct PendingWorkItemFallback {
     id: String,
     url: String,
@@ -394,7 +370,7 @@ fn find_seen_pending_ids(
                 fallback_rows.push(PendingWorkItemFallback {
                     id,
                     url: row.get(1)?,
-                    method: read_http_method(row, 2)?,
+                    method: work_item_row::http_method(row, 2)?,
                     body: row.get(3)?,
                     label: row.get(4)?,
                 });
@@ -673,9 +649,9 @@ pub fn read_domain_handoff_snapshot(
             Ok(PendingHandoffRow {
                 id: row.get(0)?,
                 url: row.get(1)?,
-                method: read_http_method(row, 2)?,
-                headers: decode_optional_sql_json(row, 3)?,
-                secret_headers: decode_optional_sql_json(row, 4)?,
+                method: work_item_row::http_method(row, 2)?,
+                headers: work_item_row::optional_json(row, 3)?,
+                secret_headers: work_item_row::optional_json(row, 4)?,
                 body: row.get(5)?,
                 label: row.get(6)?,
                 depth: row.get(7)?,

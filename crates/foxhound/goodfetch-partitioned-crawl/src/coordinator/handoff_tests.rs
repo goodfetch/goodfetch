@@ -1987,7 +1987,7 @@ async fn dropped_opening_and_stale_admission_cannot_trap_later_run_resume() {
             "OpeningPartition::drop must prevent release_start"
         );
         assert!(
-            !state.registry.read().active_forwarders.contains_key(id),
+            state.registry.read().active_forwarder(id).is_none(),
             "OpeningPartition::drop must remove its cancellable forwarder from active_forwarders"
         );
         assert!(
@@ -2029,8 +2029,7 @@ async fn dropped_opening_and_stale_admission_cannot_trap_later_run_resume() {
             state
                 .registry
                 .write()
-                .active_forwarders
-                .insert(id.clone(), Arc::clone(&attached));
+                .insert_forwarder(id.clone(), Arc::clone(&attached), None);
         }
         let resumed = client
             .call("run.resume", standalone_resume_params(id))
@@ -6560,7 +6559,7 @@ async fn explicit_partition_start_options_attaches_start_resume_for_interrupted_
             epoch: LeadEpoch::new(1),
             token: "orphan-opening".to_owned(),
         };
-        if let Some(prev) = state.registry.read().active_forwarders.get(id).cloned() {
+        if let Some(prev) = state.registry.read().active_forwarder(id).cloned() {
             let clock = state.clock().unwrap();
             let orphan_gate = super::start_gate::PartitionStartGate::new(
                 PreparedPartition {
@@ -6587,8 +6586,7 @@ async fn explicit_partition_start_options_attaches_start_resume_for_interrupted_
         let active = state
             .registry
             .read()
-            .active_forwarders
-            .get(id)
+            .active_forwarder(id)
             .cloned()
             .expect("standalone resume must attach a forwarder");
         assert!(
@@ -11197,8 +11195,7 @@ async fn concurrent_run_resume_never_steals_opening_ticket_and_is_not_displaced_
             let h_resume = state
                 .registry
                 .read()
-                .active_forwarders
-                .get(id)
+                .active_forwarder(id)
                 .cloned()
                 .expect("run.resume must attach H_resume");
             assert!(
@@ -11210,15 +11207,14 @@ async fn concurrent_run_resume_never_steals_opening_ticket_and_is_not_displaced_
                 "standalone run.resume must NEVER steal crawl.start's StartTicket"
             );
             assert!(
-                h_resume.attached_seq() > seq_before_resume,
+                state.forwarder_seq() > seq_before_resume,
                 "StandaloneResume must advance forwarder_seq past seq_before_resume"
             );
 
             state.cleanup_failed_partition_start(id, &h_start, Some(&ticket), &[]);
             drop(opening);
 
-            // Direction B: ForwarderFor::Start carrying max_replaceable_seq < H_resume.attached_seq()
-            // must refuse (return None) and leave H_resume intact and running.
+            // A start that checked liveness before the resume cannot displace it.
             let dir_b_ticket = super::StartTicket {
                 sender: "lead".to_owned(),
                 epoch: LeadEpoch::new(1),
@@ -11266,8 +11262,7 @@ async fn concurrent_run_resume_never_steals_opening_ticket_and_is_not_displaced_
                 state
                     .registry
                     .read()
-                    .active_forwarders
-                    .get(id)
+                    .active_forwarder(id)
                     .is_some_and(|current| Arc::ptr_eq(current, &h_resume)),
                 "H_resume must remain active after refused ForwarderFor::Start and drop"
             );
@@ -11852,7 +11847,7 @@ async fn unticketed_opening_unprepare_cancels_only_before_launch_and_drop_reclai
             // `attach_forwarder` removes its forwarder from `active_forwarders`,
             // stops the forwarder task (`is_finished()`), releases
             // `active_protected_crawls`, and allows immediate `t + 0ms` retry.
-            state.registry.write().active_forwarders.clear();
+            state.registry.write().detach_forwarders(std::slice::from_ref(id));
             client.prepare(&map.slots[1], &map, "a3-drop").await;
             let (_, ticket, mut opening) = state.take_prepared(pre_id, Some("a3-drop")).unwrap();
             let ticket = ticket.expect("ticketed start");
@@ -11884,7 +11879,7 @@ async fn unticketed_opening_unprepare_cancels_only_before_launch_and_drop_reclai
             drop(opening);
 
             assert!(
-                !state.registry.read().active_forwarders.contains_key(pre_id),
+                state.registry.read().active_forwarder(pre_id).is_none(),
                 "unsettled OpeningPartition::drop must remove cancellable handle from active_forwarders"
             );
             assert!(
@@ -13429,8 +13424,7 @@ async fn cleanup_failed_partition_start_cleans_unmodified_fences_when_forwarder_
                 "cleanup_failed_partition_start must preserve concurrently updated same-epoch fence"
             );
             let active = reg
-                .active_forwarders
-                .get(id)
+                .active_forwarder(id)
                 .cloned()
                 .expect("StandaloneResume replacement forwarder must remain attached");
             drop(reg);

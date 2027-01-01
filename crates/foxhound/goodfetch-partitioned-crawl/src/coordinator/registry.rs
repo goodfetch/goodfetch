@@ -10,8 +10,10 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use goodfetch_crawl::partition::PartitionRouter;
 use goodfetch_engine::clock::Clock;
-use goodfetch_engine::{CallError, ResumePurpose};
+use goodfetch_engine::tasks::TaskStarter;
+use goodfetch_engine::{CallError, GroupPeer, ResumePurpose};
 use goodfetch_frontier::DomainKeys;
 use goodfetch_protocol::foxhound::crawl::CrawlStartParams;
 use goodfetch_protocol::home::{RUN_FILE, RUNS};
@@ -22,11 +24,11 @@ use serde_json::{Map, Value};
 use super::balance::{self, ForwardingUpdate, report_domain_bytes_for_record};
 use super::forwarder::{
     DEFAULT_FORWARD_DELIVERY_DEADLINE, ForwardDurabilityPolicy, ForwarderHandle, ForwarderTarget,
-    ForwardingSources,
+    ForwardingSources, prepare_forwarder,
 };
 use super::handoff_table::{DomainHandoffTable, OutboundHandoffKey, OutboundHandoffPhase};
 use super::start_gate::{
-    AdmittedOutcome, DropOpeningOutcome, PartitionStartGate, UnprepareOutcome,
+    AdmittedOutcome, AttachOutcome, DropOpeningOutcome, PartitionStartGate, UnprepareOutcome,
 };
 use super::{
     ForwarderFor, Incoming, MAX_KNOWN_CRAWLS, MAX_KNOWN_DOMAINS_PER_CRAWL,
@@ -147,22 +149,17 @@ impl Drop for OpeningPartition {
                     let owned_attached = removed_entry
                         .and_then(|entry| entry.attached)
                         .or_else(|| self.attached.take());
-                    let owns_current =
-                        registry
-                            .active_forwarders
-                            .get(run_id)
-                            .is_some_and(|current| {
-                                owned_attached
-                                    .as_ref()
-                                    .is_some_and(|attached| Arc::ptr_eq(current, attached))
-                                    || self
-                                        .attached
-                                        .as_ref()
-                                        .is_some_and(|attached| Arc::ptr_eq(current, attached))
-                            });
+                    let owns_current = registry.active_forwarder(run_id).is_some_and(|current| {
+                        owned_attached
+                            .as_ref()
+                            .is_some_and(|attached| Arc::ptr_eq(current, attached))
+                            || self
+                                .attached
+                                .as_ref()
+                                .is_some_and(|attached| Arc::ptr_eq(current, attached))
+                    });
                     let detached = if owns_current {
-                        registry.forwarder_gates.remove(run_id);
-                        registry.active_forwarders.remove(run_id)
+                        registry.remove_forwarder(run_id)
                     } else {
                         owned_attached.or_else(|| self.attached.take())
                     };
@@ -222,6 +219,13 @@ struct ReportLimit {
     failed: bool,
 }
 
+struct ActiveForwarder {
+    handle: Arc<ForwarderHandle>,
+    // The start can still own this worker after its waiter has been cleared.
+    gate: Option<Arc<PartitionStartGate>>,
+    seq: u64,
+}
+
 /// Logically coupled in-memory Partitioned crawl and local Partition metadata,
 /// kept under one `RwLock` so `cache_record`, reverse lookups, forwarder
 /// lifecycle, and epoch-fenced handoff queries observe a single consistent
@@ -240,14 +244,7 @@ pub(super) struct CrawlRegistry {
     /// Pending Partition start preparations keyed by Partition Run ID, bounded
     /// by [`PREPARED_TTL`] and [`MAX_PREPARED_ENTRIES`] (#4426).
     pub(super) prepared: BTreeMap<RunId, MemberStart>,
-    /// Active per-Partition link forwarder handles keyed by Partition Run ID
-    /// (#4478, #5142), bounded by [`MAX_PARTITION_RUN_ENTRIES`].
-    pub(super) active_forwarders: BTreeMap<RunId, Arc<ForwarderHandle>>,
-    /// Unified [`PartitionStartGate`] associated with each live ticketed/opening
-    /// entry in `active_forwarders`, kept in sync with `active_forwarders` so
-    /// failed-start checks and replacement guards read one owner without probing
-    /// `ForwarderHandle::state` (#5205).
-    pub(super) forwarder_gates: BTreeMap<RunId, Arc<PartitionStartGate>>,
+    active_forwarders: BTreeMap<RunId, ActiveForwarder>,
     /// Short-lived fail-closed markers for freshly registered Partition Run
     /// IDs awaiting Phase 2 `crawl.start`, bounded by
     /// [`PENDING_PARTITION_START_TTL`] and [`MAX_PARTITION_RUN_ENTRIES`]
@@ -279,13 +276,67 @@ pub(super) struct CrawlRegistry {
     /// `UserStore` writer (`UnregisterLease`), blocking concurrent prepares and
     /// resumes until memory is reconciled.
     pub(super) unregistering: Option<RunId>,
-    /// Strictly increasing sequence stamped on every attached `ForwarderHandle`
-    /// so `ForwarderFor::Start` never displaces a concurrent `StandaloneResume`
-    /// that attached after `start_prepared_partition`'s liveness check.
-    pub(super) forwarder_seq: u64,
+    /// A delayed start must not displace a resume that attached after the
+    /// start checked whether the Run was live.
+    forwarder_seq: u64,
 }
 
 impl CrawlRegistry {
+    pub(super) fn active_forwarder(&self, run_id: &RunId) -> Option<&Arc<ForwarderHandle>> {
+        self.active_forwarders
+            .get(run_id)
+            .map(|entry| &entry.handle)
+    }
+
+    pub(super) fn insert_forwarder(
+        &mut self,
+        run_id: RunId,
+        handle: Arc<ForwarderHandle>,
+        gate: Option<Arc<PartitionStartGate>>,
+    ) -> Option<Arc<ForwarderHandle>> {
+        self.forwarder_seq = self.forwarder_seq.wrapping_add(1);
+        let entry = ActiveForwarder {
+            handle,
+            gate,
+            seq: self.forwarder_seq,
+        };
+        self.active_forwarders
+            .insert(run_id, entry)
+            .map(|previous| previous.handle)
+    }
+
+    fn remove_forwarder(&mut self, run_id: &RunId) -> Option<Arc<ForwarderHandle>> {
+        self.active_forwarders
+            .remove(run_id)
+            .map(|entry| entry.handle)
+    }
+
+    fn evict_forwarders_if_full(&mut self, run_id: &RunId) -> Vec<Arc<ForwarderHandle>> {
+        let active = &mut self.active_forwarders;
+        if active.contains_key(run_id) || active.len() < MAX_PARTITION_RUN_ENTRIES {
+            return Vec::new();
+        }
+
+        let mut evicted: Vec<_> = active
+            .extract_if(.., |_, entry| {
+                entry.handle.is_finished() && entry.handle.status().incomplete.is_none()
+            })
+            .map(|(_, entry)| entry.handle)
+            .collect();
+        while active.len() >= MAX_PARTITION_RUN_ENTRIES {
+            let victim = active
+                .iter()
+                .find(|(_, entry)| entry.handle.is_finished())
+                .or_else(|| active.first_key_value())
+                .map(|(key, _)| key.clone());
+            let Some(entry) = victim.and_then(|key| active.remove(&key)) else {
+                break;
+            };
+            evicted.push(entry.handle);
+        }
+        evicted
+    }
+
     fn report_limit(&self, id: &RunId) -> Option<u64> {
         let stored = self
             .known
@@ -321,19 +372,14 @@ impl CrawlRegistry {
                 return false;
             }
         }
-        for (run_id, handle) in &self.active_forwarders {
-            if handle.crawl_id() != crawl_id || !handle.is_running() {
-                continue;
-            }
-            let blocks = match self.forwarder_gates.get(run_id) {
-                Some(gate) => gate.blocks_failed_start_as_forwarder(failed_token, now),
-                None => true,
-            };
-            if blocks {
-                return false;
-            }
-        }
-        true
+        self.active_forwarders.values().all(|entry| {
+            entry.handle.crawl_id() != crawl_id
+                || !entry.handle.is_running()
+                || entry
+                    .gate
+                    .as_ref()
+                    .is_some_and(|gate| !gate.blocks_failed_start_as_forwarder(failed_token, now))
+        })
     }
 
     /// Removes all in-memory state associated with `crawl_id`. When `guard` is
@@ -390,31 +436,33 @@ impl CrawlRegistry {
         }
     }
 
-    fn detach_forwarders(&mut self, part_ids: &[RunId]) -> Vec<Arc<ForwarderHandle>> {
-        let mut removed = Vec::new();
-        for part_id in part_ids {
-            self.forwarder_gates.remove(part_id);
-            if let Some(handle) = self.active_forwarders.remove(part_id) {
-                removed.push(handle);
-            }
-        }
-        removed
+    pub(super) fn detach_forwarders(&mut self, part_ids: &[RunId]) -> Vec<Arc<ForwarderHandle>> {
+        part_ids
+            .iter()
+            .filter_map(|id| self.remove_forwarder(id))
+            .collect()
     }
 
     fn prune_finished_forwarders(&mut self, part_ids: &[RunId]) -> Vec<Arc<ForwarderHandle>> {
         let mut removed = Vec::new();
         for part_id in part_ids {
             if self
-                .active_forwarders
-                .get(part_id)
+                .active_forwarder(part_id)
                 .is_some_and(|handle| handle.is_finished())
-                && let Some(handle) = self.active_forwarders.remove(part_id)
+                && let Some(handle) = self.remove_forwarder(part_id)
             {
-                self.forwarder_gates.remove(part_id);
                 removed.push(handle);
             }
         }
         removed
+    }
+
+    fn collect_active_crawls(&self, protected: &mut BTreeSet<RunId>) {
+        for entry in self.active_forwarders.values() {
+            if !entry.handle.is_finished() {
+                protected.insert(entry.handle.crawl_id().clone());
+            }
+        }
     }
 
     fn evict_oldest_known_if_full(
@@ -436,11 +484,7 @@ impl CrawlRegistry {
         for entry in self.pending_partition_starts.values() {
             registry_protected.insert(entry.crawl_id.clone());
         }
-        for handle in self.active_forwarders.values() {
-            if !handle.is_finished() {
-                registry_protected.insert(handle.crawl_id().clone());
-            }
-        }
+        self.collect_active_crawls(&mut registry_protected);
         self.handoffs
             .collect_protected_crawls(&self.by_partition_run, &mut registry_protected);
         for (cid, handle) in &self.live_maps {
@@ -543,6 +587,81 @@ impl UnregisterOutcome {
 }
 
 impl State {
+    pub(super) fn attach_forwarder_with_handles(
+        self: &Arc<Self>,
+        target: ForwarderTarget,
+        peer: Arc<dyn GroupPeer>,
+        clock: Clock,
+        starter: TaskStarter,
+        purpose: &ForwarderFor,
+    ) -> Option<(Arc<dyn PartitionRouter>, Arc<ForwarderHandle>)> {
+        let run_id = target.local_run_id.clone();
+        let prepared = prepare_forwarder(target, Arc::clone(self), peer, starter, clock);
+        let router: Arc<dyn PartitionRouter> = Arc::clone(prepared.router()) as _;
+        let handle = Arc::clone(prepared.handle());
+        // Retire handles outside the registry lock, including on a refused start.
+        let _evicted;
+        let previous = {
+            let now = clock.now();
+            let mut registry = self.registry.write();
+            _evicted = registry.evict_forwarders_if_full(&run_id);
+            let CrawlRegistry {
+                prepared: starts,
+                active_forwarders,
+                ..
+            } = &mut *registry;
+            let owner = match purpose {
+                ForwarderFor::Start {
+                    ticket,
+                    max_replaceable_seq,
+                } => {
+                    let ticket = ticket.as_ref();
+                    let entry = starts.get_mut(&run_id)?;
+                    if !entry.gate.matches_ticket(ticket)
+                        || active_forwarders.get(&run_id).is_some_and(|active| {
+                            active.seq > *max_replaceable_seq
+                                || active
+                                    .gate
+                                    .as_ref()
+                                    .is_some_and(|gate| gate.blocks_start(ticket, now))
+                        })
+                    {
+                        return None;
+                    }
+                    if let AttachOutcome::Hold(waiter) = entry.gate.attach_forwarder(now)? {
+                        handle.set_start_waiter(waiter);
+                    }
+                    Some(entry)
+                }
+                ForwarderFor::StartResume(_) | ForwarderFor::StandaloneResume => {
+                    if let Some(previous) = active_forwarders.get(&run_id) {
+                        previous.handle.clear_start_waiter();
+                    }
+                    if let ForwarderFor::StartResume(Some(ticket)) = purpose
+                        && let Some(entry) = starts.get_mut(&run_id)
+                        && let Some(waiter) = entry.gate.waiter_for_start_resume(ticket, now)
+                    {
+                        handle.set_start_waiter(waiter);
+                        Some(entry)
+                    } else {
+                        None
+                    }
+                }
+            };
+            let gate = owner.map(|entry| {
+                entry.attached = Some(Arc::clone(&handle));
+                Arc::clone(&entry.gate)
+            });
+            registry.insert_forwarder(run_id.clone(), Arc::clone(&handle), gate)
+        };
+        let previous_exit = previous.map(|prev| prev.cancel_for_replacement());
+        prepared.spawn(previous_exit);
+        if !matches!(purpose, ForwarderFor::Start { .. }) {
+            self.runtime.register_router(run_id, Arc::clone(&router));
+        }
+        Some((router, handle))
+    }
+
     pub(super) fn forwarder_seq(&self) -> u64 {
         self.registry.read().forwarder_seq
     }
@@ -612,8 +731,7 @@ impl State {
         // The unified registry read lock prevents a replacement from retiring
         // this handle between lookup and sampling.
         let live = registry
-            .active_forwarders
-            .get(run_id)
+            .active_forwarder(run_id)
             .map(|handle| handle.status());
         if live.as_ref().is_some_and(|s| s.pending > 0) {
             return live;
@@ -1155,12 +1273,7 @@ impl State {
     pub(super) fn active_protected_crawls(&self) -> BTreeSet<RunId> {
         let mut protected: BTreeSet<RunId> =
             self.reconcilers.lock().active.keys().cloned().collect();
-        let registry = self.registry.read();
-        for handle in registry.active_forwarders.values() {
-            if !handle.is_finished() {
-                protected.insert(handle.crawl_id().clone());
-            }
-        }
+        self.registry.read().collect_active_crawls(&mut protected);
         protected
     }
 
@@ -1209,24 +1322,22 @@ impl State {
             .get(part_run_id)
             .filter(|entry| entry.gate.matches_ticket(ticket))
             .and_then(|entry| entry.attached.clone());
-        let gate_matches = ticket.is_some()
-            && registry
-                .forwarder_gates
-                .get(part_run_id)
-                .is_some_and(|gate| gate.matches_ticket(ticket));
         let matches = registry
             .active_forwarders
             .get(part_run_id)
-            .is_some_and(|current| {
-                Arc::ptr_eq(current, handle)
+            .is_some_and(|entry| {
+                Arc::ptr_eq(&entry.handle, handle)
                     || entry_attached
                         .as_ref()
-                        .is_some_and(|attached| Arc::ptr_eq(current, attached))
-                    || gate_matches
+                        .is_some_and(|attached| Arc::ptr_eq(&entry.handle, attached))
+                    || (ticket.is_some()
+                        && entry
+                            .gate
+                            .as_ref()
+                            .is_some_and(|gate| gate.matches_ticket(ticket)))
             });
         if matches {
-            registry.forwarder_gates.remove(part_run_id);
-            registry.active_forwarders.remove(part_run_id)
+            registry.remove_forwarder(part_run_id)
         } else {
             None
         }

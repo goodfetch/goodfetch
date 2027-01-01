@@ -24,5 +24,9 @@ export async function adapterTestEnv(t) {
     env: { GOODFETCH_TEST_SEED, SystemRoot, ComSpec, WINDIR, TEMP, TMP },
   });
   const { folder, env } = started.description;
-  return { cwd: folder, env: { ...env, TEMP: folder, TMP: folder, TMPDIR: folder } };
+  return {
+    cwd: folder,
+    env: { ...env, TEMP: folder, TMP: folder, TMPDIR: folder },
+    description: started.description,
+  };
 }

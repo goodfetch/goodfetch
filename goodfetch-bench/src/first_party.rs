@@ -3063,8 +3063,6 @@ fn collie_browser_output(
     }
 }
 
-const COLLIE_EXTRACTION_RUN_ID: &str = "collie-extraction";
-
 fn article_selector_fields() -> Value {
     json!({
         "title": { "locator": { "kind": "css", "selector": "title" } },
@@ -3076,10 +3074,6 @@ fn article_selector_fields() -> Value {
 enum CollieArticleRead {
     SelectedParagraphs,
     Formats(ExtractionFormat),
-}
-
-fn build_collie_extraction_settings(ablation_row: CollieRow, site_ip: &str, host: &str) -> Value {
-    ablation_row.run_settings_for_hosts([(host, site_ip)])
 }
 
 fn collie_extraction_urls(
@@ -3119,7 +3113,7 @@ fn execute_collie_extraction(
     let (browsers_root, _) = verified_first_party_browser(spec, label, chrome)?;
     let (host, urls) = collie_extraction_urls(spec, pg_addr)?;
     let site_ip = resolve_scenario_site_ip(spec, &host, pg_addr)?;
-    let settings = build_collie_extraction_settings(ablation_row, &site_ip, &host);
+    let settings = ablation_row.run_settings_for_hosts([(host.as_str(), site_ip.as_str())]);
 
     let home_dir = TempDir::new().map_err(|source| MicroError::Io {
         context: "creating temp home for Collie extraction trial".to_owned(),
@@ -3134,9 +3128,7 @@ fn execute_collie_extraction(
                 Some(&browsers_root),
                 label,
                 |stdout, stdin| {
-                    drive_collie_extraction_jsonrpc(
-                        stdout, stdin, &urls, &settings, read, started, label,
-                    )
+                    collie_extraction::drive(stdout, stdin, &urls, &settings, read, started, label)
                 },
             )?;
             let launched = !items.0.is_empty();
@@ -3153,9 +3145,7 @@ fn execute_collie_extraction(
                 label,
                 "dialing linked Collie engine failed",
                 |reader, writer| {
-                    drive_collie_extraction_jsonrpc(
-                        reader, writer, &urls, &settings, read, started, label,
-                    )
+                    collie_extraction::drive(reader, writer, &urls, &settings, read, started, label)
                 },
             )?;
             let launched = linked_browser_launched(&work, 0);
@@ -3187,168 +3177,184 @@ fn execute_collie_extraction(
     })
 }
 
-async fn drive_collie_extraction_jsonrpc<R, W>(
-    reader: R,
-    mut writer: W,
-    urls: &[String],
-    settings: &Value,
-    read: CollieArticleRead,
-    started: Instant,
-    label: &str,
-) -> Result<(Vec<AdapterItem>, DeliveryTiming), MicroError>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    let (mut lines, mut next_id, page_id) = open_collie_run_page(
-        reader,
-        &mut writer,
-        COLLIE_EXTRACTION_RUN_ID,
-        settings,
-        label,
-    )
-    .await?;
+mod collie_extraction {
+    //! Drive one Collie article run over either the linked or attached connection.
 
-    let mut items = Vec::with_capacity(urls.len());
-    let mut first = None;
-    let mut last = None;
-    for url in urls {
-        items.push(
-            extract_single_collie_page(
-                &mut lines,
-                &mut writer,
-                &mut next_id,
-                &page_id,
-                url,
-                read,
-                label,
-            )
-            .await?,
+    use std::time::Instant;
+
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
+
+    use super::{
+        AdapterItem, CollieArticleRead, DeliveryTiming, ExtractionFormat, MicroError,
+        article_selector_fields, check_rpc_ok, collie_navigation, open_collie_run_page, rpc_call,
+    };
+
+    const COLLIE_EXTRACTION_RUN_ID: &str = "collie-extraction";
+
+    pub(super) async fn drive<R, W>(
+        reader: R,
+        mut writer: W,
+        urls: &[String],
+        settings: &Value,
+        read: CollieArticleRead,
+        started: Instant,
+        label: &str,
+    ) -> Result<(Vec<AdapterItem>, DeliveryTiming), MicroError>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let (mut lines, mut next_id, page_id) = open_collie_run_page(
+            reader,
+            &mut writer,
+            COLLIE_EXTRACTION_RUN_ID,
+            settings,
+            label,
+        )
+        .await?;
+
+        let mut items = Vec::with_capacity(urls.len());
+        let mut first = None;
+        let mut last = None;
+        for url in urls {
+            items.push(
+                extract_single_collie_page(
+                    &mut lines,
+                    &mut writer,
+                    &mut next_id,
+                    &page_id,
+                    url,
+                    read,
+                    label,
+                )
+                .await?,
+            );
+            let delivered = started.elapsed().as_secs_f64() * 1000.0;
+            first.get_or_insert(delivered);
+            last = Some(delivered);
+        }
+
+        let finished = rpc_call(
+            &mut lines,
+            &mut writer,
+            next_id,
+            "run.finish",
+            &json!({ "run_id": COLLIE_EXTRACTION_RUN_ID }),
+            label,
+        )
+        .await?;
+        check_rpc_ok(&finished, "run.finish", label)?;
+
+        let _ = writer.shutdown().await;
+        let timing = DeliveryTiming::from_milestones(
+            first,
+            last,
+            started.elapsed().as_secs_f64() * 1000.0,
+            items.len() as u64,
         );
-        let delivered = started.elapsed().as_secs_f64() * 1000.0;
-        first.get_or_insert(delivered);
-        last = Some(delivered);
+        Ok((items, timing))
     }
 
-    let finished = rpc_call(
-        &mut lines,
-        &mut writer,
-        next_id,
-        "run.finish",
-        &json!({ "run_id": COLLIE_EXTRACTION_RUN_ID }),
-        label,
-    )
-    .await?;
-    check_rpc_ok(&finished, "run.finish", label)?;
+    async fn extract_single_collie_page<R, W>(
+        lines: &mut tokio::io::Lines<BufReader<R>>,
+        writer: &mut W,
+        next_id: &mut u64,
+        page_id: &str,
+        url: &str,
+        read: CollieArticleRead,
+        label: &str,
+    ) -> Result<AdapterItem, MicroError>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let navigated = rpc_call(
+            lines,
+            writer,
+            *next_id,
+            "page.goto",
+            &json!({
+                "page_id": page_id,
+                "url": url,
+                "wait_until": "load",
+            }),
+            label,
+        )
+        .await?;
+        *next_id += 1;
+        check_rpc_ok(&navigated, "page.goto", label)?;
 
-    let _ = writer.shutdown().await;
-    let timing = DeliveryTiming::from_milestones(
-        first,
-        last,
-        started.elapsed().as_secs_f64() * 1000.0,
-        items.len() as u64,
-    );
-    Ok((items, timing))
-}
+        let (final_url, status) = collie_navigation(&navigated, label)?;
+        if status != 200 {
+            return Ok(AdapterItem {
+                url: final_url,
+                status,
+                title: None,
+                main_text: None,
+                format: None,
+                fields: None,
+                script_marker: None,
+                rendered_page: None,
+                bytes: 0,
+            });
+        }
 
-async fn extract_single_collie_page<R, W>(
-    lines: &mut tokio::io::Lines<BufReader<R>>,
-    writer: &mut W,
-    next_id: &mut u64,
-    page_id: &str,
-    url: &str,
-    read: CollieArticleRead,
-    label: &str,
-) -> Result<AdapterItem, MicroError>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    let navigated = rpc_call(
-        lines,
-        writer,
-        *next_id,
-        "page.goto",
-        &json!({
-            "page_id": page_id,
-            "url": url,
-            "wait_until": "load",
-        }),
-        label,
-    )
-    .await?;
-    *next_id += 1;
-    check_rpc_ok(&navigated, "page.goto", label)?;
-
-    let (final_url, status) = collie_navigation(&navigated, label)?;
-    if status != 200 {
-        return Ok(AdapterItem {
+        let (method, params) = match read {
+            CollieArticleRead::SelectedParagraphs => (
+                "page.read",
+                json!({
+                    "page_id": page_id, "fields": article_selector_fields()
+                }),
+            ),
+            CollieArticleRead::Formats(format) => (
+                "page.formats",
+                json!({
+                    "page_id": page_id, "formats": format.crawl_formats_json(),
+                }),
+            ),
+        };
+        let reply = rpc_call(lines, writer, *next_id, method, &params, label).await?;
+        *next_id += 1;
+        check_rpc_ok(&reply, method, label)?;
+        let document = &reply["result"];
+        if let Some(document_url) = document["url"].as_str()
+            && document_url != final_url
+        {
+            return Err(MicroError::WorkerFailed {
+                brick: label.to_owned(),
+                detail: format!("Collie read {document_url} after navigating to {final_url}"),
+            });
+        }
+        let (title, main_text, format) = match read {
+            CollieArticleRead::SelectedParagraphs => {
+                let fields = &document["values"];
+                (
+                    fields["title"].as_str(),
+                    crate::witness::snapshot::selected_article_text(fields),
+                    ExtractionFormat::Text,
+                )
+            }
+            CollieArticleRead::Formats(format) => (
+                document["metadata"]["title"].as_str(),
+                document[format.label()].as_str().map(str::to_owned),
+                format,
+            ),
+        };
+        let title = title.map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "));
+        let bytes = main_text.as_deref().map_or(0, str::len) as u64;
+        Ok(AdapterItem {
             url: final_url,
             status,
-            title: None,
-            main_text: None,
-            format: None,
+            title,
+            main_text,
+            format: Some(format.label().to_owned()),
             fields: None,
             script_marker: None,
             rendered_page: None,
-            bytes: 0,
-        });
+            bytes,
+        })
     }
-
-    let (method, params) = match read {
-        CollieArticleRead::SelectedParagraphs => (
-            "page.read",
-            json!({
-                "page_id": page_id, "fields": article_selector_fields()
-            }),
-        ),
-        CollieArticleRead::Formats(format) => (
-            "page.formats",
-            json!({
-                "page_id": page_id, "formats": format.crawl_formats_json(),
-            }),
-        ),
-    };
-    let reply = rpc_call(lines, writer, *next_id, method, &params, label).await?;
-    *next_id += 1;
-    check_rpc_ok(&reply, method, label)?;
-    let document = &reply["result"];
-    if let Some(document_url) = document["url"].as_str()
-        && document_url != final_url
-    {
-        return Err(MicroError::WorkerFailed {
-            brick: label.to_owned(),
-            detail: format!("Collie read {document_url} after navigating to {final_url}"),
-        });
-    }
-    let (title, main_text, format) = match read {
-        CollieArticleRead::SelectedParagraphs => {
-            let fields = &document["values"];
-            (
-                fields["title"].as_str(),
-                crate::witness::snapshot::selected_article_text(fields),
-                ExtractionFormat::Text,
-            )
-        }
-        CollieArticleRead::Formats(format) => (
-            document["metadata"]["title"].as_str(),
-            document[format.label()].as_str().map(str::to_owned),
-            format,
-        ),
-    };
-    let title = title.map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "));
-    let bytes = main_text.as_deref().map_or(0, str::len) as u64;
-    Ok(AdapterItem {
-        url: final_url,
-        status,
-        title,
-        main_text,
-        format: Some(format.label().to_owned()),
-        fields: None,
-        script_marker: None,
-        rendered_page: None,
-        bytes,
-    })
 }
 
 /// Ensures `AD_HOSTS` stays referenced by Collie page-load checks.
@@ -3772,9 +3778,8 @@ mod tests {
     }
 
     #[test]
-    fn collie_extraction_settings_respect_matched_and_default_axes() {
-        let matched =
-            build_collie_extraction_settings(CollieRow::Row0, "127.0.0.1", "article.localhost");
+    fn matched_collie_extraction_resolves_the_article_host_and_disables_filter_lists() {
+        let matched = CollieRow::Row0.run_settings_for_hosts([("article.localhost", "127.0.0.1")]);
         assert_eq!(
             matched["network"]["resolve"]["article.localhost"],
             json!(["127.0.0.1"])
@@ -3789,9 +3794,12 @@ mod tests {
         );
         assert_eq!(matched["consent"]["handling"], "off");
         assert_eq!(matched["action"]["force"], true);
+    }
 
+    #[test]
+    fn default_collie_extraction_keeps_filter_lists_and_action_checks() {
         let default_settings =
-            build_collie_extraction_settings(CollieRow::Default, "127.0.0.1", "article.localhost");
+            CollieRow::Default.run_settings_for_hosts([("article.localhost", "127.0.0.1")]);
         assert_eq!(
             default_settings["filter_lists"],
             json!({ "ads": true, "trackers": true, "annoyances": true })
@@ -3799,141 +3807,171 @@ mod tests {
         assert_eq!(default_settings["action"]["force"], false);
     }
 
-    #[test]
-    fn collie_extraction_never_substitutes_a_requested_url_or_a_success_status() {
-        let runtime = build_runtime("collie-extract-rpc-test", 2, 1).unwrap();
-        let requested = "http://article.localhost:8080/sites/2/1";
-        let redirected = "http://article.localhost:8080/sites/2/2";
-        for (response, expected) in [
-            (json!({"url": redirected}), None),
-            (json!({"status": 200}), None),
-            (json!({"url": redirected, "status": 503}), Some(503)),
-            (json!({"url": redirected, "status": 200}), Some(200)),
-        ] {
-            let nav = json!({"jsonrpc":"2.0", "id":1, "result":{"response":response}});
-            let formats = json!({"jsonrpc":"2.0", "id":2, "result":{"text":"actual text","metadata":{"title":"actual title"}}});
-            let replies = format!("{nav}\n{formats}\n");
-            let mut lines = BufReader::new(replies.as_bytes()).lines();
-            let mut id = 1;
-            let delivery = runtime.block_on(extract_single_collie_page(
-                &mut lines,
-                &mut Vec::new(),
-                &mut id,
-                "page-1",
-                requested,
-                CollieArticleRead::Formats(ExtractionFormat::Text),
-                "collie/test",
-            ));
-            if let Some(status) = expected {
-                let item = delivery.unwrap();
-                assert_eq!(item.status, status);
-                assert_eq!(item.url, redirected);
-            } else {
-                assert!(delivery.is_err());
+    const REQUESTED: &str = "http://article.localhost:8080/sites/2/1";
+    const REDIRECTED: &str = "http://article.localhost:8080/sites/2/2";
+
+    async fn collie_articles(
+        urls: &[String],
+        responses: &[Value],
+    ) -> (
+        Result<(Vec<AdapterItem>, DeliveryTiming), MicroError>,
+        Vec<String>,
+        Vec<Value>,
+    ) {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (reader, mut writer) = tokio::io::split(server);
+        let serve = async {
+            let mut lines = BufReader::new(reader).lines();
+            let mut methods = Vec::new();
+            let mut formats = Vec::new();
+            let mut pages = urls.iter().zip(responses);
+            let mut current = &Value::Null;
+            while let Some(line) = lines.next_line().await.unwrap() {
+                let request: Value = serde_json::from_str(&line).unwrap();
+                let method = request["method"].as_str().unwrap();
+                methods.push(method.to_owned());
+                let result = match method {
+                    "hello" => {
+                        assert_eq!(request["params"]["needs"], "collie");
+                        json!({
+                            "protocol_version": PROTOCOL_VERSION.to_string(), "product": "collie",
+                            "product_version": "0.0.0", "engine_instance": "articles",
+                        })
+                    }
+                    "run.start" => json!({
+                        "run_id": "collie-extraction", "started_as": "new",
+                        "lifecycle": "running", "needs": "collie",
+                    }),
+                    "run.new_page" => json!({"page_id": "page-1"}),
+                    "page.goto" => {
+                        let (requested, response) =
+                            pages.next().expect("one navigation per article");
+                        assert_eq!(request["params"]["url"], requested.as_str());
+                        current = response;
+                        json!({"response": current})
+                    }
+                    "page.formats" => {
+                        formats.push(request["params"]["formats"].clone());
+                        let index = formats.len();
+                        json!({
+                            "url": current["url"],
+                            "base_url": current["url"],
+                            "main_content": "found",
+                            "text": format!("Full body paragraph for article {index}."),
+                            "metadata": {"title": format!("Article Title {index}")},
+                        })
+                    }
+                    "run.finish" => json!({"run_id":"collie-extraction","lifecycle":"finished"}),
+                    other => panic!("unexpected RPC {other}"),
+                };
+                let reply = json!({"jsonrpc":"2.0","id":request["id"],"result":result});
+                writer
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .unwrap();
             }
-        }
+            (methods, formats)
+        };
+        let settings = CollieRow::Row0.run_settings_for_hosts([("article.localhost", "127.0.0.1")]);
+        let (reader, writer) = tokio::io::split(client);
+        let drive = collie_extraction::drive(
+            reader,
+            writer,
+            urls,
+            &settings,
+            CollieArticleRead::Formats(ExtractionFormat::Text),
+            Instant::now(),
+            "test/collie-extract",
+        );
+        let (delivery, (methods, formats)) = tokio::join!(drive, serve);
+        (delivery, methods, formats)
     }
 
-    #[test]
-    fn drive_collie_extraction_jsonrpc_uses_collie_page_goto_and_formats() {
-        let matched =
-            build_collie_extraction_settings(CollieRow::Row0, "127.0.0.1", "article.localhost");
-        let runtime = build_runtime("collie-extract-rpc-test", 2, 1).expect("runtime");
-        runtime.block_on(async {
-            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-            let (srv_r, mut srv_w) = tokio::io::split(server_io);
-            let mut srv_set = JoinSet::new();
-            srv_set.spawn(async move {
-                let mut lines = BufReader::new(srv_r).lines();
-                let mut methods = Vec::new();
-                let mut last_url = String::new();
-                let mut formats_requests = Vec::new();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let msg: Value = serde_json::from_str(&line).expect("valid JSON-RPC");
-                    let id = msg["id"].clone();
-                    let method = msg["method"].as_str().expect("method").to_owned();
-                    methods.push(method.clone());
-                    let result = match method.as_str() {
-                        "hello" => {
-                            assert_eq!(msg["params"]["needs"], "collie");
-                            json!({})
-                        }
-                        "run.new_page" => json!({ "page_id": "page-1" }),
-                        "page.goto" => {
-                            last_url = msg["params"]["url"]
-                                .as_str()
-                                .expect("page.goto url")
-                                .to_owned();
-                            json!({ "response": { "url": last_url, "status": 200, "status_text": "OK" } })
-                        }
-                        "page.formats" => {
-                            formats_requests.push(msg["params"]["formats"].clone());
-                            let idx = if last_url.ends_with("/1") { "1" } else { "2" };
-                            json!({
-                                "url": last_url,
-                                "base_url": last_url,
-                                "main_content": "found",
-                                "text": format!("Full body paragraph for article {idx}."),
-                                "metadata": { "title": format!("Article Title {idx}") }
-                            })
-                        }
-                        _ => json!({}),
-                    };
-                    let reply = json!({ "jsonrpc": "2.0", "id": id, "result": result });
-                    srv_w
-                        .write_all(format!("{reply}\n").as_bytes())
-                        .await
-                        .expect("write reply");
-                    srv_w.flush().await.expect("flush reply");
-                }
-                (methods, formats_requests)
-            });
+    #[rstest::rstest]
+    #[case::missing_status(json!({"url": REDIRECTED}))]
+    #[case::missing_final_url(json!({"status": 200}))]
+    #[tokio::test]
+    async fn collie_extraction_never_substitutes_a_requested_url_or_a_success_status(
+        #[case] response: Value,
+    ) {
+        let (result, methods, formats) =
+            collie_articles(&[REQUESTED.to_owned()], &[response]).await;
 
-            let urls = vec![
-                "http://article.localhost:8080/sites/2/1".to_owned(),
-                "http://article.localhost:8080/sites/2/2".to_owned(),
-            ];
-            let (cli_r, cli_w) = tokio::io::split(client_io);
-            let (items, timing) =
-                drive_collie_extraction_jsonrpc(cli_r, cli_w, &urls, &matched, CollieArticleRead::Formats(ExtractionFormat::Text), Instant::now(), "test/collie-extract")
-                    .await
-                    .expect("drive_collie_extraction_jsonrpc succeeds");
+        assert!(matches!(result, Err(MicroError::WorkerFailed { .. })));
+        assert_eq!(methods, ["hello", "run.start", "run.new_page", "page.goto"]);
+        assert!(formats.is_empty());
+    }
 
-            assert!(timing.first_result_ms.is_some());
-            assert_eq!(items.len(), 2);
-            assert_eq!(items[0].url, urls[0]);
-            assert_eq!(items[0].status, 200);
-            assert_eq!(items[0].title.as_deref(), Some("Article Title 1"));
-            assert_eq!(
-                items[0].main_text.as_deref(),
-                Some("Full body paragraph for article 1.")
-            );
-            assert_eq!(items[0].bytes, "Full body paragraph for article 1.".len() as u64);
-            assert_eq!(items[1].url, urls[1]);
-            assert_eq!(items[1].title.as_deref(), Some("Article Title 2"));
+    #[rstest::rstest]
+    #[case::failed_navigation(
+        json!({"url": REDIRECTED, "status": 503}), 503,
+        &["hello", "run.start", "run.new_page", "page.goto", "run.finish"], None
+    )]
+    #[case::success(
+        json!({"url": REDIRECTED, "status": 200}), 200,
+        &["hello", "run.start", "run.new_page", "page.goto", "page.formats", "run.finish"],
+        Some("Full body paragraph for article 1.")
+    )]
+    #[tokio::test]
+    async fn collie_extraction_keeps_the_final_navigation_url_and_status(
+        #[case] response: Value,
+        #[case] status: u16,
+        #[case] expected_methods: &[&str],
+        #[case] text: Option<&str>,
+    ) {
+        let (result, methods, _) = collie_articles(&[REQUESTED.to_owned()], &[response]).await;
 
-            let (methods, formats_requests) = srv_set
-                .join_next()
-                .await
-                .expect("server joined")
-                .expect("server task ok");
-            assert_eq!(
-                methods,
-                vec![
-                    "hello", "run.start", "run.new_page",
-                    "page.goto", "page.formats",
-                    "page.goto", "page.formats",
-                    "run.finish",
-                ]
-            );
-            assert_eq!(
-                formats_requests,
-                vec![
-                    json!({ "text": true, "metadata": true }),
-                    json!({ "text": true, "metadata": true }),
-                ]
-            );
-        });
+        let (items, _) = result.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].url, REDIRECTED);
+        assert_eq!(items[0].status, status);
+        assert_eq!(items[0].main_text.as_deref(), text);
+        assert_eq!(methods, expected_methods);
+    }
+
+    #[tokio::test]
+    async fn drive_collie_extraction_jsonrpc_uses_collie_page_goto_and_formats() {
+        let urls = [REQUESTED.to_owned(), REDIRECTED.to_owned()];
+        let responses = [
+            json!({"url": REQUESTED, "status": 200, "status_text": "OK"}),
+            json!({"url": REDIRECTED, "status": 200, "status_text": "OK"}),
+        ];
+
+        let (delivery, methods, formats) = collie_articles(&urls, &responses).await;
+
+        let (items, timing) = delivery.unwrap();
+        assert!(timing.first_result_ms.is_some());
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].url, REQUESTED);
+        assert_eq!(items[0].status, 200);
+        assert_eq!(items[0].title.as_deref(), Some("Article Title 1"));
+        assert_eq!(
+            items[0].main_text.as_deref(),
+            Some("Full body paragraph for article 1.")
+        );
+        assert_eq!(items[0].bytes, 34);
+        assert_eq!(items[1].url, REDIRECTED);
+        assert_eq!(items[1].title.as_deref(), Some("Article Title 2"));
+        assert_eq!(
+            methods,
+            [
+                "hello",
+                "run.start",
+                "run.new_page",
+                "page.goto",
+                "page.formats",
+                "page.goto",
+                "page.formats",
+                "run.finish",
+            ]
+        );
+        assert_eq!(
+            formats,
+            [
+                json!({"text":true,"metadata":true}),
+                json!({"text":true,"metadata":true}),
+            ]
+        );
     }
 
     #[cfg(unix)]

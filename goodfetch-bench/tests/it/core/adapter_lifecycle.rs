@@ -1,6 +1,7 @@
 //! Cold and warm adapter lifecycle checks with local child processes.
 
 use std::collections::BTreeMap;
+use std::io::Write as _;
 use std::path::Path;
 use std::time::Duration;
 
@@ -22,25 +23,31 @@ use tempfile::TempDir;
 use crate::common::driver::controller;
 
 const PYTHON: &str = "GOODFETCH_BENCH_TEST_PYTHON";
+const CHILD_CASE: &str = "GOODFETCH_BENCH_TEST_CASE";
 
 // The native adapter inherits its controller's environment. Run this exact
 // case in a cleared process so it exercises the real launch and cleanup paths.
 fn python_controller(check: impl FnOnce()) {
     let case = current_test();
     let receipt = Path::new("adapter-case.receipt");
-    // An ambient interpreter variable alone must never select the child path.
-    if std::env::var_os(PYTHON).is_some() && receipt.try_exists().unwrap() {
+    // A pre-existing file in the runner's working directory is never a request.
+    if std::env::var_os(PYTHON).is_some()
+        && std::env::var(CHILD_CASE).is_ok_and(|requested| requested == case)
+    {
         check();
-        std::fs::write(receipt, case).unwrap();
+        std::fs::File::create_new(receipt)
+            .unwrap()
+            .write_all(case.as_bytes())
+            .unwrap();
     } else {
         let env = TestEnv::new();
         let receipt = env.folder().join(receipt);
-        std::fs::File::create_new(&receipt).unwrap();
         let interpreter = if cfg!(windows) { "python" } else { "python3" };
         let python = resolve_executable_on_path(interpreter).expect("Python for the adapter");
         let output = controller(&env, &std::env::current_exe().unwrap())
             .args(["--exact", &case, "--nocapture"])
             .env(PYTHON, std::path::absolute(python).unwrap())
+            .env(CHILD_CASE, &case)
             .output()
             .unwrap();
         assert!(

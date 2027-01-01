@@ -11,7 +11,7 @@
 // and serializes the delivery result inside Node so Node,
 // serialization, the Attached engine, and any Chrome descendants are all
 // charged in the trial's process tree. The Rust adapter adds the HTTP
-// controls from the same settings it sends to Node.
+// controls only for jobs the SDK dispatched to the engine.
 import { writeFileSync } from "node:fs";
 import { performance } from "node:perf_hooks";
 import process from "node:process";
@@ -82,6 +82,7 @@ interface DeliveryTiming {
 
 interface HandledTrialOutput {
   readonly ok: boolean;
+  readonly crawl_dispatched: boolean;
   readonly error: string | null;
   readonly pages_fetched: number;
   readonly items: readonly AdapterItem[];
@@ -462,11 +463,15 @@ export async function runHandledCrawlOnConnection(
   });
 
   let outcome: HandledOutcome;
+  let crawlDispatched = false;
   try {
     const run = await foxhound.startCrawl(crawl, {
       seeds: [seed(args.url, page)],
       runId: args.runId,
       settings: args.settings,
+      onDispatch() {
+        crawlDispatched = true;
+      },
     });
     outcome = { report: await run.finish() };
   } catch (err: unknown) {
@@ -474,6 +479,7 @@ export async function runHandledCrawlOnConnection(
   }
   return finishHandledTrial({
     outcome,
+    crawlDispatched,
     lifecycle,
     startedMs,
     handlerCalls,
@@ -494,6 +500,7 @@ export async function runHandledCrawlOnConnection(
 /** Preserve usage on failed trials and drain only complete crawls with request counts. */
 async function finishHandledTrial({
   outcome,
+  crawlDispatched,
   lifecycle,
   startedMs,
   handlerCalls,
@@ -503,6 +510,7 @@ async function finishHandledTrial({
   fetchPage,
 }: {
   readonly outcome: HandledOutcome;
+  readonly crawlDispatched: boolean;
   readonly lifecycle: CliMode["kind"];
   readonly startedMs: number;
   readonly handlerCalls: number;
@@ -560,6 +568,7 @@ async function finishHandledTrial({
   const closeCompletedMs = performance.now() - startedMs;
   return {
     ok: failureMessage === null,
+    crawl_dispatched: crawlDispatched,
     error: failureMessage,
     pages_fetched: pagesSucceeded,
     items,

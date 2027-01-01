@@ -3,7 +3,9 @@ use std::io::Write as _;
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::process::Stdio;
 
-use goodfetch_bench::adapter::{AdapterTrialSpec, WarmMessageIn, WarmMessageOut};
+use goodfetch_bench::adapter::{
+    AdapterTrialOutput, AdapterTrialSpec, WarmMessageIn, WarmMessageOut,
+};
 use goodfetch_bench::competitor::{CompileAxis, GuaranteeAxis, resolve_executable_on_path};
 use goodfetch_protocol::catalog::PROTOCOL_VERSION;
 use goodfetch_protocol::connection::{HelloParams, HelloResult};
@@ -84,6 +86,7 @@ fn handled() -> Exchange {
         "read",
         json!({
             "ok": true, "error": null, "browser_launched": false, "handled_mode": "read",
+            "crawl_dispatched": true,
             "handler_calls": 1, "pages_fetched": 1, "elapsed_ms": 8.0,
             "items": [{
                 "url": ARTICLE, "status": 200, "title": "Article", "format": "fields", "bytes": 0,
@@ -285,10 +288,11 @@ fn product_deadline() -> Vec<Exchange> {
     script
 }
 
-fn handler_failure() -> Vec<Exchange> {
+fn handler_failure(dispatched: bool, calls: u64) -> Vec<Exchange> {
     let failure = json!({
         "ok": false, "error": "handler failed", "browser_launched": false, "handled_mode": "read",
-        "handler_calls": 1, "pages_fetched": 0, "items": [], "elapsed_ms": 8.0,
+        "crawl_dispatched": dispatched,
+        "handler_calls": calls, "pages_fetched": 0, "items": [], "elapsed_ms": 8.0,
         "delivery_timing": {
             "first_result_ms": null, "last_consumed_ms": null,
             "close_completed_ms": 8.0, "steady_rate_per_sec": null,
@@ -298,25 +302,47 @@ fn handler_failure() -> Vec<Exchange> {
 }
 
 #[rstest::rstest]
-#[case::product_deadline("raw", RAW, product_deadline())]
-#[case::handler_failure("handled", ARTICLE, handler_failure())]
+#[case::product_deadline("raw", RAW, product_deadline(), Some(41_500))]
+#[case::handler_failure("handled", ARTICLE, handler_failure(true, 1), Some(41_500))]
+#[case::rejected_start("handled", ARTICLE, handler_failure(true, 0), Some(41_500))]
+#[case::before_dispatch("handled", ARTICLE, handler_failure(false, 0), None)]
 fn an_ordinary_failure_counts_as_a_trial_and_keeps_the_engine_warm(
     #[case] scenario: &str,
     #[case] seed: &str,
     #[case] script: Vec<Exchange>,
+    #[case] failed_timeout: Option<u64>,
 ) {
     let replies = warm_replies(scenario, seed, &script);
-    assert!(
-        matches!(
-            replies.as_slice(),
-            [
-                WarmMessageOut::Ready { .. },
-                WarmMessageOut::Done { result: warmup, id: first },
-                WarmMessageOut::Done { result: failed, id },
-                WarmMessageOut::Done { result: next, id: last },
-            ] if first == "warmup" && warmup.ok && id == "trial" && !failed.ok
-                && failed.error.is_some() && last == "next" && next.ok
-        ),
-        "{replies:?}"
-    );
+    let [
+        WarmMessageOut::Ready { .. },
+        WarmMessageOut::Done {
+            result: warmup,
+            id: first,
+        },
+        WarmMessageOut::Done { result: failed, id },
+        WarmMessageOut::Done {
+            result: next,
+            id: last,
+        },
+    ] = replies.as_slice()
+    else {
+        panic!("expected three completed jobs: {replies:?}");
+    };
+    assert_eq!(first, "warmup");
+    assert!(warmup.ok);
+    assert_eq!(id, "trial");
+    assert!(!failed.ok && failed.error.is_some());
+    assert_eq!(last, "next");
+    assert!(next.ok);
+    let timeout = |result: &AdapterTrialOutput| {
+        result
+            .http_client
+            .as_ref()
+            .expect("HTTP evidence")
+            .settings
+            .request_timeout_ms
+    };
+    assert_eq!(timeout(warmup), Some(41_500));
+    assert_eq!(timeout(failed), failed_timeout);
+    assert_eq!(timeout(next), Some(41_500));
 }

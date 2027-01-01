@@ -942,6 +942,15 @@ impl Drop for PersistentAttachedFoxhound {
     }
 }
 
+// Node can reject a job before the SDK submits crawl.start. Keep that
+// distinction private to the exchange with the handled client.
+#[derive(Deserialize)]
+struct HandledTrialOutput {
+    crawl_dispatched: bool,
+    #[serde(flatten)]
+    output: AdapterTrialOutput,
+}
+
 struct PersistentWarmHandledNode {
     foxhound_bin: PathBuf,
     browsers_path: Option<PathBuf>,
@@ -1018,7 +1027,7 @@ impl PersistentWarmHandledNode {
         run_id: &str,
         dataset_name: &str,
         label: &str,
-    ) -> Result<AdapterTrialOutput, MicroError> {
+    ) -> Result<HandledTrialOutput, MicroError> {
         use std::io::Write as _;
 
         let Some(stdin) = self.stdin.as_mut() else {
@@ -1103,9 +1112,9 @@ struct FoxhoundTrial {
 }
 
 impl FoxhoundTrial {
-    fn start(spec: &AdapterTrialSpec) -> Self {
+    fn start(scenario: &str) -> Self {
         // Default handled jobs may escalate from HTTP. The auto workload is separate.
-        let native_http = crate::types::is_http_scenario(&spec.scenario);
+        let native_http = crate::types::is_http_scenario(scenario);
         Self {
             started: Instant::now(),
             http_client: native_http.then(|| {
@@ -1120,6 +1129,12 @@ impl FoxhoundTrial {
         }
     }
 
+    fn submitted(&mut self, settings: &Value) {
+        if let Some(client) = &mut self.http_client {
+            client.settings = trial_settings::http_settings(Some(settings));
+        }
+    }
+
     fn finish(self, result: Result<AdapterTrialOutput, FoxhoundTrialError>) -> AdapterTrialOutput {
         let mut output =
             foxhound_output::finish(result, self.started.elapsed().as_secs_f64() * 1000.0);
@@ -1131,7 +1146,6 @@ impl FoxhoundTrial {
 fn prepare_foxhound_trial(
     spec: &AdapterTrialSpec,
     chrome: &mut ChromeVersionCache,
-    trial: &mut FoxhoundTrial,
 ) -> Result<PreparedFoxhoundTrial, MicroError> {
     let pg_addr: SocketAddr = spec.proving_ground_addr.parse().map_err(|err| {
         MicroError::InvalidArgument(format!("invalid proving_ground_addr: {err}"))
@@ -1155,9 +1169,6 @@ fn prepare_foxhound_trial(
         (None, None)
     };
     let shipped_bin = spec_shipped_bin(spec, &label)?;
-    if let Some(client) = &mut trial.http_client {
-        client.settings = trial_settings::http_settings(Some(&settings.crawl));
-    }
     let drain_mode = if spec.scenario == "rendered" {
         FoxhoundCrawlDrainMode::RenderedMarker
     } else if settings.crawl.extraction_enabled
@@ -1201,7 +1212,7 @@ impl FoxhoundWarmRunner {
     ///
     /// A lost transport ends the session. A failed job still returns a trial output.
     pub fn run_trial(&mut self, spec: &AdapterTrialSpec) -> Result<AdapterTrialOutput, MicroError> {
-        let mut trial = FoxhoundTrial::start(spec);
+        let mut trial = FoxhoundTrial::start(&spec.scenario);
         let result = match self.execute_inner(spec, &mut trial) {
             Ok(output) => Ok(output),
             Err(WarmTrialError::Job(error)) => Err(error),
@@ -1216,7 +1227,7 @@ impl FoxhoundWarmRunner {
         prep: &PreparedFoxhoundTrial,
         run_id: &str,
         seed_url: &str,
-        started: Instant,
+        trial: &mut FoxhoundTrial,
     ) -> Result<FoxhoundTransportRun, WarmTrialError> {
         let browser_settings = prep.settings.browser_home();
         let needs_reopen = self.attached.as_ref().is_none_or(|a| {
@@ -1247,7 +1258,7 @@ impl FoxhoundWarmRunner {
             seed_url,
             &prep.settings.crawl.settings_json,
             prep.drain_mode,
-            started,
+            trial,
             &prep.label,
         ));
         let out = res.map_err(WarmTrialError::rpc)?;
@@ -1264,7 +1275,7 @@ impl FoxhoundWarmRunner {
         prep: &PreparedFoxhoundTrial,
         run_id: &str,
         seed_url: &str,
-        started: Instant,
+        trial: &mut FoxhoundTrial,
     ) -> Result<FoxhoundTransportRun, WarmTrialError> {
         let browser_settings = prep.settings.browser_home();
         let needs_reopen = self.linked.as_ref().is_none_or(|l| {
@@ -1294,7 +1305,7 @@ impl FoxhoundWarmRunner {
             seed_url,
             &prep.settings.crawl.settings_json,
             prep.drain_mode,
-            started,
+            trial,
             &prep.label,
         ));
         let work_ref = linked.work.clone();
@@ -1316,7 +1327,7 @@ impl FoxhoundWarmRunner {
         spec: &AdapterTrialSpec,
         prep: &PreparedFoxhoundTrial,
         run_id: &str,
-    ) -> Result<AdapterTrialOutput, WarmTrialError> {
+    ) -> Result<HandledTrialOutput, WarmTrialError> {
         let foxhound_bin = resolve_foxhound_engine_bin(prep.shipped_bin.as_deref(), &prep.label)?;
         let needs_reopen = self.handled.as_ref().is_none_or(|h| {
             h.foxhound_bin != foxhound_bin
@@ -1334,7 +1345,7 @@ impl FoxhoundWarmRunner {
             );
         }
         let handled = self.handled.as_mut().expect("invariant: opened above");
-        let parsed = handled
+        handled
             .run_job(
                 &spec.seed_url,
                 &prep.settings.crawl.settings_json,
@@ -1342,8 +1353,7 @@ impl FoxhoundWarmRunner {
                 "pages",
                 &prep.label,
             )
-            .map_err(WarmTrialError::Interrupted)?;
-        Ok(verify_handled_delivery(parsed, spec.expected_pages))
+            .map_err(WarmTrialError::Interrupted)
     }
 
     fn execute_inner(
@@ -1355,23 +1365,27 @@ impl FoxhoundWarmRunner {
         if crate::antibot_w8::is_w8_scenario(&spec.scenario) {
             return self.run_warm_w8(spec, started);
         }
-        let prep = prepare_foxhound_trial(spec, &mut self.chrome, trial)?;
+        let prep = prepare_foxhound_trial(spec, &mut self.chrome)?;
         self.run_seq = self.run_seq.saturating_add(1);
         let run_id = format!("compare-layer3-warm-{}", self.run_seq);
         if spec.scenario == "handled" {
-            return self.run_warm_handled(spec, &prep, &run_id);
+            let reply = self.run_warm_handled(spec, &prep, &run_id)?;
+            return Ok(verify_handled_delivery(
+                reply,
+                spec.expected_pages,
+                &prep.settings.crawl.settings_json,
+                trial,
+            ));
         }
 
         let run = match (prep.shipped_bin.as_deref(), prep.settings.crawl.transport) {
-            (Some(bin), _) => {
-                self.run_warm_attached(bin, &prep, &run_id, &spec.seed_url, started)?
-            }
+            (Some(bin), _) => self.run_warm_attached(bin, &prep, &run_id, &spec.seed_url, trial)?,
             (None, EngineTransportMode::Attached) => {
                 let bin = resolve_foxhound_engine_bin(None, &prep.label)?;
-                self.run_warm_attached(&bin, &prep, &run_id, &spec.seed_url, started)?
+                self.run_warm_attached(&bin, &prep, &run_id, &spec.seed_url, trial)?
             }
             (None, EngineTransportMode::Linked) => {
-                self.run_warm_linked(&prep, &run_id, &spec.seed_url, started)?
+                self.run_warm_linked(&prep, &run_id, &spec.seed_url, trial)?
             }
         };
 
@@ -1553,7 +1567,7 @@ fn build_foxhound_lifetime_evidence(
 
 /// Executes one real `goodfetch-foxhound` crawl trial against the local Proving ground.
 fn execute_foxhound_trial(spec: &AdapterTrialSpec) -> AdapterTrialOutput {
-    let mut trial = FoxhoundTrial::start(spec);
+    let mut trial = FoxhoundTrial::start(&spec.scenario);
     let result = execute_foxhound_inner(spec, &mut trial);
     trial.finish(result)
 }
@@ -1563,7 +1577,7 @@ fn run_foxhound_cold_transport(
     home_dir: &Path,
     seed_url: &str,
     driver_process: &ProcessStartIdentity,
-    started: Instant,
+    trial: &mut FoxhoundTrial,
 ) -> Result<FoxhoundTransportRun, FoxhoundTrialError> {
     if let Some(settings) = prep.settings.browser_home() {
         settings.write_to(home_dir)?;
@@ -1579,7 +1593,7 @@ fn run_foxhound_cold_transport(
                 seed_url,
                 &prep.settings.crawl.settings_json,
                 prep.drain_mode,
-                started,
+                trial,
                 &prep.label,
             )?;
             Ok(FoxhoundTransportRun {
@@ -1601,7 +1615,7 @@ fn run_foxhound_cold_transport(
                 seed_url,
                 &prep.settings.crawl.settings_json,
                 prep.drain_mode,
-                started,
+                trial,
                 &prep.label,
             )?;
             let digests = work.read(Row::CacheDigests);
@@ -1626,25 +1640,31 @@ fn execute_foxhound_inner(
         })?;
         return w8_antibot::execute_foxhound_w8_cold(spec, pg_addr, started);
     }
-    let prep = prepare_foxhound_trial(spec, &mut ChromeVersionCache::default(), trial)?;
+    let prep = prepare_foxhound_trial(spec, &mut ChromeVersionCache::default())?;
     let home = TempDir::new().map_err(|source| MicroError::Io {
         context: "creating temp home for Foxhound competitive trial".to_owned(),
         source,
     })?;
     if spec.scenario == "handled" {
-        return Ok(run_foxhound_ts_handled_crawl(
+        let settings = &prep.settings.crawl.settings_json;
+        let reply = run_foxhound_ts_handled_crawl(
             prep.shipped_bin.as_deref(),
             home.path(),
             prep.browsers_path.as_deref(),
             &spec.seed_url,
-            &prep.settings.crawl.settings_json,
-            spec.expected_pages,
+            settings,
             &prep.label,
-        )?);
+        )?;
+        return Ok(verify_handled_delivery(
+            reply,
+            spec.expected_pages,
+            settings,
+            trial,
+        ));
     }
     let driver_process = current_driver_process_identity();
     let run =
-        run_foxhound_cold_transport(&prep, home.path(), &spec.seed_url, &driver_process, started)?;
+        run_foxhound_cold_transport(&prep, home.path(), &spec.seed_url, &driver_process, trial)?;
 
     Ok(foxhound_output::crawl(
         spec,
@@ -2037,7 +2057,7 @@ impl FoxhoundCrawlDrainMode {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "linked Foxhound crawl threads temp home, browsers path, VFS, metrics, seed, settings, drain mode, start clock, and label"
+    reason = "linked Foxhound crawl threads temp home, browsers path, VFS, metrics, seed, settings, drain mode, trial, and label"
 )]
 fn run_foxhound_linked_crawl_with_mode(
     home_dir: &Path,
@@ -2047,7 +2067,7 @@ fn run_foxhound_linked_crawl_with_mode(
     start_url: &str,
     settings: &Value,
     drain_mode: FoxhoundCrawlDrainMode,
-    started: Instant,
+    trial: &mut FoxhoundTrial,
     label: &str,
 ) -> Result<FoxhoundCrawlOutcome, FoxhoundTrialError> {
     let work = metrics.counted_work().clone();
@@ -2072,7 +2092,7 @@ fn run_foxhound_linked_crawl_with_mode(
         "dialing Foxhound engine failed",
         |reader, writer| {
             foxhound_rpc::cold(
-                reader, writer, start_url, settings, drain_mode, started, label,
+                reader, writer, start_url, settings, drain_mode, trial, label,
             )
         },
     );
@@ -2388,9 +2408,8 @@ fn run_foxhound_ts_handled_crawl(
     browsers_path: Option<&Path>,
     start_url: &str,
     settings: &Value,
-    expected_pages: u64,
     label: &str,
-) -> Result<AdapterTrialOutput, MicroError> {
+) -> Result<HandledTrialOutput, MicroError> {
     let foxhound_bin = resolve_foxhound_engine_bin(explicit_bin, label)?;
     let script_path = resolve_handled_ts_script(label)?;
     let node_bin = crate::competitor::resolve_executable_on_path("node")
@@ -2456,18 +2475,22 @@ fn run_foxhound_ts_handled_crawl(
         context: format!("reading handled output `{}`", out_path.display()),
         source,
     })?;
-    let parsed: AdapterTrialOutput =
-        serde_json::from_str(&raw_json).map_err(|source| MicroError::Json {
-            context: format!("decoding handled output `{}`", out_path.display()),
-            source,
-        })?;
-    Ok(verify_handled_delivery(parsed, expected_pages))
+    serde_json::from_str(&raw_json).map_err(|source| MicroError::Json {
+        context: format!("decoding handled output `{}`", out_path.display()),
+        source,
+    })
 }
 
 fn verify_handled_delivery(
-    mut parsed: AdapterTrialOutput,
+    reply: HandledTrialOutput,
     expected_pages: u64,
+    settings: &Value,
+    trial: &mut FoxhoundTrial,
 ) -> AdapterTrialOutput {
+    if reply.crawl_dispatched {
+        trial.submitted(settings);
+    }
+    let mut parsed = reply.output;
     // The handler protocol has no browser process evidence.
     parsed.rendered_lifetime = None;
     let delivered = parsed.items.len() as u64;
@@ -2487,7 +2510,7 @@ fn verify_handled_delivery(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "attached Foxhound crawl threads optional shipped bin, temp home, browsers path, seed, settings, drain mode, start clock, and label"
+    reason = "attached Foxhound crawl threads optional shipped bin, temp home, browsers path, seed, settings, drain mode, trial, and label"
 )]
 fn run_foxhound_attached_crawl_with_mode(
     explicit_bin: Option<&Path>,
@@ -2496,7 +2519,7 @@ fn run_foxhound_attached_crawl_with_mode(
     start_url: &str,
     settings: &Value,
     drain_mode: FoxhoundCrawlDrainMode,
-    started: Instant,
+    trial: &mut FoxhoundTrial,
     label: &str,
 ) -> Result<AttachedEngineOutcome<FoxhoundCrawlOutcome>, MicroError> {
     let foxhound_bin = resolve_foxhound_engine_bin(explicit_bin, label)?;
@@ -2507,9 +2530,7 @@ fn run_foxhound_attached_crawl_with_mode(
         browsers_path,
         label,
         |stdout, stdin| {
-            foxhound_rpc::cold(
-                stdout, stdin, start_url, settings, drain_mode, started, label,
-            )
+            foxhound_rpc::cold(stdout, stdin, start_url, settings, drain_mode, trial, label)
         },
     )
 }
@@ -2517,15 +2538,13 @@ fn run_foxhound_attached_crawl_with_mode(
 mod foxhound_rpc {
     //! Drive a crawl on a persistent session or a single cold engine connection.
 
-    use std::time::Instant;
-
     use serde_json::{Value, json};
     use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
 
     use super::{
         BrowserObservation, DATASET_PAGE_MAX_LIMIT, FoxhoundCrawlDrainMode, FoxhoundCrawlOutcome,
-        LifecycleKind, MicroError, PROTOCOL_VERSION, SnapshotDrainState, check_rpc_ok,
-        drain_foxhound_raw_outcomes, drain_snapshot_state, rpc_call,
+        FoxhoundTrial, LifecycleKind, MicroError, PROTOCOL_VERSION, SnapshotDrainState,
+        check_rpc_ok, drain_foxhound_raw_outcomes, drain_snapshot_state, rpc_call,
     };
 
     pub(super) async fn hello<R, W>(
@@ -2559,7 +2578,7 @@ mod foxhound_rpc {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "JSON-RPC crawl driver needs session handles, lifecycle, run_id, seed, settings, drain mode, start clock, and label"
+        reason = "JSON-RPC crawl driver needs session handles, lifecycle, run_id, seed, settings, drain mode, trial, and label"
     )]
     pub(super) async fn on_session<R, W>(
         lines: &mut tokio::io::Lines<BufReader<R>>,
@@ -2570,7 +2589,7 @@ mod foxhound_rpc {
         start_url: &str,
         settings: &Value,
         drain_mode: FoxhoundCrawlDrainMode,
-        started: Instant,
+        trial: &mut FoxhoundTrial,
         label: &str,
     ) -> Result<FoxhoundCrawlOutcome, MicroError>
     where
@@ -2594,6 +2613,8 @@ mod foxhound_rpc {
             label,
         )
         .await?;
+        // Even a rejection confirms receipt of this job's settings.
+        trial.submitted(settings);
         check_rpc_ok(&start, "crawl.start", label)?;
 
         let finish_id = *next_rpc_id;
@@ -2624,6 +2645,7 @@ mod foxhound_rpc {
         let report_browser_time_ms = report["usage"]["browser_time"].as_u64().unwrap_or(0);
         let observed_sandbox = browser.sandbox_for_report(report);
 
+        let started = trial.started;
         let delivery = if let Some(mode) = drain_mode.snapshot() {
             let mut state = SnapshotDrainState::with_mode(DATASET_PAGE_MAX_LIMIT, mode, started);
             drain_snapshot_state(lines, writer, next_rpc_id, run_id, label, &mut state).await
@@ -2655,7 +2677,7 @@ mod foxhound_rpc {
         start_url: &str,
         settings: &Value,
         drain_mode: FoxhoundCrawlDrainMode,
-        started: Instant,
+        trial: &mut FoxhoundTrial,
         label: &str,
     ) -> Result<FoxhoundCrawlOutcome, MicroError>
     where
@@ -2674,7 +2696,7 @@ mod foxhound_rpc {
             start_url,
             settings,
             drain_mode,
-            started,
+            trial,
             label,
         )
         .await;
@@ -3386,7 +3408,7 @@ mod tests {
                 "http://rendered.localhost:8080/sites/5/1",
                 &json!({}),
                 FoxhoundCrawlDrainMode::RawOutcomes,
-                Instant::now(),
+                &mut FoxhoundTrial::start("rendered"),
                 "test/foxhound-rpc",
             )
             .await
@@ -3446,7 +3468,7 @@ mod tests {
                 "http://rendered.localhost:8080/sites/5/1",
                 &json!({}),
                 FoxhoundCrawlDrainMode::RawOutcomes,
-                Instant::now(),
+                &mut FoxhoundTrial::start("rendered"),
                 "test/foxhound-rpc-absent",
             )
             .await
@@ -3676,7 +3698,7 @@ mod tests {
             "http://rendered.localhost:8080/sites/5/1",
             &json!({}),
             FoxhoundCrawlDrainMode::RawOutcomes,
-            Instant::now(),
+            &mut FoxhoundTrial::start("rendered"),
             "test/foxhound-linked-err",
         )
         .await;
@@ -4244,14 +4266,13 @@ mod tests {
                 saw_page2_through
             });
 
-            let started = Instant::now();
             let outcome = foxhound_rpc::cold(
                 client_r,
                 client_w,
                 "http://article.localhost:8080/sites/1002/1",
                 &json!({}),
                 FoxhoundCrawlDrainMode::Extraction(ExtractionFormat::Text),
-                started,
+                &mut FoxhoundTrial::start("extraction"),
                 "test-1002",
             )
             .await
@@ -4330,7 +4351,7 @@ mod tests {
                 "http://article.localhost:8080/sites/1001/1",
                 &json!({}),
                 FoxhoundCrawlDrainMode::Extraction(ExtractionFormat::Text),
-                Instant::now(),
+                &mut FoxhoundTrial::start("extraction"),
                 "test-1001-broken",
             )
             .await
@@ -4434,7 +4455,7 @@ mod tests {
                 "http://realistic.localhost:8080/sites/1001/1",
                 &json!({}),
                 FoxhoundCrawlDrainMode::RawOutcomes,
-                Instant::now(),
+                &mut FoxhoundTrial::start("raw"),
                 "test-raw-1001",
             )
             .await
@@ -4655,7 +4676,7 @@ mod tests {
                 "http://rendered.localhost:8080/sites/5/1",
                 &json!({}),
                 FoxhoundCrawlDrainMode::RenderedMarker,
-                Instant::now(),
+                &mut FoxhoundTrial::start("rendered"),
                 "test/rendered-marker",
             )
             .await

@@ -101,8 +101,8 @@ impl TrialSettings {
 /// Read the same overrides sent to `crawl.start`. Isolated homes and a clean
 /// environment leave the remaining controls at their catalog defaults. A job
 /// that failed before configuration cannot claim even those defaults.
-pub(super) fn http_settings(crawl: Option<&FoxhoundScenarioSettings>) -> HttpClientSettings {
-    let settings = crawl.and_then(|crawl| crawl.settings_json.as_object());
+pub(super) fn http_settings(submitted: Option<&Value>) -> HttpClientSettings {
+    let settings = submitted.and_then(Value::as_object);
     let value = |key: &Setting| match settings {
         Some(settings) => nested(settings, key.name).unwrap_or_else(|| catalog_value(key)),
         None => &Value::Null,

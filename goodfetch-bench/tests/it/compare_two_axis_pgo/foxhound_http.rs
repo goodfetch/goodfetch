@@ -6,8 +6,9 @@ use goodfetch_bench::adapter::AdapterTrialSpec;
 use goodfetch_bench::competitor::{CompileAxis, GuaranteeAxis};
 use goodfetch_bench::first_party::{FoxhoundWarmRunner, run_foxhound_competitor_cli};
 use goodfetch_bench::proving_ground::ProvingGroundHandle;
+use goodfetch_bench::schema::MicroError;
+use goodfetch_test_support::TestEnv;
 use serde_json::{Value, json};
-use tempfile::TempDir;
 
 fn foxhound_http_spec() -> AdapterTrialSpec {
     AdapterTrialSpec {
@@ -25,6 +26,56 @@ fn foxhound_http_spec() -> AdapterTrialSpec {
         timeout_ms: 10_000,
         extra: BTreeMap::new(),
     }
+}
+
+fn cold_trial(env: &TestEnv, spec: &AdapterTrialSpec) -> Value {
+    let input = env.folder().join("spec.json");
+    let output = env.folder().join("result.json");
+    std::fs::write(&input, serde_json::to_vec(spec).expect("spec")).expect("write spec");
+
+    run_foxhound_competitor_cli(Some(&input), Some(&output), false).expect("cold job");
+
+    serde_json::from_slice(&std::fs::read(output).expect("result")).expect("trial output")
+}
+
+fn nonexecutable_engine(env: &TestEnv) -> AdapterTrialSpec {
+    // A regular file passes shipped binary preparation but cannot start an engine.
+    let binary = env.folder().join("foxhound.exe");
+    std::fs::write(&binary, b"not an executable").expect("create nonexecutable file");
+    AdapterTrialSpec {
+        concurrency: 4,
+        extra: [("shipped_bin".to_owned(), json!(binary))].into(),
+        ..foxhound_http_spec()
+    }
+}
+
+#[test]
+fn foxhound_http_failed_engine_launch_interrupts_the_warm_session() {
+    let env = TestEnv::new();
+    let spec = nonexecutable_engine(&env);
+
+    let result = FoxhoundWarmRunner::new().run_trial(&spec);
+
+    assert!(matches!(result, Err(MicroError::Io { .. })));
+}
+
+#[rstest::rstest]
+#[case::matched(GuaranteeAxis::Matched, "base-matched")]
+#[case::default(GuaranteeAxis::Default, "base-default")]
+fn foxhound_http_failed_engine_launch_leaves_controls_unknown(
+    #[case] guarantee_axis: GuaranteeAxis,
+    #[case] profile: &str,
+) {
+    let env = TestEnv::new();
+    let spec = AdapterTrialSpec {
+        guarantee_axis,
+        profile_name: profile.to_owned(),
+        ..nonexecutable_engine(&env)
+    };
+
+    let failed = cold_trial(&env, &spec);
+
+    assert_unconfigured_failure(&failed);
 }
 
 #[test]
@@ -98,18 +149,32 @@ fn foxhound_http_preparation_failure_never_claims_unapplied_controls() {
         .run_trial(&spec)
         .expect("job error");
 
-    assert!(!failed.ok);
-    let client = failed.http_client.expect("native HTTP disclosure");
-    assert_eq!(client.page_attempts, None);
-    assert_eq!(client.budget_rejections, None);
-    assert_eq!(client.settings.worker_limit, None);
-    assert_eq!(client.settings.page_budget, None);
-    assert_eq!(client.settings.retry_limit, None);
-    assert_eq!(client.settings.transport_retry_limit, None);
-    assert_eq!(client.settings.request_timeout_ms, None);
-    assert_eq!(client.settings.client_scope, None);
-    assert_eq!(client.settings.policy_scope, None);
-    assert_eq!(client.settings.document_cache, None);
+    assert_unconfigured_failure(&serde_json::to_value(failed).expect("failed job"));
+}
+
+fn assert_unconfigured_failure(failed: &Value) {
+    assert_eq!(failed["ok"], false, "{failed}");
+    assert!(failed["error"].is_string());
+    assert_eq!(failed["pages_fetched"], 0);
+    assert_eq!(failed["items"], json!([]));
+    assert_eq!(failed["browser_launched"], false);
+    assert_eq!(
+        failed["http_client"],
+        json!({
+            "page_attempts": null,
+            "budget_rejections": null,
+            "settings": {
+                "worker_limit": null,
+                "page_budget": null,
+                "request_timeout_ms": null,
+                "retry_limit": null,
+                "transport_retry_limit": null,
+                "client_scope": null,
+                "policy_scope": null,
+                "document_cache": null
+            }
+        })
+    );
 }
 
 #[test]
@@ -124,15 +189,10 @@ fn foxhound_http_cold_extraction_discloses_controls_separately_from_deliveries()
         timeout_ms: 41_500,
         ..foxhound_http_spec()
     };
-    let dir = TempDir::new().expect("trial directory");
-    let input = dir.path().join("spec.json");
-    let output = dir.path().join("result.json");
-    std::fs::write(&input, serde_json::to_vec(&spec).expect("spec")).expect("write spec");
+    let env = TestEnv::new();
 
-    run_foxhound_competitor_cli(Some(&input), Some(&output), false).expect("cold job");
+    let trial = cold_trial(&env, &spec);
 
-    let trial: Value =
-        serde_json::from_slice(&std::fs::read(output).expect("result")).expect("trial output");
     assert_eq!(trial["ok"], true, "{trial}");
     assert_eq!(trial["pages_fetched"], 1);
     assert_eq!(trial["http_client"]["settings"]["worker_limit"], 4);

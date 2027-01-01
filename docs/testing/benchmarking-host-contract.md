@@ -229,6 +229,12 @@ pairs prevent confirmation.
   from missing client output. Compact site counters omit untouched hosts.
   An absent article host in a complete snapshot establishes zero visits.
   A missing count on a reported host leaves the evidence incomplete.
+  Check the aggregate 200 visit digest and every reported host's 200 and
+  301 visit digests before comparing counts. Each has 64 lowercase hex
+  digits, including all zeros for no visits. Missing or malformed digests
+  make the evidence ineligible, with no credit or false successes. A
+  well-formed digest that contradicts the expected visits still counts
+  as evidence of a mismatch.
   The private handled client appends a close failure after `;` and a space
   when a job has already failed. The ledger reports that exact suffix
   once under shutdown and keeps the job error.

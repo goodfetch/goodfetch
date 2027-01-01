@@ -1396,6 +1396,125 @@ mod tests {
         assert_eq!(verdict.false_success_count, 0);
     }
 
+    fn all_articles() -> Value {
+        benchmark_counters_for(1_000, &[])
+    }
+
+    fn no_article_visits() -> Value {
+        let mut counters = benchmark_counters_for(0, &[]);
+        counters["hosts"] = json!({});
+        counters
+    }
+
+    fn with_unrelated_host(mut counters: Value) -> Value {
+        // A host can contribute bytes without recording any case or policy traffic.
+        let mut other = benchmark_counters_for(0, &[])["hosts"]["article.localhost"].take();
+        other["bytes"] = json!({"received": 1, "sent": 0});
+        counters["hosts"]["other.localhost"] = other;
+        counters
+    }
+
+    fn replace_digest(mut counters: Value, pointer: &str, digest: Value) -> Value {
+        *counters.pointer_mut(pointer).expect("existing digest") = digest;
+        counters
+    }
+
+    const TOTAL: &str = "/case_200_visit_digest";
+    const ARTICLE: &str = "/hosts/article.localhost/case_200_visit_digest";
+    const REDIRECT: &str = "/hosts/article.localhost/case_301_visit_digest";
+    const OTHER: &str = "/hosts/other.localhost/case_200_visit_digest";
+    const OTHER_REDIRECT: &str = "/hosts/other.localhost/case_301_visit_digest";
+
+    #[derive(Debug)]
+    enum CompactEvidence {
+        Unusable,
+        Contradiction,
+        Match,
+    }
+
+    use CompactEvidence::{Contradiction, Match, Unusable};
+
+    #[rstest::rstest]
+    #[case::untouched(no_article_visits(), Contradiction)]
+    #[case::only_bytes(with_unrelated_host(no_article_visits()), Contradiction)]
+    #[case::empty(replace_digest(no_article_visits(), TOTAL, json!("")), Unusable)]
+    #[case::short(replace_digest(no_article_visits(), TOTAL, json!("0".repeat(63))), Unusable)]
+    #[case::long(replace_digest(no_article_visits(), TOTAL, json!("0".repeat(65))), Unusable)]
+    #[case::uppercase(replace_digest(no_article_visits(), TOTAL, json!("A".repeat(64))), Unusable)]
+    #[case::nonhex(replace_digest(no_article_visits(), TOTAL, json!("z".repeat(64))), Unusable)]
+    #[case::null(replace_digest(no_article_visits(), TOTAL, Value::Null), Unusable)]
+    #[case::number(replace_digest(no_article_visits(), TOTAL, json!(0)), Unusable)]
+    #[case::only_other(
+        replace_digest(with_unrelated_host(no_article_visits()), OTHER, json!("")),
+        Unusable
+    )]
+    #[case::only_other_redirect(
+        replace_digest(with_unrelated_host(no_article_visits()), OTHER_REDIRECT, json!("")),
+        Unusable
+    )]
+    #[case::bad_total(replace_digest(all_articles(), TOTAL, json!("")), Unusable)]
+    #[case::bad_article(replace_digest(all_articles(), ARTICLE, json!("")), Unusable)]
+    #[case::bad_redirect(replace_digest(all_articles(), REDIRECT, json!("")), Unusable)]
+    #[case::bad_other(
+        replace_digest(with_unrelated_host(all_articles()), OTHER, json!("")),
+        Unusable
+    )]
+    #[case::bad_other_redirect(
+        replace_digest(with_unrelated_host(all_articles()), OTHER_REDIRECT, json!("")),
+        Unusable
+    )]
+    #[case::wrong_total(
+        replace_digest(all_articles(), TOTAL, json!("f".repeat(64))),
+        Contradiction
+    )]
+    #[case::wrong_article(
+        replace_digest(all_articles(), ARTICLE, json!("f".repeat(64))),
+        Contradiction
+    )]
+    #[case::wrong_redirect(
+        replace_digest(all_articles(), REDIRECT, json!("f".repeat(64))),
+        Contradiction
+    )]
+    #[case::complete(all_articles(), Match)]
+    #[case::complete_and_bytes(with_unrelated_host(all_articles()), Match)]
+    fn compact_visit_evidence_distinguishes_unusable_data_from_contradictions(
+        #[case] counters: Value,
+        #[case] evidence: CompactEvidence,
+        #[values(false, true)] claimed: bool,
+    ) {
+        let answers = synthetic_answers(1_000);
+        let spec = handled_spec(1_000, GuaranteeAxis::Default);
+        let (reported, items, calls) = if claimed {
+            (1_000, valid_items(&answers), Some(1_000))
+        } else {
+            (0, Vec::new(), None)
+        };
+        let verdict = verify_handled_trial(
+            &spec,
+            claimed,
+            reported,
+            &items,
+            Some(&counters),
+            Some(&answers),
+            calls,
+        );
+
+        let (eligible, ok, credit, false_successes) = match evidence {
+            Unusable => (false, false, 0, 0),
+            Contradiction => (true, false, 0, reported),
+            Match => (true, claimed, reported, 0),
+        };
+        assert_eq!(
+            verdict.eligibility.is_eligible(),
+            eligible,
+            "{:?}",
+            verdict.failure_reason
+        );
+        assert_eq!(verdict.ok, ok);
+        assert_eq!(verdict.verified_pages, credit);
+        assert_eq!(verdict.false_success_count, false_successes);
+    }
+
     fn counters_claiming_revisits(claims: Value) -> Value {
         let mut samples = benchmark_counters_for(5, &[2, 4]);
         samples["hosts"]["article.localhost"]["article_revisits"] = claims;

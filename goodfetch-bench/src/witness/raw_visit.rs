@@ -939,8 +939,23 @@ impl FullRequestCounts {
     }
 }
 
+// Decode before checking counts or selecting expected hosts. An unusable
+// digest cannot establish a client failure, even on an unrelated host.
+fn visit_digest<'de, D: serde::Deserializer<'de>>(input: D) -> Result<&'de str, D::Error> {
+    let value = <&str>::deserialize(input)?;
+    // Four 16-digit lanes use the same wire format, including all zeros.
+    if crate::pgo::is_sha256_hex(value) {
+        Ok(value)
+    } else {
+        Err(serde::de::Error::custom(
+            "expected 64 lowercase hexadecimal digits for a visit digest",
+        ))
+    }
+}
+
 #[derive(Deserialize)]
 struct CompactObservations<'a> {
+    #[serde(deserialize_with = "visit_digest")]
     case_200_visit_digest: &'a str,
     case_requests: u64,
     case_200_requests: u64,
@@ -957,7 +972,9 @@ struct CompactHost<'a> {
     case_non_get_requests: u64,
     case_200_requests: u64,
     case_301_requests: u64,
+    #[serde(deserialize_with = "visit_digest")]
     case_200_visit_digest: &'a str,
+    #[serde(deserialize_with = "visit_digest")]
     case_301_visit_digest: &'a str,
     robots_requests: u64,
     robots_200_gets: Option<u64>,

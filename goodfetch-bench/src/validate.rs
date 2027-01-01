@@ -38,7 +38,8 @@ use crate::chrome::{
     resolve_canonical_chrome, scenario_requires_canonical_chrome,
 };
 use crate::collie_actions::{
-    COLLIE_ACTION_TIMEOUT_MS, CollieGuardMode, collie_smoke_actionability_tasks,
+    ActionTrialVerdict, ActionabilityTaskPlan, COLLIE_ACTION_TIMEOUT_MS, COLLIE_GUARD_OFF_ARM,
+    COLLIE_GUARD_ON_ARM, CollieActionSummary, CollieGuardMode, collie_smoke_actionability_tasks,
     verify_collie_same_work,
 };
 use crate::competitor::{
@@ -54,6 +55,7 @@ use crate::proving_ground::{ProvingGroundHandle, ProvingGroundLaunchOptions};
 use crate::schema::MicroError;
 use crate::session::native_backend;
 use crate::types::{PageCacheMode, RenderedLifetimeEvidence, RunTermination};
+use crate::witness::action::{ActionTrialInput, evaluate_action_trial};
 use crate::witness::raw_visit::PoliteSession;
 
 /// Canonical Layer 3 scenarios recognized by `goodfetch-bench validate`.
@@ -301,6 +303,13 @@ pub struct ValidateJob {
     /// Process identities, browser build, sandbox, cache and reuse evidence.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rendered_lifetime: Option<RenderedLifetimeEvidence>,
+    /// The action settings, counters and observations returned by the adapter.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collie_actions: Option<CollieActionSummary>,
+    /// Strict per-task verdict for the dispatched action plan, even when the
+    /// adapter gave no reply or a smoke exception applies.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action_witness: Option<ActionTrialVerdict>,
     /// Successful pages observed at the site for this job.
     pub observed_pages: u64,
     /// Request counts and peaks at the site, when observable.
@@ -313,9 +322,27 @@ impl ValidateJob {
         exec: &AdapterTrialExecution,
         observations: &Value,
         observed_pages: u64,
-        prior: Option<(&PoliteSession, Instant)>,
+        arm: SmokeArm<'_>,
     ) -> Self {
         let output = exec.output.as_ref();
+        let actions = (spec.scenario == "collie").then(|| {
+            let plan = spec
+                .extra
+                .get("plan")
+                .and_then(|value| Vec::<ActionabilityTaskPlan>::deserialize(value).ok())
+                .unwrap_or_default();
+            ActionTrialInput {
+                arm: arm.name.to_owned(),
+                expected_mode: CollieGuardMode::for_arm(arm.name),
+                planned_tasks: ActionTrialInput::planned_tasks_from_plan(&plan),
+                adapter_ok: output.is_some_and(|o| o.ok),
+                summary: output.and_then(|o| o.collie_actions.clone()),
+                enforce_collie_provenance: matches!(
+                    arm.name,
+                    COLLIE_GUARD_ON_ARM | COLLIE_GUARD_OFF_ARM
+                ),
+            }
+        });
         Self {
             expected_pages: spec.expected_pages,
             concurrency: spec.concurrency,
@@ -335,8 +362,10 @@ impl ValidateJob {
             handler_calls: output.and_then(|o| o.handler_calls),
             adapter_reported_browser_launch: output.map(|o| o.browser_launched),
             rendered_lifetime: output.and_then(|o| o.rendered_lifetime.clone()),
+            action_witness: actions.as_ref().map(evaluate_action_trial),
+            collie_actions: actions.and_then(|input| input.summary),
             observed_pages,
-            traffic: crate::witness::traffic::site_traffic(observations, prior),
+            traffic: crate::witness::traffic::site_traffic(observations, arm.prior),
         }
     }
 }
@@ -356,7 +385,7 @@ pub struct ValidateScenarioReport {
     pub allocator: String,
     /// Whether this build is the designated representative for the workload.
     pub primary_allocator: bool,
-    /// Number of completed adapter jobs, including the second warm dispatch.
+    /// Attempted jobs, including a dispatch that ended without a reply.
     pub jobs_checked: u32,
     /// Jobs in execution order, with independent server observations for each.
     pub jobs: Vec<ValidateJob>,
@@ -776,7 +805,12 @@ impl ValidationSite<'_> {
         });
         let survivors = match session.close() {
             Ok(survivors) => survivors,
-            Err(error) => return Ok(arm.failure(scenario, lifecycle, error.to_string())),
+            Err(error) => {
+                let mut report = result?;
+                report.fail_warm_session(error.to_string());
+                report.oracle_ok = false;
+                return Ok(report);
+            }
         };
         if survivors > 0 {
             violations.push(format!(
@@ -826,6 +860,9 @@ fn build_validation_spec(
     spec.concurrency =
         scenario_concurrency(scenario, req.concurrency, manifest.scenarios.get(scenario));
     apply_competitor_controls(&mut spec, &manifest.name);
+    if scenario == "collie" {
+        set_action_mode(&mut spec.extra, CollieGuardMode::for_arm(&manifest.name));
+    }
     if let Some(chrome) = canonical_chrome
         && uses_chrome(competitor, scenario, req.guarantee_axis)
     {
@@ -874,6 +911,11 @@ pub(crate) fn apply_competitor_controls(spec: &mut AdapterTrialSpec, competitor:
             .guarantee_axis
             .foxhound_respects_robots_txt(&spec.scenario);
     }
+}
+
+fn set_action_mode(extra: &mut BTreeMap<String, Value>, mode: CollieGuardMode) {
+    extra.insert("guard_mode".into(), mode.label().into());
+    extra.insert("force".into(), mode.force().into());
 }
 
 /// Builds the canonical smoke [`AdapterTrialSpec`] for a Layer 3 scenario name
@@ -927,11 +969,7 @@ pub fn build_smoke_spec_with_w8_options(
     insert_smoke_network_metadata(&mut extra, pg);
     if scenario == "collie" {
         let tasks = collie_smoke_actionability_tasks();
-        extra.insert(
-            "guard_mode".to_owned(),
-            Value::String(CollieGuardMode::GuardOn.label().to_owned()),
-        );
-        extra.insert("force".to_owned(), Value::Bool(false));
+        set_action_mode(&mut extra, CollieGuardMode::default());
         extra.insert(
             "action_timeout_ms".to_owned(),
             serde_json::json!(COLLIE_ACTION_TIMEOUT_MS),
@@ -1212,9 +1250,7 @@ pub(crate) fn evaluate_smoke_trial_with_answers(
 }
 
 fn smoke_page_count(
-    competitor_name: &str,
-    scenario: &str,
-    spec: &AdapterTrialSpec,
+    job: &ValidateJob,
     exec: &AdapterTrialExecution,
     violations: &mut Vec<String>,
 ) -> (u64, bool) {
@@ -1233,19 +1269,19 @@ fn smoke_page_count(
             .map(|i| i.url.as_str())
             .collect();
         let reported = (distinct_urls.len() as u64).max(output.pages_fetched);
-        if scenario == "collie" {
+        if let Some(witness) = &job.action_witness {
             same_work_ok = check_collie_smoke_same_work(
-                competitor_name,
-                spec.expected_pages,
-                output.collie_actions.as_ref(),
+                witness,
+                job.expected_pages,
+                job.collie_actions.as_ref(),
                 violations,
             );
-        } else if reported >= spec.expected_pages {
+        } else if reported >= job.expected_pages {
             same_work_ok = true;
         } else {
             violations.push(format!(
                 "same_work shortfall: adapter reported {reported} pages, expected >= {}",
-                spec.expected_pages
+                job.expected_pages
             ));
         }
         reported
@@ -1269,7 +1305,6 @@ fn evaluate_smoke_trial_with_answers_and_w8(
     article_answers: Option<Result<&ArticleAnswers, &str>>,
     w8_oracle_answers: &BTreeMap<String, Value>,
 ) -> ValidateScenarioReport {
-    let competitor_name = arm.name;
     let mut violations = Vec::new();
     let known_scenario = KnownScenario::parse(scenario);
     if known_scenario.is_none() {
@@ -1294,17 +1329,18 @@ fn evaluate_smoke_trial_with_answers_and_w8(
         violations.push(diag.clone());
     }
 
-    let (adapter_pages, same_work_ok) =
-        smoke_page_count(competitor_name, scenario, spec, exec, &mut violations);
-
+    let mut site_violations = Vec::new();
     let observed_requests = ReceivedRequests::read(observations).ok();
     let (observed_pages, oracle_ok) = count_observed_scenario_pages(
         scenario,
         observed_requests.as_ref(),
         observations,
         spec.expected_pages,
-        &mut violations,
+        &mut site_violations,
     );
+    let job = ValidateJob::capture(spec, exec, observations, observed_pages, arm);
+    let (adapter_pages, same_work_ok) = smoke_page_count(&job, exec, &mut violations);
+    violations.extend(site_violations);
 
     let mut comparison_ineligible = Vec::new();
     let functional_guarantees = check_guarantees(
@@ -1349,13 +1385,7 @@ fn evaluate_smoke_trial_with_answers_and_w8(
         allocator: arm.allocator.to_owned(),
         primary_allocator: arm.primary_allocator,
         jobs_checked: 1,
-        jobs: vec![ValidateJob::capture(
-            spec,
-            exec,
-            observations,
-            observed_pages,
-            arm.prior,
-        )],
+        jobs: vec![job],
         passed: functional_smoke_ok && guarantees_ok,
         functional_smoke_ok,
         comparison_ineligible,
@@ -1438,72 +1468,45 @@ fn count_observed_scenario_pages(
 }
 
 fn check_collie_smoke_same_work(
-    competitor_name: &str,
+    witness: &ActionTrialVerdict,
     expected_pages: u64,
-    collie_actions: Option<&crate::collie_actions::CollieActionSummary>,
+    collie_actions: Option<&CollieActionSummary>,
     violations: &mut Vec<String>,
 ) -> bool {
-    let expected_mode = if matches!(competitor_name, "collie" | "playwright") {
-        CollieGuardMode::GuardOn
-    } else {
-        CollieGuardMode::GuardOff
-    };
     let Some(summary) = collie_actions else {
         violations
             .push("collie scenario output omitted required `collie_actions` summary".to_owned());
         return false;
     };
-    let verdict = verify_collie_same_work(competitor_name, expected_mode, expected_pages, summary);
+    let verdict =
+        verify_collie_same_work(&witness.arm, witness.guard_mode, expected_pages, summary);
     if let Some(reason) = verdict.reason {
         violations.push(reason);
     }
     if !verdict.ok {
         return false;
     }
-    let planned_tasks = crate::witness::action::ActionTrialInput::planned_tasks_from_plan(
-        &crate::collie_actions::collie_smoke_actionability_tasks()
-            .into_iter()
-            .take(usize::try_from(expected_pages).unwrap_or(5))
-            .collect::<Vec<_>>(),
-    );
-    let is_collie_arm = matches!(competitor_name, "collie" | "collie-guard-off");
-    let action_verdict =
-        crate::witness::action::evaluate_action_trial(&crate::witness::action::ActionTrialInput {
-            arm: competitor_name.to_owned(),
-            expected_mode,
-            planned_tasks,
-            adapter_ok: true,
-            summary: Some(summary.clone()),
-            enforce_collie_provenance: is_collie_arm,
-        });
-    if is_collie_arm || expected_mode == CollieGuardMode::GuardOn {
-        if !action_verdict.same_work_ok {
-            if let Some(reason) = action_verdict.failure_reason {
-                violations.push(reason);
-            }
-            return false;
+    if witness.provenance_unguarded_checked || witness.guard_mode == CollieGuardMode::GuardOn {
+        if !witness.same_work_ok
+            && let Some(reason) = &witness.failure_reason
+        {
+            violations.push(reason.clone());
         }
-        true
+        witness.same_work_ok
     } else {
-        check_unguarded_external_collie_smoke_same_work(competitor_name, action_verdict, violations)
+        check_unguarded_external_collie_smoke_same_work(witness, violations)
     }
 }
 
 fn check_unguarded_external_collie_smoke_same_work(
-    competitor_name: &str,
-    action_verdict: crate::collie_actions::ActionTrialVerdict,
+    action_verdict: &ActionTrialVerdict,
     violations: &mut Vec<String>,
 ) -> bool {
-    // External unguarded competitors (e.g. native Puppeteer) are exempt ONLY
-    // from ADR 0085 `ForcedDispatchGuarantee::UniqueTarget` violations on
-    // persistent-duplicate tasks (`actionability/9`); `witness/action.rs`
-    // still records `forced_dispatch_contract_ok = false` and `can_win = false`
-    // for compare and release gates. We STILL enforce valid observations,
-    // `InitiatedNavigationCommitted` (and all other forced-dispatch
-    // guarantees), zero `tool_failed`, verified expected-success tasks, and
-    // zero `false_success` on the baseline normal click task (`actionability/1`;
-    // native Puppeteer's `directFillInput` dispatches untrusted `input` events
-    // on `actionability/20`).
+    // Only the external duplicate-target violation on /9 is exempt from
+    // forced-dispatch checks in smoke. The normal click on /1 is checked
+    // separately. Contradictions on other tasks, including the form on /20,
+    // remain in the strict verdict and prevent a win.
+    let competitor_name = &action_verdict.arm;
     let persistent_dup_tasks: BTreeSet<&str> = action_verdict
         .task_outcomes
         .iter()
@@ -1538,7 +1541,7 @@ fn check_unguarded_external_collie_smoke_same_work(
         && action_verdict.duplicate_tasks.is_empty()
         && action_verdict.totals.reconciles_to_plan();
     if !observations_valid {
-        violations.push(action_verdict.failure_reason.unwrap_or_else(|| {
+        violations.push(action_verdict.failure_reason.clone().unwrap_or_else(|| {
             format!(
                 "action witness observation validation failed for unguarded competitor `{competitor_name}`"
             )
@@ -2060,15 +2063,15 @@ fn check_js_execution_guarantee(
     if !must_execute_js {
         return true;
     }
-    let mut ok = true;
-    let launched = exec
-        .output
-        .as_ref()
-        .is_some_and(|output| output.browser_launched);
-    if !launched {
-        ok = false;
+    let launch_failure = match exec.output.as_ref().map(|output| output.browser_launched) {
+        Some(true) => None,
+        Some(false) => Some("adapter reported no browser launch"),
+        None => Some("browser launch is unverified because the adapter returned no result"),
+    };
+    let mut ok = launch_failure.is_none();
+    if let Some(reason) = launch_failure {
         violations.push(format!(
-            "JavaScript execution guarantee failed: adapter did not launch a browser on scenario `{scenario}`"
+            "JavaScript execution guarantee failed: {reason} on scenario `{scenario}`"
         ));
     }
     if scenario == "rendered"
@@ -2683,6 +2686,60 @@ mod tests {
         assert_ne!(result.violations, Vec::<String>::new());
     }
 
+    #[test]
+    fn unstarted_second_warm_job_does_not_contribute_a_zero_page_count() {
+        let arm = SmokeArm {
+            name: "foxhound",
+            service: false,
+            allocator: "system",
+            primary_allocator: true,
+            prior: None,
+        };
+        let mut exec = dummy_http_exec(5, realistic_items(5));
+        exec.lifecycle = LifecycleKind::Warm;
+        let first = matched_crawl_report(
+            "raw",
+            &exec,
+            &serde_json::json!({"requests": five_page_requests(), "unrecorded_requests": 0}),
+        );
+        assert!(first.passed);
+        let second = arm.failure("raw", LifecycleKind::Warm, "no second dispatch".into());
+        let mut jobs = [first, second].into_iter();
+
+        let report = warm::check_jobs(arm.name, "raw", |_| Ok(jobs.next().unwrap())).unwrap();
+
+        assert_eq!(report.jobs_checked, 1);
+        assert_eq!(report.jobs.len(), 1);
+        assert_eq!((report.adapter_pages, report.observed_pages), (5, 5));
+        assert!(!report.passed && !report.functional_smoke_ok);
+        assert_ne!(report.violations, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_missing_reply_stops_warm_dispatch_before_the_next_site_reset() {
+        let mut exec = dummy_http_exec(5, realistic_items(5));
+        exec.lifecycle = LifecycleKind::Warm;
+        exec.output = None;
+        exec.termination = RunTermination::TimedOut;
+        let first = matched_crawl_report(
+            "raw",
+            &exec,
+            &serde_json::json!({"requests": five_page_requests(), "unrecorded_requests": 0}),
+        );
+        let mut attempts = Vec::new();
+
+        let result = warm::check_jobs("foxhound", "raw", |attempt| {
+            attempts.push(attempt.to_owned());
+            Ok(first.clone())
+        })
+        .unwrap();
+
+        assert_eq!(attempts, ["validate-raw-warm-1"]);
+        assert_eq!(result.jobs_checked, 1);
+        assert_eq!(result.observed_pages, 5);
+        assert!(!result.passed && !result.functional_smoke_ok);
+    }
+
     fn raw_observations_with_robots(extra: &[Value]) -> Value {
         let mut requests = vec![obs_req("realistic.localhost", "/robots.txt", 404)];
         requests
@@ -3134,6 +3191,8 @@ mod tests {
         assert_eq!(job["adapter_reported_success"], false);
         assert_eq!(job["adapter_reported_browser_launch"], true);
         assert_eq!(job["observed_pages"], 1);
+        assert!(job.get("collie_actions").is_none());
+        assert!(job.get("action_witness").is_none());
     }
 
     fn complete_handled_execution() -> AdapterTrialExecution {
@@ -3402,64 +3461,89 @@ mod tests {
         }
     }
 
+    fn unguarded_action_report(arm: &str, summary: CollieActionSummary) -> ValidateScenarioReport {
+        let mut spec = build_smoke_spec(
+            "collie",
+            &fake_pg(),
+            5,
+            CompileAxis::Base,
+            GuaranteeAxis::Matched,
+            Duration::from_secs(30),
+        );
+        spec.extra.insert("guard_mode".into(), "guard-off".into());
+        spec.extra.insert("force".into(), true.into());
+        let mut exec = dummy_exec(5, true, Vec::new());
+        exec.output.as_mut().unwrap().collie_actions = Some(summary);
+        let requests =
+            [1, 2, 8, 9, 20].map(|n| obs_req(&format!("{n}.actionability.test"), "/", 200));
+        evaluate_smoke_trial_with_answers(
+            arm,
+            "collie",
+            &cap_with(vec![DeclaredGuarantee::ExecutesJavaScript]),
+            &spec,
+            &exec,
+            &serde_json::json!({ "requests": requests }),
+            None,
+        )
+    }
+
     #[test]
     fn collie_smoke_same_work_allows_external_unguarded_competitor_without_unique_target_enforcement()
      {
         let summary = unguarded_actionability_summary_clicking_duplicate(None);
-        let mut violations = Vec::new();
-        assert!(
-            check_collie_smoke_same_work("puppeteer-stagehand", 5, Some(&summary), &mut violations),
-            "external unguarded competitor with valid observations must pass validate same_work: {violations:?}"
-        );
-        assert_eq!(violations, Vec::<String>::new());
 
-        // Compare/release-gate action witness must still withhold win eligibility and
-        // record the forced-dispatch UniqueTarget violation.
-        let planned_tasks = crate::witness::action::ActionTrialInput::planned_tasks_from_plan(
-            &crate::collie_actions::collie_smoke_actionability_tasks(),
-        );
-        let verdict = crate::witness::action::evaluate_action_trial(
-            &crate::witness::action::ActionTrialInput {
-                arm: "puppeteer-stagehand".to_owned(),
-                expected_mode: CollieGuardMode::GuardOff,
-                planned_tasks,
-                adapter_ok: true,
-                summary: Some(summary.clone()),
-                enforce_collie_provenance: false,
-            },
-        );
-        assert!(!verdict.forced_dispatch_contract_ok);
-        assert!(!verdict.can_win);
+        let report = unguarded_action_report("puppeteer-stagehand", summary);
 
-        // Invalid oracle observation on an external unguarded competitor must still fail closed.
-        let mut invalid_obs = summary;
-        invalid_obs.actionability_results[3].oracle_observation_valid = false;
-        let mut invalid_violations = Vec::new();
-        assert!(
-            !check_collie_smoke_same_work(
-                "puppeteer-stagehand",
-                5,
-                Some(&invalid_obs),
-                &mut invalid_violations
-            ),
-            "invalid oracle observation must still fail validate for external unguarded competitor"
+        assert!(report.passed && report.same_work_ok, "{report:#?}");
+        assert_eq!(report.violations, Vec::<String>::new());
+        let witness = report.jobs[0].action_witness.as_ref().unwrap();
+        assert!(!witness.forced_dispatch_contract_ok && !witness.same_work_ok && !witness.can_win);
+        assert_eq!(witness.forced_violations.len(), 1);
+        let violation = &witness.forced_violations[0];
+        assert_eq!(violation.task.as_deref(), Some("actionability/9"));
+        assert_eq!(
+            violation.guarantee,
+            crate::collie_actions::ForcedDispatchGuarantee::UniqueTarget
         );
-        assert_ne!(invalid_violations, Vec::<String>::new());
+    }
+
+    #[test]
+    fn invalid_duplicate_observation_still_fails_external_action_smoke() {
+        let mut summary = unguarded_actionability_summary_clicking_duplicate(None);
+        summary.actionability_results[3].oracle_observation_valid = false;
+
+        let report = unguarded_action_report("puppeteer-stagehand", summary);
+
+        assert!(!report.same_work_ok && !report.passed);
+        assert_ne!(report.violations, Vec::<String>::new());
+        assert_eq!(
+            report.jobs[0]
+                .action_witness
+                .as_ref()
+                .unwrap()
+                .totals
+                .invalid_observation,
+            1
+        );
     }
 
     #[test]
     fn collie_smoke_same_work_rejects_collie_guard_off_unique_target_violation() {
         let summary = unguarded_actionability_summary_clicking_duplicate(Some(8));
-        let mut violations = Vec::new();
-        assert!(
-            !check_collie_smoke_same_work("collie-guard-off", 5, Some(&summary), &mut violations),
-            "collie-guard-off must still fail validate when ADR 0085 UniqueTarget is violated"
+
+        let report = unguarded_action_report("collie-guard-off", summary);
+
+        assert!(!report.passed && !report.same_work_ok);
+        assert_ne!(report.violations, Vec::<String>::new());
+        let witness = report.jobs[0].action_witness.as_ref().unwrap();
+        assert!(witness.provenance_unguarded_checked);
+        assert_eq!(
+            witness.forced_violations[0].task.as_deref(),
+            Some("actionability/9")
         );
-        assert!(
-            violations
-                .iter()
-                .any(|v| v.contains("actionability/9") || v.contains("unique_target")),
-            "expected forced-dispatch violation naming actionability/9 or unique_target, got {violations:?}"
+        assert_eq!(
+            witness.forced_violations[0].guarantee,
+            crate::collie_actions::ForcedDispatchGuarantee::UniqueTarget
         );
     }
 
@@ -3469,7 +3553,6 @@ mod tests {
             ActionabilityPageResult, CollieActionSummary, CollieGuardMode,
         };
 
-        // 1. 0/5 failing external adapter (tool_succeeded=false, oracle_outcome="failed") MUST fail.
         let all_failed = CollieActionSummary {
             guard_mode: CollieGuardMode::GuardOff,
             force: true,
@@ -3501,57 +3584,113 @@ mod tests {
             provenance_forced_missing_unguarded: 0,
             cdp_commands: None,
         };
-        let mut fail_violations = Vec::new();
-        assert!(
-            !check_collie_smoke_same_work(
-                "puppeteer-stagehand",
-                5,
-                Some(&all_failed),
-                &mut fail_violations
-            ),
-            "0/5 failing external unguarded adapter must fail check_collie_smoke_same_work"
-        );
-        assert_ne!(fail_violations, Vec::<String>::new());
 
-        // 2. External unguarded adapter violating InitiatedNavigationCommitted MUST fail
-        //    even when expected-success tasks otherwise passed.
-        let mut nav_broken = unguarded_actionability_summary_clicking_duplicate(None);
-        nav_broken.actionability_results[0].initiated_navigation = Some(true);
-        nav_broken.actionability_results[0].navigation_committed = Some(false);
-        let mut nav_violations = Vec::new();
-        assert!(
-            !check_collie_smoke_same_work(
-                "puppeteer-stagehand",
-                5,
-                Some(&nav_broken),
-                &mut nav_violations
-            ),
-            "InitiatedNavigationCommitted violation must fail external unguarded validate"
-        );
-        assert!(
-            nav_violations
-                .iter()
-                .any(|v| v.contains("navigation") || v.contains("actionability/1")),
-            "expected navigation commitment diagnostic, got {nav_violations:?}"
-        );
+        let report = unguarded_action_report("puppeteer-stagehand", all_failed);
 
-        // 3. External unguarded adapter with false_success on normal expected-success task
-        //    (`actionability/1`) MUST fail.
-        let mut normal_false_success = unguarded_actionability_summary_clicking_duplicate(None);
-        normal_false_success.actionability_results[0] =
+        assert!(!report.passed && !report.same_work_ok);
+        assert_ne!(report.violations, Vec::<String>::new());
+        assert_eq!(
+            report.jobs[0]
+                .action_witness
+                .as_ref()
+                .unwrap()
+                .totals
+                .tool_failed,
+            5
+        );
+    }
+
+    #[test]
+    fn uncommitted_navigation_fails_external_action_smoke_even_with_the_duplicate_exception() {
+        let mut summary = unguarded_actionability_summary_clicking_duplicate(None);
+        summary.actionability_results[0].initiated_navigation = Some(true);
+        summary.actionability_results[0].navigation_committed = Some(false);
+
+        let report = unguarded_action_report("puppeteer-stagehand", summary);
+
+        assert!(!report.passed && !report.same_work_ok);
+        assert_ne!(report.violations, Vec::<String>::new());
+        let witness = report.jobs[0].action_witness.as_ref().unwrap();
+        let violation = &witness.task_outcomes[0].forced_violations[0];
+        assert_eq!(violation.task.as_deref(), Some("actionability/1"));
+        assert_eq!(
+            violation.guarantee,
+            crate::collie_actions::ForcedDispatchGuarantee::InitiatedNavigationCommitted
+        );
+    }
+
+    #[test]
+    fn contradicted_normal_click_fails_external_action_smoke() {
+        let mut summary = unguarded_actionability_summary_clicking_duplicate(None);
+        summary.actionability_results[0] =
             actionability_page_result("actionability/1", "false_success", 1, 0, 1);
-        normal_false_success.actionability_pages_right = 2;
-        let mut fs_violations = Vec::new();
-        assert!(
-            !check_collie_smoke_same_work(
-                "puppeteer-stagehand",
-                5,
-                Some(&normal_false_success),
-                &mut fs_violations
-            ),
-            "false_success on normal expected-success task must fail external unguarded validate"
+        summary.actionability_pages_right = 2;
+
+        let report = unguarded_action_report("puppeteer-stagehand", summary);
+
+        assert!(!report.passed && !report.same_work_ok);
+        assert_ne!(report.violations, Vec::<String>::new());
+        let witness = report.jobs[0].action_witness.as_ref().unwrap();
+        assert_eq!(
+            witness.task_outcomes[0].kind,
+            crate::collie_actions::ActionTaskOutcomeKind::ReportedSuccessContradictedBySite
         );
-        assert_ne!(fs_violations, Vec::<String>::new());
+    }
+
+    #[rstest::rstest]
+    #[case::unexpected_task("actionability/77", &["actionability/77"], &[])]
+    #[case::duplicate_task("actionability/1", &[], &["actionability/1"])]
+    fn a_changed_task_identity_fails_external_action_smoke(
+        #[case] substitute: &str,
+        #[case] unexpected: &[&str],
+        #[case] duplicates: &[&str],
+    ) {
+        let mut summary = unguarded_actionability_summary_clicking_duplicate(None);
+        summary.actionability_results[1].task = substitute.into();
+
+        let report = unguarded_action_report("puppeteer", summary);
+
+        assert!(!report.passed && !report.same_work_ok);
+        let witness = report.jobs[0].action_witness.as_ref().unwrap();
+        assert_eq!(witness.unexpected_tasks, unexpected);
+        assert_eq!(witness.duplicate_tasks, duplicates);
+        assert!(!witness.can_win);
+    }
+
+    #[test]
+    fn a_secondary_tool_failure_fails_external_smoke_despite_a_verified_normal_click() {
+        let mut summary = unguarded_actionability_summary_clicking_duplicate(None);
+        let second = &mut summary.actionability_results[1];
+        second.tool_succeeded = false;
+        second.oracle_outcome = "failed".into();
+        second.verified = false;
+        second.actions_succeeded = 0;
+        summary.actions_succeeded = 7;
+        summary.actionability_pages_right = 2;
+
+        let report = unguarded_action_report("puppeteer", summary);
+
+        assert!(!report.passed && !report.same_work_ok);
+        let witness = report.jobs[0].action_witness.as_ref().unwrap();
+        assert_eq!(witness.totals.tool_failed, 1);
+        assert!(!witness.can_win);
+    }
+
+    #[test]
+    fn a_non_unique_dispatch_on_another_task_is_never_exempt() {
+        let mut summary = unguarded_actionability_summary_clicking_duplicate(None);
+        summary.actionability_results[1].unique_target_enforced = Some(false);
+
+        let report = unguarded_action_report("puppeteer", summary);
+
+        assert!(!report.passed && !report.same_work_ok);
+        let witness = report.jobs[0].action_witness.as_ref().unwrap();
+        let violation = &witness.task_outcomes[1].forced_violations[0];
+        assert_eq!(violation.task.as_deref(), Some("actionability/2"));
+        assert_eq!(
+            violation.guarantee,
+            crate::collie_actions::ForcedDispatchGuarantee::UniqueTarget
+        );
     }
 
     #[cfg(unix)]

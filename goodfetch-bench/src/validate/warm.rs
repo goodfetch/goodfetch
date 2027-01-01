@@ -4,6 +4,16 @@ use super::ValidateScenarioReport;
 use crate::competitor::LifecycleKind;
 use crate::schema::MicroError;
 
+impl ValidateScenarioReport {
+    pub(super) fn fail_warm_session(&mut self, reason: String) {
+        self.guarantees_ok = false;
+        self.same_work_ok = false;
+        self.functional_smoke_ok = false;
+        self.passed = false;
+        self.violations.push(reason);
+    }
+}
+
 pub(super) fn check_jobs(
     arm: &str,
     scenario: &str,
@@ -15,11 +25,25 @@ pub(super) fn check_jobs(
     if scenario == "w8-antibot" || report.jobs_checked == 0 {
         return Ok(report);
     }
+    // A missing or malformed reply closes the warm session. A complete
+    // reply with ok=false still allows the next dispatch.
+    if report
+        .jobs
+        .first()
+        .is_some_and(|job| job.adapter_reported_success.is_none())
+    {
+        report.fail_warm_session(
+            "warm validation incomplete because the session closed before job 2".into(),
+        );
+        return Ok(report);
+    }
     let next = run(&format!("validate-{scenario}-warm-2"))?;
     report.jobs_checked += next.jobs_checked;
     report.jobs.extend(next.jobs);
-    report.adapter_pages = report.adapter_pages.min(next.adapter_pages);
-    report.observed_pages = report.observed_pages.min(next.observed_pages);
+    if next.jobs_checked > 0 {
+        report.adapter_pages = report.adapter_pages.min(next.adapter_pages);
+        report.observed_pages = report.observed_pages.min(next.observed_pages);
+    }
     report.surviving_children = report
         .surviving_children
         .saturating_add(next.surviving_children);
@@ -54,12 +78,8 @@ pub(super) fn check_jobs(
     } else {
         vec!["could not verify both warm browser jobs".to_owned()]
     };
-    if !violations.is_empty() {
-        report.guarantees_ok = false;
-        report.same_work_ok = false;
-        report.functional_smoke_ok = false;
-        report.passed = false;
-        report.violations.extend(violations);
+    for reason in violations {
+        report.fail_warm_session(reason);
     }
     Ok(report)
 }

@@ -94,8 +94,7 @@ pub fn expand_collie_competitor_rows(competitor_name: &str) -> Vec<(String, Coll
     }
 }
 
-/// Whether a Collie or Playwright row runs with the actionability Guard enabled
-/// (`GuardOn`) or requesting forced dispatch where available (`GuardOff`, `#2440`).
+/// Whether the arm uses the Guard or requests direct input where supported.
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
@@ -104,12 +103,21 @@ pub enum CollieGuardMode {
     /// Actionability Guard active (`force: false`).
     #[default]
     GuardOn,
-    /// Actionability Guard disabled (`force: true` on every action, marked
-    /// unguarded in Provenance for Collie).
+    /// Unguarded dispatch. Collie forces every action and marks it in Provenance.
+    /// Playwright forces clicks and fills only. Puppeteer uses direct input.
     GuardOff,
 }
 
 impl CollieGuardMode {
+    /// The ordinary arm has the manifest name. Competitors without a built-in
+    /// row use the same unguarded policy as [`expand_collie_competitor_rows`].
+    pub(crate) fn for_arm(arm: &str) -> Self {
+        collie_scenario_rows()
+            .iter()
+            .find(|row| row.arm == arm)
+            .map_or(Self::GuardOff, |row| row.guard_mode)
+    }
+
     /// Stable kebab-case label (`"guard-on"` or `"guard-off"`).
     #[must_use]
     pub const fn label(self) -> &'static str {
@@ -119,7 +127,7 @@ impl CollieGuardMode {
         }
     }
 
-    /// Whether every locator action carries `force: true`.
+    /// Whether the plan requests unguarded input where supported.
     #[must_use]
     pub const fn force(self) -> bool {
         match self {
@@ -600,7 +608,8 @@ pub struct ActionTrialVerdict {
 pub struct CollieActionSummary {
     /// Active guard mode (`guard-on` or `guard-off`).
     pub guard_mode: CollieGuardMode,
-    /// Whether `force: true` was passed on every action.
+    /// Whether the adapter reports unguarded input where supported. The
+    /// separate `force_every_action` placement requires Collie Provenance.
     pub force: bool,
     /// Total locator actions attempted across all pages in the trial.
     pub actions_attempted: u64,

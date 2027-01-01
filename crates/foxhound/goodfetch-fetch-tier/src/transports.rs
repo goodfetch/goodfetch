@@ -92,7 +92,7 @@ use std::task::{Context, Poll};
 use bytes::Bytes;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::dns::{
-    ConfigurationUnreadable, Dns, HostMapping, Resolution, ResolverSource, Route,
+    ConfigurationUnreadable, Dns, HostMapping, Resolution, ResolverSource, Route, family_of,
 };
 use goodfetch_engine::egress::{Gate, Policy, Refused, RequestKind};
 use goodfetch_engine::happy_eyeballs::Delays;
@@ -242,14 +242,6 @@ impl LocalSource {
             families.push(IpFamily::Ipv6);
         }
         families
-    }
-}
-
-/// The family of `address`.
-fn family_of(address: IpAddr) -> IpFamily {
-    match address {
-        IpAddr::V4(_) => IpFamily::Ipv4,
-        IpAddr::V6(_) => IpFamily::Ipv6,
     }
 }
 

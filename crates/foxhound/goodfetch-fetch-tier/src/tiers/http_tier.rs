@@ -40,7 +40,7 @@ use url::Url;
 
 use crate::backend::FetchBackendTransport;
 use crate::cached;
-use crate::chain::Following;
+use crate::chain::{Following, follow_robots_txt};
 use crate::cookies::{Jars, WithJar};
 use crate::driver::{
     FetchBounds, FetchFailure, FetchOptions, Fetched, Hop, OwnDocument, Transport, fetch,
@@ -787,10 +787,6 @@ fn select_run_site_transport(
         },
     }
 }
-
-/// How many redirects a robots.txt fetch follows: RFC 9309 §2.3.1.2's
-/// least.
-const ROBOTS_TXT_REDIRECTS: usize = goodfetch_engine::robots_txt::MAX_REDIRECTS;
 
 /// Which transport a served page's `page.request` hop uses (ADRs 0033,
 /// 0092, 0104 and 0106).
@@ -1712,25 +1708,19 @@ impl HttpTier {
         }
     }
 
-    /// Fetches the robots.txt at `location` for `run` (ADR 0086), following
-    /// up to five redirects as RFC 9309 §2.3.1.2 asks: a `3xx` with a valid
-    /// `Location` past them answers as itself, which is unavailable (no rules
-    /// apply, recorded in the Run's Provenance); a `3xx` naming no valid
-    /// `Location` or a failed fetch answers unreachable with its reason. Only
-    /// its first 500 KiB are read and decoded, all RFC 9309 has a crawler
-    /// parse, under the Run's limits (ADR 0067).
+    /// Fetches robots.txt under the Run's limits (ADRs 0067 and 0086).
+    /// Only the first 500 KiB are read and decoded, as required by RFC 9309.
     ///
     /// # Cancel safety
     ///
     /// Dropping the future closes the fetch's connection.
     pub async fn robots_txt(&self, run: &RunIdentity, location: &Url) -> Answer {
         let transport = self.engine_transport();
-        let mut url = location.clone();
-        let mut redirects = 0;
-        loop {
-            let fetched = match fetch_with(
-                transport.as_ref(),
-                &Hop::get(url.clone()),
+        let transport = transport.as_ref();
+        follow_robots_txt(location, |hop| async move {
+            fetch_with(
+                transport,
+                &hop,
                 &self.config.bounds,
                 &run.clock(),
                 FetchOptions {
@@ -1739,60 +1729,25 @@ impl HttpTier {
                 },
             )
             .await
-            {
-                Ok(fetched) => fetched,
-                Err(failure) => {
-                    if failure.error().code() == goodfetch_protocol::run::RESPONSE_NOT_RECORDED.name
-                    {
-                        if run.is_strict_replay() {
-                            return Answer::NotRecorded(Box::new(
-                                goodfetch_engine::robots_txt::MissingRecorded::from_call_error(
-                                    failure.error(),
-                                ),
-                            ));
-                        }
-                        // Under ordinary replay, a robots.txt the recording lacks is
-                        // already listed as a miss and reads as no rules
-                        // (ADR 0105).
-                        return Answer::Response {
-                            status: 404,
-                            body: Vec::new(),
-                        };
-                    }
+            .map_err(|failure| {
+                if failure.error().code() != goodfetch_protocol::run::RESPONSE_NOT_RECORDED.name {
                     return Answer::from_fetch_error(failure.into_error());
                 }
-            };
-            let next = (300..400)
-                .contains(&fetched.status)
-                .then(|| {
-                    fetched
-                        .headers
-                        .get("location")
-                        .and_then(|to| url.join(to).ok())
-                })
-                .flatten();
-            match next {
-                Some(next) if redirects < ROBOTS_TXT_REDIRECTS => {
-                    redirects += 1;
-                    url = next;
+                if run.is_strict_replay() {
+                    return Answer::NotRecorded(Box::new(
+                        goodfetch_engine::robots_txt::MissingRecorded::from_call_error(
+                            failure.error(),
+                        ),
+                    ));
                 }
-                Some(_) => {
-                    return Answer::Response {
-                        status: fetched.status,
-                        body: Vec::new(),
-                    };
+                // Ordinary replay has already recorded the miss and applies no rules (ADR 0105).
+                Answer::Response {
+                    status: 404,
+                    body: Vec::new(),
                 }
-                None if (300..400).contains(&fetched.status) => {
-                    return Answer::Unreachable(format!("answered {}", fetched.status));
-                }
-                None => {
-                    return Answer::Response {
-                        status: fetched.status,
-                        body: fetched.body.to_vec(),
-                    };
-                }
-            }
-        }
+            })
+        })
+        .await
     }
 }
 

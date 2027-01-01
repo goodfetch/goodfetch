@@ -9,14 +9,13 @@ use std::time::Duration;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::egress::{Policy, RequestKind, judge_url};
 use goodfetch_engine::response_limits::Limits as ResponseLimits;
-use goodfetch_engine::robots_txt::{
-    self, Answer, Copies, Fetched as RobotsFetched, MAX_REDIRECTS, MAX_SIZE,
-};
+use goodfetch_engine::robots_txt::{self, Answer, Copies, Fetched as RobotsFetched, MAX_SIZE};
 use goodfetch_engine::{CallContext, CallError};
 use goodfetch_extractor::{Context as ExtractorContext, Document, Serialization, formats};
 use goodfetch_fetch_tier::{
     FetchBounds, FollowRuntime, Following, Gating, Hop, HopGate, NotAllowed, Permit, RefusedBy,
     Request as SiteRequest, SitePreferences, Skip, Stop, Transport, fetch, follow,
+    follow_robots_txt,
 };
 use goodfetch_frontier::map::{
     CompiledPriority, EffectiveMapLimits, EvaluatedCandidate, MapCandidateInput, MapCollector,
@@ -227,49 +226,17 @@ async fn fetch_robots_answer(
     clock: &Clock,
     location: &Url,
 ) -> Answer {
-    let mut url = location.clone();
-    let mut redirects = 0;
-    loop {
-        if judge_url(&url, RequestKind::Fetch, policy).is_err() {
-            return Answer::Unreachable("domain_policy".to_owned());
+    follow_robots_txt(location, |hop| async move {
+        if judge_url(&hop.url, RequestKind::Fetch, policy).is_err() {
+            return Err(Answer::Unreachable("domain_policy".to_owned()));
         }
-        let fetched = match fetch(transport.as_ref(), &Hop::get(url.clone()), bounds, clock).await {
-            Ok(fetched) => fetched,
-            Err(failure) => return Answer::from_fetch_error(failure.into_error()),
-        };
-        let next = (300..400)
-            .contains(&fetched.status)
-            .then(|| {
-                fetched
-                    .headers
-                    .get("location")
-                    .and_then(|to| url.join(to).ok())
-            })
-            .flatten();
-        match next {
-            Some(next) if redirects < MAX_REDIRECTS => {
-                redirects += 1;
-                url = next;
-            }
-            Some(_) => {
-                return Answer::Response {
-                    status: fetched.status,
-                    body: Vec::new(),
-                };
-            }
-            None if (300..400).contains(&fetched.status) => {
-                return Answer::Unreachable(format!("answered {}", fetched.status));
-            }
-            None => {
-                let mut body = fetched.body.to_vec();
-                body.truncate(MAX_SIZE);
-                return Answer::Response {
-                    status: fetched.status,
-                    body,
-                };
-            }
-        }
-    }
+        let mut fetched = fetch(transport.as_ref(), &hop, bounds, clock)
+            .await
+            .map_err(|failure| Answer::from_fetch_error(failure.into_error()))?;
+        fetched.body.truncate(MAX_SIZE);
+        Ok(fetched)
+    })
+    .await
 }
 
 struct MapHopGate {

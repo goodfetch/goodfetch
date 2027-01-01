@@ -43,8 +43,8 @@ symbol_ordering = false
 notes = "Colly v2.3.0 async Collector tuned for matched guarantees."
 
 [scenarios.raw]
-# Matched prevents automatic replays on stale connections via httptrace,
-# retaining Go's keep-alive pool keyed by the logical host.
+# Matched uses httptrace to cancel stale-connection retries on a best-effort
+# basis while retaining Go's keep-alive pool keyed by the logical host.
 supported = true
 guarantees = ["no-browser-on-http"]
 

@@ -219,7 +219,7 @@ func newTransport(pgAddr string, timeout time.Duration) *http.Transport {
 type trialTransport struct {
 	*http.Transport
 	slots         chan struct{}
-	singleAttempt bool
+	cancelOnRetry bool
 }
 
 type trialBody struct {
@@ -241,16 +241,16 @@ func (t trialTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 	}
 	var cancel context.CancelFunc
-	if t.singleAttempt {
-		// Go's Transport may retry a GET if a reused connection closes
-		// without a response. Stop a second acquisition in this RoundTrip
-		// without disabling keep-alive or affecting redirect hops.
+	if t.cancelOnRetry {
+		// Cancel on a second connection request within this redirect hop.
+		// Go can still select a pooled connection over cancellation, so
+		// the transport retry limit stays unknown on both axes.
 		var ctx context.Context
 		ctx, cancel = context.WithCancel(req.Context())
-		var acquired atomic.Bool
+		var requested atomic.Bool
 		trace := &httptrace.ClientTrace{
 			GetConn: func(string) {
-				if acquired.Swap(true) {
+				if requested.Swap(true) {
 					cancel()
 				}
 			},
@@ -321,7 +321,7 @@ func runTrial(spec TrialSpec) TrialOutput {
 	c.IgnoreRobotsTxt = !spec.RespectRobots
 	transport := trialTransport{
 		Transport:     newTransport(spec.ProvingGroundAddr, timeout),
-		singleAttempt: spec.GuaranteeAxis == "matched",
+		cancelOnRetry: spec.GuaranteeAxis == "matched",
 	}
 	if spec.RespectRobots {
 		transport.slots = make(chan struct{}, concurrency)
@@ -500,9 +500,6 @@ func runTrial(spec TrialSpec) TrialOutput {
 	settings := HTTPClientSettings{
 		WorkerLimit: &concurrency, RequestTimeoutMs: &timeoutMs, RetryLimit: &noRetries,
 		ClientScope: &clientScope, PolicyScope: &policyScope,
-	}
-	if transport.singleAttempt {
-		settings.TransportRetryLimit = &noRetries
 	}
 	if c.CacheDir == "" {
 		bypassed := "bypassed"

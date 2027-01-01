@@ -14,6 +14,15 @@ import (
 )
 
 func TestPoliteCountsOnlyAdmittedPagesAcrossRedirects(t *testing.T) {
+	for _, axis := range []string{"default", "matched"} {
+		t.Run(axis, func(t *testing.T) {
+			checkPoliteRedirects(t, axis)
+		})
+	}
+}
+
+func checkPoliteRedirects(t *testing.T, axis string) {
+	t.Helper()
 	var hits atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
@@ -33,6 +42,7 @@ func TestPoliteCountsOnlyAdmittedPagesAcrossRedirects(t *testing.T) {
 	defer server.Close()
 	got := runTrial(TrialSpec{
 		Scenario: "polite", ExpectedPages: 2, RespectRobots: true, Concurrency: 4, TimeoutMs: 1500,
+		GuaranteeAxis:     axis,
 		SeedURL:           strings.Replace(server.URL, "127.0.0.1", "one.localhost", 1) + "/",
 		ProvingGroundAddr: server.Listener.Addr().String(),
 	})
@@ -204,7 +214,8 @@ func TestMatchedDoesNotReplayDroppedKeepAliveRequests(t *testing.T) {
 		t.Fatalf("got %+v and %d attempts", got, attempts.Load())
 	}
 	settings := got.HTTPClient.Settings
-	if got.HTTPClient.PageAttempts != 2 || settings.TransportRetryLimit == nil || *settings.TransportRetryLimit != 0 ||
+	if got.HTTPClient.PageAttempts != 2 || settings.TransportRetryLimit != nil ||
+		settings.RetryLimit == nil || *settings.RetryLimit != 0 ||
 		settings.WorkerLimit == nil || *settings.WorkerLimit != 1 || settings.PolicyScope == nil || *settings.PolicyScope != "disabled" {
 		t.Fatalf("missing matched controls or failed dispatch in %+v", got.HTTPClient)
 	}

@@ -25,7 +25,7 @@ use goodfetch_test_support::{TestEnv, case_logs, logged};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt as _;
 
-use crate::connection::{hello, reply, scripted};
+use crate::connection::{hello, reply, said, scripted, started, stopped};
 use crate::scripted_daemon::{daemon_hello, scripted_daemon};
 
 /// `timeout.close`'s default, which every close waits at most.
@@ -356,39 +356,7 @@ fn paused_now() -> tokio::time::Instant {
     tokio::time::Instant::now()
 }
 
-/// The engine `run.start` answers on the hand-played link: a running Run.
-fn started() -> Value {
-    json!({"run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc", "lifecycle": "running", "needs": "collie", "started_as": "new"})
-}
-
-/// What the hand-played engine answers `hello`.
-fn said() -> Value {
-    json!({
-        "protocol_version": "0.1",
-        "product": "collie",
-        "product_version": "0.0.0",
-        "engine_instance": "01J0000000000000000000000",
-    })
-}
-
-/// The Run's report once its abort stopped it.
-fn stopped() -> Value {
-    json!({
-        "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
-        "lifecycle": "stopped",
-        "verdict": "verified",
-        "completeness": "incomplete",
-        "stop_reason": {"kind": "abort", "by": "client"},
-        "started_at": "2026-01-01T00:00:00Z",
-        "ended_at": "2026-01-01T00:00:00Z",
-        "usage": {
-            "model": {"calls": 0, "tokens": 0, "input_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0, "price": null},
-            "browser_time": 0,
-            "proxy_bytes": 0,
-            "requests": 0,
-        },
-    })
-}
+const RUN_ID: &str = "01ke6p4ym0j8x3v5wq2rtbn7hc";
 
 /// The call in flight of the `connection-close-stops-its-engine` client
 /// conformance case, hand-played over the in-memory network: the
@@ -406,12 +374,18 @@ fn a_connection_close_aborts_its_run_fails_a_call_in_flight_and_ends_the_engines
             let hello = lines.next_line().await.unwrap().unwrap();
             writer.write_all(&reply(&hello, &said())).await.unwrap();
             let start = lines.next_line().await.unwrap().unwrap();
-            writer.write_all(&reply(&start, &started())).await.unwrap();
+            writer
+                .write_all(&reply(&start, &started(RUN_ID)))
+                .await
+                .unwrap();
             let mut heard = Vec::new();
             while let Some(line) = lines.next_line().await.unwrap() {
                 let request: Value = serde_json::from_str(&line).unwrap();
                 if request["method"] == "run.abort" {
-                    writer.write_all(&reply(&line, &stopped())).await.unwrap();
+                    writer
+                        .write_all(&reply(&line, &stopped(RUN_ID)))
+                        .await
+                        .unwrap();
                 }
                 heard.push(request["method"].as_str().unwrap().to_owned());
             }
@@ -464,7 +438,10 @@ fn a_runs_close_whose_abort_the_connections_close_cancels_succeeds() {
             let hello = lines.next_line().await.unwrap().unwrap();
             writer.write_all(&reply(&hello, &said())).await.unwrap();
             let start = lines.next_line().await.unwrap().unwrap();
-            writer.write_all(&reply(&start, &started())).await.unwrap();
+            writer
+                .write_all(&reply(&start, &started(RUN_ID)))
+                .await
+                .unwrap();
             // The abort goes unanswered: the Connection's close comes first.
             let mut heard = Vec::new();
             while let Some(line) = lines.next_line().await.unwrap() {
@@ -574,7 +551,10 @@ fn a_close_the_engine_never_answers_fails_once_timeout_close_runs_out() {
             let hello = lines.next_line().await.unwrap().unwrap();
             writer.write_all(&reply(&hello, &said())).await.unwrap();
             let start = lines.next_line().await.unwrap().unwrap();
-            writer.write_all(&reply(&start, &started())).await.unwrap();
+            writer
+                .write_all(&reply(&start, &started(RUN_ID)))
+                .await
+                .unwrap();
             let new_page = lines.next_line().await.unwrap().unwrap();
             writer
                 .write_all(&reply(
@@ -654,7 +634,7 @@ fn dropping_an_unclosed_value_sends_its_close_without_waiting_and_warns() {
                     let request: Value = serde_json::from_str(&line).unwrap();
                     let method = request["method"].as_str().unwrap().to_owned();
                     let result = match method.as_str() {
-                        "run.start" => started(),
+                        "run.start" => started(RUN_ID),
                         "run.new_session" => {
                             opened += 1;
                             json!({"session_id": format!("session-{opened}")})
@@ -758,7 +738,7 @@ fn a_run_a_timed_out_connection_close_did_not_reach_is_closed_all_the_same() {
                 writer.write_all(&reply(&hello, &said())).await.unwrap();
                 for run_id in ["01ke6p4ym0j8x3v5wq2rtbn7hc", "01ke6p4ym0j8x3v5wq2rtbn7hd"] {
                     let start = lines.next_line().await.unwrap().unwrap();
-                    let started = json!({"run_id": run_id, "lifecycle": "running", "needs": "collie", "started_as": "new"});
+                    let started = started(run_id);
                     writer.write_all(&reply(&start, &started)).await.unwrap();
                 }
                 let mut unanswered = Vec::new();

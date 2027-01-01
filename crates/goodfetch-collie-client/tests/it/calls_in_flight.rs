@@ -23,13 +23,15 @@ use goodfetch_collie_client::{
     ClientConnection, ConnectTimeout, ConnectionRuntime, Error, ErrorCode, ListenerQueue, Reply,
     events,
 };
+use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::{
-    CANCEL, ConnectionOverloadedDetails, DeadlineExceededDetails, ENGINE_PANICKED, HelloParams,
-    OverloadedBound, TOO_MANY_CALLS, WaitedFor,
+    CANCEL, ConnectionOverloadedDetails, DeadlineExceededDetails, ENGINE_PANICKED,
+    EnginePanickedDetails, HelloParams, OverloadedBound, PanicEnded, TOO_MANY_CALLS, WaitedFor,
 };
-use goodfetch_protocol::engine::ENGINE_INFO;
+use goodfetch_protocol::engine::{ENGINE_INFO, EngineInfo, EngineInfoParams};
 use goodfetch_protocol::events::ListenerEventsLostDetails;
-use goodfetch_protocol::page::PAGE_GOTO;
+use goodfetch_protocol::page::{GotoParams, PAGE_GOTO, PageId};
+use goodfetch_protocol::run::RUN_IN_USE;
 use goodfetch_protocol::settings::{RunOrigin, SettingInvalidDetails, SettingsLayer};
 use serde_json::{Value, json};
 use tokio::io::{
@@ -37,7 +39,7 @@ use tokio::io::{
 };
 use tokio::sync::mpsc;
 
-use crate::connection::{hello, reply, said, scripted};
+use crate::connection::{hello, info, reply, said, scripted, started, stopped};
 
 /// The engine's own cap: as many calls in flight as it serves on one
 /// Connection.
@@ -471,12 +473,16 @@ fn a_stream_past_its_credits_is_cancelled_before_the_next_call_is_sent() {
 }
 
 /// Polls once without giving the Connection a turn.
-async fn poll_once(call: &mut Reply<Value>) -> Poll<Result<Value, Error>> {
+async fn poll_once<T>(call: &mut Reply<T>) -> Poll<Result<T, Error>> {
     std::future::poll_fn(|context| Poll::Ready(call.as_mut().poll(context))).await
 }
 
 /// The refusal was ready in the poll that submitted the call.
-fn assert_overloaded(refusal: Poll<Result<Value, Error>>, bound: OverloadedBound, value: u64) {
+fn assert_overloaded<T: std::fmt::Debug>(
+    refusal: Poll<Result<T, Error>>,
+    bound: OverloadedBound,
+    value: u64,
+) {
     let Poll::Ready(Err(refused)) = refusal else {
         panic!("expected an immediate refusal, got {refusal:?}");
     };
@@ -1615,17 +1621,23 @@ fn too_many_calls_is_returned_without_retry_and_distinct_from_connection_overloa
     );
 }
 
+fn info_call(connection: &ClientConnection) -> Reply<EngineInfo> {
+    connection
+        .call(ENGINE_INFO.name, &EngineInfoParams::default())
+        .into_future()
+}
+
 /// An `engine_panicked` error fails its call non-retryably and frees its
 /// in-flight slot (including after the caller already dropped/cancelled the
 /// future), allowing the next queued call to dispatch cleanly.
 #[test]
 fn cancel_and_engine_panicked_race_frees_cap_slot_without_retry() {
-    async fn request(lines: &mut PeerLines, method: &str, index: u64) -> String {
+    async fn request(lines: &mut PeerLines, method: &str, params: Value) -> String {
         let line = lines.next_line().await.unwrap().expect("expected an RPC");
         let request: Value = serde_json::from_str(&line).unwrap();
         assert!(request["id"].is_number());
         assert_eq!(request["method"], method);
-        assert_eq!(request["params"]["index"], index);
+        assert_eq!(request["params"], params);
         line
     }
 
@@ -1637,7 +1649,7 @@ fn cancel_and_engine_panicked_race_frees_cap_slot_without_retry() {
             "error": {
                 "code": ENGINE_PANICKED.group.json_rpc_class(),
                 "message": "engine task panicked",
-                "data": { "code": ENGINE_PANICKED.name, "retryable": ENGINE_PANICKED.retryable },
+                "data": { "code": ENGINE_PANICKED.name, "retryable": ENGINE_PANICKED.retryable, "ended": "call" },
             },
         }))
         .unwrap();
@@ -1649,16 +1661,22 @@ fn cancel_and_engine_panicked_race_frees_cap_slot_without_retry() {
     let (err1, res2, res4) = goodfetch_test_support::runtime().block_on(async {
         let (seen, reached_peer) = tokio::sync::oneshot::channel();
         let client = on_connection(&network, hello(), async |connection| {
-            let c1 = numbered(connection, 1);
-            let c2 = numbered(connection, 2);
-            let mut first_pair = all(vec![c1, c2]).await;
+            let mut first_pair = all(vec![info_call(connection), info_call(connection)]).await;
             let res2 = first_pair.pop().unwrap();
             let err1 = first_pair.pop().unwrap().unwrap_err();
 
             let mut c3 = connection
-                .call::<Value>(PAGE_GOTO.name, &json!({ "index": 3 }))
+                .call::<Value>(
+                    PAGE_GOTO.name,
+                    &GotoParams {
+                        page_id: PageId("page-3".to_owned()),
+                        url: "https://example.test/next".to_owned(),
+                        wait_until: None,
+                        timeout: None,
+                    },
+                )
                 .into_future();
-            let mut c4 = numbered(connection, 4);
+            let mut c4 = info_call(connection);
             assert!(poll_once(&mut c3).await.is_pending());
             assert!(poll_once(&mut c4).await.is_pending());
             reached_peer.await.expect("the peer received page.goto");
@@ -1674,15 +1692,17 @@ fn cancel_and_engine_panicked_race_frees_cap_slot_without_retry() {
                 .await
                 .unwrap();
 
-            let first = request(&mut lines, ENGINE_INFO.name, 1).await;
+            let first = request(&mut lines, ENGINE_INFO.name, json!({})).await;
             writer.write_all(&panicked(&first)).await.unwrap();
-            let second = request(&mut lines, ENGINE_INFO.name, 2).await;
-            writer
-                .write_all(&reply(&second, &json!({"index": 2})))
-                .await
-                .unwrap();
+            let second = request(&mut lines, ENGINE_INFO.name, json!({})).await;
+            writer.write_all(&reply(&second, &info())).await.unwrap();
 
-            let third = request(&mut lines, PAGE_GOTO.name, 3).await;
+            let third = request(
+                &mut lines,
+                PAGE_GOTO.name,
+                json!({"page_id":"page-3", "url":"https://example.test/next"}),
+            )
+            .await;
             let sent: Value = serde_json::from_str(&third).unwrap();
             seen.send(()).unwrap();
             let cancel = lines.next_line().await.unwrap().expect("expected a cancel");
@@ -1694,11 +1714,8 @@ fn cancel_and_engine_panicked_race_frees_cap_slot_without_retry() {
             assert!(tokio::time::timeout(IDLE, lines.next_line()).await.is_err());
             writer.write_all(&panicked(&third)).await.unwrap();
 
-            let fourth = request(&mut lines, ENGINE_INFO.name, 4).await;
-            writer
-                .write_all(&reply(&fourth, &json!({"index": 4})))
-                .await
-                .unwrap();
+            let fourth = request(&mut lines, ENGINE_INFO.name, json!({})).await;
+            writer.write_all(&reply(&fourth, &info())).await.unwrap();
             writer.shutdown().await.unwrap();
         };
         let (outcomes, ()) = tokio::join!(client, peer);
@@ -1707,8 +1724,12 @@ fn cancel_and_engine_panicked_race_frees_cap_slot_without_retry() {
 
     assert_eq!(err1.code(), ErrorCode::ENGINE_PANICKED);
     assert!(!err1.retryable());
-    assert_eq!(res2.unwrap(), json!({"index": 2}));
-    assert_eq!(res4.unwrap(), json!({"index": 4}));
+    assert_eq!(
+        err1.details::<EnginePanickedDetails>().unwrap().ended,
+        PanicEnded::Call
+    );
+    assert_eq!(res2.unwrap().product, Product::Collie);
+    assert_eq!(res4.unwrap().product, Product::Collie);
 }
 
 /// Pure-std `Wake` + `thread::park` executor with zero Tokio context on the
@@ -1922,41 +1943,11 @@ fn listener_queue_default_and_overflow_under_capped_connection() {
                     }
                     match method {
                         "run.start" => {
-                            writer
-                                .write_all(&reply(
-                                    &line,
-                                    &json!({
-                                        "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
-                                        "lifecycle": "running",
-                                        "needs": "collie",
-                                        "started_as": "new",
-                                    }),
-                                ))
-                                .await
-                                .unwrap();
+                            writer.write_all(&reply(&line, &started("01ke6p4ym0j8x3v5wq2rtbn7hc"))).await.unwrap();
                         }
                         "run.abort" => {
-                            writer
-                                .write_all(&reply(
-                                    &line,
-                                    &json!({
-                                        "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
-                                        "lifecycle": "stopped",
-                                        "verdict": "verified",
-                                        "completeness": "incomplete",
-                                        "stop_reason": {"kind": "abort", "by": "client"},
-                                        "started_at": "2026-01-01T00:00:00Z",
-                                        "ended_at": "2026-01-01T00:00:00Z",
-                                        "usage": {
-                                            "model": {"calls": 0, "tokens": 0, "input_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0, "price": null},
-                                            "browser_time": 0,
-                                            "proxy_bytes": 0,
-                                            "requests": 0,
-                                        },
-                                    }),
-                                ))
-                                .await
-                                .unwrap();
+                            let run_id = req["params"]["run_id"].as_str().unwrap();
+                            writer.write_all(&reply(&line, &stopped(run_id))).await.unwrap();
                         }
                         "run.new_session" => {
                             session_count += 1;
@@ -2218,27 +2209,20 @@ fn selected_runs_review_isolation_revocation_and_detached() {
                 let method = req["method"].as_str().unwrap_or_default().to_owned();
                 if method == "run.start" || method == "recipe.start" {
                     let run_id = req["params"]["run_id"].as_str().unwrap().to_owned();
-                    run_ids.push(run_id.clone());
                     detached_flags.push(req["params"]["detached"].as_bool());
-                    methods.push(method);
                     writer
-                        .write_all(&reply(
-                            &line,
-                            &json!({
-                                "run_id": run_id,
-                                "started_as": "new",
-                                "lifecycle": "running",
-                                "needs": "collie",
-                            }),
-                        ))
+                        .write_all(&reply(&line, &started(&run_id)))
                         .await
                         .unwrap();
+                    run_ids.push(run_id);
+                } else if method == "run.abort" {
+                    let run_id = req["params"]["run_id"].as_str().unwrap();
+                    // Drop sends the abort and closes the link without waiting for its reply.
+                    assert_eq!(Some(run_id), run_ids.first().map(String::as_str));
                 } else {
-                    methods.push(method);
-                    if req.get("id").is_some() {
-                        let _ = writer.write_all(&reply(&line, &json!({}))).await;
-                    }
+                    assert!(req.get("id").is_none(), "unexpected request: {req}");
                 }
+                methods.push(method);
             }
             let _ = writer.shutdown().await;
             (methods, run_ids, detached_flags)
@@ -2304,9 +2288,7 @@ fn selected_runs_refusal_queued_cancel_expiry_and_overload() {
             drop(refusal_outcomes);
 
             // The held call takes the only wire slot and one of two local pending places.
-            let hold = connection
-                .call::<Value>(ENGINE_INFO.name, &json!({}))
-                .into_future();
+            let hold = info_call(&connection);
             let cancel_queued = async |selection: &RunSelection| {
                 let cancel = SelectionCancel::new();
                 let review = selection.review();
@@ -2326,7 +2308,7 @@ fn selected_runs_refusal_queued_cancel_expiry_and_overload() {
                 .await;
                 // The probe proves a start occupied the remaining place before cancellation.
                 assert_overloaded(
-                    poll_once(&mut numbered(&connection, 99)).await,
+                    poll_once(&mut info_call(&connection)).await,
                     OverloadedBound::PendingCalls,
                     2,
                 );
@@ -2359,7 +2341,7 @@ fn selected_runs_refusal_queued_cancel_expiry_and_overload() {
                 release_hold_tx.send(()).unwrap();
                 (expired, cancelled, overloaded)
             });
-            assert_eq!(engine_info.unwrap(), json!({}));
+            assert_eq!(engine_info.unwrap().product, Product::Collie);
 
             let reasons = |outcomes: Vec<StartRunOutcome>| {
                 outcomes
@@ -2432,11 +2414,11 @@ fn selected_runs_refusal_queued_cancel_expiry_and_overload() {
                                 "jsonrpc": "2.0",
                                 "id": req["id"],
                                 "error": {
-                                    "code": -32000,
+                                    "code": RUN_IN_USE.group.json_rpc_class(),
                                     "message": "run is in use",
                                     "data": {
-                                        "code": "run_in_use",
-                                        "retryable": true,
+                                        "code": RUN_IN_USE.name,
+                                        "retryable": RUN_IN_USE.retryable,
                                         "run_id": run_id,
                                     }
                                 }
@@ -2447,33 +2429,29 @@ fn selected_runs_refusal_queued_cancel_expiry_and_overload() {
                                 .unwrap();
                         } else {
                             writer
-                                .write_all(&reply(
-                                    &line,
-                                    &json!({
-                                        "run_id": run_id,
-                                        "started_as": "new",
-                                        "lifecycle": "running",
-                                        "needs": "collie",
-                                    }),
-                                ))
+                                .write_all(&reply(&line, &started(run_id)))
                                 .await
                                 .unwrap();
                         }
                     }
                     "engine.info" => {
-                        if let Some(tx) = hold_tx.take() {
-                            let _ = tx.send(());
-                        }
-                        if let Some(rx) = release_rx.take() {
-                            let _ = rx.await;
-                        }
-                        writer.write_all(&reply(&line, &json!({}))).await.unwrap();
+                        assert_eq!(req["params"], json!({}));
+                        hold_tx
+                            .take()
+                            .expect("only the held call reaches the peer")
+                            .send(())
+                            .unwrap();
+                        release_rx.take().unwrap().await.unwrap();
+                        writer.write_all(&reply(&line, &info())).await.unwrap();
                     }
-                    _ => {
-                        if req.get("id").is_some() {
-                            let _ = writer.write_all(&reply(&line, &json!({}))).await;
-                        }
+                    "run.abort" => {
+                        let run_id = req["params"]["run_id"].as_str().unwrap();
+                        writer
+                            .write_all(&reply(&line, &stopped(run_id)))
+                            .await
+                            .unwrap();
                     }
+                    _ => assert!(req.get("id").is_none(), "unexpected request: {req}"),
                 }
             }
             let _ = writer.shutdown().await;

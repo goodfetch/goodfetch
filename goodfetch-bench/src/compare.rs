@@ -4255,6 +4255,36 @@ mod tests {
         assert_eq!(backend.probe_count(), 0);
     }
 
+    fn prepared_trial(
+        mut req: CompareRequest,
+        host: &HostIdentity,
+        comp: &LoadedCompetitor,
+        attempt_id: &str,
+        spec: &AdapterTrialSpec,
+        exec: &AdapterTrialExecution,
+        mut evidence: TrialEvidence<'_>,
+    ) -> Layer3TrialRecord {
+        req.lifecycle = exec.lifecycle;
+        req.warmup_iterations = u32::from(exec.lifecycle == LifecycleKind::Warm);
+        evidence.verified_warmups = req.warmup_iterations;
+        build_trial_record_with_allocator(
+            &req,
+            "abc123",
+            host,
+            comp,
+            &comp.manifest.name,
+            &spec.scenario,
+            spec.compile_axis,
+            spec.guarantee_axis,
+            ledger::Attempt::fixture(0, attempt_id),
+            spec,
+            exec,
+            evidence,
+            &InvalidationState::Valid,
+            None,
+        )
+    }
+
     fn make_passing_warm_trial(
         req: &CompareRequest,
         host: &HostIdentity,
@@ -4262,55 +4292,41 @@ mod tests {
         spec: &AdapterTrialSpec,
         attempt_id: &str,
     ) -> Layer3TrialRecord {
-        let exec = AdapterTrialExecution {
-            lifecycle: LifecycleKind::Warm,
-            launch_unix_micros: None,
-            termination: RunTermination::Exited { code: Some(0) },
-            usage: crate::types::ProcessTreeUsage {
-                wall_seconds: 0.2,
-                ..crate::types::ProcessTreeUsage::default()
-            },
-            surviving_children: 0,
-            output: Some(AdapterTrialOutput {
-                ok: true,
-                error: None,
-                pages_fetched: 5,
-                items: Vec::new(),
-                browser_launched: false,
-                elapsed_ms: 200.0,
-                collie_actions: None,
-                delivery_timing: None,
-                handler_calls: None,
-                handled_mode: None,
-                rendered_lifetime: None,
-                container_pod: None,
-                http_client: None,
-            }),
-            diagnostic: None,
-        };
-        let mut rec = build_trial_record(
-            req,
-            "abc123",
+        let pages = spec.expected_pages;
+        let mut spec = spec.clone();
+        spec.seed_url = format!("http://realistic.localhost:8080/sites/{pages}/1");
+        let (_, mut exec) = test_minimal_ok_spec_and_exec();
+        let output = exec.output.as_mut().unwrap();
+        output.pages_fetched = pages;
+        output.http_client = Some(Box::new(HttpClientEvidence::fixture(
+            spec.concurrency,
+            spec.timeout_ms,
+        )));
+        let mut requests = Vec::new();
+        for n in 1..=pages {
+            let path = format!("/sites/{pages}/{n}");
+            requests.push(test_observed_request(n, "realistic.localhost", &path, 200));
+            output.items.push(
+                serde_json::from_value(serde_json::json!({
+                    "url": format!("http://realistic.localhost:8080{path}"), "status": 200
+                }))
+                .unwrap(),
+            );
+        }
+        let row = prepared_trial(
+            req.clone(),
             host,
             comp,
-            &comp.manifest.name,
-            "raw",
-            CompileAxis::Base,
-            GuaranteeAxis::Matched,
-            0,
             attempt_id,
-            spec,
+            &spec,
             &exec,
-            None,
-            None,
-            &InvalidationState::Valid,
+            TrialEvidence {
+                observations: Some(&serde_json::json!({"requests": requests})),
+                ..TrialEvidence::default()
+            },
         );
-        rec.verified_results = 5;
-        rec.same_work_ok = true;
-        rec.oracle_ok = true;
-        rec.witness_eligibility = crate::types::WitnessEligibility::Eligible;
-        rec.failed_reason = None;
-        rec
+        assert!(row.is_verified_delivery(), "{:?}", row.failed_reason);
+        row
     }
 
     #[test]
@@ -6742,24 +6758,18 @@ done\n",
     ) -> Layer3TrialRecord {
         let ws = default_workspace_root();
         let comp = fixture_competitor(arm, &mut exec);
-        let mut req = test_compare_request(ws, arm, &spec.scenario, spec.expected_pages, 91);
-        req.lifecycle = exec.lifecycle;
-        build_trial_record(
-            &req,
-            "abc",
+        prepared_trial(
+            test_compare_request(ws, arm, &spec.scenario, spec.expected_pages, 91),
             &crate::identity::tests::sample_identity(),
             &comp,
-            arm,
-            &spec.scenario,
-            spec.compile_axis,
-            spec.guarantee_axis,
-            0,
             "job",
             spec,
             &exec,
-            Some(observations),
-            answers,
-            &InvalidationState::Valid,
+            TrialEvidence {
+                observations: Some(observations),
+                extraction_answers: answers,
+                ..TrialEvidence::default()
+            },
         )
     }
 
@@ -7499,30 +7509,9 @@ done\n",
 
     #[test]
     fn failed_navigation_without_a_browser_does_not_invalidate_its_peer_jobs() {
-        let ws = default_workspace_root();
-        let arm = "playwright";
-        let comp = load_competitor_dir(&default_registry_dir(&ws).join(arm), &ws).unwrap();
-        let req = test_compare_request(ws, arm, "browser", 1, 91);
         let (spec, mut exec, obs) = browser_work();
-        let record = |exec: &AdapterTrialExecution| {
-            build_trial_record(
-                &req,
-                "abc",
-                &test_host_identity(),
-                &comp,
-                arm,
-                "browser",
-                CompileAxis::Base,
-                GuaranteeAxis::Matched,
-                0,
-                "job",
-                &spec,
-                exec,
-                Some(&obs),
-                None,
-                &InvalidationState::Valid,
-            )
-        };
+        let record =
+            |exec: &AdapterTrialExecution| browser_record("playwright", &spec, exec.clone(), &obs);
         let success = record(&exec);
         assert!(success.is_verified_delivery());
         exec.output = None;

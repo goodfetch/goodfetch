@@ -2759,6 +2759,197 @@ fn relay_websocket_preempts_blocked_to_owner_send_on_grant_revoke() {
     });
 }
 
+#[rstest]
+#[case::non_grant_drops_idle_hold(false)]
+#[case::grant_closes_grant(true)]
+fn relay_websocket_preempts_stalled_close_within_linger(#[case] use_grant: bool) {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use futures_util::SinkExt as _;
+    use goodfetch_protocol::audit::Actor;
+    use goodfetch_protocol::live_view::LiveViewGrantMode;
+    use tokio::sync::{Notify, oneshot};
+    use tokio_tungstenite::WebSocketStream;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    use crate::call_error::CallError;
+    use crate::engine_context::{AttachedLiveViewRouter, LiveViewRelay, RelayedViewerRole};
+
+    struct HoldGuard(Arc<AtomicUsize>);
+    impl Drop for HoldGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    struct OneShotRelayRouter {
+        relay: Mutex<Option<LiveViewRelay>>,
+        opened: Arc<Notify>,
+    }
+
+    impl AttachedLiveViewRouter for OneShotRelayRouter {
+        fn open_relay(
+            &self,
+            _session: SessionId,
+            _screen: LiveViewScreen,
+            _person: String,
+            _role: RelayedViewerRole,
+        ) -> Pin<Box<dyn Future<Output = Result<Option<LiveViewRelay>, CallError>> + Send>>
+        {
+            let relay = self.relay.lock().unwrap().take();
+            self.opened.notify_one();
+            Box::pin(async move { Ok(relay) })
+        }
+    }
+
+    goodfetch_test_support::runtime().block_on(async {
+        let (_tabs_tx, tabs_rx) = watch::channel(vec![page("p1")]);
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let live_view = LiveView::with_settings(Arc::from([]), &owner, clock, None);
+        let (to_owner, _from_viewer) = mpsc::channel(4);
+        let (to_viewer, from_owner) = mpsc::channel(4);
+        let opened = Arc::new(Notify::new());
+        let router = Arc::new(OneShotRelayRouter {
+            relay: Mutex::new(Some(LiveViewRelay {
+                to_owner,
+                from_owner,
+            })),
+            opened: Arc::clone(&opened),
+        });
+        let actor = crate::audit::Origin {
+            actor: Actor::Engine,
+            surface: None,
+            layer: None,
+            run_id: None,
+        };
+        let (open_token, grant_id) = if use_grant {
+            let grant = live_view
+                .grants()
+                .issue(
+                    session(),
+                    None,
+                    tabs_rx,
+                    LiveViewGrantMode::View,
+                    Duration::from_secs(60),
+                    vec![],
+                    "ws://127.0.0.1:7878/live-view".to_owned(),
+                    actor.clone(),
+                )
+                .await
+                .unwrap();
+            (grant.token.expose().to_owned(), Some(grant.id))
+        } else {
+            (TOKEN.to_owned(), None)
+        };
+
+        let holds = Arc::new(AtomicUsize::new(0));
+        let hold_counter = Arc::clone(&holds);
+        let idle_hold: super::grants::IdleHoldFactory = Arc::new(move || {
+            hold_counter.fetch_add(1, Ordering::SeqCst);
+            Box::new(HoldGuard(Arc::clone(&hold_counter)))
+        });
+
+        let linger = Duration::from_millis(200);
+        // 512-byte duplex buffer: one 508-byte server text frame (+ 4-byte RFC 6455 header)
+        // fills the buffer completely so the subsequent Close frame stalls (rwnd == 0).
+        let (server_io, client_io) = tokio::io::duplex(512);
+        let server_ws = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
+        let mut client_ws = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+        let (closing_tx, closing_rx) = oneshot::channel::<()>();
+
+        let ch = Channel {
+            live_view: live_view.clone(),
+            token: Arc::from(TOKEN),
+            person: Arc::from("tester"),
+            role: ViewerRole::Operator,
+            masks: Masks::new(),
+            clock,
+            admission: Admission::of(None),
+            linger,
+            deadline: Some(clock.now() + Duration::from_secs(5)),
+            max_open_size: 4096,
+            group_router: None,
+            attached_router: Some(router),
+            origin: None,
+            origin_matches_daemon: true,
+            idle_hold: Some(idle_hold),
+        };
+
+        let serve_done = Arc::new(Notify::new());
+        let serve_done_signal = Arc::clone(&serve_done);
+        let serving = async {
+            let result = tokio::select! {
+                served = super::serve(ch, server_ws, async { let _ = closing_rx.await; }) => Some(served),
+                () = clock.sleep(Duration::from_secs(5)) => None,
+            };
+            serve_done_signal.notify_one();
+            result
+        };
+        let driving = async {
+            client_ws
+                .send(Message::text(open(&open_token).to_string()))
+                .await
+                .unwrap();
+            opened.notified().await;
+            if !use_grant {
+                assert_eq!(
+                    holds.load(Ordering::SeqCst),
+                    1,
+                    "non-grant relayed viewer must hold Daemon idle lock while open"
+                );
+            }
+            let prefix = r#"{"kind":"opened","pad":""#;
+            let suffix = r#""}"#;
+            let pad = "a".repeat(508 - prefix.len() - suffix.len());
+            let filler = format!("{prefix}{pad}{suffix}");
+            assert_eq!(filler.len(), 508);
+            to_viewer.send(filler).await.unwrap();
+            clock.sleep(Duration::from_millis(10)).await;
+            // Owner closes `from_owner` (`ending == None`) while viewer transport is stalled.
+            drop(to_viewer);
+            clock.sleep(Duration::from_millis(10)).await;
+            let _ = closing_tx.send(());
+            // Wait past `linger` while keeping `client_ws` stalled and alive.
+            clock.sleep(linger + Duration::from_millis(100)).await;
+            let holds_after_linger = holds.load(Ordering::SeqCst);
+            let revoke_still_open = if let Some(id) = &grant_id {
+                Some(live_view.grants().revoke(&session(), id, actor).await)
+            } else {
+                None
+            };
+            // Wait for `serving` to finish (either promptly within linger or on its 5s timeout)
+            // before dropping `client_ws`, so dropping the stalled client cannot mask a hang.
+            tokio::select! {
+                () = serve_done.notified() => {}
+                () = clock.sleep(Duration::from_secs(6)) => {}
+            }
+            drop(client_ws);
+            (holds_after_linger, revoke_still_open)
+        };
+
+        let (served, (holds_after_linger, revoke_still_open)) = tokio::join!(serving, driving);
+        assert_eq!(
+            served,
+            Some(Ok(())),
+            "relay_websocket must bound close on stalled viewer within linger when from_owner closes"
+        );
+        assert_eq!(
+            holds_after_linger, 0,
+            "stalled relayed viewer must drop _idle_hold within linger"
+        );
+        if let Some(still_open) = revoke_still_open {
+            assert!(
+                !still_open,
+                "stalled relayed grant viewer must run grants().close(id) within linger"
+            );
+        }
+        live_view.stop().await;
+    });
+}
+
 mod live_view_viewer_message {
     goodfetch_test_support::fuzz_replay!(
         super::super::fuzz_viewer_message,

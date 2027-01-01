@@ -464,3 +464,114 @@ async fn read_reply(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, SystemTime};
+
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio::sync::mpsc;
+
+    use super::{RELAY_CHANNEL_CAPACITY, spawn_relay_pumps};
+    use crate::clock::Clock;
+    use crate::tasks::{BlockingPolicy, TaskOwner};
+    use crate::transport;
+
+    #[test]
+    fn pump_relay_epipe_drains_owner_ended_frame() {
+        goodfetch_test_support::runtime().block_on(async {
+            let owner_tasks = TaskOwner::root(BlockingPolicy::Inline);
+            let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+            let (daemon_io, mut owner_io) = tokio::io::duplex(64 * 1024);
+
+            // Owner writes 64 status lines (filling RELAY_CHANNEL_CAPACITY) + final Ended line,
+            // then closes its socket immediately (exact Attached-engine shutdown sequence).
+            for i in 0..RELAY_CHANNEL_CAPACITY {
+                let line = format!("{{\"kind\":\"tabs\",\"tabs\":[],\"seq\":{i}}}\n");
+                owner_io.write_all(line.as_bytes()).await.unwrap();
+            }
+            let ended_line = "{\"kind\":\"ended\",\"reason\":\"session_ended\"}\n";
+            owner_io.write_all(ended_line.as_bytes()).await.unwrap();
+            owner_io.flush().await.unwrap();
+            drop(owner_io);
+
+            let (reader, writer) = transport::Connection::over(daemon_io, None).split();
+            let lines = BufReader::new(reader).lines();
+            let (to_owner, from_viewer) = mpsc::channel(RELAY_CHANNEL_CAPACITY);
+            let (to_viewer, mut from_owner) = mpsc::channel(RELAY_CHANNEL_CAPACITY);
+            let cancel = owner_tasks.child_token();
+
+            spawn_relay_pumps(&owner_tasks, lines, writer, from_viewer, to_viewer, cancel);
+
+            // Viewer sends one frame concurrently with owner close, triggering EPIPE in
+            // `pump_relay_to_owner` while `pump_relay_from_owner` is blocked sending line 65.
+            to_owner
+                .send("{\"kind\":\"acknowledge\",\"frame\":1}".to_owned())
+                .await
+                .unwrap();
+            clock.sleep(Duration::from_millis(20)).await;
+
+            let mut received = Vec::new();
+            while let Some(line) = from_owner.recv().await {
+                received.push(line);
+            }
+
+            assert_eq!(
+                received.len(),
+                RELAY_CHANNEL_CAPACITY + 1,
+                "EPIPE in pump_relay_to_owner must not abort pump_relay_from_owner before draining final Ended"
+            );
+            assert_eq!(
+                received.last().map(String::as_str),
+                Some("{\"kind\":\"ended\",\"reason\":\"session_ended\"}"),
+                "final drained line must be the owner's Ended frame"
+            );
+            owner_tasks.stop().await;
+        });
+    }
+
+    #[test]
+    fn pump_relay_viewer_disconnect_cancels_owner_reader() {
+        goodfetch_test_support::runtime().block_on(async {
+            let owner_tasks = TaskOwner::root(BlockingPolicy::Inline);
+            let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+            let (daemon_io, mut owner_io) = tokio::io::duplex(64 * 1024);
+
+            let (reader, writer) = transport::Connection::over(daemon_io, None).split();
+            let lines = BufReader::new(reader).lines();
+            let (to_owner, from_viewer) = mpsc::channel(RELAY_CHANNEL_CAPACITY);
+            let (to_viewer, mut from_owner) = mpsc::channel(RELAY_CHANNEL_CAPACITY);
+            let cancel = owner_tasks.child_token();
+
+            spawn_relay_pumps(
+                &owner_tasks,
+                lines,
+                writer,
+                from_viewer,
+                to_viewer,
+                cancel.clone(),
+            );
+
+            // Viewer disconnects (`from_viewer.recv() == None`) while owner stays open and silent.
+            drop(to_owner);
+
+            let cancelled = tokio::select! {
+                () = cancel.cancelled() => true,
+                () = clock.sleep(Duration::from_secs(1)) => false,
+            };
+            assert!(
+                cancelled,
+                "viewer disconnect must cancel pump_relay_from_owner"
+            );
+            assert_eq!(
+                from_owner.recv().await,
+                None,
+                "cancelled pump_relay_from_owner must close from_owner"
+            );
+            let mut buf = [0u8; 16];
+            let read_len = owner_io.read(&mut buf).await.unwrap();
+            assert_eq!(read_len, 0, "pump_relay_to_owner must shut down writer");
+            owner_tasks.stop().await;
+        });
+    }
+}

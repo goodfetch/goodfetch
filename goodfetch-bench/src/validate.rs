@@ -3667,18 +3667,11 @@ mod tests {
             let guard = ContainerRunLabelGuard::new("validate-firecrawl-99-8080");
             let failure = TeardownFailure::containers(guard).expect("reported leak");
             assert_eq!(failure.survivors, 2);
-            let violations = [failure.detail];
-
-            assert_eq!(
-                violations.len(),
-                1,
-                "expected leak violation: {violations:?}"
-            );
             assert!(
-                violations[0].contains("2 surviving container(s)")
-                    && violations[0].contains("validate-firecrawl-99-8080"),
+                failure.detail.contains("2 surviving container(s)")
+                    && failure.detail.contains("validate-firecrawl-99-8080"),
                 "unexpected violation: {:?}",
-                violations[0]
+                failure.detail
             );
             return;
         }

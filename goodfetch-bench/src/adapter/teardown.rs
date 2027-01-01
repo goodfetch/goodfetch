@@ -1,7 +1,7 @@
 //! Cleanup must not discard a measured attempt or turn an unknown count into a leak.
 
 use super::{AdapterError, AdapterTrialExecution, WarmAdapterSession};
-use crate::container_pod::{BENCH_POD_RUN_LABEL, ContainerRunLabelGuard};
+use crate::container_pod::{BENCH_POD_RUN_LABEL, ContainerPodError, ContainerRunLabelGuard};
 
 pub(crate) fn append_failed_reason(slot: &mut Option<String>, addition: &str) {
     match slot {
@@ -75,7 +75,10 @@ impl TeardownFailure {
                 ),
             }),
             Err(error) => Some(Self {
-                survivors: 0,
+                survivors: match &error {
+                    ContainerPodError::InspectionFailed { survivors, .. } => *survivors,
+                    _ => 0,
+                },
                 detail: format!("failed verifying surviving containers for {label}: {error}"),
             }),
         }

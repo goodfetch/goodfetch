@@ -1,4 +1,6 @@
 //! Real Python crawl with a configurable job reply or driver exit.
+mod inspection;
+
 use std::fs;
 use std::path::Path;
 
@@ -62,6 +64,21 @@ pub(crate) enum Inspection {
 }
 
 pub(crate) fn service(dir: &Path, bin: &Path, first: LifecycleKind, outcome: Inspection) {
+    let responses = match outcome {
+        Inspection::Unavailable => None,
+        Inspection::Failed => Some(serde_json::json!({"containers": "inspection-failed"})),
+        Inspection::Leaked => Some(serde_json::json!({"containers": ["leaked-cid"]})),
+        Inspection::Clean => Some(serde_json::json!({})),
+    };
+    service_with_responses(dir, bin, first, responses);
+}
+
+fn service_with_responses(
+    dir: &Path,
+    bin: &Path,
+    first: LifecycleKind,
+    responses: Option<serde_json::Value>,
+) {
     use std::os::unix::fs::PermissionsExt as _;
 
     use goodfetch_bench::competitor::default_registry_dir;
@@ -85,22 +102,35 @@ pub(crate) fn service(dir: &Path, bin: &Path, first: LifecycleKind, outcome: Ins
     )
     .unwrap();
     fs::create_dir_all(bin).unwrap();
-    let action = match outcome {
-        Inspection::Unavailable => return,
-        Inspection::Failed => "echo inspection-failed >&2; exit 23",
-        Inspection::Leaked => "echo leaked-cid",
-        Inspection::Clean => "exit 0",
+    let Some(responses) = responses else {
+        return;
     };
+    std::os::unix::fs::symlink(&manifest.run_cmd.default[0], bin.join("python3")).unwrap();
     let runtime = bin.join("podman");
-    let script = format!(
-        r#"#!/bin/sh
-echo "$*" >>"$0.log"
-if [ "$1" = ps ]; then
-    {action}
-fi
-"#
-    );
-    fs::write(&runtime, script).unwrap();
+    fs::write(bin.join("podman.json"), responses.to_string()).unwrap();
+    fs::write(
+        &runtime,
+        r#"#!/usr/bin/env python3
+import json
+import sys
+from pathlib import Path
+
+runtime = Path(__file__)
+args = sys.argv[1:]
+with runtime.with_suffix(".log").open("a", encoding="utf-8") as log:
+    print(*args, file=log)
+if "--filter" in args:
+    key = args[args.index("--filter") + 1]
+    if key.startswith("label=goodfetch.bench.run="):
+        key = "pods" if args[0] == "pod" else "containers"
+    response = json.loads(runtime.with_suffix(".json").read_text(encoding="utf-8")).get(key, [])
+    if isinstance(response, str):
+        sys.exit(response)
+    for member in response:
+        print(member)
+"#,
+    )
+    .unwrap();
     fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
 }
 

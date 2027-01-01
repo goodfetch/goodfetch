@@ -246,6 +246,14 @@ pub enum ContainerPodError {
     /// No supported container runtime (`podman` or `docker`) is installed.
     #[error("no container runtime (`podman` or `docker`) found on PATH")]
     RuntimeUnavailable,
+    /// Some run-label queries failed. Known members still received a removal attempt.
+    #[error("incomplete inspection with {survivors} known survivor(s): {detail}")]
+    InspectionFailed {
+        /// Lower bound observed before cleanup.
+        survivors: u32,
+        /// Failed runtime queries in discovery order.
+        detail: String,
+    },
     /// Container runtime CLI invocation failed.
     #[error("container runtime `{runtime}` failed ({action}): {detail}")]
     CommandFailed {
@@ -614,8 +622,12 @@ pub fn count_surviving_containers_by_label(
     label_value: &str,
 ) -> Result<u32, ContainerPodError> {
     let filter = format!("label={label_key}={label_value}");
-    let cids =
-        list_container_ids_checked(runtime, std::ffi::OsStr::new(runtime.binary()), &filter)?;
+    let cids = list_ids_checked(
+        runtime,
+        std::ffi::OsStr::new(runtime.binary()),
+        &["ps", "-a"],
+        &filter,
+    )?;
     Ok(u32::try_from(cids.len()).unwrap_or(u32::MAX))
 }
 
@@ -628,7 +640,8 @@ pub fn count_surviving_containers_by_label(
 ///
 /// # Errors
 ///
-/// Returns [`ContainerPodError`] if inspecting containers or pods fails.
+/// Returns [`ContainerPodError::InspectionFailed`] with the known count if
+/// any query fails. Every discovered member still receives a removal attempt.
 pub fn count_and_cleanup_surviving_containers_by_label(
     runtime: ContainerRuntime,
     label_key: &str,
@@ -642,66 +655,32 @@ pub fn count_and_cleanup_surviving_containers_by_label(
     )
 }
 
-fn list_container_ids_checked(
+fn list_ids_checked(
     runtime: ContainerRuntime,
     binary: &std::ffi::OsStr,
+    command: &[&str],
     filter: &str,
-) -> Result<Vec<String>, ContainerPodError> {
+) -> Result<BTreeSet<String>, ContainerPodError> {
+    let failure = |detail| ContainerPodError::CommandFailed {
+        runtime: runtime.binary().to_owned(),
+        action: format!("{} --filter {filter}", command.join(" ")),
+        detail,
+    };
     let out = Command::new(binary)
-        .args(["ps", "-a", "--filter", filter, "--format", "{{.ID}}"])
+        .args(command)
+        .args(["--filter", filter, "--format", "{{.ID}}"])
         .output()
-        .map_err(|err| ContainerPodError::CommandFailed {
-            runtime: runtime.binary().to_owned(),
-            action: format!("ps --filter {filter}"),
-            detail: err.to_string(),
-        })?;
+        .map_err(|err| failure(err.to_string()))?;
     if !out.status.success() {
-        return Err(ContainerPodError::CommandFailed {
-            runtime: runtime.binary().to_owned(),
-            action: format!("ps --filter {filter}"),
-            detail: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
-        });
+        let detail = String::from_utf8_lossy(&out.stderr);
+        return Err(failure(format!("{}: {}", out.status, detail.trim())));
     }
-    let mut seen = BTreeSet::new();
-    let mut ids = Vec::new();
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        let cid = line.trim();
-        if !cid.is_empty() && seen.insert(cid.to_owned()) {
-            ids.push(cid.to_owned());
-        }
-    }
-    Ok(ids)
-}
-
-fn list_podman_pod_ids_checked(
-    runtime: ContainerRuntime,
-    binary: &std::ffi::OsStr,
-    filter: &str,
-) -> Result<Vec<String>, ContainerPodError> {
-    let out = Command::new(binary)
-        .args(["pod", "ps", "--filter", filter, "--format", "{{.ID}}"])
-        .output()
-        .map_err(|err| ContainerPodError::CommandFailed {
-            runtime: runtime.binary().to_owned(),
-            action: format!("pod ps --filter {filter}"),
-            detail: err.to_string(),
-        })?;
-    if !out.status.success() {
-        return Err(ContainerPodError::CommandFailed {
-            runtime: runtime.binary().to_owned(),
-            action: format!("pod ps --filter {filter}"),
-            detail: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
-        });
-    }
-    let mut seen = BTreeSet::new();
-    let mut ids = Vec::new();
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        let pid = line.trim();
-        if !pid.is_empty() && seen.insert(pid.to_owned()) {
-            ids.push(pid.to_owned());
-        }
-    }
-    Ok(ids)
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .collect())
 }
 
 fn count_and_cleanup_surviving_containers_by_label_with_binary(
@@ -711,68 +690,46 @@ fn count_and_cleanup_surviving_containers_by_label_with_binary(
     label_value: &str,
 ) -> Result<u32, ContainerPodError> {
     let filter = format!("label={label_key}={label_value}");
-    let mut all_cids = list_container_ids_checked(runtime, binary, &filter)?;
-    let mut seen_cids: BTreeSet<String> = all_cids.iter().cloned().collect();
-
-    match runtime {
+    let mut failures = Vec::new();
+    // A failed filter tells us nothing about the other filters. Finish discovery
+    // and remove every known member before reporting an incomplete inspection.
+    let mut discover = |command: &[&str], filter: &str| {
+        list_ids_checked(runtime, binary, command, filter).unwrap_or_else(|error| {
+            failures.push(error.to_string());
+            BTreeSet::new()
+        })
+    };
+    let remove = |command: &[&str], ids: &BTreeSet<String>| {
+        if !ids.is_empty() {
+            let _ = Command::new(binary).args(command).args(ids).output();
+        }
+    };
+    let mut containers = discover(&["ps", "-a"], &filter);
+    let known = match runtime {
         ContainerRuntime::Podman => {
-            let pod_ids = list_podman_pod_ids_checked(runtime, binary, &filter)?;
-            if !pod_ids.is_empty() {
-                let pod_filters: Vec<String> =
-                    pod_ids.iter().map(|pid| format!("pod={pid}")).collect();
-                for cid in list_container_ids_by_filters(runtime, binary, &pod_filters)? {
-                    if seen_cids.insert(cid.clone()) {
-                        all_cids.push(cid);
-                    }
-                }
+            let pods = discover(&["pod", "ps"], &filter);
+            for pod in &pods {
+                containers.extend(discover(&["ps", "-a"], &format!("pod={pod}")));
             }
-            let leaked = u32::try_from(all_cids.len().max(pod_ids.len())).unwrap_or(u32::MAX);
-            if leaked == 0 {
-                return Ok(0);
-            }
-            if !all_cids.is_empty() {
-                let _ = Command::new(binary)
-                    .args(["rm", "-f", "--volumes", "-t", "0"])
-                    .args(&all_cids)
-                    .output();
-            }
-            if !pod_ids.is_empty() {
-                let _ = Command::new(binary)
-                    .args(["pod", "rm", "-f", "-t", "0"])
-                    .args(&pod_ids)
-                    .output();
-            }
-            Ok(leaked)
+            remove(&["rm", "-f", "--volumes", "-t", "0"], &containers);
+            remove(&["pod", "rm", "-f", "-t", "0"], &pods);
+            containers.len().max(pods.len())
         }
         ContainerRuntime::Docker => {
-            let leaked = u32::try_from(all_cids.len()).unwrap_or(u32::MAX);
-            if leaked == 0 {
-                return Ok(0);
-            }
-            let _ = Command::new(binary)
-                .args(["rm", "-f", "--volumes"])
-                .args(&all_cids)
-                .output();
-            if let Ok(net_out) = Command::new(binary)
-                .args(["network", "ls", "--filter", &filter, "--format", "{{.ID}}"])
-                .output()
-                && net_out.status.success()
-            {
-                let net_ids: Vec<String> = String::from_utf8_lossy(&net_out.stdout)
-                    .lines()
-                    .map(str::trim)
-                    .filter(|line| !line.is_empty())
-                    .map(str::to_owned)
-                    .collect();
-                if !net_ids.is_empty() {
-                    let _ = Command::new(binary)
-                        .args(["network", "rm"])
-                        .args(&net_ids)
-                        .output();
-                }
-            }
-            Ok(leaked)
+            let networks = discover(&["network", "ls"], &filter);
+            remove(&["rm", "-f", "--volumes"], &containers);
+            remove(&["network", "rm"], &networks);
+            containers.len()
         }
+    };
+    let survivors = u32::try_from(known).unwrap_or(u32::MAX);
+    if failures.is_empty() {
+        Ok(survivors)
+    } else {
+        Err(ContainerPodError::InspectionFailed {
+            survivors,
+            detail: failures.join("; "),
+        })
     }
 }
 

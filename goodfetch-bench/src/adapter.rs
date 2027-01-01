@@ -811,13 +811,24 @@ impl WarmAdapterSession {
             Err(error) => {
                 let usage = sampler.finish_without_cpu(started.elapsed().as_secs_f64());
                 let survivors = self.force_kill_recording(Some(backend));
-                let execution = match error {
-                    Failure::Timeout => {
-                        warm_timeout_execution(attempt_id, spec.timeout_ms, usage, survivors)
-                    }
-                    Failure::Pipe(detail) => {
-                        warm_pipe_failure(usage, survivors, self.append_stderr_tail(detail))
-                    }
+                let (termination, detail) = match error {
+                    Failure::Timeout => (
+                        RunTermination::TimedOut,
+                        format!(
+                            "warm trial `{attempt_id}` timed out after {}ms; process tree killed",
+                            spec.timeout_ms
+                        ),
+                    ),
+                    Failure::Pipe(detail) => (RunTermination::Exited { code: None }, detail),
+                };
+                let execution = AdapterTrialExecution {
+                    lifecycle: LifecycleKind::Warm,
+                    launch_unix_micros: None,
+                    termination,
+                    usage,
+                    surviving_children: survivors,
+                    output: None,
+                    diagnostic: Some(self.append_stderr_tail(detail)),
                 };
                 Ok((execution, None))
             }
@@ -1074,41 +1085,6 @@ fn decode_warm_done_line_with_pod(
             },
             None,
         ),
-    }
-}
-
-fn warm_timeout_execution(
-    attempt_id: &str,
-    timeout_ms: u64,
-    usage: ProcessTreeUsage,
-    surviving_children: u32,
-) -> AdapterTrialExecution {
-    AdapterTrialExecution {
-        lifecycle: LifecycleKind::Warm,
-        launch_unix_micros: None,
-        termination: RunTermination::TimedOut,
-        usage,
-        surviving_children,
-        output: None,
-        diagnostic: Some(format!(
-            "warm trial `{attempt_id}` timed out after {timeout_ms}ms; process tree killed"
-        )),
-    }
-}
-
-fn warm_pipe_failure(
-    usage: ProcessTreeUsage,
-    surviving_children: u32,
-    diagnostic: String,
-) -> AdapterTrialExecution {
-    AdapterTrialExecution {
-        lifecycle: LifecycleKind::Warm,
-        launch_unix_micros: None,
-        termination: RunTermination::Exited { code: None },
-        usage,
-        surviving_children,
-        output: None,
-        diagnostic: Some(diagnostic),
     }
 }
 
@@ -2346,6 +2322,7 @@ with open(sys.argv[sys.argv.index('--out') + 1], 'w', encoding='utf-8') as out:
         let (comp, profile) = load_python_warm_script_competitor(
             tmp.path(),
             r"import json, sys, time
+print('backpressure-marker', file=sys.stderr, flush=True)
 print(json.dumps({'type':'ready','protocol':1}), flush=True)
 first = sys.stdin.buffer.read(1)
 time.sleep(0.2)
@@ -2396,6 +2373,10 @@ sys.stdin.buffer.readline()
         assert_eq!(exec.termination, RunTermination::TimedOut);
         assert!(exec.output.is_none());
         assert_eq!(exec.surviving_children, 0);
+        assert!(
+            exec.diagnostic
+                .is_some_and(|tail| tail.contains("backpressure-marker"))
+        );
         assert!(exec.usage.wall_seconds >= 0.05);
     }
 
@@ -2502,7 +2483,7 @@ sys.stdout.write(json.dumps({'type':'done','id':req['id'],'result':{'ok':True,'b
             .expect("diagnostic must be populated on warm pipe failure");
         assert!(
             diag.contains("boom-mid-trial-diagnostic"),
-            "warm_pipe_failure diagnostic must include stderr tail, got: {diag}"
+            "pipe failure diagnostic must include stderr tail, got: {diag}"
         );
     }
 

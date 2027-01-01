@@ -172,7 +172,12 @@ pairs prevent confirmation.
 Service APIs, alternative engines and command or server interfaces carry
 separate execution and delivery costs. Their descriptive observations stay in
 the ledger. The Puppeteer compatibility entry resolves to the same arm as
-Puppeteer. Stagehand starts a fresh browser for each job, including jobs in
+Puppeteer. Its `collie` actions use Puppeteer's native `pierce/` CSS lookup
+in the document and in open shadow roots. The first matching element still
+receives the action. A click on a persistent duplicate fails the unique
+target requirement, even when the input command completed.
+
+Stagehand starts a fresh browser for each job, including jobs in
 one warm driver. On Linux the adapter asks that Chrome process to shut down
 its children before the SDK releases the browser. The job includes this
 cleanup. A failed shutdown cannot earn a successful delivery.

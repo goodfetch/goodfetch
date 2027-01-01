@@ -163,7 +163,9 @@ function resolverArgsForSpec(spec) {
 
 async function performAction(page, step, timeout) {
   const signal = AbortSignal.timeout(timeout);
-  const target = await page.waitForSelector(step.selector, { timeout });
+  // The shared CSS plan includes controls in open shadow roots. Use one
+  // Puppeteer lookup for either tree and keep its first-match semantics.
+  const target = await page.waitForSelector(`pierce/${step.selector}`, { timeout });
   try {
     signal.throwIfAborted();
     if (step.action === "click") {

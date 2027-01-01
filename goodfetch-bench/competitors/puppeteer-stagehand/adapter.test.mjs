@@ -41,7 +41,7 @@ function findTestChromeBin() {
   throw new Error("no Chrome 159 binary found for adapter test");
 }
 
-function startFairnessServer() {
+function startFairnessServer({ shadowForm = false } = {}) {
   let inFlight = 0;
   let maxInFlight = 0;
   let lastFillStats = null;
@@ -86,25 +86,32 @@ function startFairnessServer() {
     }
     if (reqPath === "/fill-page") {
       res.writeHead(200, { "content-type": "text/html" });
-      res.end(`<!doctype html><title>Fill</title>
+      const fields = `
         <input id="name" type="text" value="replace me" />
-        <button id="save" type="button">Save</button>
+        <select id="region"><option>US</option><option>EU</option></select>
+        <input id="consent" type="checkbox" />
+        <button id="save" type="button">Save</button>`;
+      res.end(`<!doctype html><title>Fill</title>
+        <div id="form">${shadowForm ? `<template shadowrootmode="open">${fields}</template>` : fields}</div>
         <div id="done"></div>
         <script>
           let keydowns = 0;
           let inputs = 0;
           let trusted = false;
-          const el = document.getElementById("name");
+          const root = document.getElementById("form").shadowRoot ?? document;
+          const el = root.getElementById("name");
           el.addEventListener("keydown", () => { keydowns += 1; });
           el.addEventListener("input", (event) => {
             inputs += 1;
             trusted = event.isTrusted;
           });
-          document.getElementById("save").addEventListener("click", () => {
+          root.getElementById("save").addEventListener("click", (event) => {
+            const region = root.getElementById("region").value;
+            const consent = root.getElementById("consent").checked;
             fetch("/effects", {
               method: "POST",
               headers: { "content-type": "application/json" },
-              body: JSON.stringify({ value: el.value, keydowns, inputs, trusted }),
+              body: JSON.stringify({ value: el.value, region, consent, keydowns, inputs, trusted, saved: event.isTrusted }),
             }).then(() => {
               document.getElementById("done").textContent = "done";
             });
@@ -272,10 +279,10 @@ void test("an expired Stagehand job still shuts Chrome down cleanly", async (t) 
   });
 });
 
-void test("puppeteer collie fill uses direct input parity without character-by-character typing", async (t) => {
+async function checkPuppeteerForm(t, options) {
   const { cwd, env } = await adapterTestEnv(t);
   const chromeBin = findTestChromeBin();
-  const srv = await startFairnessServer();
+  const srv = await startFairnessServer(options);
   try {
     const specPath = path.join(cwd, "spec.json");
     const outPath = path.join(cwd, "out.json");
@@ -285,7 +292,7 @@ void test("puppeteer collie fill uses direct input parity without character-by-c
         scenario: "collie",
         seed_url: `http://127.0.0.1:${srv.port}/fill-page`,
         proving_ground_addr: `127.0.0.1:${srv.port}`,
-        expected_pages: 1,
+        expected_pages: 2,
         concurrency: 1,
         render_js: true,
         timeout_ms: 20000,
@@ -297,6 +304,8 @@ void test("puppeteer collie fill uses direct input parity without character-by-c
               task: "actionability/fill-test",
               steps: [
                 { action: "fill", selector: "#name", value: "GoodfetchDirectFill" },
+                { action: "press", selector: "#region", key: "e" },
+                { action: "click", selector: "#consent" },
                 { action: "click", selector: "#save" },
               ],
             },
@@ -324,8 +333,12 @@ void test("puppeteer collie fill uses direct input parity without character-by-c
     const stats = srv.getLastFillStats();
     assert.ok(stats, "expected /effects payload from fill test");
     assert.equal(stats.value, "GoodfetchDirectFill");
+    assert.equal(stats.region, "EU");
+    assert.equal(stats.consent, true);
+    assert.equal(stats.saved, true);
     assert.equal(stats.inputs, 1);
     assert.equal(stats.trusted, true);
+    assert.equal(result.collie_actions.actionability_results[0].actions_succeeded, 4);
     assert.equal(result.collie_actions.actionability_results[1].tool_error_code, "timeout");
     assert.equal(
       stats.keydowns,
@@ -335,6 +348,14 @@ void test("puppeteer collie fill uses direct input parity without character-by-c
   } finally {
     await srv.close();
   }
+}
+
+void test("puppeteer collie fill uses direct input parity without character-by-character typing", async (t) => {
+  await checkPuppeteerForm(t, { shadowForm: false });
+});
+
+void test("puppeteer collie fills, selects and clicks through an open shadow root", async (t) => {
+  await checkPuppeteerForm(t, { shadowForm: true });
 });
 
 void test("puppeteer and stagehand warm startup fail closed on Chrome version mismatch", async (t) => {

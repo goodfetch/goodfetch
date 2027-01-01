@@ -342,16 +342,26 @@ impl Drop for FoxhoundWarmRunner {
 
 #[cfg(test)]
 mod tests {
+    use goodfetch_engine::AttachedFailure;
+
     use super::*;
 
+    const TIMED_OUT: &str = "engine did not exit after shutdown";
+    const FAILED: &str =
+        "linked engine failed to stop cleanly: it stopped on a panic in a part every Run shares";
+
     #[rstest::rstest]
-    #[case::before(199, true)]
-    #[case::at(200, true)]
-    #[case::after(201, false)]
+    #[case::before(199, Ok(()), None)]
+    #[case::at(200, Ok(()), None)]
+    #[case::after(201, Ok(()), Some(TIMED_OUT))]
+    #[case::failed_before(199, Err(AttachedFailure::Panicked), Some(FAILED))]
+    #[case::failed_at(200, Err(AttachedFailure::Panicked), Some(FAILED))]
+    #[case::failed_after(201, Err(AttachedFailure::Panicked), Some(TIMED_OUT))]
     #[tokio::test(start_paused = true)]
     async fn a_linked_exit_shares_the_remaining_job_time(
         #[case] exit_ms: u64,
-        #[case] accepted: bool,
+        #[case] outcome: Result<(), AttachedFailure>,
+        #[case] expected_error: Option<&str>,
     ) {
         let start = tokio::time::Instant::now();
         let budget = Budget::new(start.into_std(), 500);
@@ -364,7 +374,7 @@ mod tests {
         server.spawn(async move {
             wait.await.unwrap();
             finished.send(()).unwrap();
-            Ok(())
+            outcome
         });
         let result = {
             let exit = budget.join(&mut server, "linked test");
@@ -387,17 +397,33 @@ mod tests {
                 timeout
             }
         };
-        if accepted {
-            result.unwrap();
-        } else {
-            let Err(MicroError::WorkerFailed { brick, detail }) = result else {
-                panic!("expected a shutdown timeout, got {result:?}");
-            };
-            assert_eq!(brick, "linked test");
-            assert_eq!(detail, "engine did not exit after shutdown");
-        }
         assert_eq!(start.elapsed(), Duration::from_millis(100 + exit_ms));
         assert!(server.is_empty());
+        assert_refusal_and_exit(result, expected_error);
+    }
+
+    fn assert_refusal_and_exit(exit: Result<(), MicroError>, expected_error: Option<&str>) {
+        let mut failure = None;
+        let reply = Reply {
+            result: Err::<(), _>(MicroError::WorkerFailed {
+                brick: "rejected".to_owned(),
+                detail: "run.finish refused".to_owned(),
+            }),
+            exit,
+        };
+        let Err(MicroError::WorkerFailed { brick, detail }) = reply.record(&mut failure) else {
+            panic!("expected the job rejection");
+        };
+        assert_eq!(brick, "rejected");
+        assert_eq!(detail, "run.finish refused");
+        match failure {
+            None => assert_eq!(expected_error, None),
+            Some(MicroError::WorkerFailed { brick, detail }) => {
+                assert_eq!(brick, "linked test");
+                assert_eq!(Some(detail.as_str()), expected_error);
+            }
+            other => panic!("unexpected shutdown error: {other:?}"),
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -424,33 +450,18 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_linked_rejection_and_failed_join_preserve_both_causes() {
         let mut server = LinkedServer::new();
-        server.spawn(async { Err(goodfetch_engine::AttachedFailure::Panicked) });
-        let mut failure = None;
-        let reply = Reply {
-            result: Err::<(), _>(MicroError::WorkerFailed {
-                brick: "rejected".to_owned(),
-                detail: "run.finish refused".to_owned(),
-            }),
-            exit: Budget::new(tokio::time::Instant::now().into_std(), 500)
-                .join(&mut server, "linked test")
-                .await,
-        };
-        let Err(MicroError::WorkerFailed { detail, .. }) = reply.record(&mut failure) else {
-            panic!("expected the job rejection");
-        };
-        assert_eq!(detail, "run.finish refused");
-        let Some(MicroError::WorkerFailed { brick, detail }) = failure else {
-            panic!("expected the independent shutdown error");
-        };
-        assert_eq!(brick, "linked test");
-        assert!(detail.contains("panic"));
+        server.spawn(async { Err(AttachedFailure::Panicked) });
+        let exit = Budget::new(tokio::time::Instant::now().into_std(), 500)
+            .join(&mut server, "linked test")
+            .await;
+        assert_refusal_and_exit(exit, Some(FAILED));
         assert!(server.is_empty());
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_linked_server_failure_reaches_the_driver_after_the_final_reply() {
         let mut server = LinkedServer::new();
-        server.spawn(async { Err(goodfetch_engine::AttachedFailure::Panicked) });
+        server.spawn(async { Err(AttachedFailure::Panicked) });
         let reply = Reply {
             result: Ok("article"),
             exit: Budget::new(tokio::time::Instant::now().into_std(), 500)

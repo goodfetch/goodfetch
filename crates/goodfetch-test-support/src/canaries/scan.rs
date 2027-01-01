@@ -147,7 +147,7 @@ pub(super) fn read_file(file: &Path) -> io::Result<Option<Vec<u8>>> {
     {
         Ok(handle) => handle,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) if is_windows_lock_or_sharing_error(&error) && is_lock_metadata_file(file) => {
+        Err(error) if can_skip_locked_file(file, &error) => {
             return Ok(None);
         }
         Err(error) => return Err(error),
@@ -170,25 +170,23 @@ pub(super) fn read_file(file: &Path) -> io::Result<Option<Vec<u8>>> {
 
 /// Win32 `ERROR_SHARING_VIOLATION` (`32`) and `ERROR_LOCK_VIOLATION` (`33`).
 #[cfg(any(windows, test))]
-pub(super) const ERROR_SHARING_VIOLATION: i32 = 32;
+const ERROR_SHARING_VIOLATION: i32 = 32;
 #[cfg(any(windows, test))]
-pub(super) const ERROR_LOCK_VIOLATION: i32 = 33;
+const ERROR_LOCK_VIOLATION: i32 = 33;
 
 #[cfg(any(windows, test))]
-pub(super) fn is_windows_lock_error(error: &io::Error) -> bool {
+fn is_windows_lock_error(error: &io::Error) -> bool {
     error.raw_os_error() == Some(ERROR_LOCK_VIOLATION)
 }
 
 #[cfg(any(windows, test))]
-pub(super) fn is_windows_lock_or_sharing_error(error: &io::Error) -> bool {
-    matches!(
+pub(super) fn can_skip_locked_file(path: &Path, error: &io::Error) -> bool {
+    if !matches!(
         error.raw_os_error(),
         Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
-    )
-}
-
-#[cfg(any(windows, test))]
-pub(super) fn is_lock_metadata_file(path: &Path) -> bool {
+    ) {
+        return false;
+    }
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;
     };

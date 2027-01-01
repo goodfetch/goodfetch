@@ -3,10 +3,7 @@ use std::collections::BTreeSet;
 use rstest::rstest;
 use serde::Deserialize;
 
-use super::scan::{
-    ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, is_lock_metadata_file, is_windows_lock_error,
-    is_windows_lock_or_sharing_error, read_unlocked_ranges,
-};
+use super::scan::{can_skip_locked_file, read_unlocked_ranges};
 use super::*;
 use crate::env::TestEnv;
 
@@ -360,7 +357,7 @@ fn unlocked_range_reader_skips_locked_region_without_missing_surrounding_bytes()
         let start = usize::try_from(offset).unwrap();
         let end = (start + buf.len()).min(data.len());
         if start < 128 && end > 120 {
-            return Err(std::io::Error::from_raw_os_error(ERROR_LOCK_VIOLATION));
+            return Err(std::io::Error::from_raw_os_error(33));
         }
         let n = end - start;
         buf[..n].copy_from_slice(&data[start..end]);
@@ -371,14 +368,10 @@ fn unlocked_range_reader_skips_locked_region_without_missing_surrounding_bytes()
     assert!(scanned.windows(before.len()).any(|w| w == before));
     assert!(scanned.windows(after.len()).any(|w| w == after));
 
-    // Whole-file locked `daemon.lock` / `run.lock` yields empty bytes rather than aborting.
-    let whole_locked = read_unlocked_ranges(512, |_, _| {
-        Err(std::io::Error::from_raw_os_error(ERROR_LOCK_VIOLATION))
-    })
-    .unwrap();
+    let whole_locked =
+        read_unlocked_ranges(512, |_, _| Err(std::io::Error::from_raw_os_error(33))).unwrap();
     assert_eq!(whole_locked, Vec::<u8>::new());
 
-    // Non-lock I/O errors still propagate.
     let err = read_unlocked_ranges(512, |_, _| {
         Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
     })
@@ -388,32 +381,31 @@ fn unlocked_range_reader_skips_locked_region_without_missing_surrounding_bytes()
 
 #[test]
 fn windows_lock_error_and_lock_metadata_file_classification() {
-    assert!(is_windows_lock_error(&std::io::Error::from_raw_os_error(
-        ERROR_LOCK_VIOLATION
-    )));
-    assert!(!is_windows_lock_error(&std::io::Error::from_raw_os_error(
-        ERROR_SHARING_VIOLATION
-    )));
-    assert!(is_windows_lock_or_sharing_error(
-        &std::io::Error::from_raw_os_error(ERROR_SHARING_VIOLATION)
-    ));
-    assert!(is_windows_lock_or_sharing_error(
-        &std::io::Error::from_raw_os_error(ERROR_LOCK_VIOLATION)
-    ));
-    assert!(!is_windows_lock_or_sharing_error(&std::io::Error::from(
-        std::io::ErrorKind::NotFound
-    )));
+    use std::io::{Error, ErrorKind};
+    use std::path::Path;
 
-    assert!(is_lock_metadata_file(std::path::Path::new("daemon.lock")));
-    assert!(is_lock_metadata_file(std::path::Path::new("run.lock")));
-    assert!(is_lock_metadata_file(std::path::Path::new("lock")));
-    assert!(is_lock_metadata_file(std::path::Path::new("LOCK")));
-    assert!(is_lock_metadata_file(std::path::Path::new(
-        "runs.sqlite-shm"
-    )));
-    assert!(!is_lock_metadata_file(std::path::Path::new("run.sqlite")));
-    assert!(!is_lock_metadata_file(std::path::Path::new(
-        "run.sqlite-wal"
-    )));
-    assert!(!is_lock_metadata_file(std::path::Path::new("engine.log")));
+    // Win32 sharing and byte-range violations may hide lock metadata only.
+    for code in [32, 33] {
+        let error = Error::from_raw_os_error(code);
+        for name in ["daemon.lock", "run.lock", "lock", "LOCK", "runs.sqlite-shm"] {
+            assert!(
+                can_skip_locked_file(Path::new(name), &error),
+                "{name}, {code}"
+            );
+        }
+        for name in ["run.sqlite", "run.sqlite-wal", "engine.log"] {
+            assert!(
+                !can_skip_locked_file(Path::new(name), &error),
+                "{name}, {code}"
+            );
+        }
+    }
+    assert!(!can_skip_locked_file(
+        Path::new("run.lock"),
+        &Error::from(ErrorKind::NotFound)
+    ));
+    assert!(!can_skip_locked_file(
+        Path::new("run.lock"),
+        &Error::from(ErrorKind::PermissionDenied)
+    ));
 }

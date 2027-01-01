@@ -9,10 +9,7 @@ use goodfetch_test_support::TestEnv;
 use serde::Deserialize;
 
 use super::held_under;
-use super::scan::{
-    ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, is_lock_metadata_file,
-    is_windows_lock_or_sharing_error, read_unlocked_ranges,
-};
+use super::scan::{can_skip_locked_file, read_unlocked_ranges};
 
 /// Test support's shared canary search fixture, which its Rust, TypeScript
 /// and Python searches pass too.
@@ -121,52 +118,36 @@ fn a_missing_folder_holds_none() {
 
 #[test]
 fn unlocked_range_reader_skips_locked_region_without_missing_surrounding_bytes() {
-    let mut data = vec![b'.'; 8192];
-    let before = b"before-secret-canary";
-    let after = b"after-secret-canary";
-    data[..before.len()].copy_from_slice(before);
-    data[5000..5000 + after.len()].copy_from_slice(after);
+    use std::io::{Error, ErrorKind};
+    use std::path::Path;
 
-    // Simulate a SQLite `-shm` byte-range lock on bytes 120..128 (`os error 33`).
+    let mut data = vec![0; 12_288];
+    data[..6].copy_from_slice(b"before");
+    data[12_000..12_005].copy_from_slice(b"after");
+
+    let mut interrupted = true;
     let scanned = read_unlocked_ranges(u64::try_from(data.len()).unwrap(), |offset, buf| {
-        let start = usize::try_from(offset).unwrap();
-        let end = (start + buf.len()).min(data.len());
-        if start < 128 && end > 120 {
-            return Err(std::io::Error::from_raw_os_error(ERROR_LOCK_VIOLATION));
+        if std::mem::take(&mut interrupted) {
+            return Err(Error::from(ErrorKind::Interrupted));
         }
-        let n = end - start;
-        buf[..n].copy_from_slice(&data[start..end]);
-        Ok(n)
+        let start = usize::try_from(offset).unwrap();
+        let end = (start + buf.len().min(11)).min(data.len());
+        if start < 5200 && end > 2000 {
+            return Err(Error::from_raw_os_error(33));
+        }
+        buf[..end - start].copy_from_slice(&data[start..end]);
+        Ok(end - start)
     })
     .unwrap();
+    let markers: Vec<_> = scanned.into_iter().filter(|&b| b != 0).collect();
+    assert_eq!(markers, b"beforeafter");
 
-    assert!(scanned.windows(before.len()).any(|w| w == before));
-    assert!(scanned.windows(after.len()).any(|w| w == after));
-
-    // Whole-file locked `run.lock` yields empty bytes rather than aborting the scan.
-    let whole_locked = read_unlocked_ranges(512, |_, _| {
-        Err(std::io::Error::from_raw_os_error(ERROR_LOCK_VIOLATION))
-    })
-    .unwrap();
-    assert_eq!(whole_locked, Vec::<u8>::new());
-
-    assert!(is_windows_lock_or_sharing_error(
-        &std::io::Error::from_raw_os_error(ERROR_SHARING_VIOLATION)
+    // A sharing violation can prevent opening metadata, but cannot justify skipping a read.
+    let sharing = || Error::from_raw_os_error(32);
+    assert!(can_skip_locked_file(
+        Path::new("state/RUN.SQLITE-SHM"),
+        &sharing()
     ));
-    assert!(is_windows_lock_or_sharing_error(
-        &std::io::Error::from_raw_os_error(ERROR_LOCK_VIOLATION)
-    ));
-    assert!(!is_windows_lock_or_sharing_error(&std::io::Error::from(
-        std::io::ErrorKind::NotFound
-    )));
-
-    assert!(is_lock_metadata_file(std::path::Path::new("run.lock")));
-    assert!(is_lock_metadata_file(std::path::Path::new("lock")));
-    assert!(is_lock_metadata_file(std::path::Path::new(
-        "runs.sqlite-shm"
-    )));
-    assert!(!is_lock_metadata_file(std::path::Path::new("run.sqlite")));
-    assert!(!is_lock_metadata_file(std::path::Path::new(
-        "run.sqlite-wal"
-    )));
+    let failure = read_unlocked_ranges(512, |_, _| Err(sharing())).unwrap_err();
+    assert_eq!(failure.raw_os_error(), Some(32));
 }

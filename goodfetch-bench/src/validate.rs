@@ -2785,7 +2785,7 @@ mod tests {
         .unwrap();
         assert_eq!(result.jobs_checked, 2);
         assert!(!result.passed && !result.oracle_ok);
-        assert!(!result.violations.is_empty());
+        assert_ne!(result.violations, Vec::<String>::new());
         assert!(result.violations.iter().all(|v| v.starts_with("job 2: ")));
     }
 

@@ -1623,7 +1623,7 @@ fn replay_verifies_every_shipped_build_before_ranking(#[case] change: &str) {
                 "product" => shipped.product = goodfetch_protocol::catalog::Product::Collie,
                 "version" => {
                     shipped.version =
-                        goodfetch_protocol::connection::ProductVersion::parse("9.0.0").unwrap()
+                        goodfetch_protocol::connection::ProductVersion::parse("9.0.0").unwrap();
                 }
                 "commit" => "a0012345".clone_into(&mut build.commit_sha),
                 "profile" => "debug".clone_into(&mut build.profile),

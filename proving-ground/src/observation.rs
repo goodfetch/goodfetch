@@ -528,6 +528,10 @@ pub(crate) enum Recorded {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RequestId(usize);
 
+/// When the tap handed a batch of bytes to the transport.
+#[derive(Clone, Copy)]
+pub(crate) struct WriteTime(u64);
+
 /// What `GET /observations` serves.
 #[derive(Serialize)]
 struct Document<'a> {
@@ -1142,6 +1146,7 @@ impl Connection {
             let since = record
                 .timing
                 .answered_microseconds
+                .filter(|&answered| answered <= arrived)
                 .unwrap_or(record.timing.arrived_microseconds);
             record.followed_by = Some(NextRequest {
                 sequence,
@@ -1215,12 +1220,23 @@ impl Connection {
         });
     }
 
-    /// Records the status of a request's final answer, as its head leaves.
-    pub(crate) fn answered(&self, request: RequestId, status: u16) {
-        let answered = self.observations.stopwatch.microseconds();
+    pub(crate) fn write_time(&self) -> WriteTime {
+        WriteTime(self.observations.stopwatch.microseconds())
+    }
+
+    /// Only the write that completes the final response head counts.
+    pub(crate) fn answered(&self, request: RequestId, status: u16, written: WriteTime) {
         self.observations.update(request, |record| {
             record.status = Some(status);
-            record.timing.answered_microseconds = Some(answered);
+            record.timing.answered_microseconds = Some(written.0);
+            // A follow-up already logged used the arrival as its baseline.
+            // Keep that baseline only if the two requests really overlapped.
+            if let Some(next) = &mut record.followed_by {
+                let elapsed = written.0.saturating_sub(record.timing.arrived_microseconds);
+                if let Some(gap) = next.after_microseconds.checked_sub(elapsed) {
+                    next.after_microseconds = gap;
+                }
+            }
         });
     }
 }

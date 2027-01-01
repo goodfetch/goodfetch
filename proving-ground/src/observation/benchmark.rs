@@ -758,7 +758,9 @@ mod tests {
     #[test]
     fn robots_coverage_counts_only_successful_gets_before_pages_on_that_origin() {
         let counters = BenchmarkCounters::new(&sample_hosts());
+        let policy = counters.begin("catalog.test", "GET", "/robots.txt");
         counters.record("catalog.test", "GET", "/robots.txt", 200, 0, 0);
+        drop(policy);
         counters.record("1.catalog.test", "GET", "/robots.txt", 503, 0, 0);
         counters.record("1.catalog.test", "HEAD", "/robots.txt", 200, 0, 0);
         let first = counters.begin("catalog.test", "GET", "/sites/1/1");
@@ -777,6 +779,25 @@ mod tests {
         let doc: Value = serde_json::from_slice(&counters.document()).expect("valid JSON");
         assert_eq!(doc["hosts"]["catalog.test"]["robots_200_gets"], 0);
         assert_eq!(doc["peak_inflight"], 0);
+    }
+
+    #[test]
+    fn a_page_started_during_the_policy_request_counts_as_an_uncovered_overlap() {
+        let host = "catalog.test";
+        let counters = BenchmarkCounters::new(&sample_hosts());
+        let policy = counters.begin(host, "GET", "/robots.txt");
+        let page = counters.begin(host, "GET", "/sites/1/1");
+
+        counters.record(host, "GET", "/robots.txt", 200, 0, 0);
+        drop(policy);
+        counters.record(host, "GET", "/sites/1/1", 200, 0, 0);
+        drop(page);
+
+        let doc: Value = serde_json::from_slice(&counters.document()).unwrap();
+        assert_eq!(doc["hosts"][host]["robots_200_gets"], 1);
+        assert_eq!(doc["hosts"][host]["cases_before_robots"], 1);
+        assert_eq!(doc["hosts"][host]["peak_inflight"], 2);
+        assert_eq!(doc["peak_inflight"], 2);
     }
 
     #[test]

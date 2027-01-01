@@ -956,11 +956,8 @@ impl RunTrace {
     ///
     /// Dropping the future never stops a line being written once it was
     /// sent to the writer.
-    pub async fn provenance(&self, mut entry: serde_json::Value) -> io::Result<()> {
-        if !self.logs_provenance() {
-            return Ok(());
-        }
-        self.written_masked(Log::Provenance, &mut entry).await
+    pub async fn provenance(&self, entry: serde_json::Value) -> io::Result<()> {
+        self.provenance_with(|| entry).await
     }
 
     /// Appends `entry`, one Human pause record (ADRs 0102 and 0113), as a line

@@ -117,55 +117,48 @@ pub async fn record_tier(
     } else {
         encoding
     };
-    if !trace.logs_provenance() {
-        return encoding;
-    }
-    let mut entry = serde_json::json!({
-        "action": FETCH_TIER_ACTION,
-        "crawl_request_id": request_id,
-        "label": label,
-        "tier": tier.tier,
-        "chosen": tier.chosen,
-    });
-    if let Some(forced_by) = tier.forced_by {
-        entry["forced_by"] = serde_json::json!(forced_by);
-    }
-    if let Some(encoding) = &encoding {
-        entry["encoding"] = serde_json::json!(encoding.encoding);
-        if let Some(source) = encoding.source {
-            entry["encoding_source"] = serde_json::json!(source);
-        }
-    }
-    if let Some(call) = &tier.call {
-        entry["call"] = serde_json::json!(call);
-        if call == ENCODING_CALL && encoding.is_none() {
-            entry["encoding_source"] = serde_json::json!(EncodingSource::Detected);
-        }
-    }
-    if let Some(calls_sent_on) = &tier.calls_sent_on {
-        entry["calls_sent_on"] = serde_json::json!(calls_sent_on);
-    }
-    if let Some(origin) = origin {
-        entry["origin"] = serde_json::json!(origin);
-    }
-    if no_wall_test {
-        entry["no_wall_test"] = serde_json::json!(true);
-    }
-    provenance(trace, entry).await;
+    trace
+        .provenance_with(|| {
+            let mut entry = serde_json::json!({
+                "action": FETCH_TIER_ACTION,
+                "crawl_request_id": request_id,
+                "label": label,
+                "tier": tier.tier,
+                "chosen": tier.chosen,
+            });
+            if let Some(forced_by) = tier.forced_by {
+                entry["forced_by"] = serde_json::json!(forced_by);
+            }
+            if let Some(encoding) = &encoding {
+                entry["encoding"] = serde_json::json!(encoding.encoding);
+                if let Some(source) = encoding.source {
+                    entry["encoding_source"] = serde_json::json!(source);
+                }
+            }
+            if let Some(call) = &tier.call {
+                entry["call"] = serde_json::json!(call);
+                if call == ENCODING_CALL && encoding.is_none() {
+                    entry["encoding_source"] = serde_json::json!(EncodingSource::Detected);
+                }
+            }
+            if let Some(calls_sent_on) = &tier.calls_sent_on {
+                entry["calls_sent_on"] = serde_json::json!(calls_sent_on);
+            }
+            if let Some(origin) = origin {
+                entry["origin"] = serde_json::json!(origin);
+            }
+            if no_wall_test {
+                entry["no_wall_test"] = serde_json::json!(true);
+            }
+            entry
+        })
+        .await
+        .unwrap_or_else(warn_provenance);
     encoding
 }
 
-/// Records `entry`, one Provenance entry of a Run, such as of a request
-/// a fetch tier sent for it, as a line of `trace`, its Run trace's
-/// Provenance log; a line that cannot be written is logged and lost.
-///
-/// # Cancel safety
-///
-/// Dropping the future never stops a line being written once it began.
-async fn provenance(trace: &RunTrace, entry: serde_json::Value) {
-    if let Err(error) = trace.provenance(entry).await {
-        tracing::warn!(%error, "a Provenance entry of the Run trace cannot be written");
-    }
+fn warn_provenance(error: std::io::Error) {
+    tracing::warn!(%error, "a Provenance entry of the Run trace cannot be written");
 }
 
 /// Provenance's action for a race of a crawl request's tiers.
@@ -224,24 +217,29 @@ pub struct Race<'a> {
 ///
 /// Dropping the future never stops the line being written once it began.
 pub async fn record_race(trace: &RunTrace, race: &Race<'_>) {
-    let first = race.first_sent_on.as_str();
-    let winner = if race.first == RaceEnd::Won {
-        Some(first)
-    } else if race.navigation == RaceEnd::Won {
-        Some(FetchTier::Browser.as_str())
-    } else {
-        None
-    };
-    let mut entry = serde_json::json!({
-        "action": TIER_RACE_ACTION,
-        "crawl_request_id": race.request_id,
-        "label": race.label,
-        "after_ms": u64::try_from(race.after.as_millis()).unwrap_or(u64::MAX),
-        "navigation": race.navigation.as_str(),
-        "winner": winner,
-    });
-    entry[first] = serde_json::Value::from(race.first.as_str());
-    provenance(trace, entry).await;
+    trace
+        .provenance_with(|| {
+            let first = race.first_sent_on.as_str();
+            let winner = if race.first == RaceEnd::Won {
+                Some(first)
+            } else if race.navigation == RaceEnd::Won {
+                Some(FetchTier::Browser.as_str())
+            } else {
+                None
+            };
+            let mut entry = serde_json::json!({
+                "action": TIER_RACE_ACTION,
+                "crawl_request_id": race.request_id,
+                "label": race.label,
+                "after_ms": u64::try_from(race.after.as_millis()).unwrap_or(u64::MAX),
+                "navigation": race.navigation.as_str(),
+                "winner": winner,
+            });
+            entry[first] = serde_json::Value::from(race.first.as_str());
+            entry
+        })
+        .await
+        .unwrap_or_else(warn_provenance);
 }
 
 /// Refuses a `fetch.redirect.max` outside 1 to 19, as many redirects as

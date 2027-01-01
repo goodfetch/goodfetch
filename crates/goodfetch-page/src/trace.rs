@@ -23,9 +23,7 @@ use crate::browser_run::BrowserRun;
 ///
 /// Dropping the future never stops a line being written once it began.
 pub async fn provenance(trace: &RunTrace, entry: serde_json::Value) {
-    if let Err(error) = trace.provenance(entry).await {
-        tracing::warn!(%error, "a Provenance entry of the Run trace cannot be written");
-    }
+    provenance_with(trace, || entry).await;
 }
 
 /// Records a Provenance entry built lazily by `build` in `trace`, skipping

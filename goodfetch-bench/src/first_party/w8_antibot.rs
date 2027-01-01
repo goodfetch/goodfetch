@@ -293,6 +293,7 @@ pub(super) fn execute_collie_w8_trial(
     spec: &AdapterTrialSpec,
     pg_addr: SocketAddr,
     ablation_row: CollieRow,
+    teardown: &mut Option<MicroError>,
 ) -> Result<AdapterTrialOutput, MicroError> {
     let started = Instant::now();
     let label = "compare/collie/w8-antibot";
@@ -312,6 +313,7 @@ pub(super) fn execute_collie_w8_trial(
                 Some(&browsers_root),
                 label,
                 super::shutdown::Budget::new(started, spec.timeout_ms),
+                teardown,
                 |stdout, stdin| {
                     drive_w8_fresh_connection(
                         stdout, stdin, "collie", &run_id, &prepared, started, label,
@@ -341,7 +343,7 @@ pub(super) fn execute_collie_w8_trial(
                     )
                 },
             )
-            .and_then(super::shutdown::Reply::checked)?;
+            .and_then(|reply| reply.record(teardown))?;
             let launched = super::linked_browser_launched(&work, 0);
             (items, first_ms, last_ms, launched)
         };
@@ -362,6 +364,7 @@ pub(super) fn execute_foxhound_w8_cold(
     spec: &AdapterTrialSpec,
     pg_addr: SocketAddr,
     started: Instant,
+    teardown: &mut Option<MicroError>,
 ) -> Result<AdapterTrialOutput, super::FoxhoundTrialError> {
     let label = "compare/foxhound/w8-antibot";
     let browsers_root = super::resolve_verified_first_party_browsers_path(spec, label)?;
@@ -386,6 +389,7 @@ pub(super) fn execute_foxhound_w8_cold(
                 Some(&browsers_root),
                 label,
                 super::shutdown::Budget::new(started, spec.timeout_ms),
+                teardown,
                 |stdout, stdin| {
                     drive_w8_fresh_connection(
                         stdout, stdin, "foxhound", &run_id, &prepared, started, label,
@@ -403,6 +407,7 @@ pub(super) fn execute_foxhound_w8_cold(
                 Some(&browsers_root),
                 label,
                 super::shutdown::Budget::new(started, spec.timeout_ms),
+                teardown,
                 |stdout, stdin| {
                     drive_w8_fresh_connection(
                         stdout, stdin, "foxhound", &run_id, &prepared, started, label,
@@ -448,7 +453,7 @@ pub(super) fn execute_foxhound_w8_cold(
                     )
                 },
             )
-            .and_then(super::shutdown::Reply::checked)?;
+            .and_then(|reply| reply.record(teardown))?;
             let launched = super::linked_browser_launched(&work, 0);
             (items, first_ms, last_ms, launched)
         }

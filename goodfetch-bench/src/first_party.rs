@@ -20,7 +20,7 @@ mod trial_settings;
 mod w8_antibot;
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, Write as _};
 use std::net::SocketAddr;
@@ -44,7 +44,7 @@ use goodfetch_test_support::CountingVfs;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite, BufReader};
+use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, BufReader};
 use tokio::task::JoinSet;
 use url::Url;
 
@@ -120,7 +120,10 @@ where
         let outcome = drive(reader, writer).await;
         drop(dialer);
         let exit = budget.join(&mut server, label).await;
-        outcome.map(|value| shutdown::Reply { value, exit })
+        Ok(shutdown::Reply {
+            result: outcome,
+            exit,
+        })
     })
 }
 
@@ -718,9 +721,10 @@ impl WarmTrialError {
     // Only the transport and framing failures prevent another job on this session.
     fn rpc(error: impl Into<FoxhoundTrialError>) -> Self {
         let error = error.into();
-        match error.source {
-            MicroError::Io { .. } | MicroError::Json { .. } => Self::Interrupted(error.source),
-            _ => Self::Job(error),
+        if shutdown::interrupted(&error.source) {
+            Self::Interrupted(error.source)
+        } else {
+            Self::Job(error)
         }
     }
 }
@@ -864,7 +868,7 @@ struct PersistentAttachedFoxhound {
     lines: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
     writer: tokio::process::ChildStdin,
     next_rpc_id: u64,
-    stderr_tasks: JoinSet<Vec<u8>>,
+    stderr: shutdown::StderrTail,
 }
 
 impl PersistentAttachedFoxhound {
@@ -883,7 +887,7 @@ impl PersistentAttachedFoxhound {
         }
         let effective_browsers = isolated_browsers_path(home.path(), browsers_path);
         let runtime = build_foxhound_runtime(label)?;
-        let (child, engine_process, lines, writer, next_rpc_id, stderr_tasks) =
+        let (child, engine_process, lines, writer, next_rpc_id, stderr) =
             runtime.block_on(async {
                 let mut spawned = spawn_attached_engine_child(
                     bin,
@@ -899,7 +903,6 @@ impl PersistentAttachedFoxhound {
                 {
                     let _ = spawned.child.kill().await;
                     let _ = spawned.child.wait().await;
-                    spawned.stderr_tasks.shutdown().await;
                     return Err(err);
                 }
                 Ok::<_, MicroError>((
@@ -908,7 +911,7 @@ impl PersistentAttachedFoxhound {
                     lines,
                     spawned.stdin,
                     next_rpc_id,
-                    spawned.stderr_tasks,
+                    spawned.stderr,
                 ))
             })?;
         Ok(Self {
@@ -923,7 +926,7 @@ impl PersistentAttachedFoxhound {
             lines,
             writer,
             next_rpc_id,
-            stderr_tasks,
+            stderr,
         })
     }
 }
@@ -1602,7 +1605,12 @@ fn execute_foxhound_inner(
         let pg_addr: SocketAddr = spec.proving_ground_addr.parse().map_err(|err| {
             MicroError::InvalidArgument(format!("invalid proving_ground_addr: {err}"))
         })?;
-        return w8_antibot::execute_foxhound_w8_cold(spec, pg_addr, started);
+        return w8_antibot::execute_foxhound_w8_cold(
+            spec,
+            pg_addr,
+            started,
+            &mut trial.teardown_error,
+        );
     }
     let prep = prepare_foxhound_trial(spec, &mut ChromeVersionCache::default())?;
     let home = TempDir::new().map_err(|source| MicroError::Io {
@@ -2066,7 +2074,7 @@ fn run_foxhound_linked_crawl_with_mode(
             )
         },
     );
-    let outcome = crawl_res.map(|reply| reply.record(&mut trial.teardown_error));
+    let outcome = crawl_res.and_then(|reply| reply.record(&mut trial.teardown_error));
     foxhound_output::linked(outcome, &work, 0)
 }
 
@@ -2096,8 +2104,6 @@ pub(super) fn spec_shipped_bin(
     Ok(Some(path))
 }
 
-const MAX_ATTACHED_STDERR_BYTES: usize = 4 * 1024;
-
 fn is_goodfetch_env_key(key: &OsStr) -> bool {
     let bytes = key.as_encoded_bytes();
     let prefix = DEPLOYMENT_PREFIX.as_bytes();
@@ -2109,32 +2115,6 @@ fn is_goodfetch_env_key(key: &OsStr) -> bool {
     } else {
         head == prefix
     }
-}
-
-async fn read_bounded_tail<R: AsyncRead + Unpin>(mut reader: R, max_bytes: usize) -> Vec<u8> {
-    if max_bytes == 0 {
-        return Vec::new();
-    }
-    let mut tail = VecDeque::with_capacity(max_bytes);
-    let mut buf = [0u8; 1024];
-    loop {
-        match reader.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                if n >= max_bytes {
-                    tail.clear();
-                    tail.extend(&buf[n - max_bytes..n]);
-                } else {
-                    let overflow = (tail.len() + n).saturating_sub(max_bytes);
-                    if overflow > 0 {
-                        tail.drain(..overflow);
-                    }
-                    tail.extend(&buf[..n]);
-                }
-            }
-        }
-    }
-    Vec::from(tail)
 }
 
 fn append_attached_stderr(err: MicroError, label: &str, stderr_tail: &str) -> MicroError {
@@ -2159,6 +2139,7 @@ fn run_attached_engine<T, F, Fut>(
     browsers_path: Option<&Path>,
     label: &str,
     budget: shutdown::Budget,
+    teardown: &mut Option<MicroError>,
     drive: F,
 ) -> Result<T, MicroError>
 where
@@ -2173,7 +2154,7 @@ where
         budget,
         |stdout, stdin, _| drive(stdout, stdin),
     )
-    .and_then(shutdown::Reply::checked)
+    .and_then(|reply| reply.record(teardown))
     .map(|run| run.value)
 }
 
@@ -2182,7 +2163,7 @@ struct SpawnedAttachedEngine {
     identity: ProcessStartIdentity,
     stdin: tokio::process::ChildStdin,
     stdout: tokio::process::ChildStdout,
-    stderr_tasks: JoinSet<Vec<u8>>,
+    stderr: shutdown::StderrTail,
 }
 
 fn spawn_attached_engine_child(
@@ -2243,14 +2224,13 @@ fn spawn_attached_engine_child(
             brick: label.to_owned(),
             detail: format!("attached `{}` stderr unavailable", bin.display()),
         })?;
-    let mut stderr_tasks = JoinSet::new();
-    stderr_tasks.spawn(read_bounded_tail(stderr, MAX_ATTACHED_STDERR_BYTES));
+    let stderr = shutdown::StderrTail::start(stderr);
     Ok(SpawnedAttachedEngine {
         child,
         identity,
         stdin,
         stdout,
-        stderr_tasks,
+        stderr,
     })
 }
 
@@ -2274,28 +2254,35 @@ where
     budget.drive(build_foxhound_runtime(label)?, async {
         let mut spawned = spawn_attached_engine_child(bin, home_dir, browsers_path, label)?;
         let outcome = drive(spawned.stdout, spawned.stdin, spawned.identity.pid).await;
-        let exit = if outcome.is_err() {
+        let interrupted = outcome.as_ref().is_err_and(shutdown::interrupted);
+        let exit = if interrupted {
+            // A lost frame can force us to kill the worker. That induced
+            // exit is not an independent shutdown failure.
             budget.terminate(&mut spawned.child).await;
             Ok(())
         } else {
             budget.wait(&mut spawned.child, label).await
         };
         let stderr_bytes = if outcome.is_err() || exit.is_err() {
-            budget.stderr(&mut spawned.stderr_tasks).await
+            spawned.stderr.finish(budget).await
         } else {
             Vec::new()
         };
         let stderr_text = String::from_utf8_lossy(&stderr_bytes);
         let diagnostic = |error| append_attached_stderr(error, label, stderr_text.trim());
-        // A failed exchange can itself trigger the kill above. Only an
-        // independently observed late failure is a teardown error.
-        let value = outcome.map_err(diagnostic)?;
+        let exit = if outcome.is_ok() {
+            exit.map_err(diagnostic)
+        } else {
+            exit
+        };
         Ok(shutdown::Reply {
-            value: AttachedEngineOutcome {
-                value,
-                identity: spawned.identity,
-            },
-            exit: exit.map_err(diagnostic),
+            result: outcome
+                .map_err(diagnostic)
+                .map(|value| AttachedEngineOutcome {
+                    value,
+                    identity: spawned.identity,
+                }),
+            exit,
         })
     })
 }
@@ -2502,7 +2489,7 @@ fn run_foxhound_attached_crawl_with_mode(
             foxhound_rpc::cold(stdout, stdin, start_url, settings, drain_mode, trial, label)
         },
     )
-    .map(|reply| reply.record(&mut trial.teardown_error))
+    .and_then(|reply| reply.record(&mut trial.teardown_error))
 }
 
 mod foxhound_rpc {
@@ -2828,7 +2815,8 @@ fn execute_collie_trial(
     chrome: &mut ChromeVersionCache,
 ) -> AdapterTrialOutput {
     let started = Instant::now();
-    match execute_collie_inner(spec, started, chrome) {
+    let mut teardown = None;
+    let mut output = match execute_collie_inner(spec, started, chrome, &mut teardown) {
         Ok(mut out) => {
             out.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
             if let Some(timing) = out.delivery_timing.as_mut() {
@@ -2852,13 +2840,16 @@ fn execute_collie_trial(
             container_pod: None,
             http_client: None,
         },
-    }
+    };
+    shutdown::annotate(&mut output, teardown);
+    output
 }
 
 fn execute_collie_inner(
     spec: &AdapterTrialSpec,
     started: Instant,
     chrome: &mut ChromeVersionCache,
+    teardown: &mut Option<MicroError>,
 ) -> Result<AdapterTrialOutput, MicroError> {
     let pg_addr: SocketAddr = spec.proving_ground_addr.parse().map_err(|err| {
         MicroError::InvalidArgument(format!("invalid proving_ground_addr: {err}"))
@@ -2871,18 +2862,19 @@ fn execute_collie_inner(
             pg_addr,
             cfg.ablation_row,
             shutdown::Budget::new(started, spec.timeout_ms),
+            teardown,
         );
     }
 
     if crate::antibot_w8::is_w8_scenario(&spec.scenario) {
-        return w8_antibot::execute_collie_w8_trial(spec, pg_addr, cfg.ablation_row);
+        return w8_antibot::execute_collie_w8_trial(spec, pg_addr, cfg.ablation_row, teardown);
     }
 
     if spec.scenario == "browser" {
-        return execute_collie_browser(spec, pg_addr, cfg.ablation_row, started, chrome);
+        return execute_collie_browser(spec, pg_addr, cfg.ablation_row, started, chrome, teardown);
     }
 
-    execute_collie_extraction(spec, pg_addr, cfg.ablation_row, started, chrome)
+    execute_collie_extraction(spec, pg_addr, cfg.ablation_row, started, chrome, teardown)
 }
 
 fn collie_browser_item(delivery: ColliePageDelivery, browser: &BrowserObservation) -> AdapterItem {
@@ -2911,6 +2903,7 @@ fn execute_collie_browser(
     row: CollieRow,
     started: Instant,
     chrome: &mut ChromeVersionCache,
+    teardown: &mut Option<MicroError>,
 ) -> Result<AdapterTrialOutput, MicroError> {
     let label = "compare/collie/browser";
     let (browsers_root, version) = verified_first_party_browser(spec, label, chrome)?;
@@ -2932,7 +2925,6 @@ fn execute_collie_browser(
             (item, first, browser)
         }
     };
-    let mut teardown = None;
     let ((item, first, browser), engine_process, digests) = if let Some(shipped_bin) =
         spec_shipped_bin(spec, label)?
     {
@@ -2954,7 +2946,7 @@ fn execute_collie_browser(
                 )
             },
         )?;
-        let run = run.record(&mut teardown);
+        let run = run.record(teardown)?;
         (run.value, run.identity, None)
     } else {
         let (engine, work, vfs) = build_linked_collie_engine(label)?;
@@ -2978,7 +2970,7 @@ fn execute_collie_browser(
             },
         )?;
         (
-            value.record(&mut teardown),
+            value.record(teardown)?,
             driver.clone(),
             Some(work.read(Row::CacheDigests)),
         )
@@ -3007,9 +2999,7 @@ fn execute_collie_browser(
         sandbox: browser.sandbox,
         chrome_version: Some(version),
     };
-    let mut output = collie_browser_output(item, first, elapsed_ms, lifetime);
-    shutdown::annotate(&mut output, teardown);
-    Ok(output)
+    Ok(collie_browser_output(item, first, elapsed_ms, lifetime))
 }
 
 fn collie_browser_output(
@@ -3082,6 +3072,7 @@ fn execute_collie_extraction(
     ablation_row: CollieRow,
     started: Instant,
     chrome: &mut ChromeVersionCache,
+    teardown: &mut Option<MicroError>,
 ) -> Result<AdapterTrialOutput, MicroError> {
     let label = "compare/collie/extraction";
     let read = match (spec.guarantee_axis, ExtractionFormat::from_spec(spec)?) {
@@ -3098,7 +3089,6 @@ fn execute_collie_extraction(
         source,
     })?;
     BrowserHomeSettings::from_spec(spec)?.write_to(home_dir.path())?;
-    let mut teardown = None;
     let ((items, timing), browser_launched) =
         if let Some(shipped_bin) = spec_shipped_bin(spec, label)? {
             let items = run_attached_engine_with_identity(
@@ -3111,7 +3101,7 @@ fn execute_collie_extraction(
                     collie_extraction::drive(stdout, stdin, &urls, &settings, read, started, label)
                 },
             )?;
-            let items = items.record(&mut teardown).value;
+            let items = items.record(teardown)?.value;
             let launched = !items.0.is_empty();
             (items, launched)
         } else {
@@ -3131,11 +3121,11 @@ fn execute_collie_extraction(
                 },
             )?;
             let launched = linked_browser_launched(&work, 0);
-            (items.record(&mut teardown), launched)
+            (items.record(teardown)?, launched)
         };
     let pages_fetched = items.iter().filter(|item| item.status == 200).count() as u64;
     let ok = pages_fetched == spec.expected_pages && items.len() as u64 == spec.expected_pages;
-    let mut output = AdapterTrialOutput {
+    Ok(AdapterTrialOutput {
         ok,
         error: if ok {
             None
@@ -3157,9 +3147,7 @@ fn execute_collie_extraction(
         teardown_error: None,
         container_pod: None,
         http_client: None,
-    };
-    shutdown::annotate(&mut output, teardown);
-    Ok(output)
+    })
 }
 
 mod collie_extraction {
@@ -4096,6 +4084,7 @@ mod tests {
             Some(&browsers_dir),
             "test-env-with-browsers",
             shutdown::Budget::new(Instant::now(), 10_000),
+            &mut None,
             read_stdout_lines,
         )
         .expect("run_attached_engine with browsers_path succeeds");
@@ -4115,6 +4104,7 @@ mod tests {
             None,
             "test-env-without-browsers",
             shutdown::Budget::new(Instant::now(), 10_000),
+            &mut None,
             read_stdout_lines,
         )
         .expect("run_attached_engine without browsers_path succeeds");
@@ -4144,6 +4134,7 @@ mod tests {
             None,
             "test-stderr-early-exit",
             shutdown::Budget::new(Instant::now(), 10_000),
+            &mut None,
             |stdout, _stdin| async move {
                 let mut lines = BufReader::new(stdout).lines();
                 if lines
@@ -4186,6 +4177,7 @@ mod tests {
             None,
             "test-stderr-bounded",
             shutdown::Budget::new(Instant::now(), 10_000),
+            &mut None,
             |stdout, _stdin| async move {
                 let mut lines = BufReader::new(stdout).lines();
                 let _ = lines.next_line().await;

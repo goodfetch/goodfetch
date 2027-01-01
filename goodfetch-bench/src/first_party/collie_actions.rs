@@ -145,6 +145,7 @@ pub(super) fn execute_collie_actions_trial(
     pg_addr: SocketAddr,
     ablation_row: CollieRow,
     budget: super::shutdown::Budget,
+    teardown: &mut Option<MicroError>,
 ) -> Result<AdapterTrialOutput, MicroError> {
     let label = "compare/collie/actions";
     let browsers_root = super::resolve_verified_first_party_browsers_path(spec, label)?;
@@ -194,7 +195,6 @@ pub(super) fn execute_collie_actions_trial(
         .join(COLLIE_ACTIONS_RUN_ID)
         .join(RUN_TRACE_PROVENANCE);
 
-    let mut teardown = None;
     let (page_outcomes, cdp_commands) =
         if let Some(shipped_bin) = super::spec_shipped_bin(spec, label)? {
             let outcomes = super::run_attached_engine_with_identity(
@@ -215,7 +215,7 @@ pub(super) fn execute_collie_actions_trial(
                     )
                 },
             )?;
-            (outcomes.record(&mut teardown).value, None)
+            (outcomes.record(teardown)?.value, None)
         } else {
             let (engine, work, vfs) = super::build_linked_collie_engine(label)?;
             let deps = super::build_linked_engine_deps(
@@ -246,7 +246,7 @@ pub(super) fn execute_collie_actions_trial(
             )?;
             let cdp_count = work.read(Row::CdpEncodes);
             (
-                outcomes.record(&mut teardown),
+                outcomes.record(teardown)?,
                 (cdp_count > 0).then_some(cdp_count),
             )
         };
@@ -275,7 +275,7 @@ pub(super) fn execute_collie_actions_trial(
         })
         .collect();
 
-    let mut output = AdapterTrialOutput {
+    Ok(AdapterTrialOutput {
         ok: true,
         error: None,
         pages_fetched: pages_ran,
@@ -301,9 +301,7 @@ pub(super) fn execute_collie_actions_trial(
         teardown_error: None,
         container_pod: None,
         http_client: None,
-    };
-    super::shutdown::annotate(&mut output, teardown);
-    Ok(output)
+    })
 }
 
 fn parse_guard_mode(spec: &AdapterTrialSpec) -> CollieGuardMode {

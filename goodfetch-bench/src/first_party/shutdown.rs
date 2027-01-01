@@ -1,10 +1,11 @@
 //! A complete RPC reply does not guarantee that the engine exited cleanly.
 //! The driver waits for its own children before the outer containment check.
 
+use std::collections::VecDeque;
 use std::io::Write as _;
 use std::time::{Duration, Instant};
 
-use tokio::io::AsyncWriteExt as _;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::Child;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
@@ -16,23 +17,23 @@ use super::{
 
 const GRACE: Duration = Duration::from_secs(2);
 
-/// An RPC can finish before its worker reports a late failure. Keep the
-/// complete reply until its owner has recorded both parts of the outcome.
+/// A matching RPC rejection is a reply, too. Record the independent
+/// shutdown outcome before propagating either kind of job result.
 #[must_use]
 pub(super) struct Reply<T> {
-    pub(super) value: T,
+    pub(super) result: Result<T, MicroError>,
     pub(super) exit: Result<(), MicroError>,
 }
 
 impl<T> Reply<T> {
-    pub(super) fn checked(self) -> Result<T, MicroError> {
-        self.exit.map(|()| self.value)
-    }
-
-    pub(super) fn record(self, error: &mut Option<MicroError>) -> T {
+    pub(super) fn record(self, error: &mut Option<MicroError>) -> Result<T, MicroError> {
         *error = self.exit.err();
-        self.value
+        self.result
     }
+}
+
+pub(super) fn interrupted(error: &MicroError) -> bool {
+    matches!(error, MicroError::Io { .. } | MicroError::Json { .. })
 }
 
 pub(super) fn annotate(output: &mut super::AdapterTrialOutput, error: Option<MicroError>) {
@@ -59,6 +60,40 @@ fn check_exit(
             brick: label.to_owned(),
             detail: format!("engine exited with {status}"),
         })
+    }
+}
+
+/// Keep the last bytes with the owner. A descendant can keep the write end
+/// open after the worker exits, so EOF cannot be the only way to get them.
+pub(super) struct StderrTail {
+    reader: JoinSet<()>,
+    bytes: tokio::sync::watch::Receiver<VecDeque<u8>>,
+}
+
+impl StderrTail {
+    pub(super) fn start(mut stream: tokio::process::ChildStderr) -> Self {
+        const LIMIT: usize = 4096;
+        let (sender, bytes) = tokio::sync::watch::channel(VecDeque::with_capacity(LIMIT));
+        let mut reader = JoinSet::new();
+        reader.spawn(async move {
+            let mut buf = [0; 1024];
+            while let Ok(n) = stream.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                sender.send_modify(|tail| {
+                    let overflow = (tail.len() + n).saturating_sub(LIMIT);
+                    tail.drain(..overflow);
+                    tail.extend(&buf[..n]);
+                });
+            }
+        });
+        Self { reader, bytes }
+    }
+
+    pub(super) async fn finish(mut self, budget: Budget) -> Vec<u8> {
+        let _ = timeout(budget.grace(), self.reader.join_next()).await;
+        self.bytes.borrow().iter().copied().collect()
     }
 }
 
@@ -164,15 +199,6 @@ impl Budget {
         }
     }
 
-    pub(super) async fn stderr(self, tasks: &mut JoinSet<Vec<u8>>) -> Vec<u8> {
-        if let Ok(Some(Ok(bytes))) = timeout(self.grace(), tasks.join_next()).await {
-            bytes
-        } else {
-            tasks.abort_all();
-            Vec::new()
-        }
-    }
-
     pub(super) fn handled(
         self,
         mut command: tokio::process::Command,
@@ -189,16 +215,13 @@ impl Budget {
                         context: format!("spawning TypeScript handled program for {label}"),
                         source,
                     })?;
-            let mut tasks = JoinSet::new();
-            if let Some(stderr) = child.stderr.take() {
-                tasks.spawn(super::read_bounded_tail(
-                    stderr,
-                    super::MAX_ATTACHED_STDERR_BYTES,
-                ));
-            }
+            let stderr = child.stderr.take().map(StderrTail::start);
             let result = self.wait_for_output(&mut child, output, label).await;
             if let Err(error) = result {
-                let bytes = self.stderr(&mut tasks).await;
+                let bytes = match stderr {
+                    Some(tail) => tail.finish(self).await,
+                    None => Vec::new(),
+                };
                 let tail = String::from_utf8_lossy(&bytes);
                 return Err(MicroError::WorkerFailed {
                     brick: label.to_owned(),
@@ -248,9 +271,16 @@ impl Session for PersistentAttachedFoxhound {
         drop(self.writer);
         let budget = Budget::session_end();
         budget.drive(self.runtime, async {
-            let result = budget.wait(&mut self.child, "warm Attached Foxhound").await;
-            self.stderr_tasks.abort_all();
-            result
+            let label = "warm Attached Foxhound";
+            if let Err(error) = budget.wait(&mut self.child, label).await {
+                let bytes = self.stderr.finish(budget).await;
+                return Err(super::append_attached_stderr(
+                    error,
+                    label,
+                    String::from_utf8_lossy(&bytes).trim(),
+                ));
+            }
+            Ok(())
         })
     }
 }
@@ -321,7 +351,7 @@ impl Drop for FoxhoundWarmRunner {
 mod tests {
     use super::*;
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_linked_server_stalled_after_delivery_is_cancelled() {
         let mut server = LinkedServer::new();
         server.spawn(std::future::pending());
@@ -329,8 +359,11 @@ mod tests {
             .join(&mut server, "stalled")
             .await;
         let mut failure = None;
-        let reply = Reply { value: 17, exit };
-        assert_eq!(reply.record(&mut failure), 17);
+        let reply = Reply {
+            result: Ok(17),
+            exit,
+        };
+        assert_eq!(reply.record(&mut failure).unwrap(), 17);
         let Some(MicroError::WorkerFailed { brick, detail }) = failure else {
             panic!("expected failed shutdown");
         };
@@ -339,16 +372,40 @@ mod tests {
         assert!(server.is_empty());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_linked_rejection_and_failed_join_preserve_both_causes() {
+        let mut server = LinkedServer::new();
+        server.spawn(async { Err(goodfetch_engine::AttachedFailure::Panicked) });
+        let mut failure = None;
+        let reply = Reply {
+            result: Err::<(), _>(MicroError::WorkerFailed {
+                brick: "rejected".to_owned(),
+                detail: "run.finish refused".to_owned(),
+            }),
+            exit: Budget::session_end().join(&mut server, "linked test").await,
+        };
+        let Err(MicroError::WorkerFailed { detail, .. }) = reply.record(&mut failure) else {
+            panic!("expected the job rejection");
+        };
+        assert_eq!(detail, "run.finish refused");
+        let Some(MicroError::WorkerFailed { brick, detail }) = failure else {
+            panic!("expected the independent shutdown error");
+        };
+        assert_eq!(brick, "linked test");
+        assert!(detail.contains("panic"));
+        assert!(server.is_empty());
+    }
+
     #[tokio::test]
     async fn a_linked_server_failure_reaches_the_driver_after_the_final_reply() {
         let mut server = LinkedServer::new();
         server.spawn(async { Err(goodfetch_engine::AttachedFailure::Panicked) });
         let reply = Reply {
-            value: "article",
+            result: Ok("article"),
             exit: Budget::session_end().join(&mut server, "linked test").await,
         };
         let mut failure = None;
-        assert_eq!(reply.record(&mut failure), "article");
+        assert_eq!(reply.record(&mut failure).unwrap(), "article");
         let Some(MicroError::WorkerFailed { brick, detail }) = failure else {
             panic!("expected a failed server exit");
         };

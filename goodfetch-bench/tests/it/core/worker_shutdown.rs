@@ -91,6 +91,117 @@ fn raw() -> Vec<Exchange> {
     script
 }
 
+// Hold a duplicate after the worker exits. The driver has to return its
+// already-read diagnostic even though it cannot receive EOF on stderr.
+#[cfg(target_os = "linux")]
+#[rstest::rstest]
+#[case::attached("raw", RAW, raw())]
+#[case::handled("handled", ARTICLE, vec![handled()])]
+fn late_exit_keeps_the_stderr_suffix_while_another_writer_is_open(
+    #[case] scenario: &str,
+    #[case] url: &str,
+    #[case] script: Vec<Exchange>,
+) {
+    use std::os::unix::net::UnixDatagram;
+    use std::time::Duration;
+
+    let env = TestEnv::new();
+    let (driver, spec) = scripted_driver(&env, scenario, url, &script, 17);
+    let listener = UnixDatagram::bind(env.folder().join("hold-stderr")).unwrap();
+    listener
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let result = std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            let mut pid = [0; 4];
+            let (n, from) = listener.recv_from(&mut pid).unwrap();
+            assert_eq!(n, pid.len());
+            let pid = u32::from_be_bytes(pid);
+            let handle = fs::OpenOptions::new()
+                .write(true)
+                .open(format!("/proc/{pid}/fd/2"))
+                .unwrap();
+            listener
+                .send_to(b"ok", from.as_pathname().unwrap())
+                .unwrap();
+            handle
+        });
+        let result = cold(&env, driver, &spec, FOXHOUND);
+        drop(writer.join().unwrap());
+        result
+    });
+    assert!(!result.ok);
+    assert_eq!(result.pages_fetched, 1);
+    assert_eq!(result.items[0].url, url);
+    let detail = result.teardown_error.unwrap();
+    assert!(detail.contains("17"), "{detail}");
+    assert!(detail.contains("late-failure"), "{detail}");
+    assert!(!detail.contains("discarded-prefix"));
+    assert!(result.error.unwrap().contains(&detail));
+}
+
+#[rstest::rstest]
+#[case::ordinary(0, false, None)]
+#[case::late_exit(17, false, Some("17"))]
+#[case::stalled(0, true, Some("shutdown"))]
+fn a_rejected_finish_keeps_its_own_diagnostic_and_the_worker_exit(
+    #[case] exit_code: u8,
+    #[case] hold: bool,
+    #[case] expected_shutdown: Option<&str>,
+) {
+    let env = TestEnv::new();
+    let [start, _, _] = crawl_for("compare-layer3");
+    let script = [
+        hello(),
+        start,
+        (
+            "run.finish",
+            json!({"error":{"code":-32000, "message":"fixture refused finish"}}),
+        ),
+    ];
+    let (driver, spec) = scripted_driver(&env, "raw", RAW, &script, exit_code);
+    if hold {
+        fs::write(env.folder().join("hold"), "12").unwrap();
+    }
+    let result = cold(&env, driver, &spec, FOXHOUND);
+    assert!(!result.ok);
+    assert_eq!(result.pages_fetched, 0);
+    assert!(result.items.is_empty());
+    assert_eq!(
+        result.http_client.unwrap().settings.request_timeout_ms,
+        Some(41_500)
+    );
+    let error = result.error.unwrap();
+    assert!(error.contains("fixture refused finish"), "{error}");
+    if let Some(why) = expected_shutdown {
+        let detail = result.teardown_error.expect("independent engine failure");
+        assert!(detail.contains(why), "{detail}");
+        assert!(error.contains(&detail), "{error}");
+    } else {
+        assert_eq!(result.teardown_error, None);
+    }
+    assert_eq!(
+        fs::read_to_string(env.folder().join("closed")).unwrap(),
+        exit_code.to_string()
+    );
+    assert!(!env.folder().join("escaped").exists());
+}
+
+#[rstest::rstest]
+#[case::lost(serde_json::Value::Null)]
+#[case::malformed(json!("{broken\n"))]
+fn an_interrupted_rpc_does_not_invent_a_shutdown_failure(#[case] reply: serde_json::Value) {
+    let env = TestEnv::new();
+    let [start, _, _] = crawl_for("compare-layer3");
+    let script = [hello(), start, ("run.finish", reply)];
+    let (driver, spec) = scripted_driver(&env, "raw", RAW, &script, 0);
+    let result = cold(&env, driver, &spec, FOXHOUND);
+    assert!(!result.ok);
+    assert!(result.error.unwrap().contains("run.finish"));
+    assert_eq!(result.pages_fetched, 0);
+    assert_eq!(result.teardown_error, None);
+}
+
 #[rstest::rstest]
 #[case::attached("raw", RAW, raw(), None)]
 #[case::consumer("handled", ARTICLE, vec![handled()], Some(1))]

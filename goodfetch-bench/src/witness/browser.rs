@@ -127,15 +127,9 @@ pub(crate) fn verify_browser_lifetime(
     Ok(())
 }
 
-/// A successful navigation must deliver the requested document, including the
-/// text inserted by its first external script when the load event fires.
-pub(crate) fn verify_page_load(
-    arm: &str,
-    spec: &AdapterTrialSpec,
-    output: &AdapterTrialOutput,
+pub(crate) fn verify_page_load_requests(
     observations: Option<&Value>,
 ) -> Result<(), BrowserEvidenceError> {
-    const MARKER: &str = "page-load-ready-plain";
     let server = verify_raw_server_observations(&ExpectedRawGraph::page_load(), observations);
     if let Some(reason) = server.eligibility.reason() {
         return Err(BrowserEvidenceError::Unavailable(reason.to_owned()));
@@ -147,6 +141,19 @@ pub(crate) fn verify_page_load(
                 .unwrap_or_else(|| "expected /plain and its 150 subresources".to_owned()),
         ));
     }
+    Ok(())
+}
+
+/// A successful navigation must deliver the requested document, including the
+/// text inserted by its first external script when the load event fires.
+pub(crate) fn verify_page_load(
+    arm: &str,
+    spec: &AdapterTrialSpec,
+    output: &AdapterTrialOutput,
+    observations: Option<&Value>,
+) -> Result<(), BrowserEvidenceError> {
+    const MARKER: &str = "page-load-ready-plain";
+    verify_page_load_requests(observations)?;
     let [item] = output.items.as_slice() else {
         return Err(BrowserEvidenceError::Mismatch(
             "expected exactly one delivered document".to_owned(),
@@ -223,6 +230,15 @@ pub(crate) fn verify_adaptive_sampling(
     output: &AdapterTrialOutput,
     observations: Option<&Value>,
 ) -> Result<(), BrowserEvidenceError> {
+    verify_adaptive_requests(spec, Some(output), observations)
+}
+
+/// Only check launch and client items when there is a delivery to verify.
+pub(crate) fn verify_adaptive_requests(
+    spec: &AdapterTrialSpec,
+    delivery: Option<&AdapterTrialOutput>,
+    observations: Option<&Value>,
+) -> Result<(), BrowserEvidenceError> {
     let observed = observations
         .filter(|obs| {
             obs.get("unrecorded_requests")
@@ -241,7 +257,7 @@ pub(crate) fn verify_adaptive_sampling(
         spec.respect_robots,
     )
     .map_err(|error| BrowserEvidenceError::Unavailable(error.to_string()))?;
-    if !output.browser_launched {
+    if delivery.is_some_and(|output| !output.browser_launched) {
         return Err(BrowserEvidenceError::Mismatch(
             "adapter did not launch a browser for adaptive tier sampling".to_owned(),
         ));
@@ -266,6 +282,9 @@ pub(crate) fn verify_adaptive_sampling(
             "expected full adaptive HTTP+browser coverage with total > distinct".to_owned(),
         ));
     }
+    let Some(output) = delivery else {
+        return Ok(());
+    };
     let client = verify_raw_client_items(&graph, &output.items, output.pages_fetched, true);
     if !client.ok {
         return Err(BrowserEvidenceError::Mismatch(

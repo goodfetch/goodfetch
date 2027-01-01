@@ -15,6 +15,7 @@ use goodfetch_test_support::{ArticleAnswer, ArticleAnswers, ReceivedRequests};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::VisitAssessment;
 use crate::adapter::{AdapterItem, AdapterTrialSpec};
 use crate::competitor::GuaranteeAxis;
 use crate::types::WitnessEligibility;
@@ -468,8 +469,8 @@ fn compact_article_samples(
     Ok(samples)
 }
 
-fn ineligible_handled_verdict(reason: String) -> HandledTrialVerdict {
-    HandledTrialVerdict {
+fn ineligible_handled_verdict(reason: String) -> VisitAssessment<HandledTrialVerdict> {
+    VisitAssessment::unavailable(HandledTrialVerdict {
         ok: false,
         eligibility: WitnessEligibility::Ineligible {
             reason: reason.clone(),
@@ -485,7 +486,7 @@ fn ineligible_handled_verdict(reason: String) -> HandledTrialVerdict {
         first_field_mismatch: None,
         forbidden_requests: 0,
         failure_reason: Some(reason),
-    }
+    })
 }
 
 struct ReconciledHandledRecords {
@@ -694,6 +695,27 @@ pub fn verify_handled_trial(
     answers: Option<&ArticleAnswers>,
     handler_calls: Option<u64>,
 ) -> HandledTrialVerdict {
+    assess_handled_trial(
+        spec,
+        adapter_ok,
+        adapter_reported,
+        adapter_items,
+        observations,
+        answers,
+        handler_calls,
+    )
+    .verdict
+}
+
+pub(crate) fn assess_handled_trial(
+    spec: &AdapterTrialSpec,
+    adapter_ok: bool,
+    adapter_reported: u64,
+    adapter_items: &[AdapterItem],
+    observations: Option<&Value>,
+    answers: Option<&ArticleAnswers>,
+    handler_calls: Option<u64>,
+) -> VisitAssessment<HandledTrialVerdict> {
     let samples = match compact_article_samples(spec, observations) {
         Ok(samples) => samples,
         Err(reason) => return ineligible_handled_verdict(reason),
@@ -730,7 +752,7 @@ pub fn verify_handled_trial(
     };
     let rec = reconcile_handled_records(&graph, answers, adapter_items, &server);
     let mut reasons = collect_handled_failure_reasons(
-        server.failure_reason,
+        server.failure_reason.clone(),
         &rec,
         spec.expected_pages,
         handler_calls,
@@ -763,7 +785,7 @@ pub fn verify_handled_trial(
         && verified_out == spec.expected_pages
         && false_success_count == 0;
 
-    HandledTrialVerdict {
+    let verdict = HandledTrialVerdict {
         ok,
         eligibility: WitnessEligibility::Eligible,
         verified_pages: verified_out,
@@ -777,6 +799,10 @@ pub fn verify_handled_trial(
         first_field_mismatch: rec.first_field_mismatch,
         forbidden_requests: server.forbidden_requests,
         failure_reason: (!reasons.is_empty()).then(|| reasons.join("; ")),
+    };
+    VisitAssessment {
+        verdict,
+        site_failure: server.failure_reason,
     }
 }
 

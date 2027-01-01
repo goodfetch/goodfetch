@@ -12,7 +12,7 @@ use goodfetch_test_support::TestEnv;
 use rstest::rstest;
 
 use super::{
-    ExtractionCompareMockBackend as Backend, make_stub_compare_request,
+    ExtractionCompareMockBackend as Backend, Refusal, make_stub_compare_request,
     write_scenario_stub_competitor,
 };
 #[cfg(target_os = "linux")]
@@ -45,6 +45,9 @@ fn stub_request(tmp: &Path, scenario: &str) -> CompareRequest {
 #[rstest]
 #[case::browser("browser", "verified=0/151, missing=151")]
 #[case::extraction("extraction", "verified=0/2, missing=2")]
+#[case::raw("raw", "verified=0/2, missing=2")]
+#[case::handled("handled", "verified=0/2, missing=2")]
+#[case::rendered("rendered", "verified=0/2, missing=2")]
 fn partial_ledger_keeps_the_refusal_site_mismatch_and_worker_exit(
     #[case] scenario: &str,
     #[case] missing: &str,
@@ -52,10 +55,11 @@ fn partial_ledger_keeps_the_refusal_site_mismatch_and_worker_exit(
     let env = TestEnv::new();
     let req = stub_request(env.folder(), scenario);
     // The driver includes the worker shutdown in both fields.
-    let backend = Backend::Refused {
+    let backend = Backend::Refused(Refusal {
         error: Some("opening refused; engine exited with exit status: 17"),
         teardown_error: Some("engine exited with exit status: 17"),
-    };
+        ..Refusal::default()
+    });
 
     let result = run_competitive_campaign_with_backend(&req, &backend);
 
@@ -71,6 +75,10 @@ fn partial_ledger_keeps_the_refusal_site_mismatch_and_worker_exit(
         panic!("expected only the first dispatch");
     };
     assert_eq!(failed.wall_ms, 10.0);
+    assert_eq!(failed.window_ms, 10.0);
+    assert!(!failed.timed_out);
+    assert!(failed.witness_eligibility.is_eligible());
+    assert_eq!(failed.key.guarantee_axis, super::GuaranteeAxis::Matched);
     assert_eq!(failed.usage.wall_seconds, 0.01);
     assert_eq!(failed.usage.processes_observed, 1);
     assert_eq!(failed.verified_results, 0);
@@ -96,19 +104,21 @@ fn partial_ledger_keeps_the_refusal_site_mismatch_and_worker_exit(
         "{reason}"
     );
     assert_eq!(witness.matches(missing).count(), 1, "{reason}");
+    assert_eq!(witness.matches("server raw-visit witness").count(), 1);
+    assert!(!witness.contains("client"), "{reason}");
+    assert!(!witness.contains("callback"), "{reason}");
+    assert!(!witness.contains("browser"), "{reason}");
+    assert!(!witness.contains("lifetime"), "{reason}");
     assert_eq!(reason.matches("opening refused").count(), 1, "{reason}");
     assert_eq!(reason.matches("exit status: 17").count(), 1, "{reason}");
 }
 
 #[rstest]
 #[case::refused(
-    Backend::Refused { error: Some("opening refused"), teardown_error: None },
+    Backend::Refused(Refusal { error: Some("opening refused"), ..Refusal::default() }),
     "opening refused"
 )]
-#[case::unspecified(
-    Backend::Refused { error: None, teardown_error: None },
-    "adapter reported ok=false"
-)]
+#[case::unspecified(Backend::Refused(Refusal::default()), "adapter reported ok=false")]
 #[case::missing(
     Backend::MissingReply,
     "cold adapter did not write `--out` file (termination=Exited { code: Some(0) })"
@@ -139,29 +149,162 @@ fn ordinary_cold_failures_keep_the_job_and_site_diagnostics_and_continue(
     }
 }
 
+const REPEATED_RAW_VISIT: &str = "opening refused; server raw-visit witness (full log) failed: \
+    verified=1/2, missing=1, duplicates=1, missing_301=0, unexpected=0, forbidden=0, errors=0 \
+    (duplicate `realistic.localhost/sites/2/1` (x2); missing `realistic.localhost/sites/2/2`)";
+
+const NO_RAW_VISITS: &str = "server raw-visit witness (full log) failed: verified=0/2, missing=2, \
+    duplicates=0, missing_301=0, unexpected=0, forbidden=0, errors=0 \
+    (missing `realistic.localhost/sites/2/1`; missing `realistic.localhost/sites/2/2`)";
+
 #[rstest]
-#[case::shutdown_only("exit 17", "driver reported a teardown failure: exit 17")]
-#[case::similar_text(
-    "refused before exit 17",
-    "refused before exit 17; driver reported a teardown failure: exit 17"
-)]
-fn only_the_repeated_shutdown_is_removed_from_the_driver_diagnostic(
-    #[case] error: &'static str,
+#[case::duplicate_hides_a_missing_page(&[1, 1], REPEATED_RAW_VISIT)]
+#[case::complete(&[1, 2], "opening refused")]
+fn refused_raw_jobs_with_equal_traffic_keep_distinct_site_evidence(
+    #[case] visits: &'static [u64],
     #[case] expected: &str,
 ) {
     let env = TestEnv::new();
     let req = stub_request(env.folder(), "raw");
-    let backend = Backend::Refused {
-        error: Some(error),
+    let backend = Backend::Refused(Refusal {
+        visits,
+        error: Some("opening refused"),
+        ..Refusal::default()
+    });
+
+    run_competitive_campaign_with_backend(&req, &backend).unwrap();
+
+    let out = req.ndjson_out.unwrap();
+    assert!(!out.with_extension("partial.ndjson").exists());
+    let rows = parse_ndjson(&fs::read_to_string(out).unwrap()).unwrap();
+    assert_eq!(rows.len(), 6);
+    for row in rows {
+        let job = row.provenance.unwrap().workload.unwrap();
+        assert_eq!(job.traffic.unwrap().case_requests, 2);
+        assert_eq!(job.adapter_reported_success, Some(false));
+        assert_eq!((row.verified_results, row.false_success_count), (0, 0));
+        assert!(!row.oracle_ok && !row.same_work_ok);
+        assert_eq!(row.wall_ms, 10.0);
+        assert_eq!(row.usage.wall_seconds, 0.01);
+        assert_eq!(row.failed_reason.as_deref(), Some(expected));
+    }
+}
+
+#[rstest]
+#[case::handled("handled", &[1, 2])]
+#[case::rendered("rendered", &[1, 2])]
+#[case::extraction("extraction", &[1, 2])]
+#[case::adaptive("auto", &[1, 1, 2])]
+fn a_clean_site_does_not_add_client_complaints_to_a_refusal(
+    #[case] scenario: &str,
+    #[case] visits: &'static [u64],
+) {
+    let env = TestEnv::new();
+    let req = stub_request(env.folder(), scenario);
+    let backend = Backend::Refused(Refusal {
+        visits,
+        error: Some("opening refused"),
         teardown_error: Some("exit 17"),
-    };
+        ..Refusal::default()
+    });
 
     let result = run_competitive_campaign_with_backend(&req, &backend);
 
     assert!(matches!(result, Err(MicroError::WorkerFailed { .. })));
     let rows = retained(req.ndjson_out.as_ref().unwrap());
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].failed_reason.as_deref(), Some(expected));
+    assert!(rows[0].witness_eligibility.is_eligible());
+    assert_eq!(rows[0].verified_results, 0);
+    assert_eq!(
+        rows[0].failed_reason.as_deref(),
+        Some("opening refused; driver reported a teardown failure: exit 17")
+    );
+}
+
+#[test]
+fn a_refused_http_job_keeps_both_the_browser_launch_and_missing_visits() {
+    let env = TestEnv::new();
+    let req = stub_request(env.folder(), "raw");
+    let backend = Backend::Refused(Refusal {
+        error: Some("opening refused"),
+        browser_launched: true,
+        teardown_error: Some("exit 17"),
+        ..Refusal::default()
+    });
+
+    let result = run_competitive_campaign_with_backend(&req, &backend);
+
+    assert!(matches!(result, Err(MicroError::WorkerFailed { .. })));
+    let rows = retained(req.ndjson_out.as_ref().unwrap());
+    assert_eq!(rows.len(), 1);
+    let failed = &rows[0];
+    assert_eq!(
+        (failed.verified_results, failed.false_success_count),
+        (0, 0)
+    );
+    assert!(!failed.oracle_ok && !failed.same_work_ok);
+    assert_eq!(failed.wall_ms, 10.0);
+    assert_eq!(failed.usage.wall_seconds, 0.01);
+    assert_eq!(failed.usage.processes_observed, 1);
+    let expected = format!(
+        "opening refused; browser launched on HTTP-only scenario `raw`; \
+         {NO_RAW_VISITS}; driver reported a teardown failure: exit 17"
+    );
+    assert_eq!(failed.failed_reason.as_deref(), Some(expected.as_str()));
+}
+
+#[test]
+fn a_foxhound_finish_refusal_keeps_one_close_and_an_independent_cleanup_failure() {
+    let env = TestEnv::new();
+    let req = stub_request(env.folder(), "handled");
+    let backend = Backend::Refused(Refusal {
+        error: Some("finish-812; Foxhound close failed (abort-437)"),
+        teardown_error: Some("Foxhound close failed (abort-437)"),
+        surviving_children: 2,
+        ..Refusal::default()
+    });
+
+    let result = run_competitive_campaign_with_backend(&req, &backend);
+
+    assert!(matches!(result, Err(MicroError::WorkerFailed { .. })));
+    let rows = retained(req.ndjson_out.as_ref().unwrap());
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].surviving_children, 2);
+    assert_eq!(
+        rows[0].failed_reason.as_deref(),
+        Some(
+            "finish-812; server raw-visit witness (full log) failed: verified=0/2, missing=2, \
+             duplicates=0, missing_301=0, unexpected=0, forbidden=0, errors=0 \
+             (missing `article.localhost/sites/2/1`; missing `article.localhost/sites/2/2`); \
+             driver reported a teardown failure: Foxhound close failed (abort-437); \
+             2 surviving child process(es) after cleanup"
+        )
+    );
+}
+
+#[rstest]
+#[case::shutdown_only("exit 17", "")]
+#[case::similar_text("refused before exit 17", "refused before exit 17; ")]
+#[case::different_separator("refused. exit 17", "refused. exit 17; ")]
+fn only_the_repeated_shutdown_is_removed_from_the_driver_diagnostic(
+    #[case] error: &'static str,
+    #[case] primary: &str,
+) {
+    let env = TestEnv::new();
+    let req = stub_request(env.folder(), "raw");
+    let backend = Backend::Refused(Refusal {
+        error: Some(error),
+        teardown_error: Some("exit 17"),
+        ..Refusal::default()
+    });
+
+    let result = run_competitive_campaign_with_backend(&req, &backend);
+
+    assert!(matches!(result, Err(MicroError::WorkerFailed { .. })));
+    let rows = retained(req.ndjson_out.as_ref().unwrap());
+    assert_eq!(rows.len(), 1);
+    let expected = format!("{primary}{NO_RAW_VISITS}; driver reported a teardown failure: exit 17");
+    assert_eq!(rows[0].failed_reason.as_deref(), Some(expected.as_str()));
 }
 
 #[rstest]

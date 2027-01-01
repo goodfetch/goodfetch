@@ -26,6 +26,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::VisitAssessment;
 use crate::adapter::{AdapterItem, AdapterTrialSpec};
 use crate::competitor::{GuaranteeAxis, LifecycleKind};
 use crate::gate::QuietThresholds;
@@ -861,11 +862,17 @@ fn verify_public_session(
 /// (including leaves), account, viewport, sandbox, lending/isolation, and
 /// cache conditions (`#4778`).
 #[must_use]
+pub fn verify_rendered_trial(input: &RenderedTrialInput<'_>) -> RenderedTrialVerdict {
+    assess_rendered_trial(input).verdict
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "rendered witness keeps two-sided server verification, leaf script markers, per-page identity/viewport/sandbox checks, and lifetime invariants cohesive"
 )]
-pub fn verify_rendered_trial(input: &RenderedTrialInput<'_>) -> RenderedTrialVerdict {
+pub(crate) fn assess_rendered_trial(
+    input: &RenderedTrialInput<'_>,
+) -> VisitAssessment<RenderedTrialVerdict> {
     let graph = match ExpectedRawGraph::from_spec(
         "rendered",
         &input.spec.seed_url,
@@ -874,7 +881,7 @@ pub fn verify_rendered_trial(input: &RenderedTrialInput<'_>) -> RenderedTrialVer
     ) {
         Ok(g) => g,
         Err(err) => {
-            return RenderedTrialVerdict {
+            return VisitAssessment::unavailable(RenderedTrialVerdict {
                 delivery_ok: false,
                 eligibility: WitnessEligibility::Ineligible {
                     reason: err.to_string(),
@@ -893,7 +900,7 @@ pub fn verify_rendered_trial(input: &RenderedTrialInput<'_>) -> RenderedTrialVer
                 lending_isolation_ok: false,
                 cache_condition_ok: false,
                 failure_reason: Some(err.to_string()),
-            };
+            });
         }
     };
 
@@ -902,34 +909,30 @@ pub fn verify_rendered_trial(input: &RenderedTrialInput<'_>) -> RenderedTrialVer
         .filter(|&page| is_rendered_leaf_page(expected_pages, page))
         .count() as u64;
 
-    let mut failures: Vec<String> = Vec::new();
     let mut eligibility = WitnessEligibility::Eligible;
 
     // 1. Server-side independent visit verification (supports both <1,000 raw
     //    requests and >=1,000 `--benchmark-observations` digest).
-    let server_ok = if let Some(obs) = input.observations {
+    let site_failure = if let Some(obs) = input.observations {
         let server = verify_raw_server_observations(&graph, Some(obs));
         if !server.eligibility.is_eligible() {
-            eligibility = server.eligibility.clone();
+            eligibility = server.eligibility;
         }
-        if !server.ok {
-            if let Some(reason) = server.failure_reason {
-                failures.push(reason);
-            } else {
-                failures.push("server rendered observations failed verification".to_owned());
-            }
-        }
-        server.ok
+        (!server.ok).then(|| {
+            server
+                .failure_reason
+                .unwrap_or_else(|| "server rendered observations failed verification".to_owned())
+        })
     } else {
+        let reason = "rendered witness missing Proving ground `/observations` payload".to_owned();
         eligibility = WitnessEligibility::Ineligible {
-            reason: "rendered witness missing Proving ground `/observations` payload".to_owned(),
+            reason: reason.clone(),
         };
-        failures.push("rendered witness missing Proving ground `/observations` payload".to_owned());
-        false
+        Some(reason)
     };
 
     if !eligibility.is_eligible() {
-        return RenderedTrialVerdict {
+        return VisitAssessment::unavailable(RenderedTrialVerdict {
             delivery_ok: false,
             eligibility,
             verified_pages: 0,
@@ -945,10 +948,12 @@ pub fn verify_rendered_trial(input: &RenderedTrialInput<'_>) -> RenderedTrialVer
             unexpected_pages: 0,
             lending_isolation_ok: false,
             cache_condition_ok: false,
-            failure_reason: Some(failures.join("; ")),
-        };
+            failure_reason: site_failure,
+        });
     }
 
+    let server_ok = site_failure.is_none();
+    let mut failures: Vec<_> = site_failure.iter().cloned().collect();
     if !input.browser_launched {
         failures.push(
             "rendered witness failed: adapter did not launch a browser (`browser_launched = false`)"
@@ -1348,7 +1353,7 @@ pub fn verify_rendered_trial(input: &RenderedTrialInput<'_>) -> RenderedTrialVer
         0
     };
 
-    RenderedTrialVerdict {
+    let verdict = RenderedTrialVerdict {
         delivery_ok,
         eligibility,
         verified_pages,
@@ -1365,6 +1370,10 @@ pub fn verify_rendered_trial(input: &RenderedTrialInput<'_>) -> RenderedTrialVer
         lending_isolation_ok,
         cache_condition_ok,
         failure_reason: (!failures.is_empty()).then(|| failures.join("; ")),
+    };
+    VisitAssessment {
+        verdict,
+        site_failure,
     }
 }
 

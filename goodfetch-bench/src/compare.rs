@@ -79,6 +79,7 @@ use crate::types::{
 };
 use crate::validate::{apply_competitor_controls, build_smoke_spec_with_w8_options};
 use crate::views::{CellThreePlusOneViews, ComputeRateCard, build_views};
+use crate::witness::VisitAssessment;
 
 /// Schema version stamped on every Layer 3 unified competitive report.
 pub const COMPETITIVE_REPORT_SCHEMA_VERSION: &str = "goodfetch-bench.layer3.report.v1";
@@ -2292,7 +2293,6 @@ fn browser_constraints(
     adapter_ok: bool,
     adapter_reported: u64,
 ) -> Option<ScenarioWitnessResults> {
-    let browser_launched = exec.output.as_ref().is_some_and(|o| o.browser_launched);
     if matches!(scenario, "browser" | "rendered")
         && adapter_ok
         && let Some(output) = &exec.output
@@ -2317,13 +2317,17 @@ fn browser_constraints(
     }
     if matches!(scenario, "auto" | "browser") {
         use crate::witness::browser::{
-            BrowserEvidenceError, verify_adaptive_sampling, verify_page_load,
+            BrowserEvidenceError, verify_adaptive_requests, verify_page_load,
+            verify_page_load_requests,
         };
+        let refused = exec.output.as_ref().is_some_and(|output| !output.ok);
         let error = exec.output.as_ref().and_then(|output| {
-            if scenario == "browser" {
-                verify_page_load(arm_name, spec, output, observations)
+            if scenario == "auto" {
+                verify_adaptive_requests(spec, output.ok.then_some(output), observations)
+            } else if refused {
+                verify_page_load_requests(observations)
             } else {
-                verify_adaptive_sampling(spec, output, observations)
+                verify_page_load(arm_name, spec, output, observations)
             }
             .err()
         });
@@ -2345,21 +2349,10 @@ fn browser_constraints(
             oracle_ok: delivered,
             // A profile difference is recorded by witness_eligibility. Only
             // delivery failures belong in the trial's failed_reason.
-            verification_err: error.filter(|_| !delivered).map(|err| err.to_string()),
+            verification_err: error
+                .filter(|_| !delivered && (!refused || eligible.is_eligible()))
+                .map(|err| err.to_string()),
             witness_eligibility: eligible,
-            ..ScenarioWitnessResults::default()
-        });
-    }
-    if browser_launched
-        && (crate::types::is_raw_visit_scenario(scenario)
-            || (scenario == "handled" && spec.guarantee_axis == GuaranteeAxis::Matched)
-            || (scenario == "extraction" && arm_name != "collie" && arm_name != "collie@previous"))
-    {
-        return Some(ScenarioWitnessResults {
-            false_success: if adapter_ok { adapter_reported } else { 0 },
-            verification_err: Some(format!(
-                "browser launched on HTTP-only scenario `{scenario}`"
-            )),
             ..ScenarioWitnessResults::default()
         });
     }
@@ -2374,7 +2367,32 @@ fn evaluate_job_witnesses(
     exec: &AdapterTrialExecution,
     evidence: &TrialEvidence<'_>,
 ) -> ScenarioWitnessResults {
-    let mut result = evaluate_scenario_witnesses(arm_name, scenario, spec, exec, evidence);
+    let evaluate = || evaluate_scenario_witnesses(arm_name, scenario, spec, exec, evidence);
+    let mut result = if let Some(output) = &exec.output
+        && output.browser_launched
+        && (crate::types::is_raw_visit_scenario(scenario)
+            || (scenario == "handled" && spec.guarantee_axis == GuaranteeAxis::Matched)
+            || (scenario == "extraction" && arm_name != "collie" && arm_name != "collie@previous"))
+    {
+        let mut violation = ScenarioWitnessResults {
+            verification_err: Some(format!(
+                "browser launched on HTTP-only scenario `{scenario}`"
+            )),
+            ..ScenarioWitnessResults::default()
+        };
+        if !output.ok {
+            let site = evaluate();
+            violation.witness_eligibility = site.witness_eligibility;
+            if let Some(reason) = site.verification_err {
+                append_failed_reason(&mut violation.verification_err, &reason);
+            }
+        } else if matches!(exec.termination, RunTermination::Exited { code: Some(0) }) {
+            violation.false_success = output.pages_fetched;
+        }
+        violation
+    } else {
+        evaluate()
+    };
     // Keep verified partial work, but never award a full delivery or a
     // successful warmup when an adapter also reported a false success.
     if result.false_success > 0 && result.verified >= spec.expected_pages {
@@ -2427,8 +2445,8 @@ fn evaluate_scenario_witnesses(
     if scenario == "extraction" {
         return evaluate_extraction_oracle(spec, exec, evidence, adapter_ok);
     }
-    let handled_verdict = (scenario == "handled").then(|| {
-        crate::witness::handled::verify_handled_trial(
+    let handled = (scenario == "handled").then(|| {
+        crate::witness::handled::assess_handled_trial(
             spec,
             adapter_ok,
             adapter_reported,
@@ -2438,15 +2456,7 @@ fn evaluate_scenario_witnesses(
             output.and_then(|o| o.handler_calls),
         )
     });
-    let rendered_verdict = evaluate_rendered_if_applicable(
-        arm_name,
-        scenario,
-        spec,
-        exec,
-        adapter_ok,
-        adapter_reported,
-        observations,
-    );
+    let rendered = evaluate_rendered_if_applicable(arm_name, spec, exec, adapter_ok, observations);
     let raw_visit_verdict = evaluate_raw_visit_if_applicable(
         scenario,
         spec,
@@ -2469,10 +2479,10 @@ fn evaluate_scenario_witnesses(
         observations,
         evidence.w8_oracle_answers,
     );
-    let witness_eligibility = handled_verdict
+    let witness_eligibility = handled
         .as_ref()
-        .map(|v| v.eligibility.clone())
-        .or_else(|| rendered_verdict.as_ref().map(|v| v.eligibility.clone()))
+        .map(|v| v.verdict.eligibility.clone())
+        .or_else(|| rendered.as_ref().map(|v| v.verdict.eligibility.clone()))
         .or_else(|| raw_visit_verdict.as_ref().map(|v| v.eligibility.clone()))
         .or_else(|| action_verdict.as_ref().map(|v| v.eligibility.clone()))
         .or_else(|| w8_verdict.as_ref().map(|v| v.eligibility.clone()))
@@ -2482,11 +2492,22 @@ fn evaluate_scenario_witnesses(
             scenario,
             adapter_ok,
             action_verdict.as_ref(),
-            handled_verdict.as_ref(),
-            rendered_verdict.as_ref(),
+            handled.as_ref().map(|v| &v.verdict),
+            rendered.as_ref().map(|v| &v.verdict),
             raw_visit_verdict.as_ref(),
             w8_verdict.as_ref(),
         );
+    // An explicit refusal makes client omissions expected. An unanswered
+    // timeout has no delivery claim and retains its own diagnostic.
+    let verification_err = verification_err.or_else(|| {
+        if output.is_none_or(|o| o.ok) || !witness_eligibility.is_eligible() {
+            return None;
+        }
+        handled
+            .and_then(|v| v.site_failure)
+            .or_else(|| rendered.and_then(|v| v.site_failure))
+            .or_else(|| raw_visit_verdict?.server?.failure_reason)
+    });
     ScenarioWitnessResults {
         verified,
         false_success,
@@ -2504,30 +2525,24 @@ fn evaluate_scenario_witnesses(
 
 fn evaluate_rendered_if_applicable(
     arm: &str,
-    scenario: &str,
     spec: &AdapterTrialSpec,
     exec: &AdapterTrialExecution,
     adapter_ok: bool,
-    adapter_reported: u64,
     observations: Option<&serde_json::Value>,
-) -> Option<crate::witness::rendered::RenderedTrialVerdict> {
-    (scenario == "rendered").then(|| {
+) -> Option<VisitAssessment<crate::witness::rendered::RenderedTrialVerdict>> {
+    (spec.scenario == "rendered").then(|| {
         let contract = crate::witness::rendered::RenderedExpectedContract::from_spec(spec);
-        let browser_launched = exec.output.as_ref().is_some_and(|o| o.browser_launched);
-        let rendered_lifetime = exec
-            .output
-            .as_ref()
-            .and_then(|o| o.rendered_lifetime.as_ref());
-        crate::witness::rendered::verify_rendered_trial(
+        let output = exec.output.as_ref();
+        crate::witness::rendered::assess_rendered_trial(
             &crate::witness::rendered::RenderedTrialInput {
                 arm,
                 spec,
                 adapter_ok,
-                reported_pages: adapter_reported,
-                items: exec.output.as_ref().map_or(&[], |o| o.items.as_slice()),
-                browser_launched,
+                reported_pages: output.map_or(0, |o| o.pages_fetched),
+                items: output.map_or(&[], |o| o.items.as_slice()),
+                browser_launched: output.is_some_and(|o| o.browser_launched),
                 observations,
-                rendered_lifetime,
+                rendered_lifetime: output.and_then(|o| o.rendered_lifetime.as_ref()),
                 contract: &contract,
             },
         )
@@ -3121,8 +3136,9 @@ fn evaluate_extraction_oracle(
     evidence: &TrialEvidence<'_>,
     adapter_ok: bool,
 ) -> ScenarioWitnessResults {
+    let refused = exec.output.as_ref().is_some_and(|output| !output.ok);
     let unavailable = |reason: String| ScenarioWitnessResults {
-        verification_err: Some(reason.clone()),
+        verification_err: (!refused).then(|| reason.clone()),
         witness_eligibility: crate::types::WitnessEligibility::Ineligible { reason },
         ..ScenarioWitnessResults::default()
     };
@@ -3139,7 +3155,9 @@ fn evaluate_extraction_oracle(
     let server = crate::witness::raw_visit::verify_extraction_requests(spec, evidence.observations);
     if !server.ok {
         return ScenarioWitnessResults {
-            verification_err: server.failure_reason,
+            verification_err: server
+                .failure_reason
+                .filter(|_| !refused || server.eligibility.is_eligible()),
             false_success: if adapter_ok && server.eligibility.is_eligible() {
                 exec.output.as_ref().map_or(0, |o| o.pages_fetched)
             } else {
@@ -3179,14 +3197,18 @@ fn evaluate_extraction_oracle(
         },
         same_work_ok: passed,
         oracle_ok: passed,
-        verification_err: report.failure_reason.or_else(|| {
-            (!exact).then(|| {
-                format!(
-                    "extraction reported {} page(s), expected {}",
-                    output.pages_fetched, spec.expected_pages,
-                )
+        verification_err: if refused {
+            None
+        } else {
+            report.failure_reason.or_else(|| {
+                (!exact).then(|| {
+                    format!(
+                        "extraction reported {} page(s), expected {}",
+                        output.pages_fetched, spec.expected_pages,
+                    )
+                })
             })
-        }),
+        },
         extraction_f1: report.mean_f1.filter(|_| scored),
         extraction_rouge_lsum: report.mean_rouge_lsum.filter(|_| scored),
         ..ScenarioWitnessResults::default()
@@ -7514,6 +7536,54 @@ done\n",
         assert!(invalidate_mislabeled_lifecycle_records(&mut rows[..1]));
     }
 
+    #[rstest::rstest]
+    #[case::complete(0, true)]
+    #[case::incomplete(1, false)]
+    fn a_refused_page_load_reports_no_missing_document_for_a_clean_or_incomplete_log(
+        #[case] unrecorded: u64,
+        #[case] eligible: bool,
+    ) {
+        let (spec, mut exec, mut obs) = browser_work();
+        let reply = exec.output.as_mut().unwrap();
+        reply.ok = false;
+        reply.error = Some("navigation refused".into());
+        reply.items.clear();
+        reply.pages_fetched = 0;
+        obs["unrecorded_requests"] = unrecorded.into();
+
+        let row = browser_record("playwright", &spec, exec, &obs);
+
+        assert_eq!(row.witness_eligibility.is_eligible(), eligible);
+        assert_eq!(row.failed_reason.as_deref(), Some("navigation refused"));
+        assert_eq!((row.verified_results, row.false_success_count), (0, 0));
+    }
+
+    #[rstest::rstest]
+    #[case::raw("raw")]
+    #[case::handled("handled")]
+    #[case::extraction("extraction")]
+    #[case::rendered("rendered")]
+    #[case::adaptive("auto")]
+    fn incomplete_logs_cannot_prove_missing_visits_on_a_refusal(#[case] scenario: &str) {
+        let (answers, _) = sample_extraction_answers_and_obs();
+        let spec = article_test_spec(scenario, scenario == "extraction");
+        let mut exec = make_extraction_exec(Vec::new());
+        let reply = exec.output.as_mut().unwrap();
+        reply.ok = false;
+        reply.error = Some("job refused".into());
+        let obs = serde_json::json!({"requests": [], "unrecorded_requests": 1});
+
+        let row = captured_record("foxhound", &spec, exec, &obs, Some(&answers));
+
+        assert!(
+            row.witness_eligibility
+                .reason()
+                .is_some_and(|reason| !reason.is_empty())
+        );
+        assert_eq!(row.failed_reason.as_deref(), Some("job refused"));
+        assert_eq!((row.verified_results, row.false_success_count), (0, 0));
+    }
+
     #[test]
     fn failed_navigation_without_a_browser_does_not_invalidate_its_peer_jobs() {
         let (spec, mut exec, obs) = browser_work();
@@ -9389,6 +9459,8 @@ done\n",
         assert!(row.witness_eligibility.is_eligible());
         assert!(row.timed_out && row.is_failed_or_disqualified());
         assert_eq!(row.window_ms, 10_000.0);
+        assert_eq!(row.usage.wall_seconds, 10.0);
+        assert_eq!(row.failed_reason, None);
         assert_eq!((row.verified_results, row.false_success_count), (0, 0));
         assert!(!row.oracle_ok && !row.same_work_ok);
         assert!(!row.has_oracle_failure());
@@ -9405,6 +9477,7 @@ done\n",
 
         assert!(!row.witness_eligibility.is_eligible());
         assert!(row.has_oracle_failure() && row.has_work_mismatch());
+        assert_eq!(row.failed_reason, None);
         assert_eq!((row.verified_results, row.false_success_count), (0, 0));
     }
 

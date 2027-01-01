@@ -1755,13 +1755,19 @@ type LockedScratch = (
     std::path::PathBuf,
 );
 
+#[derive(Default)]
+struct Refusal {
+    visits: &'static [u64],
+    error: Option<&'static str>,
+    teardown_error: Option<&'static str>,
+    browser_launched: bool,
+    surviving_children: u32,
+}
+
 enum ExtractionCompareMockBackend {
     TitleOnly,
     FullBody,
-    Refused {
-        error: Option<&'static str>,
-        teardown_error: Option<&'static str>,
-    },
+    Refused(Refusal),
     MissingReply,
     AfterCleanup(u32),
     CancelledAfterReply,
@@ -1921,9 +1927,7 @@ impl goodfetch_bench::HostBackend for ExtractionCompareMockBackend {
         let pg = goodfetch_bench::proving_ground::ProvingGroundHandle::connect(pg_addr);
 
         let mut items = Vec::new();
-        if spec.scenario == "extraction"
-            && !matches!(self, Self::Refused { .. } | Self::MissingReply)
-        {
+        if spec.scenario == "extraction" && !matches!(self, Self::Refused(_) | Self::MissingReply) {
             for idx in 1..=spec.expected_pages.max(1) {
                 let path = format!("/sites/{}/{idx}", spec.expected_pages.max(1));
                 let (status, body) = pg
@@ -1987,16 +1991,18 @@ impl goodfetch_bench::HostBackend for ExtractionCompareMockBackend {
                 spec.timeout_ms,
             ),
         };
-        if let Self::Refused {
-            error,
-            teardown_error,
-        } = self
-        {
+        if let Self::Refused(reply) = self {
+            let seed = url::Url::parse(&spec.seed_url).unwrap();
+            for page in reply.visits {
+                let path = format!("/sites/{}/{page}", spec.expected_pages);
+                let (status, _) = pg.http_get(seed.host_str(), &path).unwrap();
+                assert_eq!(status, 200);
+            }
             payload.ok = false;
-            payload.error = error.map(str::to_owned);
-            payload.teardown_error = teardown_error.map(str::to_owned);
+            payload.error = reply.error.map(str::to_owned);
+            payload.teardown_error = reply.teardown_error.map(str::to_owned);
             payload.pages_fetched = 0;
-            payload.browser_launched = false;
+            payload.browser_launched = reply.browser_launched;
             payload.http_client = None;
         }
         if !matches!(self, Self::MissingReply) {
@@ -2037,6 +2043,7 @@ impl goodfetch_bench::HostBackend for ExtractionCompareMockBackend {
             },
             surviving_children: match self {
                 Self::AfterCleanup(count) => *count,
+                Self::Refused(reply) => reply.surviving_children,
                 _ => 0,
             },
         })

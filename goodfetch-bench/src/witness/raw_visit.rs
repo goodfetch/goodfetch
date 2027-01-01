@@ -996,6 +996,30 @@ impl RedirectVisits {
     }
 }
 
+fn check_unexpected_host(host: &str, snap: &CompactHost<'_>, issues: &mut Vec<String>) {
+    if snap.case_requests != 0 || snap.robots_requests != 0 {
+        push_sample(
+            issues,
+            format!("unexpected-host case or policy traffic on `{host}`"),
+        );
+        return;
+    }
+
+    // A connection can transfer bytes without visiting a page. In that case
+    // both visit digests must still have their initial zero value.
+    for (status, digest) in [
+        (200, snap.case_200_visit_digest),
+        (301, snap.case_301_visit_digest),
+    ] {
+        if digest.bytes().any(|digit| digit != b'0') {
+            push_sample(
+                issues,
+                format!("host `{host}` case_{status}_visit_digest mismatch (expected no visits)"),
+            );
+        }
+    }
+}
+
 fn check_aggregated_hosts(
     graph: &ExpectedRawGraph,
     observed: &CompactObservations<'_>,
@@ -1023,12 +1047,7 @@ fn check_aggregated_hosts(
             );
         }
         let Some(&expected_count) = graph.expected_host_200_counts.get(host) else {
-            if snap.case_requests != 0 || snap.robots_requests != 0 {
-                push_sample(
-                    issues,
-                    format!("unexpected-host case or policy traffic on `{host}`"),
-                );
-            }
+            check_unexpected_host(host, snap, issues);
             continue;
         };
         if graph.scenario == "polite" {
@@ -1980,6 +1999,41 @@ pub(crate) mod tests {
         assert_eq!(verdict.ok, ok, "{verdict:?}");
         assert_eq!(verdict.server.expect("site evidence").ok, ok);
         assert_eq!(verdict.client.expect("client evidence").ok, ok);
+    }
+
+    proptest::proptest! {
+        #![proptest_config(goodfetch_test_support::proptest_config())]
+
+        #[test]
+        fn a_single_invalid_digit_makes_compact_visit_evidence_ineligible(
+            path in proptest::sample::select(vec![
+                "/case_200_visit_digest",
+                "/hosts/realistic.localhost/case_200_visit_digest",
+                "/hosts/realistic.localhost/case_301_visit_digest",
+            ]),
+            position in 0_usize..64,
+            invalid in "[A-Zg-z! ]",
+        ) {
+            let graph = ExpectedRawGraph::from_spec(
+                "raw",
+                "http://realistic.localhost:8000/sites/17/1",
+                17,
+                false,
+            )
+            .expect("realistic graph");
+            let mut receipt = aggregated_realistic_observations(17, false, 0, 0);
+            let field = receipt.pointer_mut(path).expect("recorded digest");
+            let mut digest = field.as_str().expect("hex string").to_owned();
+            digest.replace_range(position..=position, &invalid);
+            *field = Value::String(digest);
+
+            let verdict = verify_raw_server_observations(&graph, Some(&receipt));
+
+            proptest::prop_assert!(!verdict.eligibility.is_eligible());
+            proptest::prop_assert_eq!(verdict.observation_kind, ServerObservationKind::Unsupported);
+            proptest::prop_assert!(!verdict.ok);
+            proptest::prop_assert_eq!(verdict.verified_pages, 0);
+        }
     }
 
     #[rstest::rstest]

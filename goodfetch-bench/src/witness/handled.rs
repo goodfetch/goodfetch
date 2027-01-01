@@ -1426,70 +1426,126 @@ mod tests {
     const OTHER_REDIRECT: &str = "/hosts/other.localhost/case_301_visit_digest";
 
     #[derive(Debug)]
-    enum CompactEvidence {
-        Unusable,
-        Contradiction,
-        Match,
+    struct CompactEvidence {
+        eligible: bool,
+        site_failure: bool,
+        // (success, verified pages, false successes) for a refusal and a claim.
+        outcomes: [(bool, u64, u64); 2],
     }
 
-    use CompactEvidence::{Contradiction, Match, Unusable};
+    const UNUSABLE: CompactEvidence = CompactEvidence {
+        eligible: false,
+        site_failure: false,
+        outcomes: [(false, 0, 0); 2],
+    };
+    const CONTRADICTION: CompactEvidence = CompactEvidence {
+        eligible: true,
+        site_failure: true,
+        outcomes: [(false, 0, 0), (false, 0, 1_000)],
+    };
+    const MATCH: CompactEvidence = CompactEvidence {
+        eligible: true,
+        site_failure: false,
+        outcomes: [(false, 0, 0), (true, 1_000, 0)],
+    };
 
     #[rstest::rstest]
-    #[case::untouched(no_article_visits(), Contradiction)]
-    #[case::only_bytes(with_unrelated_host(no_article_visits()), Contradiction)]
-    #[case::empty(replace_digest(no_article_visits(), TOTAL, json!("")), Unusable)]
-    #[case::short(replace_digest(no_article_visits(), TOTAL, json!("0".repeat(63))), Unusable)]
-    #[case::long(replace_digest(no_article_visits(), TOTAL, json!("0".repeat(65))), Unusable)]
-    #[case::uppercase(replace_digest(no_article_visits(), TOTAL, json!("A".repeat(64))), Unusable)]
-    #[case::nonhex(replace_digest(no_article_visits(), TOTAL, json!("z".repeat(64))), Unusable)]
-    #[case::null(replace_digest(no_article_visits(), TOTAL, Value::Null), Unusable)]
-    #[case::number(replace_digest(no_article_visits(), TOTAL, json!(0)), Unusable)]
+    #[case::untouched(GuaranteeAxis::Default, no_article_visits(), CONTRADICTION)]
+    #[case::only_bytes(
+        GuaranteeAxis::Default,
+        with_unrelated_host(no_article_visits()),
+        CONTRADICTION
+    )]
+    #[case::empty(GuaranteeAxis::Default, replace_digest(no_article_visits(), TOTAL, json!("")), UNUSABLE)]
+    #[case::short(GuaranteeAxis::Default, replace_digest(no_article_visits(), TOTAL, json!("0".repeat(63))), UNUSABLE)]
+    #[case::long(GuaranteeAxis::Default, replace_digest(no_article_visits(), TOTAL, json!("0".repeat(65))), UNUSABLE)]
+    #[case::uppercase(GuaranteeAxis::Default, replace_digest(no_article_visits(), TOTAL, json!("A".repeat(64))), UNUSABLE)]
+    #[case::nonhex(GuaranteeAxis::Default, replace_digest(no_article_visits(), TOTAL, json!("z".repeat(64))), UNUSABLE)]
+    #[case::null(
+        GuaranteeAxis::Default,
+        replace_digest(no_article_visits(), TOTAL, Value::Null),
+        UNUSABLE
+    )]
+    #[case::number(GuaranteeAxis::Default, replace_digest(no_article_visits(), TOTAL, json!(0)), UNUSABLE)]
     #[case::only_other(
+        GuaranteeAxis::Default,
         replace_digest(with_unrelated_host(no_article_visits()), OTHER, json!("")),
-        Unusable
+        UNUSABLE
     )]
     #[case::only_other_redirect(
+        GuaranteeAxis::Default,
         replace_digest(with_unrelated_host(no_article_visits()), OTHER_REDIRECT, json!("")),
-        Unusable
+        UNUSABLE
     )]
-    #[case::bad_total(replace_digest(all_articles(), TOTAL, json!("")), Unusable)]
-    #[case::bad_article(replace_digest(all_articles(), ARTICLE, json!("")), Unusable)]
-    #[case::bad_redirect(replace_digest(all_articles(), REDIRECT, json!("")), Unusable)]
+    #[case::bad_total(GuaranteeAxis::Default, replace_digest(all_articles(), TOTAL, json!("")), UNUSABLE)]
+    #[case::bad_article(GuaranteeAxis::Default, replace_digest(all_articles(), ARTICLE, json!("")), UNUSABLE)]
+    #[case::bad_redirect(GuaranteeAxis::Default, replace_digest(all_articles(), REDIRECT, json!("")), UNUSABLE)]
     #[case::bad_other(
+        GuaranteeAxis::Default,
         replace_digest(with_unrelated_host(all_articles()), OTHER, json!("")),
-        Unusable
+        UNUSABLE
     )]
     #[case::bad_other_redirect(
+        GuaranteeAxis::Default,
         replace_digest(with_unrelated_host(all_articles()), OTHER_REDIRECT, json!("")),
-        Unusable
+        UNUSABLE
     )]
     #[case::wrong_total(
+        GuaranteeAxis::Default,
         replace_digest(all_articles(), TOTAL, json!("f".repeat(64))),
-        Contradiction
+        CONTRADICTION
     )]
     #[case::wrong_article(
+        GuaranteeAxis::Default,
         replace_digest(all_articles(), ARTICLE, json!("f".repeat(64))),
-        Contradiction
+        CONTRADICTION
     )]
     #[case::wrong_redirect(
+        GuaranteeAxis::Default,
         replace_digest(all_articles(), REDIRECT, json!("f".repeat(64))),
-        Contradiction
+        CONTRADICTION
     )]
-    #[case::complete(all_articles(), Match)]
-    #[case::complete_and_bytes(with_unrelated_host(all_articles()), Match)]
+    #[case::complete(GuaranteeAxis::Default, all_articles(), MATCH)]
+    #[case::complete_and_bytes(GuaranteeAxis::Default, with_unrelated_host(all_articles()), MATCH)]
+    #[case::wrong_other_default(
+        GuaranteeAxis::Default,
+        replace_digest(with_unrelated_host(all_articles()), OTHER, json!(format!("{:064x}", 1))),
+        CONTRADICTION
+    )]
+    #[case::wrong_other_redirect_default(
+        GuaranteeAxis::Default,
+        replace_digest(with_unrelated_host(all_articles()), OTHER_REDIRECT, json!(format!("{:064x}", 1))),
+        CONTRADICTION
+    )]
+    #[case::wrong_other_matched(
+        GuaranteeAxis::Matched,
+        replace_digest(with_unrelated_host(all_articles()), OTHER, json!(format!("{:064x}", 1))),
+        CONTRADICTION
+    )]
+    #[case::wrong_other_redirect_matched(
+        GuaranteeAxis::Matched,
+        replace_digest(with_unrelated_host(all_articles()), OTHER_REDIRECT, json!(format!("{:064x}", 1))),
+        CONTRADICTION
+    )]
     fn compact_visit_evidence_distinguishes_unusable_data_from_contradictions(
+        #[case] axis: GuaranteeAxis,
         #[case] counters: Value,
         #[case] evidence: CompactEvidence,
         #[values(false, true)] claimed: bool,
     ) {
         let answers = synthetic_answers(1_000);
-        let spec = handled_spec(1_000, GuaranteeAxis::Default);
+        let spec = handled_spec(1_000, axis);
         let (reported, items, calls) = if claimed {
             (1_000, valid_items(&answers), Some(1_000))
         } else {
             (0, Vec::new(), None)
         };
-        let verdict = verify_handled_trial(
+        let (ok, credit, false_successes) = evidence.outcomes[usize::from(claimed)];
+
+        let VisitAssessment {
+            verdict,
+            site_failure,
+        } = assess_handled_trial(
             &spec,
             claimed,
             reported,
@@ -1499,14 +1555,10 @@ mod tests {
             calls,
         );
 
-        let (eligible, ok, credit, false_successes) = match evidence {
-            Unusable => (false, false, 0, 0),
-            Contradiction => (true, false, 0, reported),
-            Match => (true, claimed, reported, 0),
-        };
+        assert_eq!(site_failure.is_some(), evidence.site_failure);
         assert_eq!(
             verdict.eligibility.is_eligible(),
-            eligible,
+            evidence.eligible,
             "{:?}",
             verdict.failure_reason
         );

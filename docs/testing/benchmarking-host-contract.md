@@ -234,7 +234,9 @@ pairs prevent confirmation.
   digits, including all zeros for no visits. Missing or malformed digests
   make the evidence ineligible, with no credit or false successes. A
   well-formed digest that contradicts the expected visits still counts
-  as evidence of a mismatch.
+  as evidence of a mismatch. A host outside the scenario can transfer
+  bytes without recording a visit. If it reports zero case and policy
+  requests, both visit digests must be all zeros.
   The private handled client appends a close failure after `;` and a space
   when a job has already failed. The ledger reports that exact suffix
   once under shutdown and keeps the job error.

@@ -2643,7 +2643,6 @@ mod tests {
         map_e2.map_epoch = 2;
         map_e2.domain_overrides.insert("beta.test".to_owned(), 2);
 
-        // 1. Enqueue 65 items under `memory_budget_bytes = 0` (pure spill mode).
         let spill_owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
         let spill_policy = ForwardDurabilityPolicy::from_run_state(Durability::FULL, 0);
         {
@@ -2664,7 +2663,7 @@ mod tests {
             assert_eq!(outbox.total_unacked_count(), 65);
         }
 
-        // 2. Restart/recover after a handoff bumped `map_epoch` 1 -> 2 (beta.test -> Partition 2).
+        // The handoff happens while the original worker is offline.
         let delivered = Arc::new(Mutex::new(BTreeSet::<String>::new()));
         let delivered_peer = Arc::clone(&delivered);
         let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::new(
@@ -2716,7 +2715,6 @@ mod tests {
         assert_eq!(outbox.total_unacked_count(), 0);
         assert_eq!(handle.pending_count(), 0);
 
-        // 3. Re-opening after drain must see zero leftover rows in SQLite.
         let mut reopened = ForwardOutbox::new(
             Some(env.folder()),
             spill_policy,
@@ -4872,12 +4870,7 @@ mod tests {
         let (handle, mut stop) =
             idle_forwarder(target.crawl_id.clone(), target.local_run_id.clone());
         let reports = Arc::new(Mutex::new(Vec::new()));
-        let peer = gated_delivery_peer(
-            Arc::default(),
-            Arc::default(),
-            Arc::default(),
-            Arc::clone(&reports),
-        );
+        let peer = gated_delivery_peer(DeliveryPeer::Offline(Arc::default()), Arc::clone(&reports));
         let clock = Clock::system();
         let (tx, mut rx) = mpsc::channel(1);
         let permit = tx.try_reserve().unwrap();
@@ -5138,24 +5131,8 @@ mod tests {
     #[tokio::test]
     async fn outbox_sqlite_runs_on_blocking_threads_without_stalling_async_worker() {
         let env = TestEnv::new();
-        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+        let owner = TaskOwner::root(BlockingPolicy::Threads);
         let other = outbox::tests::locked_outbox(&env);
-
-        let release_lock = Arc::new(Mutex::new(false));
-        let release_for_thread = Arc::clone(&release_lock);
-        let timed_out = Arc::new(Mutex::new(false));
-        let timed_out_for_thread = Arc::clone(&timed_out);
-        let holder = std::thread::spawn(move || {
-            let start = std::time::Instant::now();
-            while !*release_for_thread.lock() {
-                if start.elapsed() >= Duration::from_millis(400) {
-                    *timed_out_for_thread.lock() = true;
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            other.execute_batch("COMMIT").unwrap();
-        });
 
         let mut map = test_map(
             1,
@@ -5165,10 +5142,8 @@ mod tests {
             ],
         );
         map.domain_overrides.insert("beta.test".to_owned(), 1);
-        let starter: TaskStarter = (**owner).clone();
         let (tx, rx) = mpsc::channel(4);
         let (handle, cancel_rx) = test_handle();
-        let peer = ack_all_peer();
         let task = test_task(
             ForwarderTarget {
                 crawl_id: RunId::parse("fwd-blocking").unwrap(),
@@ -5180,28 +5155,33 @@ mod tests {
                 durability: ForwardDurabilityPolicy::from_run_state(Durability::FULL, 0),
                 delivery_deadline: Duration::from_secs(2),
             },
-            peer,
-            starter.clone(),
+            ack_all_peer(),
+            (*owner).clone(),
             Arc::clone(&handle),
         );
-        starter.spawn(run_forwarder_task(task, rx, cancel_rx, None));
+        let (release, locked) = std::sync::mpsc::sync_channel(1);
+        let holder = std::thread::spawn(move || {
+            let released = locked.recv_timeout(Duration::from_secs(2));
+            other.execute_batch("COMMIT").unwrap();
+            released
+        });
 
-        // Let the forwarder task enter `recover_pending` (`sqlite_wal::enter`),
-        // then prove the single-threaded Tokio worker can still drive timers
-        // and release the SQLite lock before the 400ms stall timeout.
-        tokio::task::yield_now().await;
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        *release_lock.lock() = true;
-
-        tx.send(forwarded_items(1, "beta.test", 1)).await.unwrap();
-        drop(tx);
-        owner.stop().await;
-        holder.join().unwrap();
-
-        assert!(
-            !*timed_out.lock(),
-            "async Tokio worker was blocked by forward outbox SQLite I/O"
+        // Poll recovery first. If it blocks this worker on SQLite's five-second
+        // busy timeout, the lock holder will time out before we can release it.
+        tokio::join!(
+            biased;
+            run_forwarder_task(task, rx, cancel_rx, None),
+            async move {
+                release.send(()).expect("SQLite blocked the async worker");
+                tx.send(forwarded_items(1, "beta.test", 1)).await.unwrap();
+            }
         );
+        holder
+            .join()
+            .unwrap()
+            .expect("SQLite lock release timed out");
+        owner.stop().await;
+        assert!(handle.status().incomplete.is_none());
     }
 
     fn ack_all_peer() -> Arc<dyn GroupPeer> {
@@ -6251,10 +6231,13 @@ mod tests {
         assert!(err.domains.contains(&"local.test".to_owned()));
     }
 
+    enum DeliveryPeer {
+        Offline(Arc<Notify>),
+        Online(Arc<Mutex<BTreeSet<String>>>),
+    }
+
     fn gated_delivery_peer(
-        allow_delivery: Arc<Mutex<bool>>,
-        failed_attempts: Arc<Mutex<usize>>,
-        delivered: Arc<Mutex<BTreeSet<String>>>,
+        delivery: DeliveryPeer,
         incomplete_reports: Arc<Mutex<Vec<Value>>>,
     ) -> Arc<dyn GroupPeer> {
         Arc::new(ScriptedPeer::with_lead(
@@ -6262,16 +6245,18 @@ mod tests {
             move |method, payload| {
                 if method == PEER_FORWARD_LINKS {
                     let req: ForwardLinksRequest = serde_json::from_value(payload.clone()).unwrap();
-                    if !*allow_delivery.lock() {
-                        *failed_attempts.lock() += 1;
-                        return Err(CallError::protocol(
-                            ProtocolFailure::InternalError,
-                            "target offline before replacement",
-                        ));
+                    match &delivery {
+                        DeliveryPeer::Offline(failed) => {
+                            failed.notify_one();
+                            return Err(CallError::protocol(
+                                ProtocolFailure::InternalError,
+                                "target offline before replacement",
+                            ));
+                        }
+                        DeliveryPeer::Online(delivered) => delivered
+                            .lock()
+                            .extend(req.links.iter().map(|l| l.request.url.clone())),
                     }
-                    delivered
-                        .lock()
-                        .extend(req.links.iter().map(|l| l.request.url.clone()));
                     return Ok(serde_json::to_value(ForwardLinksResponse {
                         accepted: req.links.len(),
                         rerouted: 0,
@@ -6292,15 +6277,12 @@ mod tests {
         ))
     }
 
-    /// Regression for #4478 (Disprove R2 #3): under `durability = off`,
-    /// `cancel_for_replacement()` must flush unpersisted in-memory outbox links
-    /// AND buffered `overflow_inbox` links to `forward-outbox.sqlite` before
-    /// signalling `exit_rx`, and the replacement task must await `exit_rx`,
-    /// recover 100% of them, and deliver with zero incomplete reports.
+    /// With durability off, replacement is the first point where the worker
+    /// must persist links from memory, the channel and overflow together (#4478).
     #[tokio::test]
     async fn replacement_flushes_unpersisted_outbox_and_overflow_before_successor_opens() {
         let env = TestEnv::new();
-        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
         let mut map = test_map(
             1,
             vec![
@@ -6311,22 +6293,15 @@ mod tests {
         map.domain_overrides.insert("beta.test".to_owned(), 1);
         map.domain_overrides.insert("gamma.test".to_owned(), 1);
 
-        let allow_delivery = Arc::new(Mutex::new(false));
-        let failed_attempts = Arc::new(Mutex::new(0_usize));
-        let delivered = Arc::new(Mutex::new(BTreeSet::<String>::new()));
-        let incomplete_reports = Arc::new(Mutex::new(Vec::<Value>::new()));
-        let peer = gated_delivery_peer(
-            Arc::clone(&allow_delivery),
-            Arc::clone(&failed_attempts),
-            Arc::clone(&delivered),
-            Arc::clone(&incomplete_reports),
-        );
+        let delivery_failed = Arc::new(Notify::new());
+        let delivered = Arc::new(Mutex::new(BTreeSet::new()));
+        let incomplete_reports = Arc::new(Mutex::new(Vec::new()));
 
         let crawl_id = RunId::parse("fwd-rep-off").unwrap();
         let local_run_id = RunId::parse("fwd-rep-off-p0").unwrap();
         let map_handle = Arc::new(RwLock::new(Arc::new(map)));
         let off_policy = ForwardDurabilityPolicy::from_run_state(Durability::OFF, MEMORY_BUDGET);
-        let mk_task = |handle: &Arc<ForwarderHandle>| {
+        let mk_task = |handle: &Arc<ForwarderHandle>, delivery| {
             test_task(
                 ForwarderTarget {
                     crawl_id: crawl_id.clone(),
@@ -6338,8 +6313,8 @@ mod tests {
                     durability: off_policy,
                     delivery_deadline: Duration::from_secs(5),
                 },
-                Arc::clone(&peer),
-                (**owner).clone(),
+                gated_delivery_peer(delivery, Arc::clone(&incomplete_reports)),
+                (*owner).clone(),
                 Arc::clone(handle),
             )
         };
@@ -6355,48 +6330,58 @@ mod tests {
             handle: Arc::clone(&handle1),
             active_fetches: Mutex::new(BTreeMap::new()),
         };
-        owner.spawn(run_forwarder_task(mk_task(&handle1), rx1, stop_rx1, None));
+        let offline = DeliveryPeer::Offline(Arc::clone(&delivery_failed));
+        owner.spawn(run_forwarder_task(
+            mk_task(&handle1, offline),
+            rx1,
+            stop_rx1,
+            None,
+        ));
 
-        // Send 2 links under `durability=off` (in-memory only, NOT in SQLite).
         router1.forward(forwarded_items(2, "beta.test", 1));
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while *failed_attempts.lock() == 0 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("task1 must buffer and attempt delivery of beta.test links");
+        tokio::time::timeout(Duration::from_secs(2), delivery_failed.notified())
+            .await
+            .expect("the first worker must attempt delivery before replacement");
 
-        // Push 2 additional links into `overflow_inbox` right as replacement triggers.
-        router1.forward(forwarded_items(1, "gamma.test", 1));
-        router1.forward(forwarded_items(2, "gamma.test", 1));
+        // No yield between sends. One batch fills the channel and the other
+        // overflows, with distinct URLs so loss in either path is visible.
+        let mut queued = forwarded_items(3, "gamma.test", 1);
+        let overflow = queued.split_off(1);
+        router1.forward(queued);
+        router1.forward(overflow);
         let exit_rx1 = handle1.cancel_for_replacement();
 
-        // Spawn replacement task immediately with `Some(exit_rx1)` and enable delivery.
-        *allow_delivery.lock() = true;
         let (tx2, rx2) = mpsc::channel(4);
         let (handle2, stop_rx2) = idle_forwarder(crawl_id.clone(), local_run_id.clone());
         handle2.mark_recovering();
         owner.spawn(run_forwarder_task(
-            mk_task(&handle2),
+            mk_task(&handle2, DeliveryPeer::Online(Arc::clone(&delivered))),
             rx2,
             stop_rx2,
             Some(exit_rx1),
         ));
 
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while delivered.lock().len() < 4 || handle2.pending_count() > 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("replacement forwarder must recover and deliver all 4 unique links");
-
-        drop(router1);
         drop(tx2);
-        owner.stop().await;
+        tokio::time::timeout(Duration::from_secs(3), owner.wait())
+            .await
+            .expect("replacement must finish recovery and delivery");
+        drop(router1);
 
-        assert_eq!(delivered.lock().len(), 4);
+        assert_eq!(
+            *delivered.lock(),
+            BTreeSet::from([
+                "https://beta.test/page-1".to_owned(),
+                "https://beta.test/page-2".to_owned(),
+                "https://gamma.test/page-1".to_owned(),
+                "https://gamma.test/page-2".to_owned(),
+                "https://gamma.test/page-3".to_owned(),
+            ])
+        );
+        let mut reopened =
+            ForwardOutbox::new(Some(env.folder()), off_policy, owner.blocking_threads());
+        reopened.recover_pending().await.unwrap();
+        assert_eq!(reopened.total_unacked_count(), 0);
+        assert_eq!(handle2.pending_count(), 0);
         assert!(handle1.status().incomplete.is_none());
         assert!(handle2.status().incomplete.is_none());
         assert!(incomplete_reports.lock().is_empty());

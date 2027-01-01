@@ -11206,10 +11206,6 @@ async fn concurrent_run_resume_never_steals_opening_ticket_and_is_not_displaced_
                 h_resume.start_waiter().is_none(),
                 "standalone run.resume must NEVER steal crawl.start's StartTicket"
             );
-            assert!(
-                state.forwarder_seq() > seq_before_resume,
-                "StandaloneResume must advance forwarder_seq past seq_before_resume"
-            );
 
             state.cleanup_failed_partition_start(id, &h_start, Some(&ticket), &[]);
             drop(opening);

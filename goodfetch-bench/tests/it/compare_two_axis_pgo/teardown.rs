@@ -12,7 +12,7 @@ use goodfetch_test_support::TestEnv;
 use rstest::rstest;
 
 use super::{
-    ExtractionCompareMockBackend as Backend, Refusal, make_stub_compare_request,
+    ExtractionCompareMockBackend as Backend, GuaranteeAxis, Refusal, make_stub_compare_request,
     write_scenario_stub_competitor,
 };
 #[cfg(target_os = "linux")]
@@ -54,6 +54,43 @@ fn partial_ledger_keeps_the_refusal_site_mismatch_and_worker_exit(
 ) {
     let env = TestEnv::new();
     let req = stub_request(env.folder(), scenario);
+    let witness = refusal_and_exit(&req, GuaranteeAxis::Matched);
+    assert!(
+        witness.starts_with("server raw-visit witness (full log) failed: "),
+        "{witness}"
+    );
+    assert_eq!(witness.matches(missing).count(), 1, "{witness}");
+}
+
+#[rstest]
+#[case::matched(GuaranteeAxis::Matched)]
+#[case::default(GuaranteeAxis::Default)]
+fn zero_handled_visits_survive_compact_reporting_and_failed_shutdown(#[case] axis: GuaranteeAxis) {
+    let env = TestEnv::new();
+    let mut req = stub_request(env.folder(), "handled");
+    req.pages = 1_000;
+    // Enable Base × Default so it can be the first job before teardown stops dispatch.
+    let path = req
+        .registry_dir
+        .as_ref()
+        .unwrap()
+        .join("stub/competitor.toml");
+    let mut manifest: goodfetch_bench::competitor::CompetitorManifest =
+        toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    manifest.profiles.base_default = Some(manifest.profiles.base_matched.clone());
+    fs::write(&path, toml::to_string(&manifest).unwrap()).unwrap();
+    req.include_base_default = axis == GuaranteeAxis::Default;
+
+    let witness = refusal_and_exit(&req, axis);
+
+    assert_eq!(
+        witness,
+        "server raw-visit witness (aggregated counters) failed (missing expected host `article.localhost`; \
+         aggregate case_requests mismatch; aggregate case_200_visit_digest mismatch (identity or multiplicity))"
+    );
+}
+
+fn refusal_and_exit(req: &CompareRequest, axis: GuaranteeAxis) -> String {
     // The driver includes the worker shutdown in both fields.
     let backend = Backend::Refused(Refusal {
         error: Some("opening refused; engine exited with exit status: 17"),
@@ -61,7 +98,7 @@ fn partial_ledger_keeps_the_refusal_site_mismatch_and_worker_exit(
         ..Refusal::default()
     });
 
-    let result = run_competitive_campaign_with_backend(&req, &backend);
+    let result = run_competitive_campaign_with_backend(req, &backend);
 
     let Err(MicroError::WorkerFailed { detail, .. }) = result else {
         panic!("expected failed shutdown, got {:?}", result.as_ref().err())
@@ -78,7 +115,7 @@ fn partial_ledger_keeps_the_refusal_site_mismatch_and_worker_exit(
     assert_eq!(failed.window_ms, 10.0);
     assert!(!failed.timed_out);
     assert!(failed.witness_eligibility.is_eligible());
-    assert_eq!(failed.key.guarantee_axis, super::GuaranteeAxis::Matched);
+    assert_eq!(failed.key.guarantee_axis, axis);
     assert_eq!(failed.usage.wall_seconds, 0.01);
     assert_eq!(failed.usage.processes_observed, 1);
     assert_eq!(failed.verified_results, 0);
@@ -99,11 +136,6 @@ fn partial_ledger_keeps_the_refusal_site_mismatch_and_worker_exit(
         .strip_prefix("opening refused; ")
         .and_then(|rest| rest.strip_suffix(&format!("; {detail}")))
         .unwrap_or_else(|| panic!("missing refusal or worker exit in {reason}"));
-    assert!(
-        witness.starts_with("server raw-visit witness (full log) failed: "),
-        "{reason}"
-    );
-    assert_eq!(witness.matches(missing).count(), 1, "{reason}");
     assert_eq!(witness.matches("server raw-visit witness").count(), 1);
     assert!(!witness.contains("client"), "{reason}");
     assert!(!witness.contains("callback"), "{reason}");
@@ -111,6 +143,7 @@ fn partial_ledger_keeps_the_refusal_site_mismatch_and_worker_exit(
     assert!(!witness.contains("lifetime"), "{reason}");
     assert_eq!(reason.matches("opening refused").count(), 1, "{reason}");
     assert_eq!(reason.matches("exit status: 17").count(), 1, "{reason}");
+    witness.to_owned()
 }
 
 #[rstest]

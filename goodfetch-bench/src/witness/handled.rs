@@ -442,7 +442,11 @@ fn compact_article_samples(
     {
         return Ok(Vec::new());
     }
-    let host = &obs["hosts"]["article.localhost"];
+    let Some(host) = obs["hosts"].get("article.localhost") else {
+        // The site omits untouched hosts. Grant no revisits and let the
+        // aggregate verifier distinguish zero visits from missing evidence.
+        return Ok(Vec::new());
+    };
     let Some(visited) = host["case_200_requests"].as_u64() else {
         return Err("handled witness missing article visit count".to_owned());
     };
@@ -1363,6 +1367,33 @@ mod tests {
         let verdict =
             verify_handled_trial(&spec, true, 5, &items, Some(&obs), Some(&answers), Some(5));
         assert_eq!(verdict.ok, ok, "{pages:?}: {verdict:?}");
+    }
+
+    #[rstest::rstest]
+    #[case::missing_hosts("", "hosts")]
+    #[case::missing_visit_count("/hosts/article.localhost", "case_200_requests")]
+    #[case::missing_digest("", "case_200_visit_digest")]
+    fn incomplete_compact_evidence_cannot_diagnose_a_refused_delivery(
+        #[case] location: &str,
+        #[case] key: &str,
+    ) {
+        let answers = synthetic_answers(5);
+        let spec = handled_spec(5, GuaranteeAxis::Default);
+        let mut counters = benchmark_counters_for(5, &[]);
+        let map = counters
+            .pointer_mut(location)
+            .unwrap()
+            .as_object_mut()
+            .unwrap();
+        assert!(map.remove(key).is_some());
+
+        let verdict =
+            verify_handled_trial(&spec, false, 0, &[], Some(&counters), Some(&answers), None);
+
+        assert!(!verdict.ok);
+        assert!(!verdict.eligibility.is_eligible(), "{verdict:?}");
+        assert_eq!(verdict.verified_pages, 0);
+        assert_eq!(verdict.false_success_count, 0);
     }
 
     fn counters_claiming_revisits(claims: Value) -> Value {

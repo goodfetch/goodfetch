@@ -2358,7 +2358,7 @@ fn selected_runs_refusal_queued_cancel_expiry_and_overload() {
                 starts.await.unwrap()
             };
 
-            let (held, (expired, cancelled, overloaded)) = tokio::join!(hold, async {
+            let (engine_info, (expired, cancelled, overloaded)) = tokio::join!(hold, async {
                 hold_ready_rx.await.unwrap();
                 let mut queued = RunSelection::new();
                 queued.add(SelectedRunSpec::run().label("will-expire"));
@@ -2383,7 +2383,7 @@ fn selected_runs_refusal_queued_cancel_expiry_and_overload() {
                 release_hold_tx.send(()).unwrap();
                 (expired, cancelled, overloaded)
             });
-            assert_eq!(held.unwrap(), json!({}));
+            assert_eq!(engine_info.unwrap(), json!({}));
 
             let reasons = |outcomes: Vec<StartRunOutcome>| {
                 outcomes

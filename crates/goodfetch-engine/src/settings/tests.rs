@@ -4153,14 +4153,12 @@ fn with_tightened_caps_tightens_downward_only() {
     };
     let opened = resolve(&layers, Product::Collie, Product::Collie).unwrap();
 
-    // A cap above the current value does nothing and returns None.
     let looser = values(
         SettingsLayer::OperatorPolicy,
         json!({ "timeout.action": 60_000 }),
     );
     assert!(opened.with_tightened_caps(&looser).is_none());
 
-    // A tighter cap lowers both a finite duration and a clearable null count.
     let tighter = values(
         SettingsLayer::OperatorPolicy,
         json!({
@@ -4188,7 +4186,6 @@ fn with_tightened_caps_tightens_downward_only() {
         Some(12)
     );
 
-    // Loosening the cap after tightening leaves the tightened value intact.
     assert!(tightened.with_tightened_caps(&looser).is_none());
 }
 
@@ -4196,53 +4193,42 @@ fn with_tightened_caps_tightens_downward_only() {
 fn tighten_from_tightens_count_up_to_downward_only() {
     use goodfetch_protocol::response_limits::NETWORK_MAX_JSON_DEPTH;
 
-    let opened = resolve(
-        &Layers {
-            run: values(SettingsLayer::Run, json!({ "network.max_json_depth": 200 })),
-            ..Layers::default()
-        },
-        Product::Collie,
-        Product::Collie,
-    )
-    .unwrap();
-    let looser = resolve(
-        &Layers {
-            operator_policy: Policy {
-                cap: values(
-                    SettingsLayer::OperatorPolicy,
-                    json!({ "network.max_json_depth": 300 }),
+    let at_depth = |depth: u64, policy: &str| {
+        resolve(
+            &Layers {
+                operator_policy: operator_policy(policy, Product::Collie, &engine()).unwrap(),
+                run: values(
+                    SettingsLayer::Run,
+                    json!({ "network.max_json_depth": depth }),
                 ),
-                ..Policy::default()
+                ..Layers::default()
             },
-            run: values(SettingsLayer::Run, json!({ "network.max_json_depth": 250 })),
-            ..Layers::default()
-        },
-        Product::Collie,
-        Product::Collie,
-    )
-    .unwrap();
+            Product::Collie,
+            Product::Collie,
+        )
+        .unwrap()
+    };
+    let opened = at_depth(200, "version = \"0.1\"\n");
+    let version = opened.policy_version().expect("opening policy version");
+    let looser = at_depth(
+        250,
+        "version = \"0.1\"\n[cap.network]\nmax_json_depth = 300\n",
+    );
     assert!(opened.tighten_from(&looser).is_none());
 
-    let tighter = resolve(
-        &Layers {
-            operator_policy: Policy {
-                cap: values(
-                    SettingsLayer::OperatorPolicy,
-                    json!({ "network.max_json_depth": 32 }),
-                ),
-                ..Policy::default()
-            },
-            run: values(SettingsLayer::Run, json!({ "network.max_json_depth": 32 })),
-            ..Layers::default()
-        },
-        Product::Collie,
-        Product::Collie,
-    )
-    .unwrap();
+    let tighter = at_depth(
+        32,
+        "version = \"0.1\"\n[cap.network]\nmax_json_depth = 32\n",
+    );
+    assert_ne!(tighter.policy_version(), Some(version));
     let tightened = opened
         .tighten_from(&tighter)
         .expect("tighter CountUpTo cap must tighten Resolved");
     assert_eq!(tightened.get::<u64>(&NETWORK_MAX_JSON_DEPTH), 32);
+    let depth = tightened.effective(&NETWORK_MAX_JSON_DEPTH).unwrap();
+    assert_eq!(depth.layer, SettingsLayer::Run);
+    assert_eq!(depth.cap, Some(json!(32)));
+    assert_eq!(tightened.policy_version(), Some(version));
     assert!(tightened.tighten_from(&looser).is_none());
 }
 
@@ -4256,6 +4242,10 @@ fn run_settings_apply_snapshot_caps_uses_snapshot_with_zero_configuration_reads(
 
     let env = goodfetch_test_support::TestEnv::new();
     let files = SettingsFiles::of(&crate::home::Home::new(env.home().to_owned()), &engine());
+    let opening_policy = "version = \"0.1\"\n";
+    write_test_file(files.operator_policy(), opening_policy);
+    let version = super::policy_version(opening_policy);
+    let expected_version = Some(version.as_str());
     let work = CountedWork::default();
     let runtime = goodfetch_test_support::runtime();
     runtime.block_on(async {
@@ -4268,6 +4258,7 @@ fn run_settings_apply_snapshot_caps_uses_snapshot_with_zero_configuration_reads(
             HostSearch::opening(|| Box::pin(std::future::ready(HostDefaults::default()))),
         );
         let (run_settings, _) = settings.open(Opening::default()).await.unwrap();
+        assert_eq!(run_settings.resolved().policy_version(), expected_version);
         let reads_after_open = work.read(Row::ConfigurationReads);
         assert_eq!(reads_after_open, 1);
 
@@ -4280,8 +4271,7 @@ fn run_settings_apply_snapshot_caps_uses_snapshot_with_zero_configuration_reads(
         );
         assert_eq!(work.read(Row::ConfigurationReads), reads_after_open);
 
-        // Write a tighter cap to the Operator policy file and refresh the snapshot
-        // (as `config.policy_write` does).
+        // `config.policy_write` refreshes the snapshot after replacing the file.
         write_test_file(
             files.operator_policy(),
             "version = \"0.1\"\n\n[cap.timeout]\naction = 4000\n",
@@ -4301,20 +4291,20 @@ fn run_settings_apply_snapshot_caps_uses_snapshot_with_zero_configuration_reads(
             tightened.get::<Duration>(&TIMEOUT_ACTION),
             Duration::from_secs(4)
         );
-        // Reading the tightened view from the snapshot reads no file.
+        assert_eq!(tightened.policy_version(), expected_version);
         assert_eq!(work.read(Row::ConfigurationReads), reads_after_refresh);
-        // Loosening the cap never widens the already-tightened view.
+
         write_test_file(
             files.operator_policy(),
             "version = \"0.1\"\n\n[cap.timeout]\naction = 20000\n",
         );
         settings.refresh().await;
         assert!(run_settings.apply_snapshot_caps(&tightened).is_none());
-        // A corrupt reload never clears the already-tightened view.
+
         write_test_file(files.operator_policy(), "version = [broken toml");
         settings.refresh().await;
         assert!(run_settings.apply_snapshot_caps(&tightened).is_none());
-        // The initial resolved settings stay untouched (preserving policy_version).
+        assert_eq!(run_settings.resolved().policy_version(), expected_version);
         assert_eq!(
             run_settings.resolved().get::<Duration>(&TIMEOUT_ACTION),
             Duration::from_secs(30)

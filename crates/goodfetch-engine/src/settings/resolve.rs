@@ -454,20 +454,9 @@ impl Resolved {
     /// under, and `policy_version` stays the one the Run opened with.
     #[must_use]
     pub fn with_tightened_caps(&self, caps: &Values) -> Option<Self> {
-        let mut tightened: Option<Self> = None;
+        let mut tightened = None;
         for (name, cap) in caps.applied() {
-            let Some(bound) = cap.as_u64() else {
-                continue;
-            };
-            let Some(current) = self.settings.get(name) else {
-                continue;
-            };
-            if !above(&current.value, bound) {
-                continue;
-            }
-            let resolved = tightened.get_or_insert_with(|| self.clone());
-            if let Some(effective) = resolved.settings.get_mut(name) {
-                effective.value = cap.clone();
+            if let Some(effective) = self.tighten_value(&mut tightened, name, cap) {
                 effective.layer = SettingsLayer::OperatorPolicy;
                 effective.origin = None;
                 effective.preset = None;
@@ -486,26 +475,13 @@ impl Resolved {
     /// widening an existing bound. Returns `None` when nothing tightens.
     #[must_use]
     pub(crate) fn tighten_from(&self, candidate: &Self) -> Option<Self> {
-        let mut tightened: Option<Self> = None;
-        for (name, incoming) in &candidate.settings {
-            let Some(key) = keys::find(name) else {
+        let mut tightened = None;
+        for key in keys::all().filter(|key| can_cap(&key.setting.kind)) {
+            let name = key.setting.name;
+            let Some(incoming) = candidate.settings.get(name) else {
                 continue;
             };
-            if !can_cap(&key.setting.kind) {
-                continue;
-            }
-            let Some(bound) = incoming.value.as_u64() else {
-                continue;
-            };
-            let Some(current) = self.settings.get(name) else {
-                continue;
-            };
-            if !above(&current.value, bound) {
-                continue;
-            }
-            let resolved = tightened.get_or_insert_with(|| self.clone());
-            if let Some(effective) = resolved.settings.get_mut(name) {
-                effective.value = incoming.value.clone();
+            if let Some(effective) = self.tighten_value(&mut tightened, name, &incoming.value) {
                 effective.layer = incoming.layer;
                 effective.origin.clone_from(&incoming.origin);
                 effective.preset.clone_from(&incoming.preset);
@@ -518,6 +494,24 @@ impl Resolved {
             }
         }
         tightened
+    }
+
+    /// Keep the Run's opening policy version. Clone the settings only on the
+    /// first decrease, leaving the caller to record where each bound came from.
+    fn tighten_value<'a>(
+        &self,
+        tightened: &'a mut Option<Self>,
+        name: &str,
+        value: &Value,
+    ) -> Option<&'a mut Effective> {
+        let bound = value.as_u64()?;
+        if !above(&self.settings.get(name)?.value, bound) {
+            return None;
+        }
+        let resolved = tightened.get_or_insert_with(|| self.clone());
+        let effective = resolved.settings.get_mut(name)?;
+        effective.value = value.clone();
+        Some(effective)
     }
 
     /// The layer that set the entry `entry` of `setting`, one whose layers

@@ -43,6 +43,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use tokio_util::task::TaskTracker;
+use tokio_util::task::task_tracker::TaskTrackerToken;
 
 use self::benchmark::BenchmarkCounters;
 use crate::client_hello::ClientHello;
@@ -52,7 +54,7 @@ use crate::connection_record::{
 };
 use crate::interface::OWN_TARGETS;
 use crate::online::Verdict;
-use crate::sync::{AtomicU64, Mutex, Ordering};
+use crate::sync::{AsyncMutex, AtomicU64, Mutex, Ordering};
 use crate::task::{Effect, Finding};
 
 /// The most reports and TLS handshakes kept (STYLE.md: every buffer is bounded).
@@ -98,12 +100,41 @@ enum Recorder {
     Full {
         state: Box<Mutex<State>>,
         record: ConnectionRecord,
+        writes: ResponseWrites,
     },
     Benchmark(BenchmarkCounters),
 }
 
+/// A control request waits for the write polls already handing bytes to
+/// clients. Later polls can proceed without extending that wait.
+#[derive(Default)]
+struct ResponseWrites {
+    active: Mutex<TaskTracker>,
+    draining: AsyncMutex<TaskTracker>,
+}
+
+impl ResponseWrites {
+    async fn finish_started(&self) {
+        let mut draining = self.draining.lock().await;
+        // A cancelled reader may have left an earlier batch in progress.
+        if !draining.is_empty() {
+            draining.wait().await;
+        }
+        {
+            let mut active = self.active.lock();
+            if active.is_empty() {
+                return;
+            }
+            *draining = std::mem::take(&mut *active);
+            draining.close();
+        }
+        draining.wait().await;
+    }
+}
+
 #[derive(Default)]
 struct State {
+    generation: u64,
     requests: Vec<Request>,
     unrecorded_requests: u64,
     hosts: BTreeMap<Arc<str>, ByteCount>,
@@ -524,9 +555,12 @@ pub(crate) enum Recorded {
     Verdict(Verdict),
 }
 
-/// A recorded request's place in the record.
+/// A request's place in one attempt. A connection can outlive a reset.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct RequestId(usize);
+pub(crate) struct RequestId {
+    generation: u64,
+    sequence: usize,
+}
 
 /// When the tap handed a batch of bytes to the transport.
 #[derive(Clone, Copy)]
@@ -560,6 +594,7 @@ impl Observations {
             ObservationMode::Full => Recorder::Full {
                 state: Box::default(),
                 record: ConnectionRecord::default(),
+                writes: ResponseWrites::default(),
             },
             ObservationMode::BenchmarkCounters => {
                 Recorder::Benchmark(BenchmarkCounters::new(&hosts))
@@ -618,13 +653,25 @@ impl Observations {
         }
     }
 
+    /// Publish accepted response bytes before reading or clearing the log.
+    pub(crate) async fn finish_response_writes(&self) {
+        if let Recorder::Full { writes, .. } = &self.recorder {
+            writes.finish_started().await;
+        }
+    }
+
     /// Clears all recorded requests, effects, reports, verdicts, findings,
     /// handshakes, and connection records for a fresh attempt while keeping
     /// the served host table and bound network fixture addresses intact.
     pub(crate) fn reset(&self) {
         match &self.recorder {
-            Recorder::Full { state, record } => {
-                *state.lock() = State::default();
+            Recorder::Full { state, record, .. } => {
+                let mut state = state.lock();
+                *state = State {
+                    generation: state.generation.wrapping_add(1),
+                    ..State::default()
+                };
+                drop(state);
                 record.reset();
             }
             Recorder::Benchmark(counters) => counters.reset(),
@@ -938,7 +985,7 @@ impl Observations {
     /// `--benchmark-observations` is active.
     pub(crate) fn document(&self) -> Vec<u8> {
         match &self.recorder {
-            Recorder::Full { state, record } => {
+            Recorder::Full { state, record, .. } => {
                 let state = state.lock();
                 let mut tasks = BTreeMap::new();
                 for (host, bytes) in &state.hosts {
@@ -989,7 +1036,9 @@ impl Observations {
         let Some(mut state) = self.full_state() else {
             return;
         };
-        if let Some(record) = state.requests.get_mut(request.0) {
+        if state.generation == request.generation
+            && let Some(record) = state.requests.get_mut(request.sequence)
+        {
             change(record);
         }
     }
@@ -1183,9 +1232,13 @@ impl Connection {
             followed_by: None,
             delivery: None,
         });
+        let id = RequestId {
+            generation: state.generation,
+            sequence,
+        };
         drop(state);
-        self.state().latest.insert(stream, RequestId(sequence));
-        Some(RequestId(sequence))
+        self.state().latest.insert(stream, id);
+        Some(id)
     }
 
     /// The latest request read on HTTP/2 stream `stream`, or on the
@@ -1218,6 +1271,14 @@ impl Connection {
                 record.body.add(bytes);
             }
         });
+    }
+
+    /// The tap holds this only from entry to return of one write poll.
+    pub(crate) fn begin_write(&self) -> Option<TaskTrackerToken> {
+        match &self.observations.recorder {
+            Recorder::Full { writes, .. } => Some(writes.active.lock().token()),
+            Recorder::Benchmark(_) => None,
+        }
     }
 
     pub(crate) fn write_time(&self) -> WriteTime {

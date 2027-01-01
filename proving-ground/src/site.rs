@@ -383,8 +383,8 @@ impl Site {
         self.model.answer(target, body, &subjects)
     }
 
-    /// Answers async routes (`paid.test` or online `challenges.test`) before
-    /// synchronous page dispatch.
+    /// Answers async routes and synchronizes observation reads and resets
+    /// before synchronous page dispatch.
     pub(crate) async fn async_reply(
         &self,
         method: &Method,
@@ -403,6 +403,11 @@ impl Site {
             );
         }
         if !self.hosts.contains_key(&host_name) {
+            if (path == ROUTES.observations && matches!(*method, Method::GET | Method::DELETE))
+                || (path == OBSERVATIONS_RESET_ROUTE && *method == Method::POST)
+            {
+                self.observations.finish_response_writes().await;
+            }
             let query = target.split_once('?').map_or("", |(_, q)| q);
             if let Some(reply) = self.websub.respond(method, host, path, query, body).await {
                 return Some(reply);
@@ -570,6 +575,8 @@ fn pem_reply(pem: &str) -> Reply {
 
 #[cfg(test)]
 mod tests {
+    mod response_writes;
+
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     use rstest::rstest;
@@ -599,7 +606,7 @@ mod tests {
         (site, observations)
     }
 
-    fn send_reset(site: &Site, method: &Method, path: &str, peer: IpAddr) -> Reply {
+    fn send_control(site: &Site, method: &Method, path: &str, peer: IpAddr) -> Reply {
         let headers = HeaderMap::new();
         let body = Bytes::new();
         let request = Request {
@@ -681,7 +688,7 @@ mod tests {
         });
         record_sample_observation(&observations);
 
-        let reply = send_reset(
+        let reply = send_control(
             &site,
             &Method::POST,
             OBSERVATIONS_RESET_ROUTE,
@@ -700,7 +707,7 @@ mod tests {
         });
         record_sample_observation(&observations);
 
-        let reply = send_reset(
+        let reply = send_control(
             &site,
             &Method::POST,
             OBSERVATIONS_RESET_ROUTE,
@@ -725,7 +732,7 @@ mod tests {
         });
         record_sample_observation(&observations);
 
-        let reply = send_reset(&site, &method, path, raw_peer.parse().unwrap());
+        let reply = send_control(&site, &method, path, raw_peer.parse().unwrap());
         assert_reset_refused(&reply, &observations);
     }
 
@@ -763,7 +770,7 @@ mod tests {
         });
         record_sample_observation(&observations);
 
-        let reply = send_reset(&site, &method, path, incoming_peer.parse().unwrap());
+        let reply = send_control(&site, &method, path, incoming_peer.parse().unwrap());
         assert_eq!(reply.status, StatusCode::NO_CONTENT);
         assert!(observations.reports_of("catalog/1").is_empty());
     }
@@ -782,7 +789,7 @@ mod tests {
         let (site, observations) = test_site(CopyState::Online(Box::new(online)));
         record_sample_observation(&observations);
 
-        let reply = send_reset(&site, &method, path, raw_peer.parse().unwrap());
+        let reply = send_control(&site, &method, path, raw_peer.parse().unwrap());
         assert_reset_refused(&reply, &observations);
     }
 
@@ -796,7 +803,7 @@ mod tests {
         let (site, observations) = test_site(CopyState::Online(Box::new(online)));
         record_sample_observation(&observations);
 
-        let reply = send_reset(&site, &Method::POST, OBSERVATIONS_RESET_ROUTE, peer);
+        let reply = send_control(&site, &Method::POST, OBSERVATIONS_RESET_ROUTE, peer);
         assert_eq!(reply.status, StatusCode::NO_CONTENT);
         assert!(observations.reports_of("catalog/1").is_empty());
     }

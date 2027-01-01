@@ -186,6 +186,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Tap<S> {
         // A peer can receive the answer and send its next request on
         // another connection before poll_write returns. Timestamp each
         // attempt here and parse only the bytes the transport accepted.
+        let _poll = this.connection.begin_write();
         let at = this.connection.write_time();
         let written = ready!(Pin::new(&mut this.inner).poll_write(context, buffer))?;
         this.parser.sent(&this.connection, &buffer[..written], at);
@@ -312,6 +313,49 @@ mod tests {
     }
 
     #[test]
+    fn a_late_reply_after_reset_cannot_complete_the_next_request() {
+        let (observations, mut previous, _reader) = policy_request(ROBOTS, 1024);
+        observations.reset();
+        let (mut client, socket) = duplex(1024);
+        let mut current = Tap::new(socket, connect(&observations, 50001));
+        immediate(client.write_all(PAGE));
+        immediate(current.read_exact(&mut [0; PAGE.len()]));
+
+        immediate(previous.write_all(FOUND));
+
+        let log = ReceivedRequests::of(&serde_json::from_slice(&observations.document()).unwrap());
+        let page = log.every().next().unwrap();
+        assert_eq!(page.target, "/catalog/1");
+        assert_eq!(page.status, None);
+        assert_eq!(page.timing.answered_microseconds, None);
+
+        immediate(current.write_all(NOT_FOUND));
+        let log = ReceivedRequests::of(&serde_json::from_slice(&observations.document()).unwrap());
+        assert_eq!(log.every().next().unwrap().status, Some(404));
+    }
+
+    #[test]
+    fn a_cancelled_snapshot_cannot_let_the_next_one_miss_an_accepted_write() {
+        let (observations, _server, _peer) = policy_request(ROBOTS, 1024);
+        let mut cx = Context::from_waker(Waker::noop());
+        let first = connect(&observations, 50001).begin_write().unwrap();
+        assert!(
+            pin!(observations.finish_response_writes())
+                .poll(&mut cx)
+                .is_pending()
+        );
+        let mut snapshot = pin!(observations.finish_response_writes());
+        assert!(snapshot.as_mut().poll(&mut cx).is_pending());
+        let second = connect(&observations, 50002).begin_write().unwrap();
+        drop(first);
+        assert!(snapshot.as_mut().poll(&mut cx).is_pending());
+        let later = connect(&observations, 50003).begin_write().unwrap();
+        drop(second);
+        assert!(snapshot.poll(&mut cx).is_ready());
+        drop(later);
+    }
+
+    #[test]
     fn a_partial_policy_head_is_unanswered_when_the_last_write_blocks_then_fails() {
         let head = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 0\r\n\r\n";
         let capacity = head.len() - 1;
@@ -320,10 +364,20 @@ mod tests {
         assert_eq!(immediate(policy.write(head)), capacity);
         let mut last = pin!(policy.write(&head[capacity..]));
         assert!(last.as_mut().poll(&mut cx).is_pending());
+        assert!(
+            pin!(observations.finish_response_writes())
+                .poll(&mut cx)
+                .is_ready()
+        );
 
         drop(client);
         assert!(
             matches!(last.poll(&mut cx), Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::BrokenPipe)
+        );
+        assert!(
+            pin!(observations.finish_response_writes())
+                .poll(&mut cx)
+                .is_ready()
         );
 
         let log = ReceivedRequests::of(&serde_json::from_slice(&observations.document()).unwrap());

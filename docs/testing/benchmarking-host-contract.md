@@ -79,7 +79,11 @@ each allocator scheduled for the selected axes. For example, Spider's
 mimalloc. Each result names the `allocator` and marks the `primary_allocator`
 for its workload. For the crawl, extraction, browser and action workloads,
 validation checks two successive jobs in one warm process. A site reset
-between them makes each job prove delivery independently. Browser and
+between them makes each job prove delivery independently. Before a read
+or reset, the full server log waits for response writes already handing
+bytes to clients to finish recording the bytes accepted by the transport.
+An incomplete response head remains unanswered. A delayed response from
+before a reset cannot complete a request in the next job. Browser and
 rendered jobs also preserve their process and cache evidence in
 `rendered_lifetime`. The access checks retain their own task budget.
 The report keeps the requested pages, concurrency, build, guarantees and

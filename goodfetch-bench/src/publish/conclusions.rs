@@ -74,7 +74,7 @@ pub(super) fn build_published_cells(
                 hold_status,
                 hold_label: hold_status.display_label(),
                 views: (!hold_status.is_held()).then(|| cell.clone()),
-                completion_ci95: (!hold_status.is_held() && cell.invalidation.is_valid())
+                completion_ci95: (!hold_status.is_held() && cell.verified_rates().is_some())
                     .then(|| wilson_ci95(cell.blocks_completed, cell.blocks_total))
                     .flatten(),
             }
@@ -540,7 +540,7 @@ pub(super) fn complete_peak_pss(cell: &CellThreePlusOneViews) -> Option<u64> {
 
 fn cell_metric_value(cell: &CellThreePlusOneViews, metric: PrimaryMetric) -> Option<f64> {
     let val = match metric {
-        PrimaryMetric::ThroughputVerifiedPerSec => Some(cell.view1_raw.throughput_verified_per_sec),
+        PrimaryMetric::ThroughputVerifiedPerSec => cell.view1_raw.throughput_verified_per_sec,
         PrimaryMetric::WallMsPerVerified => cell.view2_per_verified.wall_ms_per_verified,
         PrimaryMetric::ComputeDensityUsdPer1k => complete_compute_cost(cell),
         PrimaryMetric::DedicatedUsdPer1k => cell.view3_dedicated_host.usd_per_1k_verified.as_usd(),

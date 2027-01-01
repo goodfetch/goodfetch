@@ -3522,7 +3522,7 @@ fn recomputes_views_and_standings_from_raw_trials_ignoring_tampered_report_summa
 
     // Tamper heavily with pre-baked report.json views and standings.
     for view in &mut report.views {
-        view.view1_raw.throughput_verified_per_sec = 999_999.0;
+        view.view1_raw.throughput_verified_per_sec = Some(999_999.0);
         view.view1_raw.verified_results = 9_999_999;
     }
     for standing in &mut report.standings {
@@ -3812,7 +3812,7 @@ fn routes_failed_same_work_trials_into_ordinal_worst_rank_and_wilson_completion_
     let raw_fh_views = raw_fh.views.as_ref().expect("published raw foxhound views");
     assert_eq!(raw_fh_views.blocks_total, 12);
     assert_eq!(raw_fh_views.blocks_completed, 10);
-    assert!((raw_fh_views.completion_rate - (10.0 / 12.0)).abs() < 1e-12);
+    assert!((raw_fh_views.completion_rate.expect("valid cell") - (10.0 / 12.0)).abs() < 1e-12);
     assert_eq!(raw_fh.completion_ci95, wilson_ci95(10, 12));
 
     let raw_row = outcome

@@ -507,9 +507,9 @@ pub(crate) fn build_nutrition_label(inputs: &NutritionLabelInputs<'_>) -> Benchm
                 if cell.is_descriptive() {
                     continue;
                 }
-                min_completion = Some(
-                    min_completion.map_or(views.completion_rate, |m| m.min(views.completion_rate)),
-                );
+                if let Some((completion, _)) = views.verified_rates() {
+                    min_completion = Some(min_completion.map_or(completion, |m| m.min(completion)));
+                }
                 worst_feas = Some(worst_feas.map_or(views.feasibility, |prior| {
                     worse_feasibility(prior, views.feasibility)
                 }));
@@ -981,19 +981,20 @@ fn render_compact_level_table(md: &mut String, rows: &[PublishedCellRow]) {
             cell.allocator.as_deref().unwrap_or("—"),
             cell.concurrency,
         );
-        if let Some(views) = &cell.views {
+        if let Some(views) = &cell.views
+            && let Some((rate, throughput)) = views.verified_rates()
+        {
             let completion = format_completion_with_ci(
                 views.blocks_completed,
                 views.blocks_total,
-                views.completion_rate,
+                rate,
                 cell.completion_ci95,
             );
             let _ = writeln!(
                 md,
-                " {} | {} | {:.2} | {} | {} | {} |",
+                " {} | {} | {throughput:.2} | {} | {} | {} |",
                 completion,
                 format_feasibility_label(views.feasibility),
-                views.view1_raw.throughput_verified_per_sec,
                 format_memory_metric_mib(&views.view2_per_verified.peak_sum_pss_bytes),
                 views
                     .view4_compute_density
@@ -1437,13 +1438,13 @@ mod tests {
             arm: arm.to_owned(),
             blocks_total: 12,
             blocks_completed: 12,
-            completion_rate: 1.0,
+            completion_rate: Some(1.0),
             descriptive_delivery: None,
             feasibility: FeasibilityStatus::MeetsFloor,
             invalidation: InvalidationState::Valid,
             rate_card_version: price_table.version.clone(),
             view1_raw: RawView {
-                throughput_verified_per_sec: 12.0,
+                throughput_verified_per_sec: Some(12.0),
                 harmonic_mean_rate_per_sec: Some(12.0),
                 true_window_seconds: 10.0,
                 verified_results: 96,

@@ -53,7 +53,7 @@ pub enum FeasibilityStatus {
     MeetsFloor,
     /// Unconditional completion rate is strictly below 95% (`< 95/100`, e.g. `94/100`).
     BelowFloor,
-    /// Zero planned blocks; feasibility is undefined.
+    /// There are no planned blocks or the cell was invalidated.
     Unavailable,
 }
 
@@ -206,8 +206,9 @@ impl CostValue {
 /// View 1 (ADR 0025): Raw throughput, latency quantiles, verified and false-success counts.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RawView {
-    /// Verified throughput (`verified_results / true_window_seconds`), using true cell `window_ms`.
-    pub throughput_verified_per_sec: f64,
+    /// Verified results per second over the full window, absent for an invalidated cell.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub throughput_verified_per_sec: Option<f64>,
     /// Weighted harmonic mean of per-block fixed-work rates, undefined if a block delivered nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harmonic_mean_rate_per_sec: Option<f64>,
@@ -413,12 +414,14 @@ pub enum JobConstraints {
 pub struct DescriptiveDelivery {
     /// Blocks where every requested job delivered its full result.
     pub blocks_completed: usize,
-    /// Fraction of all attempted blocks that completed.
-    pub completion_rate: f64,
+    /// Fraction of attempted blocks that completed, absent for an invalidated cell.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completion_rate: Option<f64>,
     /// Pages delivered by jobs that passed the independent delivery oracle.
     pub delivered_results: u64,
-    /// Delivered pages divided by the full window, including failures.
-    pub delivered_per_sec: f64,
+    /// Delivered pages per second including failures, absent for an invalidated cell.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivered_per_sec: Option<f64>,
 }
 
 /// Complete ADR 0025 3+1 view bundle for one `(campaign, host_hard_hash, family,
@@ -471,8 +474,9 @@ pub struct CellThreePlusOneViews {
     pub blocks_total: usize,
     /// Count of active blocks passing all verification & `same_work` checks.
     pub blocks_completed: usize,
-    /// Completion rate `k_ok / B`.
-    pub completion_rate: f64,
+    /// Completion rate `k_ok / B`, absent for an invalidated cell.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completion_rate: Option<f64>,
     /// Functional completion on a descriptive browser or rendered arm.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub descriptive_delivery: Option<DescriptiveDelivery>,
@@ -506,6 +510,13 @@ pub struct CellThreePlusOneViews {
 }
 
 impl CellThreePlusOneViews {
+    /// Rates share the same active blocks and are unavailable together on invalidation.
+    pub(crate) fn verified_rates(&self) -> Option<(f64, f64)> {
+        self.completion_rate
+            .zip(self.view1_raw.throughput_verified_per_sec)
+            .filter(|_| self.invalidation.is_valid())
+    }
+
     /// Descriptive views retain the observed work without establishing a Standing or target.
     #[must_use]
     pub fn is_descriptive(&self) -> bool {
@@ -1429,10 +1440,6 @@ impl<'a> CellBlockRollup<'a> {
                 ));
             }
         }
-        if let Some(summary) = &mut out.descriptive_delivery {
-            summary.completion_rate = summary.blocks_completed as f64 / out.blocks_total as f64;
-            summary.delivered_per_sec = summary.delivered_results as f64 / out.true_window_seconds;
-        }
         out
     }
 }
@@ -1463,17 +1470,27 @@ fn aggregate_cell_view(
     let product = cell_records
         .first()
         .map_or_else(|| key.arm.to_owned(), |r| r.product.clone());
-    let rollup = CellBlockRollup::accumulate(key, cell_records);
+    let mut rollup = CellBlockRollup::accumulate(key, cell_records);
     let latency_quantiles = rollup.latency_quantiles(cell_records.len())?;
 
-    let throughput_verified_per_sec = if rollup.true_window_seconds > 0.0 {
-        rollup.total_verified as f64 / rollup.true_window_seconds
-    } else {
-        0.0
+    // Keep every observed count and the entire window. A single invalid block
+    // removes the basis for estimates, even if other blocks delivered results.
+    let valid = rollup.invalidation.is_valid();
+    let completion = |blocks: usize| {
+        (valid && rollup.blocks_total > 0).then(|| blocks as f64 / rollup.blocks_total as f64)
     };
+    let per_second = |pages: u64| {
+        (valid && rollup.true_window_seconds > 0.0)
+            .then(|| pages as f64 / rollup.true_window_seconds)
+    };
+    if let Some(summary) = &mut rollup.descriptive_delivery {
+        summary.completion_rate = completion(summary.blocks_completed);
+        summary.delivered_per_sec = per_second(summary.delivered_results);
+    }
+    let cost_divisor = if valid { rollup.total_verified } else { 0 };
     let (wall_ms_per_verified, cpu_per_ver, ram_per_ver, cpu_per_1k, ram_per_1k) =
-        if rollup.total_verified > 0 {
-            let v = rollup.total_verified as f64;
+        if cost_divisor > 0 {
+            let v = cost_divisor as f64;
             let cpu_v = rollup.resources.total_cpu_seconds().map(|c| c / v);
             let ram_v = rollup.resources.total_ram_gb_seconds().map(|r| r / v);
             (
@@ -1486,11 +1503,6 @@ fn aggregate_cell_view(
         } else {
             (None, None, None, None, None)
         };
-    let completion_rate = if rollup.blocks_total > 0 {
-        rollup.blocks_completed as f64 / rollup.blocks_total as f64
-    } else {
-        0.0
-    };
 
     Ok(CellThreePlusOneViews {
         campaign: key.campaign.to_owned(),
@@ -1515,14 +1527,19 @@ fn aggregate_cell_view(
         arm: key.arm.to_owned(),
         blocks_total: rollup.blocks_total,
         blocks_completed: rollup.blocks_completed,
-        completion_rate,
+        completion_rate: completion(rollup.blocks_completed),
         descriptive_delivery: rollup.descriptive_delivery,
-        feasibility: FeasibilityStatus::from_counts(rollup.blocks_completed, rollup.blocks_total),
+        feasibility: if valid {
+            FeasibilityStatus::from_counts(rollup.blocks_completed, rollup.blocks_total)
+        } else {
+            FeasibilityStatus::Unavailable
+        },
         invalidation: rollup.invalidation,
         rate_card_version: rate_card.version.clone(),
         view1_raw: RawView {
-            throughput_verified_per_sec,
-            harmonic_mean_rate_per_sec: if rollup.block_rates.len() == rollup.blocks_total {
+            throughput_verified_per_sec: per_second(rollup.total_verified),
+            harmonic_mean_rate_per_sec: if valid && rollup.block_rates.len() == rollup.blocks_total
+            {
                 weighted_harmonic_mean(&rollup.block_rates)
             } else {
                 None
@@ -1547,7 +1564,7 @@ fn aggregate_cell_view(
             usd_per_1k_verified: dedicated_host_usd_per_1k(
                 rate_card,
                 rollup.true_window_seconds,
-                rollup.total_verified,
+                cost_divisor,
             ),
         },
         view4_compute_density: ComputeDensityView {
@@ -1555,9 +1572,7 @@ fn aggregate_cell_view(
             ram_gb_seconds_per_1k_verified: ram_per_1k,
             usd_per_1k_verified: compute_density_usd_per_1k(rate_card, cpu_per_1k, ram_per_1k),
         },
-        external_service_charges: rollup
-            .resources
-            .external_service_view(rollup.total_verified),
+        external_service_charges: rollup.resources.external_service_view(cost_divisor),
         mean_extraction_f1: weighted_arithmetic_mean(&rollup.f1_values),
         mean_extraction_rouge_lsum: weighted_arithmetic_mean(&rollup.rouge_values),
         antibot_w8: crate::antibot_w8::W8CellSummary::aggregate(&rollup.w8_evidence),

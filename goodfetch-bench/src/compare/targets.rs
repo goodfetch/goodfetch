@@ -110,15 +110,19 @@ fn target_bars(views: &[CellThreePlusOneViews], cell: &TargetsCell) -> TargetsSu
         return summary;
     }
     if let Some(view) = foxhound {
-        let rate = view.view1_raw.throughput_verified_per_sec;
-        if rate.is_finite() && rate > 0.0 {
+        if let Some(rate) = view.view1_raw.throughput_verified_per_sec
+            && rate.is_finite()
+            && rate > 0.0
+        {
             summary.foxhound_pages_per_sec = Metric::Measured(rate);
         }
         summary.foxhound_peak_memory_bytes = view.view2_per_verified.peak_memory_bytes.clone();
     }
     if let Some(view) = spider {
-        let rate = view.view1_raw.throughput_verified_per_sec;
-        if rate.is_finite() && rate > 0.0 {
+        if let Some(rate) = view.view1_raw.throughput_verified_per_sec
+            && rate.is_finite()
+            && rate > 0.0
+        {
             summary.spider_pages_per_sec = Metric::Measured(rate);
         }
         summary.spider_peak_memory_bytes = view.view2_per_verified.peak_memory_bytes.clone();

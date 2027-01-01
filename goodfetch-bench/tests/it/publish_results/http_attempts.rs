@@ -10,6 +10,7 @@ use super::{
 use crate::common::{capture_fixture_workload, fixture_warmups, plan_fixture_workloads};
 use goodfetch_bench::publish::PublishedTrialSummary;
 use goodfetch_bench::types::SiteTraffic;
+use goodfetch_bench::views::{ComputeRateCard, FeasibilityStatus, build_views};
 
 fn no_reply(row: &mut Layer3TrialRecord) {
     row.verified_results = 0;
@@ -94,52 +95,161 @@ fn http_campaign(
     (PublishRequest::new(run, root), git, report, trials)
 }
 
-/// Covers: story:2-20, story:2-22
-#[rstest::rstest]
-#[case::cold_exit(GuaranteeAxis::Matched, no_reply, 19, 19_000, 18.19, true, Some(("rival_trial_failure", false)))]
-#[case::cold_timeout(GuaranteeAxis::Matched, |r: &mut Layer3TrialRecord| { no_reply(r); r.timed_out = true; }, 19, 19_000, 18.19, true, Some(("rival_delivery_failure", true)))]
-#[case::cold_success(GuaranteeAxis::Matched, |_: &mut Layer3TrialRecord| {}, 20, 20_000, 18.19, true, None)]
-#[case::failed_warmup(GuaranteeAxis::Default, failed_warmup, 0, 0, 0.5, false, None)]
-#[case::unreported_warmup(GuaranteeAxis::Default, |r: &mut Layer3TrialRecord| {
-    recorded_workload(r.provenance.as_mut().unwrap()).verified_warmups = 0;
-}, 0, 0, 0.5, false, None)]
-#[case::measured_failure(GuaranteeAxis::Default, measured_failure, 0, 0, 0.5, true, None)]
-#[case::valid_warmup(GuaranteeAxis::Default, |_: &mut Layer3TrialRecord| {}, 1, 1_000, 0.5, true, None)]
-fn publication_preserves_http_attempts_and_charges_the_full_window(
-    #[case] axis: GuaranteeAxis,
-    #[case] outcome: fn(&mut Layer3TrialRecord),
-    #[case] completed: usize,
-    #[case] credit: u64,
-    #[case] seconds: f64,
-    #[case] eligible_estimate: bool,
-    #[case] rival_failure: Option<(&str, bool)>,
-) {
-    let tmp = tempfile::tempdir().unwrap();
-    let (mut request, git, report, mut trials) = http_campaign(tmp.path());
-    let selection = git.selection(VERSION_COMMIT, &trials);
+fn cold_timeout(row: &mut Layer3TrialRecord) {
+    no_reply(row);
+    row.timed_out = true;
+}
+
+fn unreported_warmup(row: &mut Layer3TrialRecord) {
+    recorded_workload(row.provenance.as_mut().unwrap()).verified_warmups = 0;
+}
+
+fn unchanged(_: &mut Layer3TrialRecord) {}
+
+fn http_attempt(
+    trials: &mut [Layer3TrialRecord],
+    axis: GuaranteeAxis,
+    outcome: fn(&mut Layer3TrialRecord),
+) -> &Layer3TrialRecord {
     let row = trials
         .iter_mut()
         .find(|r| r.key.allocator.as_deref() == Some("jemalloc") && r.key.guarantee_axis == axis)
         .unwrap();
     outcome(row);
-    let changed = row.clone();
+    row
+}
+
+fn assert_estimates(
+    wire: &serde_json::Value,
+    completion: Option<f64>,
+    throughput: Option<f64>,
+    feasibility: FeasibilityStatus,
+) {
+    assert_eq!(wire["feasibility"], feasibility.label());
+    assert_eq!(wire["completion_rate"], serde_json::json!(completion));
+    let rate = &wire["view1_raw"]["throughput_verified_per_sec"];
+    if let Some(expected) = throughput {
+        assert!((rate.as_f64().unwrap() - expected).abs() < 1e-8);
+    } else {
+        assert!(rate.is_null());
+        assert!(wire["view1_raw"]["harmonic_mean_rate_per_sec"].is_null());
+    }
+}
+
+/// Covers: story:2-20, story:2-22
+#[rstest::rstest]
+#[case::cold_exit(
+    GuaranteeAxis::Matched,
+    no_reply,
+    19,
+    19_000,
+    18.19,
+    Some(0.95),
+    FeasibilityStatus::MeetsFloor
+)]
+#[case::cold_timeout(
+    GuaranteeAxis::Matched,
+    cold_timeout,
+    19,
+    19_000,
+    18.19,
+    Some(0.95),
+    FeasibilityStatus::MeetsFloor
+)]
+#[case::cold_success(
+    GuaranteeAxis::Matched,
+    unchanged,
+    20,
+    20_000,
+    18.19,
+    Some(1.0),
+    FeasibilityStatus::MeetsFloor
+)]
+#[case::failed_warmup(
+    GuaranteeAxis::Default,
+    failed_warmup,
+    0,
+    0,
+    0.5,
+    None,
+    FeasibilityStatus::Unavailable
+)]
+#[case::unreported_warmup(
+    GuaranteeAxis::Default,
+    unreported_warmup,
+    0,
+    0,
+    0.5,
+    None,
+    FeasibilityStatus::Unavailable
+)]
+#[case::measured_failure(
+    GuaranteeAxis::Default,
+    measured_failure,
+    0,
+    0,
+    0.5,
+    Some(0.0),
+    FeasibilityStatus::BelowFloor
+)]
+#[case::valid_warmup(
+    GuaranteeAxis::Default,
+    unchanged,
+    1,
+    1_000,
+    0.5,
+    Some(1.0),
+    FeasibilityStatus::MeetsFloor
+)]
+fn publication_preserves_http_attempts_and_charges_the_full_window(
+    #[case] axis: GuaranteeAxis,
+    #[case] outcome: fn(&mut Layer3TrialRecord),
+    #[case] completed: usize,
+    #[case] credit: u32,
+    #[case] seconds: f64,
+    #[case] completion: Option<f64>,
+    #[case] feasibility: FeasibilityStatus,
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut request, git, report, mut trials) = http_campaign(tmp.path());
+    let selection = git.selection(VERSION_COMMIT, &trials);
+    let changed = http_attempt(&mut trials, axis, outcome).clone();
     write_campaign_with_selection(&request.run_dir, &report, &trials, &selection);
 
     request.version = Some("0.2.0".into());
     request.publish_date = Some(IsoDate::parse("2026-12-20").unwrap());
     let published = publish_run_with_git(&request, &git).unwrap();
-    let cell = published
+    let (index, cell) = published
         .summary
         .cells
         .iter()
-        .find(|c| c.allocator.as_deref() == Some("jemalloc") && c.guarantee_axis == axis)
+        .enumerate()
+        .find(|(_, c)| c.allocator.as_deref() == Some("jemalloc") && c.guarantee_axis == axis)
         .unwrap();
     let view = cell.views.as_ref().unwrap();
     assert_eq!(view.blocks_completed, completed);
-    assert_eq!(view.view1_raw.verified_results, credit);
+    assert_eq!(view.view1_raw.verified_results, u64::from(credit));
     assert!((view.view1_raw.true_window_seconds - seconds).abs() < 1e-10);
-    assert_eq!(cell.completion_ci95.is_some(), eligible_estimate);
-    assert_eq!(view.invalidation.is_valid(), eligible_estimate);
+    assert_eq!(cell.completion_ci95.is_some(), completion.is_some());
+    assert_eq!(view.invalidation.is_valid(), completion.is_some());
+    let read =
+        |file| serde_json::from_slice::<serde_json::Value>(&std::fs::read(file).unwrap()).unwrap();
+    let summary = read(published.result_dir.join("summary.json"));
+    let comparison = read(published.compare_dir.join("report.json"));
+    let nutrition = read(published.result_dir.join("nutrition-label.json"));
+    assert_eq!(summary["nutrition_label"], nutrition);
+    let saved_cell = &summary["cells"][index];
+    assert_eq!(saved_cell, &comparison["cells"][index]);
+    assert_eq!(
+        saved_cell["completion_ci95"].is_object(),
+        completion.is_some()
+    );
+    assert_estimates(
+        &saved_cell["views"],
+        completion,
+        completion.map(|_| f64::from(credit) / seconds),
+        feasibility,
+    );
     let saved: PublishedTrialSummary =
         serde_json::from_slice(&std::fs::read(published.compare_dir.join("trials.json")).unwrap())
             .unwrap();
@@ -157,6 +267,38 @@ fn publication_preserves_http_attempts_and_charges_the_full_window(
         kept.provenance.as_ref().unwrap().workload,
         changed.provenance.as_ref().unwrap().workload
     );
+    if completion.is_none() {
+        let markdown = std::fs::read_to_string(published.compare_dir.join("report.md")).unwrap();
+        let columns: Vec<_> = markdown
+            .lines()
+            .find(|line| line.starts_with("| raw |") && line.contains("descriptive/default"))
+            .unwrap()
+            .split('|')
+            .map(str::trim)
+            .collect();
+        assert_eq!(&columns[12..=15], &["—", "—", "—", "—"]);
+        assert!(columns[23].split(" · ").any(|s| s == "invalidated_oracle"));
+    }
+}
+
+/// Covers: story:2-20, story:2-22
+#[rstest::rstest]
+#[case::cold_exit(GuaranteeAxis::Matched, no_reply, Some(("rival_trial_failure", false)))]
+#[case::cold_timeout(GuaranteeAxis::Matched, cold_timeout, Some(("rival_delivery_failure", true)))]
+#[case::cold_success(GuaranteeAxis::Matched, unchanged, None)]
+#[case::failed_warmup(GuaranteeAxis::Default, failed_warmup, None)]
+#[case::unreported_warmup(GuaranteeAxis::Default, unreported_warmup, None)]
+#[case::measured_failure(GuaranteeAxis::Default, measured_failure, None)]
+#[case::valid_warmup(GuaranteeAxis::Default, unchanged, None)]
+fn release_distinguishes_unanswered_http_attempts_from_preparation(
+    #[case] axis: GuaranteeAxis,
+    #[case] outcome: fn(&mut Layer3TrialRecord),
+    #[case] rival_failure: Option<(&str, bool)>,
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_, _, report, mut trials) = http_campaign(tmp.path());
+    http_attempt(&mut trials, axis, outcome);
+
     let gate = evaluate_fixture_input(&release_input(&report, &trials), ReleaseGateMode::Release);
     assert_eq!(
         gate.decision,
@@ -170,18 +312,97 @@ fn publication_preserves_http_attempts_and_charges_the_full_window(
         .map(|r| (r.kind.as_str(), r.eligible_for_ranking))
         .collect::<Vec<_>>();
     assert_eq!(failures, rival_failure.as_slice());
-    if !eligible_estimate {
-        let markdown = std::fs::read_to_string(published.compare_dir.join("report.md")).unwrap();
-        let columns: Vec<_> = markdown
-            .lines()
-            .find(|line| line.starts_with("| raw |") && line.contains("descriptive/default"))
-            .unwrap()
-            .split('|')
-            .map(str::trim)
-            .collect();
-        assert_eq!(&columns[12..=15], &["—", "—", "—", "—"]);
-        assert!(columns[23].split(" · ").any(|s| s == "invalidated_oracle"));
-    }
+}
+
+/// Covers: story:2-20, story:2-22
+#[rstest::rstest]
+#[case::failed(failed_warmup, None, None, FeasibilityStatus::Unavailable)]
+#[case::unreported(unreported_warmup, None, None, FeasibilityStatus::Unavailable)]
+#[case::partial(|r: &mut Layer3TrialRecord| {
+    let job = recorded_workload(r.provenance.as_mut().unwrap());
+    job.inputs.warmup_iterations = 2;
+    job.verified_warmups = 1;
+}, None, None, FeasibilityStatus::Unavailable)]
+#[case::excess(|r: &mut Layer3TrialRecord| {
+    let job = recorded_workload(r.provenance.as_mut().unwrap());
+    job.verified_warmups = job.inputs.warmup_iterations + 1;
+}, None, None, FeasibilityStatus::Unavailable)]
+#[case::measured_failure(measured_failure, Some(0.0), Some(0.0), FeasibilityStatus::BelowFloor)]
+#[case::valid(unchanged, Some(1.0), Some(2_000.0), FeasibilityStatus::MeetsFloor)]
+fn direct_http_estimates_distinguish_invalid_preparation_from_failure(
+    #[case] outcome: fn(&mut Layer3TrialRecord),
+    #[case] completion: Option<f64>,
+    #[case] throughput: Option<f64>,
+    #[case] feasibility: FeasibilityStatus,
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_, _, _, mut trials) = http_campaign(tmp.path());
+    let row = http_attempt(&mut trials, GuaranteeAxis::Default, outcome);
+
+    let views = build_views(
+        std::slice::from_ref(row),
+        &ComputeRateCard::default_public(),
+    )
+    .unwrap();
+
+    let [view] = views.as_slice() else {
+        panic!("one warm HTTP view expected")
+    };
+    assert_eq!(view.invalidation.is_valid(), completion.is_some());
+    assert_eq!(view.blocks_total, 1);
+    assert!((view.view1_raw.true_window_seconds - 0.5).abs() < 1e-10);
+    assert_estimates(
+        &serde_json::to_value(view).unwrap(),
+        completion,
+        throughput,
+        feasibility,
+    );
+}
+
+/// Covers: story:2-20, story:2-22
+#[rstest::rstest]
+#[case::invalid_first(0)]
+#[case::invalid_last(1)]
+fn invalid_mixed_cell_keeps_counts_and_windows_without_estimates(#[case] invalid: usize) {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_, _, _, mut trials) = http_campaign(tmp.path());
+    let row = http_attempt(&mut trials, GuaranteeAxis::Default, unchanged);
+    let mut rows = [row.clone(), row.clone()];
+    rows[1].key.block = rows[0].key.block + 1;
+    rows[1].key.attempt_id = "next-block".into();
+    unreported_warmup(&mut rows[invalid]);
+
+    let views = build_views(&rows, &ComputeRateCard::default_public()).unwrap();
+
+    let [view] = views.as_slice() else {
+        panic!("one mixed HTTP view expected")
+    };
+    assert!(matches!(
+        view.invalidation,
+        InvalidationState::InvalidatedOracle { .. }
+    ));
+    assert_eq!((view.blocks_completed, view.blocks_total), (1, 2));
+    assert_eq!(view.view1_raw.verified_results, 1_000);
+    assert!((view.view1_raw.true_window_seconds - 1.0).abs() < 1e-10);
+    assert_estimates(
+        &serde_json::to_value(view).unwrap(),
+        None,
+        None,
+        FeasibilityStatus::Unavailable,
+    );
+    assert_eq!(view.view2_per_verified.wall_ms_per_verified, None);
+    assert!(
+        view.view3_dedicated_host
+            .usd_per_1k_verified
+            .as_usd()
+            .is_none()
+    );
+    assert!(
+        view.view4_compute_density
+            .usd_per_1k_verified
+            .as_usd()
+            .is_none()
+    );
 }
 
 /// Covers: story:2-20, story:2-22

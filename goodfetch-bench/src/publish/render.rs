@@ -297,31 +297,32 @@ fn render_report_cells_header(md: &mut String, cells: &[PublishedCellRow]) {
 /// Completion, feasibility, verified rate and verified count. A descriptive
 /// delivery has its own interval and no comparative figures.
 fn delivery_columns(views: &CellThreePlusOneViews, ci95: Option<WilsonInterval>) -> String {
-    if !views.invalidation.is_valid() {
-        return "— | — | — | —".to_owned();
-    }
+    const UNAVAILABLE: &str = "— | — | — | —";
+    let Some((completed, throughput)) = views.verified_rates() else {
+        return UNAVAILABLE.to_owned();
+    };
     if let Some(delivery) = &views.descriptive_delivery {
+        let Some((completion_rate, delivered_per_sec)) =
+            delivery.completion_rate.zip(delivery.delivered_per_sec)
+        else {
+            return UNAVAILABLE.to_owned();
+        };
         let completion = format_completion_with_ci(
             delivery.blocks_completed,
             views.blocks_total,
-            delivery.completion_rate,
+            completion_rate,
             wilson_ci95(delivery.blocks_completed, views.blocks_total),
         );
         return format!(
-            "{completion} · {} delivered ({:.2}/s) | — | — | —",
-            delivery.delivered_results, delivery.delivered_per_sec
+            "{completion} · {} delivered ({delivered_per_sec:.2}/s) | — | — | —",
+            delivery.delivered_results
         );
     }
-    let completion = format_completion_with_ci(
-        views.blocks_completed,
-        views.blocks_total,
-        views.completion_rate,
-        ci95,
-    );
+    let completion =
+        format_completion_with_ci(views.blocks_completed, views.blocks_total, completed, ci95);
     format!(
-        "{completion} | {} | {:.2} | {}",
+        "{completion} | {} | {throughput:.2} | {}",
         format_feasibility_label(views.feasibility),
-        views.view1_raw.throughput_verified_per_sec,
         views.view1_raw.verified_results,
     )
 }

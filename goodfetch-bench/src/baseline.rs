@@ -1997,8 +1997,8 @@ fn baseline_cell_key(view: &CellThreePlusOneViews) -> String {
 ///
 /// # Errors
 ///
-/// Returns [`MicroError::InvalidArgument`] if a view has an empty `host_hard_hash`
-/// or if two views map to the same checkpoint metric key (invariant error instead
+/// Returns [`MicroError::InvalidArgument`] if a view has an empty `host_hard_hash`,
+/// lacks a verified rate, or maps to a duplicate checkpoint metric key (invariant error instead
 /// of silent overwrite).
 pub fn extract_checkpoint_metrics(
     views: &[CellThreePlusOneViews],
@@ -2021,7 +2021,13 @@ pub fn extract_checkpoint_metrics(
                 )));
             }
             Entry::Vacant(slot) => {
-                slot.insert(view.view1_raw.throughput_verified_per_sec);
+                let rate = view.view1_raw.throughput_verified_per_sec.ok_or_else(|| {
+                    MicroError::InvalidArgument(format!(
+                        "cannot extract checkpoint without a measured rate for `{}`",
+                        slot.key()
+                    ))
+                })?;
+                slot.insert(rate);
             }
         }
     }

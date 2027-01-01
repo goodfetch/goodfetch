@@ -1074,6 +1074,41 @@ fn synthetic_multi_axis_collie_records() -> Vec<Layer3TrialRecord> {
     ]
 }
 
+#[rstest::rstest]
+#[case::guard_on(0)]
+#[case::guard_off(1)]
+fn incomplete_action_preparation_withholds_placement_and_costs(#[case] invalid: usize) {
+    let mut records: Vec<_> = synthetic_multi_axis_collie_records()
+        .into_iter()
+        .take(2)
+        .collect();
+    let job = records[invalid]
+        .provenance
+        .as_mut()
+        .unwrap()
+        .workload
+        .as_mut()
+        .unwrap();
+    job.verified_warmups = job.inputs.warmup_iterations + 1;
+
+    let report = build_collie_scenario_report(&records, None).expect("action report");
+
+    let cell = report.primary_cell().expect("Guard trials");
+    let row = &cell.rows[invalid];
+    assert_eq!(row.arm, records[invalid].key.arm);
+    assert!(!row.same_work_ok);
+    assert!(matches!(
+        row.placement,
+        CollieRowPlacement::NotPlaced { .. }
+    ));
+    assert!(row.wall_ms_per_verified_task.is_none());
+    assert!(row.cpu_ms_per_verified_task.is_none());
+    assert!(row.wall_ms_per_action.is_none());
+    assert!(cell.rows[1 - invalid].wall_ms_per_verified_task.is_some());
+    assert!(cell.guard_gap.is_none());
+    assert!(report.price_table[0].delta_wall_ms.is_none());
+}
+
 #[test]
 fn incomplete_action_counters_and_partial_memory_cannot_become_guard_prices() {
     let mut records: Vec<_> = synthetic_multi_axis_collie_records()
@@ -2053,10 +2088,8 @@ fn compare_extraction_oracle_rejects_title_only_and_accepts_full_body_against_pr
         );
     }
     assert!(
-        title_report
-            .views
-            .iter()
-            .all(|v| v.blocks_completed == 0 && (v.completion_rate - 0.0).abs() < 1e-12)
+        title_report.views.iter().all(|v| v.blocks_completed == 0
+            && (v.completion_rate.expect("valid cell") - 0.0).abs() < 1e-12)
     );
 
     // 2. Full-body extraction against real Proving ground `article.localhost` MUST pass oracle checks.
@@ -2094,10 +2127,8 @@ fn compare_extraction_oracle_rejects_title_only_and_accepts_full_body_against_pr
         assert!(rec.extraction_rouge_lsum.is_some_and(|r| r >= 0.80));
     }
     assert!(
-        body_report
-            .views
-            .iter()
-            .all(|v| v.blocks_completed == 1 && (v.completion_rate - 1.0).abs() < 1e-12)
+        body_report.views.iter().all(|v| v.blocks_completed == 1
+            && (v.completion_rate.expect("valid cell") - 1.0).abs() < 1e-12)
     );
 }
 

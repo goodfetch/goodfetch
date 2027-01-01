@@ -3879,7 +3879,7 @@ mod tests {
             .find(|r| r.arm == "foxhound")
             .expect("candidate")
             .view1_raw;
-        assert!((raw.throughput_verified_per_sec - 180.0).abs() < 1e-9);
+        assert!((raw.throughput_verified_per_sec.expect("valid cell") - 180.0).abs() < 1e-9);
         assert_eq!(raw.harmonic_mean_rate_per_sec, None);
     }
 

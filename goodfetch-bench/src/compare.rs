@@ -4516,9 +4516,9 @@ mod tests {
             .find(|v| v.arm == "spider")
             .expect("spider view");
         assert_eq!(fx_view.blocks_completed, 0);
-        assert!((fx_view.completion_rate - 0.0).abs() < 1e-12);
+        assert!((fx_view.completion_rate.expect("valid cell") - 0.0).abs() < 1e-12);
         assert_eq!(sp_view.blocks_completed, 1);
-        assert!((sp_view.completion_rate - 1.0).abs() < 1e-12);
+        assert!((sp_view.completion_rate.expect("valid cell") - 1.0).abs() < 1e-12);
     }
 
     struct MockCompareBackend {
@@ -5954,13 +5954,13 @@ done\n",
             arm: arm.to_owned(),
             blocks_total: 1,
             blocks_completed: 1,
-            completion_rate: 1.0,
+            completion_rate: Some(1.0),
             descriptive_delivery: None,
             feasibility: crate::views::FeasibilityStatus::MeetsFloor,
             invalidation,
             rate_card_version: "goodfetch-rate-card.v1".to_owned(),
             view1_raw: crate::views::RawView {
-                throughput_verified_per_sec: throughput,
+                throughput_verified_per_sec: Some(throughput),
                 harmonic_mean_rate_per_sec: Some(throughput),
                 true_window_seconds: 1.0,
                 verified_results: 10,
@@ -6010,10 +6010,10 @@ done\n",
         primary.allocator = Some("jemalloc".to_owned());
         let mut secondary = primary.clone();
         secondary.allocator = Some("mimalloc".to_owned());
-        secondary.view1_raw.throughput_verified_per_sec = 99.0;
+        secondary.view1_raw.throughput_verified_per_sec = Some(99.0);
         let mut larger = primary.clone();
         larger.workload_size = Some(10_000);
-        larger.view1_raw.throughput_verified_per_sec = 33.0;
+        larger.view1_raw.throughput_verified_per_sec = Some(33.0);
         let selected = compute_targets_summary(&[secondary, larger, primary], &cell, &[], &[]);
         assert_eq!(selected.spider_pages_per_sec, Metric::Measured(11.0));
     }
@@ -7201,6 +7201,43 @@ done\n",
     }
 
     #[rstest::rstest]
+    #[case::browser("browser", 1)]
+    #[case::rendered("rendered", 2)]
+    fn invalid_descriptive_browser_cell_keeps_counts_without_delivery_rates(
+        #[case] scenario: &str,
+        #[case] delivered: u64,
+    ) {
+        let (spec, exec, obs) = alternative_browser_work("camoufox", scenario);
+        let mut first = browser_record("camoufox", &spec, exec, &obs);
+        first.key.settings_profile = Some("descriptive/matched".into());
+        let mut second = first.clone();
+        second.key.block = first.key.block + 1;
+        second.key.attempt_id = "incomplete-preparation".into();
+        let job = second
+            .provenance
+            .as_mut()
+            .unwrap()
+            .workload
+            .as_mut()
+            .unwrap();
+        job.verified_warmups = job.inputs.warmup_iterations + 1;
+
+        let views = build_views(&[first, second], &ComputeRateCard::default_public()).unwrap();
+
+        let view = &views[0];
+        assert!(!view.invalidation.is_valid());
+        let wire = serde_json::to_value(view).unwrap();
+        let observations = &wire["descriptive_delivery"];
+        assert_eq!(observations["blocks_completed"], 1);
+        assert_eq!(observations["delivered_results"], delivered);
+        assert!(observations["completion_rate"].is_null());
+        assert!(observations["delivered_per_sec"].is_null());
+        assert!(wire["completion_rate"].is_null());
+        assert!(wire["view1_raw"]["throughput_verified_per_sec"].is_null());
+        assert_eq!(wire["feasibility"], "unavailable");
+    }
+
+    #[rstest::rstest]
     #[case::missing_site(|job: &mut Layer3TrialRecord| {
         let proof = job.provenance.as_mut().unwrap();
         proof.workload.as_mut().unwrap().traffic = None;
@@ -7280,8 +7317,8 @@ done\n",
         assert_eq!((view.blocks_total, observation.blocks_completed), (2, 1));
         assert_eq!(view.view1_raw.false_success_count, 1);
         assert_eq!(observation.delivered_results, 1);
-        assert!((observation.completion_rate - 0.5).abs() < 1e-12);
-        assert!((observation.delivered_per_sec - 5.0).abs() < 1e-12);
+        assert!((observation.completion_rate.expect("valid cell") - 0.5).abs() < 1e-12);
+        assert!((observation.delivered_per_sec.expect("valid cell") - 5.0).abs() < 1e-12);
     }
 
     #[rstest::rstest]

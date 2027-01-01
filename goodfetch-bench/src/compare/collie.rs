@@ -647,7 +647,7 @@ fn consistent_trials(recs: &[&Layer3TrialRecord]) -> bool {
     };
     let mut blocks = BTreeSet::new();
     recs.iter().all(|rec| {
-        rec.invalidation.is_valid()
+        rec.delivery_invalidation().is_valid()
             && rec.product == first.product
             && rec.key.workload_digest == first.key.workload_digest
             && blocks.insert(rec.key.block)
@@ -669,7 +669,6 @@ fn summarize_arm(arm: &str, recs: &[&Layer3TrialRecord]) -> CollieRowSummary {
         accumulate_collie_summary(&mut acc, rec, consistent);
         let witness = resolve_trial_action_witness(arm, rec);
         same_work_ok &= rec.same_work_ok
-            && rec.invalidation.is_valid()
             && witness.same_work_ok
             && rec.action_witness.as_ref() == Some(&witness)
             && canonical_dispatch(rec, guard_mode);

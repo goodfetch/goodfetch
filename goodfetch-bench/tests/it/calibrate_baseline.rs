@@ -1570,7 +1570,7 @@ fn build_coordinate_variant_views(
         |throughput: f64, mutate: fn(&mut goodfetch_bench::views::CellThreePlusOneViews)| {
             let mut view = base_view.clone();
             mutate(&mut view);
-            view.view1_raw.throughput_verified_per_sec = throughput;
+            view.view1_raw.throughput_verified_per_sec = Some(throughput);
             view
         };
     vec![
@@ -1663,7 +1663,7 @@ fn checkpoint_metric_extraction_scopes_all_coordinates_and_rejects_duplicates() 
 
     // Duplicate checkpoint key must fail closed as an invariant error rather than overwriting.
     let mut dup_view = base_view.clone();
-    dup_view.view1_raw.throughput_verified_per_sec = 999.0;
+    dup_view.view1_raw.throughput_verified_per_sec = Some(999.0);
     let err_dup = extract_checkpoint_metrics(&[base_view.clone(), dup_view])
         .expect_err("duplicate checkpoint key must return an error");
     assert!(err_dup.to_string().contains("duplicate checkpoint metric"));
@@ -2093,7 +2093,7 @@ fn r2_checkpoint_metric_extraction_separates_multi_allocator_spider_and_lifecycl
         v.compile_axis = CompileAxis::Peak;
         v.guarantee_axis = GuaranteeAxis::Default;
         v.allocator = Some(allocator.to_owned());
-        v.view1_raw.throughput_verified_per_sec = throughput;
+        v.view1_raw.throughput_verified_per_sec = Some(throughput);
         v
     };
     let mut cold_collie = template.clone();
@@ -2101,18 +2101,18 @@ fn r2_checkpoint_metric_extraction_separates_multi_allocator_spider_and_lifecycl
     "browser".clone_into(&mut cold_collie.family);
     "collie".clone_into(&mut cold_collie.arm);
     cold_collie.lifecycle = goodfetch_bench::competitor::LifecycleKind::Cold;
-    cold_collie.view1_raw.throughput_verified_per_sec = 12.5;
+    cold_collie.view1_raw.throughput_verified_per_sec = Some(12.5);
     let mut warm_collie = cold_collie.clone();
     warm_collie.lifecycle = goodfetch_bench::competitor::LifecycleKind::Warm;
-    warm_collie.view1_raw.throughput_verified_per_sec = 42.5;
+    warm_collie.view1_raw.throughput_verified_per_sec = Some(42.5);
 
     let mut alt_profile = warm_collie.clone();
     alt_profile.settings_profile = Some("custom-profile".to_owned());
-    alt_profile.view1_raw.throughput_verified_per_sec = 77.0;
+    alt_profile.view1_raw.throughput_verified_per_sec = Some(77.0);
 
     let mut alt_size = warm_collie.clone();
     alt_size.workload_size = Some(100);
-    alt_size.view1_raw.throughput_verified_per_sec = 88.0;
+    alt_size.view1_raw.throughput_verified_per_sec = Some(88.0);
 
     let views = vec![
         make_spider_view("system", 210.0),

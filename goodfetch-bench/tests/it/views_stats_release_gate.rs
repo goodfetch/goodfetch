@@ -139,8 +139,13 @@ fn concurrent_window_reports_2_per_sec_and_1_host_second_vs_1_per_sec_and_2_host
     assert_eq!(parallel_views.len(), 1);
     let pv = &parallel_views[0];
     assert!(
-        (pv.view1_raw.throughput_verified_per_sec - 2.0).abs() < 1e-9,
-        "expected 2.0/s, got {}",
+        (pv.view1_raw
+            .throughput_verified_per_sec
+            .expect("valid cell")
+            - 2.0)
+            .abs()
+            < 1e-9,
+        "expected 2.0/s, got {:?}",
         pv.view1_raw.throughput_verified_per_sec
     );
     assert!(
@@ -158,8 +163,13 @@ fn concurrent_window_reports_2_per_sec_and_1_host_second_vs_1_per_sec_and_2_host
     assert_eq!(seq_views.len(), 1);
     let sv = &seq_views[0];
     assert!(
-        (sv.view1_raw.throughput_verified_per_sec - 1.0).abs() < 1e-9,
-        "expected 1.0/s, got {}",
+        (sv.view1_raw
+            .throughput_verified_per_sec
+            .expect("valid cell")
+            - 1.0)
+            .abs()
+            < 1e-9,
+        "expected 1.0/s, got {:?}",
         sv.view1_raw.throughput_verified_per_sec
     );
     assert!(
@@ -2662,7 +2672,7 @@ mod predeclared_claims {
         let rate_card = ComputeRateCard::default_public();
         let mut tampered_views = build_views(trial_rows, &rate_card).expect("views");
         for v in &mut tampered_views {
-            v.view1_raw.throughput_verified_per_sec = 999_999.0;
+            v.view1_raw.throughput_verified_per_sec = Some(999_999.0);
         }
         let mut tampered_standings = compare_campaign_claims(
             trial_rows,

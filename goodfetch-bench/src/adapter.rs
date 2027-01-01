@@ -170,6 +170,30 @@ pub struct AdapterTrialOutput {
     pub http_client: Option<Box<crate::types::HttpClientEvidence>>,
 }
 
+/// One complete NDJSON reply, including the delimiter. The comparison's
+/// largest article task has 10,000 pages of up to eight short paragraphs.
+/// Bound input before allocation, including when a producer never flushes LF.
+pub(crate) fn read_warm_reply(reader: &mut impl std::io::BufRead) -> std::io::Result<String> {
+    use std::io::{BufRead as _, Error, ErrorKind, Read as _};
+
+    const MAX_FRAME: usize = 64 * 1024 * 1024;
+    let mut line = String::new();
+    let bytes = reader.take(MAX_FRAME as u64).read_line(&mut line)?;
+    if line.ends_with('\n') {
+        return Ok(line);
+    }
+    if bytes == MAX_FRAME {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "warm NDJSON reply exceeds 64 MiB",
+        ));
+    }
+    Err(Error::new(
+        ErrorKind::UnexpectedEof,
+        "warm adapter closed stdout before a complete reply",
+    ))
+}
+
 /// Host -> adapter NDJSON message for `warm` lifecycle sessions.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -2373,6 +2397,27 @@ sys.stdin.buffer.readline()
         assert!(exec.output.is_none());
         assert_eq!(exec.surviving_children, 0);
         assert!(exec.usage.wall_seconds >= 0.05);
+    }
+
+    #[test]
+    fn warm_reply_without_a_delimiter_stops_before_reading_the_rest() {
+        use std::io::{BufReader, Read as _};
+
+        let mut reader = BufReader::new(std::io::repeat(b'x').take(80 * 1024 * 1024));
+        let error = read_warm_reply(&mut reader).expect_err("oversized frame");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(reader.get_ref().limit() >= 16 * 1024 * 1024);
+    }
+
+    #[test]
+    fn warm_replies_are_delimited_even_when_coalesced_in_one_read() {
+        let mut input = &b"{\"id\":1}\n{\"id\":2}\n"[..];
+        assert_eq!(read_warm_reply(&mut input).unwrap(), "{\"id\":1}\n");
+        assert_eq!(read_warm_reply(&mut input).unwrap(), "{\"id\":2}\n");
+        assert_eq!(
+            read_warm_reply(&mut input).unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
     }
 
     #[test]

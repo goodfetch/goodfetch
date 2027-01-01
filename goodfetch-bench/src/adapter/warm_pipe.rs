@@ -1,7 +1,7 @@
 //! Persistent NDJSON pipes. The controller must be able to enforce the same
 //! deadline while a worker is blocked reading stdin or producing its reply.
 
-use std::io::{BufRead, BufReader, Write as _};
+use std::io::{BufReader, Write as _};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::thread::JoinHandle;
@@ -47,7 +47,9 @@ impl PipeThreads {
         let stdin = child.stdin.take().ok_or_else(|| missing("stdin"))?;
         let stdout = child.stdout.take().ok_or_else(|| missing("stdout"))?;
         let (commands, requests) = mpsc::channel();
-        let (events, replies) = mpsc::sync_channel(64);
+        // The controller has one outstanding request. Avoid retaining a
+        // backlog of full-size frames if a worker emits unsolicited output.
+        let (events, replies) = mpsc::sync_channel(1);
         self.stderr = Some(spawn(name, "stderr", move || stderr_tail(stderr))?);
         let output = events.clone();
         self.reader = Some(spawn(name, "stdout", move || read_lines(stdout, &output))?);
@@ -172,16 +174,11 @@ fn write_commands(mut stdin: ChildStdin, requests: Receiver<Vec<u8>>, events: &S
 fn read_lines(stdout: ChildStdout, events: &SyncSender<Reply>) {
     let mut reader = BufReader::new(stdout);
     loop {
-        let mut line = String::new();
-        let read = reader.read_line(&mut line);
+        let read = super::read_warm_reply(&mut reader);
         let finished = Instant::now();
         let line = match read {
-            Ok(0) => Err("warm adapter closed stdout before replying".to_owned()),
-            Ok(_) if !line.ends_with('\n') => {
-                Err("warm adapter returned an unterminated NDJSON line".to_owned())
-            }
-            Ok(_) if line.trim().is_empty() => continue,
-            Ok(_) => Ok(line),
+            Ok(line) if line.trim().is_empty() => continue,
+            Ok(line) => Ok(line),
             Err(err) => Err(format!("warm stdout read error: {err}")),
         };
         let failed = line.is_err();

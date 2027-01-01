@@ -3476,12 +3476,6 @@ pub(crate) mod test_support {
     use super::*;
 
     impl State {
-        pub(super) fn handoff_handles(&self) -> Option<(Arc<dyn GroupPeer>, RunIndex, Clock)> {
-            let host = self.host.lock();
-            let host = host.as_ref()?;
-            Some((host.peer()?, host.run_index.clone(), host.clock))
-        }
-
         pub(super) fn bind_store(&self, store: UserStore) {
             let per_major = store
                 .path()

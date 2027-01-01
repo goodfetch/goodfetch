@@ -6189,30 +6189,36 @@ async fn dropped_fence_futures_keep_live_partition_delivery_and_completion_consi
     .await;
 }
 
-async fn list_domains_failure(state: Arc<State>) -> CallError {
-    ListDomainsHandler(state)
+async fn list_domains(
+    state: &Arc<State>,
+    request: &ListDomainsRequest,
+) -> Result<ListDomainsResponse, CallError> {
+    let reply = ListDomainsHandler(Arc::clone(state))
         .handle(
             super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
-            serde_json::to_value(ListDomainsRequest {
-                crawl_id: RunId::parse("crawl-uninit").unwrap(),
-                run_id: RunId::parse("crawl-uninit-p1").unwrap(),
-            })
-            .unwrap(),
+            serde_json::to_value(request).unwrap(),
         )
+        .await?;
+    Ok(serde_json::from_value(reply).unwrap())
+}
+
+async fn assert_host_unavailable(state: &Arc<State>, request: &ListDomainsRequest) {
+    assert!(state.host().is_err());
+    let err = list_domains(state, request)
         .await
-        .expect_err("a Worker that cannot read the Partition must not return empty domains")
+        .expect_err("a Worker without a host must not return domains");
+    assert_eq!(err.code(), ProtocolFailure::InternalError.name());
+    assert!(err.details().is_none());
 }
 
 #[tokio::test]
 async fn list_domains_handler_fails_closed_before_host_handles_hydrated() {
-    let err = list_domains_failure(Arc::new(State::new(CrawlRuntime::default()))).await;
-    assert_eq!(err.code(), ProtocolFailure::InternalError.name());
-    assert!(err.details().is_none());
-    assert!(
-        err.message().contains("unavailable"),
-        "unexpected error message: {}",
-        err.message()
-    );
+    let state = Arc::new(State::new(CrawlRuntime::default()));
+    let request = ListDomainsRequest {
+        crawl_id: RunId::parse("crawl-uninit").unwrap(),
+        run_id: RunId::parse("crawl-uninit-p1").unwrap(),
+    };
+    assert_host_unavailable(&state, &request).await;
 }
 
 #[tokio::test]
@@ -6232,7 +6238,6 @@ async fn eager_post_wiring_binding_serves_peer_extensions_on_first_attempt_witho
     std::fs::create_dir_all(&source_dir).unwrap();
     std::fs::create_dir_all(&target_dir).unwrap();
 
-    // Seed two real ended Partition run files on disk before the Engine boots.
     let init_ended_run_file = |path: &Path, domain: Option<&str>| {
         let conn = Connection::open(path).unwrap();
         conn.execute_batch(
@@ -6326,48 +6331,35 @@ async fn eager_post_wiring_binding_serves_peer_extensions_on_first_attempt_witho
     );
     let (network, dialer) = transport::in_memory();
 
-    let state_check = Arc::clone(&state);
-    let crawl_check = crawl_id.clone();
-    let source_check = source_run_id.clone();
-    let target_check = target_run_id.clone();
-    let driver = async move {
-        // Open the raw in-memory transport pipe (ZERO bytes, ZERO `hello`,
-        // ZERO Client RPCs) so `Engine::run_attached` runs startup wiring.
-        let conn = dialer.connect().await;
-        // Wait for Engine startup wiring (wire_group_handles + bind_group_hosts)
-        // with ZERO Client RPCs.
-        for _ in 0..100 {
-            if state_check.hydrated.initialized() && state_check.handoff_handles().is_some() {
-                break;
+    let request = ListDomainsRequest {
+        crawl_id: crawl_id.clone(),
+        run_id: source_run_id.clone(),
+    };
+    let driver = async {
+        // Attached startup needs an open pipe. Any Client RPC here could warm the handles.
+        let conn = dialer.connect().await.expect("open the in-memory pipe");
+        tokio::time::timeout(Duration::from_millis(500), async {
+            while !state.hydrated.initialized() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        })
+        .await
+        .expect("Engine startup must restore Partition ownership");
         assert!(
-            state_check.handoff_handles().is_some(),
-            "GroupMembershipHook::bind_host must bind handles eagerly on Engine startup"
+            state.peer().is_some(),
+            "Engine startup must bind the Group peer"
         );
 
-        // 1. partition.list_domains succeeds on 1st attempt.
-        let listed_raw = ListDomainsHandler(Arc::clone(&state_check))
-            .handle(
-                super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
-                serde_json::to_value(ListDomainsRequest {
-                    crawl_id: crawl_check.clone(),
-                    run_id: source_check.clone(),
-                })
-                .unwrap(),
-            )
+        let listed = list_domains(&state, &request)
             .await
             .expect("partition.list_domains must succeed on 1st attempt");
-        let listed: ListDomainsResponse = serde_json::from_value(listed_raw).unwrap();
         assert_eq!(listed.domains, vec!["eager.test".to_owned()]);
 
-        // 2. partition.read_records succeeds on 1st attempt.
-        let records_raw = ReadRecordsHandler(Arc::clone(&state_check))
+        let records_raw = ReadRecordsHandler(Arc::clone(&state))
             .handle(
                 super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
                 serde_json::to_value(super::ReadRecordsRequest {
-                    run_id: source_check.clone(),
+                    run_id: source_run_id.clone(),
                     dataset: "pages".to_owned(),
                     after: 0,
                     through: None,
@@ -6381,13 +6373,12 @@ async fn eager_post_wiring_binding_serves_peer_extensions_on_first_attempt_witho
         let records: super::ReadRecordsResponse = serde_json::from_value(records_raw).unwrap();
         assert_eq!(records.records.len(), 0, "expected empty initial records");
 
-        // 3. partition.drain_domains succeeds on 1st attempt.
-        let drained_raw = DrainDomainsHandler(Arc::clone(&state_check))
+        let drained_raw = DrainDomainsHandler(Arc::clone(&state))
             .handle(
-                state_check.test_peer_context("lead", LeadEpoch::new(1)),
+                state.test_peer_context("lead", LeadEpoch::new(1)),
                 serde_json::to_value(DrainDomainsRequest {
-                    crawl_id: crawl_check.clone(),
-                    source_run_id: source_check.clone(),
+                    crawl_id: crawl_id.clone(),
+                    source_run_id: source_run_id.clone(),
                     source_partition: 0,
                     map_epoch: 2,
                     moves: Vec::new(),
@@ -6400,17 +6391,16 @@ async fn eager_post_wiring_binding_serves_peer_extensions_on_first_attempt_witho
         let drained: DrainDomainsResponse = serde_json::from_value(drained_raw).unwrap();
         assert_eq!(drained.handed_off, Vec::<String>::new());
 
-        // 4. partition.handoff_domain (offline adopt with refetch_stops) succeeds on 1st attempt.
-        let handoff_raw = HandoffDomainHandler(Arc::clone(&state_check))
+        let handoff_raw = HandoffDomainHandler(Arc::clone(&state))
             .handle(
                 super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
                 serde_json::to_value(HandoffDomainRequest {
-                    crawl_id: crawl_check,
+                    crawl_id,
                     from_member: "worker-b".to_owned(),
                     from_partition: 0,
                     to_member: "worker-a".to_owned(),
                     to_partition: 1,
-                    to_run_id: target_check.clone(),
+                    to_run_id: target_run_id.clone(),
                     map_epoch: 2,
                     sender_run_epoch: 1,
                     snapshot: DomainHandoffSnapshot {
@@ -6424,7 +6414,7 @@ async fn eager_post_wiring_binding_serves_peer_extensions_on_first_attempt_witho
                     refetch_stops: vec![TransferredRefetchStop {
                         domain: "eager.test".to_owned(),
                         first_stopped_ms: 100,
-                        last_run: target_check,
+                        last_run: target_run_id,
                         cause: "wall".to_owned(),
                         project_file: None,
                     }],
@@ -6437,7 +6427,6 @@ async fn eager_post_wiring_binding_serves_peer_extensions_on_first_attempt_witho
         let handoff: HandoffDomainResponse = serde_json::from_value(handoff_raw).unwrap();
         assert!(handoff.acked, "expected acked handoff: {handoff:?}");
 
-        // Dropping the transport connection shuts down the Engine with zero Client RPCs ever sent.
         drop((conn, dialer));
     };
 
@@ -6452,9 +6441,10 @@ async fn eager_post_wiring_binding_serves_peer_extensions_on_first_attempt_witho
         *rpc_calls.lock()
     );
     assert!(
-        state.peer().is_none() && state.handoff_handles().is_none(),
-        "clear_runtime_handles must clear bound peer and runtime handles on Engine shutdown"
+        state.peer().is_none(),
+        "Engine shutdown must clear the Group peer"
     );
+    assert_host_unavailable(&state, &request).await;
 }
 
 #[tokio::test(start_paused = true)]

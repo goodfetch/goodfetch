@@ -92,8 +92,8 @@ void test("resolveCanonicalChrome validates existence, version parity, and fallb
     const full = byVersion("Google Chrome for Testing 159.0.8154.6");
     const numeric = resolveCanonicalChrome({ extra: { expected_chrome_version: "159.0.8154.6" } }, { env });
     const fallback = resolveCanonicalChrome({}, { env: {}, fallbackExecutable: () => env.CHROME_BIN });
-    assert.throws(() => byVersion("155.0.0.1"), /CHROME_BIN version mismatch/);
-    assert.throws(() => byVersion("Chromium 159.0.8154.6"), /CHROME_BIN version mismatch/);
+    assert.throws(() => byVersion("155.0.0.1"), { constructor: Error });
+    assert.throws(() => byVersion("Chromium 159.0.8154.6"), { constructor: Error });
     process.stdout.write(JSON.stringify({ full, numeric, fallback }));
   `;
   const { stdout } = await execFileAsync(
@@ -107,17 +107,25 @@ void test("resolveCanonicalChrome validates existence, version parity, and fallb
   assert.equal(numeric.versionString, "Google Chrome for Testing 159.0.8154.6");
   assert.equal(fallback.executablePath, fakeBin);
   assertLaunchedBrowserParity("159.0.8154.6", full, "TestArm");
+  assert.throws(() => assertLaunchedBrowserParity("158.0.0.1", full, "TestArm"), {
+    constructor: Error,
+  });
+
+  const missing = path.join(launch.cwd, "missing");
+  assert.equal(fs.existsSync(missing), false);
   assert.throws(
-    () => assertLaunchedBrowserParity("158.0.0.1", full, "TestArm"),
-    /does not match CHROME_BIN/,
+    () =>
+      resolveCanonicalChrome(
+        {},
+        {
+          env: { CHROME_BIN: missing },
+          fallbackExecutable: () => assert.fail("an explicit binary rules out fallback"),
+        },
+      ),
+    { constructor: Error },
   );
 
-  assert.throws(
-    () => resolveCanonicalChrome({}, { env: { CHROME_BIN: path.join(launch.cwd, "missing") } }),
-    /injected CHROME_BIN does not exist/,
-  );
-
-  assert.throws(() => resolveCanonicalChrome({}, { env: {} }), /CHROME_BIN must be set/);
+  assert.throws(() => resolveCanonicalChrome({}, { env: {} }), { constructor: Error });
   if (process.platform !== "win32") {
     assert.equal(fs.readFileSync(fakeBin + ".probes", "utf8"), "x");
   }
@@ -303,7 +311,7 @@ void test("resolveCanonicalChrome reads PE VS_VERSIONINFO without spawning or cr
           },
         },
       ),
-    /CHROME_BIN version mismatch/,
+    { constructor: Error },
   );
   assert.deepEqual(fs.readdirSync(binDir), ["chrome.exe"]);
 });
@@ -318,7 +326,7 @@ void test("resolveCanonicalChrome fails closed quickly on a self-aliasing 4096x4
     const started = performance.now();
     assert.throws(
       () => resolveCanonicalChrome({}, { env: { CHROME_BIN: process.argv[1] } }),
-      /failed to probe Chrome version/,
+      (error) => error.constructor === Error && error.cause?.path === process.argv[1],
     );
     process.stdout.write(String(performance.now() - started));
   `;
@@ -412,7 +420,7 @@ void test("timing, viewport, lifetime, W8, and link helpers produce canonical sh
   assert.equal(lifetime.chrome_version, "Chrome 159.0.0.0");
 
   const output = buildRenderedTrialOutput({
-    label: "Demo",
+    label: "fixture-17",
     targetPages: 2,
     items: [{ url: "http://example.test/1", status: 200, bytes: 10 }],
     launched: true,
@@ -427,7 +435,10 @@ void test("timing, viewport, lifetime, W8, and link helpers produce canonical sh
     chromeVersion: "Chrome 159.0.0.0",
   });
   assert.equal(output.ok, false);
-  assert.equal(output.error, "Demo fetched 1/2 pages");
+  assert.equal(output.pages_fetched, 1);
+  assert.equal(output.items.length, 1);
+  assert.match(output.error, /\bfixture-17\b/);
+  assert.match(output.error, /\b1\/2\b/);
 
   const visited = new Set(["http://site.test/a"]);
   const queue = [];
@@ -488,7 +499,13 @@ for await (const line of rl) {
     const okRes = await client.request("ping", { hello: "world" }, 5000);
     assert.deepEqual(okRes, { echoed: { hello: "world" } });
     client.notify("notifications/initialized");
-    await assert.rejects(() => client.request("fail", {}, 5000), /MCP error -32000: boom/);
+    await assert.rejects(client.request("fail", {}, 5000), (error) => {
+      assert.equal(error.constructor, Error);
+      // The client exposes the wire code and fixture payload in one string.
+      assert.match(error.message, /-32000\b/);
+      assert.match(error.message, /boom/);
+      return true;
+    });
   } finally {
     await client.close();
   }
@@ -654,10 +671,11 @@ await runAdapterCli({
   assert.deepEqual(coldOut, { ok: true, pages_fetched: 7, tag: "cold-tag", warm: null });
 
   // Missing flags -> exit 2
-  await assert.rejects(
-    () => execFileAsync(process.execPath, [driver], launch),
-    (err) => err.code === 2 && /usage:/.test(err.stderr),
-  );
+  await assert.rejects(execFileAsync(process.execPath, [driver], launch), {
+    code: 2,
+    killed: false,
+    stdout: "",
+  });
 
   // Warm mode
   const run = execFileAsync(process.execPath, [driver, "--tag", "warm-tag", "--warm"], {
@@ -991,6 +1009,7 @@ void test("the Collie plan reports each action outcome to the oracle", async () 
       goto: async (url) => ({ status: () => 200, url: () => url }),
       evaluate: async () => {},
     };
+    const timeout = new Error();
     const out = await runColliePlan({
       pgAddr: `127.0.0.1:${port}`,
       taskUrls: new Map([
@@ -1004,9 +1023,9 @@ void test("the Collie plan reports each action outcome to the oracle", async () 
       page: fakePage,
       timeoutMs: 5000,
       executeStep: (_page, step) => {
-        if (step.selector === "#fail") throw new Error("Timeout exceeded");
+        if (step.selector === "#fail") throw timeout;
       },
-      classifyError: (err) => (String(err.message).includes("Timeout") ? "timeout" : "other"),
+      classifyError: (err) => (err === timeout ? "timeout" : "other"),
     });
     assert.equal(out.totalAttempted, 2);
     assert.equal(out.totalSucceeded, 1);

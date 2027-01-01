@@ -658,6 +658,24 @@ fn synthetic_collie_trial_with_axes(
         },
     );
 
+    let inputs = goodfetch_bench::types::JobInputs {
+        requested_pages: 5,
+        requested_concurrency: 1,
+        seed: 1,
+        warmup_iterations: 0,
+        target: "localhost".to_owned(),
+        timeout_ms: 10_000,
+        respect_robots: false,
+        render_js: true,
+        extract_main_content: false,
+        controls: BTreeMap::from([
+            ("guard_mode".to_owned(), json!(guard_mode.label())),
+            ("force".to_owned(), json!(guard_mode.force())),
+            ("action_timeout_ms".to_owned(), json!(1_000)),
+            ("plan".to_owned(), json!(plan)),
+        ]),
+    };
+    let size = plan.len() as u64;
     Layer3TrialRecord {
         schema_version: LAYER3_TRIAL_SCHEMA_VERSION.to_owned(),
         key: PairingKey {
@@ -666,8 +684,15 @@ fn synthetic_collie_trial_with_axes(
             commit: "deadbeef".to_owned(),
             run_id: "run-2440".to_owned(),
             host_id: "ccx53-quiet".to_owned(),
-            workload_digest: "collie-2440-workload".to_owned(),
-            workload_size: Some(plan.len() as u64),
+            workload_digest: inputs.comparison_digest(
+                COLLIE_SCENARIO_NAME,
+                size,
+                1,
+                goodfetch_bench::types::NetworkLatencyProfile::None,
+                LifecycleKind::Warm,
+                guarantee_axis,
+            ),
+            workload_size: Some(size),
             allocator: None,
             settings_profile: Some(format!("descriptive/{}", guarantee_axis.label())),
             compile_axis,
@@ -732,23 +757,7 @@ fn synthetic_collie_trial_with_axes(
                 verified_warmups: 0,
                 adapter_reported_success: Some(true),
                 adapter_reported_browser_launch: Some(true),
-                inputs: goodfetch_bench::types::JobInputs {
-                    requested_pages: 5,
-                    requested_concurrency: 1,
-                    seed: 1,
-                    warmup_iterations: 0,
-                    target: "localhost".to_owned(),
-                    timeout_ms: 10_000,
-                    respect_robots: false,
-                    render_js: true,
-                    extract_main_content: false,
-                    controls: BTreeMap::from([
-                        ("guard_mode".to_owned(), json!(guard_mode.label())),
-                        ("force".to_owned(), json!(guard_mode.force())),
-                        ("action_timeout_ms".to_owned(), json!(1_000)),
-                        ("plan".to_owned(), json!(plan)),
-                    ]),
-                },
+                inputs,
                 service_options: BTreeMap::new(),
                 traffic: None,
             }),
@@ -1075,21 +1084,30 @@ fn synthetic_multi_axis_collie_records() -> Vec<Layer3TrialRecord> {
 }
 
 #[rstest::rstest]
-#[case::guard_on(0)]
-#[case::guard_off(1)]
-fn incomplete_action_preparation_withholds_placement_and_costs(#[case] invalid: usize) {
+#[case::guard_on(0, false)]
+#[case::guard_off(1, false)]
+#[case::stale_guard_on(0, true)]
+#[case::stale_guard_off(1, true)]
+fn incomplete_action_preparation_withholds_placement_and_costs(
+    #[case] invalid: usize,
+    #[case] stale_digest: bool,
+) {
     let mut records: Vec<_> = synthetic_multi_axis_collie_records()
         .into_iter()
         .take(2)
         .collect();
-    let job = records[invalid]
-        .provenance
-        .as_mut()
-        .unwrap()
-        .workload
-        .as_mut()
-        .unwrap();
-    job.verified_warmups = job.inputs.warmup_iterations + 1;
+    if stale_digest {
+        records[invalid].key.workload_digest = records[1 - invalid].key.workload_digest.clone();
+    } else {
+        let job = records[invalid]
+            .provenance
+            .as_mut()
+            .unwrap()
+            .workload
+            .as_mut()
+            .unwrap();
+        job.verified_warmups = job.inputs.warmup_iterations + 1;
+    }
 
     let report = build_collie_scenario_report(&records, None).expect("action report");
 

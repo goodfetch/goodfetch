@@ -126,8 +126,14 @@ warm jobs and admits only lifecycle-compatible pairs.
 Every discarded warmup must complete its workload. The same deployment,
 image and service checks apply to warmups and recorded container jobs.
 A failed warmup invalidates the block even if the next job succeeds.
-Replay checks the recorded warmup counts again. For a descriptive cell,
-the report retains the invalidation, the later response and the measured
+Each scheduled adapter trial must include its job inputs, even for
+descriptive arms. Readers recompute the pairing digest from the recorded
+inputs before accepting the count. Cold jobs require zero warmups. A warm
+job with no warmups is descriptive and needs a recorded plan with zero
+requested and verified. Missing evidence cannot establish that plan.
+Where cold executable cache conditioning was assigned, the recorded mode
+and method must also agree. For a descriptive cell, the report retains
+the invalidation, the later response and the measured
 window. Even one invalid active block makes the cell's feasibility
 unavailable and withholds its completion interval and per-result costs.
 Direct and replayed JSON omit `completion_rate`, `view1_raw.throughput_verified_per_sec`
@@ -217,7 +223,10 @@ target requirement, even when the input command completed.
 Stagehand starts a fresh browser for each job, including jobs in
 one warm driver. On Linux the adapter asks that Chrome process to shut down
 its children before the SDK releases the browser. The job includes this
-cleanup. A failed shutdown cannot earn a successful delivery.
+cleanup. A failed shutdown cannot earn a successful delivery. If the cold
+driver itself observes the job deadline at the end of setup or cleanup,
+it reports `ERR_STAGEHAND_DEADLINE` with phase `open` or `close` on stderr.
+An external timeout may kill the process before it can reply.
 
 Spider's allocator variants have distinct identities. Only the
 declared primary allocator for the workload can represent its Peak result in

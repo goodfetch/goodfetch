@@ -126,7 +126,7 @@ impl Actor {
                     return;
                 }
             };
-            let (actor, link) = Self::pair(writer, config, bounds, &hello, &owner);
+            let (actor, link) = Self::pair(writer, config, bounds, &hello, owner);
             let _ = send.send(Ok((LinkGuard::new(link), hello)));
             actor.run(lines).await;
         });
@@ -139,11 +139,11 @@ impl Actor {
     /// The handle, writer and actor must account for the same bytes and
     /// resolve deadlines against the same settings on every connection.
     pub(super) fn pair<W: AsyncWrite + Unpin + Send + 'static>(
-        writer: W,
+        write_half: W,
         mut config: EngineLinkConfig,
         bounds: CallBounds,
         hello: &HelloResult,
-        tasks: &TaskTracker,
+        tasks: TaskTracker,
     ) -> (Self, EngineLink) {
         let (writes, writer_rx) = write_queue();
         let (wake_tx, wake_rx) = mpsc::channel(1);
@@ -155,11 +155,11 @@ impl Actor {
             tokio::runtime::Handle::current(),
         );
         let shutdown = CancellationToken::new();
-        tasks.spawn(run_writer(writer_rx, writer, Some(shutdown.clone())));
+        tasks.spawn(run_writer(writer_rx, write_half, Some(shutdown.clone())));
         let mut queue = CallQueue::default();
         let link = EngineLink {
             admission: Arc::clone(&admission),
-            tasks: tasks.clone(),
+            tasks,
             hello_timeouts: queue.set_timeouts(hello.timeouts.clone()),
             redirect: config.take_redirect(bounds),
         };
@@ -175,7 +175,7 @@ impl Actor {
             subscriptions: Subscriptions::new(
                 hello.engine_instance.clone(),
                 link.redirect.clone(),
-                tasks.clone(),
+                link.tasks.clone(),
             ),
         };
         (actor, link)

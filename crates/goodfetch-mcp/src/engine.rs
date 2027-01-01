@@ -429,18 +429,24 @@ impl EngineLink {
     }
 
     /// Starts a temporary link after the redirect handshake has succeeded.
-    pub(super) fn from_greeted(
+    fn from_greeted(
         greeted: GreetedRedirect,
-        config: EngineLinkConfig,
-        bounds: CallBounds,
+        context: &RedirectContext,
         shared_across_callers: bool,
         tasks: TaskTracker,
     ) -> Self {
-        let (actor, link) = Actor::pair(greeted.writer, config, bounds, &greeted.hello, &tasks);
+        let (actor, link) = Actor::pair(
+            greeted.writer,
+            context.temp_config.clone(),
+            context.bounds,
+            &greeted.hello,
+            tasks,
+        );
         if shared_across_callers {
-            link.admission.mark_shared_across_callers();
+            link.mark_shared_across_callers();
         }
-        tasks.spawn(actor.run(tokio::io::BufReader::new(greeted.reader).lines()));
+        link.tasks
+            .spawn(actor.run(tokio::io::BufReader::new(greeted.reader).lines()));
         link
     }
 
@@ -744,26 +750,12 @@ impl EngineLink {
         let mut redirect_meta = meta;
         let call_timeout =
             redirect_meta.prepare_redirect(&mut saved_args, failure.first_dispatched_timeout_ms);
-        let (greeted, temp_tasks) = match redirect::open_redirect_link(
-            context,
-            failure.error,
-            call_timeout,
-            &cancel,
-            tool_cancelled,
-        )
-        .await
-        {
-            Ok(pair) => pair,
-            Err(err) => return Err(LinkCallError::Terminal(err)),
-        };
-
-        let temp_link = Self::from_greeted(
-            greeted,
-            context.temp_config.clone(),
-            context.bounds,
-            self.admission.is_shared_across_callers(),
-            temp_tasks,
-        );
+        let temp_link = context
+            .open_link(failure.error, call_timeout, &cancel, tool_cancelled, || {
+                self.admission.is_shared_across_callers()
+            })
+            .await
+            .map_err(LinkCallError::Terminal)?;
         // Declared before `call_once` so dropping this future mid-redirect
         // runs `CancelOnDrop` (queuing `$/cancel`) BEFORE `LinkGuard::drop`
         // closes the temporary link.

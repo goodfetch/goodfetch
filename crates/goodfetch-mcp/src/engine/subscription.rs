@@ -237,7 +237,7 @@ async fn run_redirected(
     events: mpsc::Sender<ScopedEvents>,
 ) {
     let hello = context.temp_config.hello_params();
-    let tracker = TrackerCloseGuard::new(TaskTracker::new());
+    let tracker = TrackerCloseGuard::new();
     let runtime = tokio::runtime::Handle::current();
     let opened = tokio::select! {
         biased;

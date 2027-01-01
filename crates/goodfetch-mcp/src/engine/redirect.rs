@@ -13,9 +13,7 @@ use std::time::Duration;
 use goodfetch_protocol::connection::{CancelledBy, cancelled_call};
 use goodfetch_protocol::jsonrpc::{ErrorObject, TraceContext};
 use goodfetch_rpc_client::call_bounds::CallBounds;
-use goodfetch_rpc_client::redirect::{
-    GreetedRedirect, RedirectOrchestrator, run_moved_advertise_url,
-};
+use goodfetch_rpc_client::redirect::{RedirectOrchestrator, run_moved_advertise_url};
 use serde_json::{Map, Value};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -42,8 +40,8 @@ pub(super) struct RedirectContext {
 pub(super) struct TrackerCloseGuard(Option<TaskTracker>);
 
 impl TrackerCloseGuard {
-    pub(super) fn new(tasks: TaskTracker) -> Self {
-        Self(Some(tasks))
+    pub(super) fn new() -> Self {
+        Self(Some(TaskTracker::new()))
     }
 
     pub(super) fn tracker(&self) -> &TaskTracker {
@@ -52,7 +50,7 @@ impl TrackerCloseGuard {
             .expect("invariant: TrackerCloseGuard holds tracker until taken")
     }
 
-    pub(super) fn take(mut self) -> TaskTracker {
+    fn take(mut self) -> TaskTracker {
         self.0
             .take()
             .expect("invariant: TrackerCloseGuard holds tracker until taken")
@@ -401,29 +399,23 @@ async fn wait_redirected(
         };
     }
 
-    let (greeted, temp_tasks) = match open_redirect_link(
-        &redirect_payload.context,
-        original.clone(),
-        call_timeout,
-        &handshake_cancel,
-        continued_redirect_cancelled,
-    )
-    .await
+    let temp_link = match redirect_payload
+        .context
+        .open_link(
+            original.clone(),
+            call_timeout,
+            &handshake_cancel,
+            continued_redirect_cancelled,
+            || redirect_payload.shared_across_callers,
+        )
+        .await
     {
-        Ok(pair) => pair,
+        Ok(link) => link,
         Err(err) => {
             let _ = guard.disarm_and_take_temp_link();
             return Err(err);
         }
     };
-
-    let temp_link = EngineLink::from_greeted(
-        greeted,
-        redirect_payload.context.temp_config.clone(),
-        redirect_payload.context.bounds,
-        redirect_payload.shared_across_callers,
-        temp_tasks,
-    );
     guard.attach_temp_link(temp_link.clone());
 
     if expiry.is_some_and(|budget| budget.remaining().is_none()) {
@@ -490,34 +482,42 @@ async fn run_on_redirected_link(
     }
 }
 
-pub(super) async fn open_redirect_link(
-    context: &RedirectContext,
-    original: ErrorObject,
-    call_timeout: Option<Duration>,
-    handshake_cancel: &CancellationToken,
-    cancelled: fn() -> ErrorObject,
-) -> Result<(GreetedRedirect, TaskTracker), ErrorObject> {
-    let hello_params = context.temp_config.hello_params();
-    let tracker_guard = TrackerCloseGuard::new(TaskTracker::new());
-    let runtime = tokio::runtime::Handle::current();
-    tokio::select! {
-        biased;
-        () = handshake_cancel.cancelled() => {
-            drop(tracker_guard);
-            Err(cancelled())
-        }
-        res = context.orchestrator.open_for_run_moved(
-            original,
-            &hello_params,
-            call_timeout,
-            &runtime,
-            tracker_guard.tracker(),
-        ) => match res {
-            Ok(greeted) => Ok((greeted, tracker_guard.take())),
-            Err(err) => {
-                tracker_guard.close_and_wait().await;
-                Err(err)
+impl RedirectContext {
+    /// An ordinary call can become shared while hello is in flight.
+    /// Read its flag after the handshake, before the new actor can deliver warnings.
+    pub(super) async fn open_link(
+        &self,
+        original: ErrorObject,
+        call_timeout: Option<Duration>,
+        handshake_cancel: &CancellationToken,
+        cancelled: fn() -> ErrorObject,
+        is_shared: impl FnOnce() -> bool,
+    ) -> Result<EngineLink, ErrorObject> {
+        let hello_params = self.temp_config.hello_params();
+        let tracker = TrackerCloseGuard::new();
+        let runtime = tokio::runtime::Handle::current();
+        let greeted = tokio::select! {
+            biased;
+            () = handshake_cancel.cancelled() => return Err(cancelled()),
+            result = self.orchestrator.open_for_run_moved(
+                original,
+                &hello_params,
+                call_timeout,
+                &runtime,
+                tracker.tracker(),
+            ) => match result {
+                Ok(greeted) => greeted,
+                Err(error) => {
+                    tracker.close_and_wait().await;
+                    return Err(error);
+                }
             }
-        }
+        };
+        Ok(EngineLink::from_greeted(
+            greeted,
+            self,
+            is_shared(),
+            tracker.take(),
+        ))
     }
 }

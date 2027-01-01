@@ -70,7 +70,7 @@ impl Enqueue {
 
     /// The document's base URL takes precedence over the attempt's URL.
     /// Once the attempt has ended its request cannot be added.
-    pub(crate) fn admit(
+    fn admit(
         &self,
         connection: &Connection,
         positions: &mut Positions,

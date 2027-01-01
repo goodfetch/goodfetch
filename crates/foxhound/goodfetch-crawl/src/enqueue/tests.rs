@@ -37,10 +37,7 @@ use crate::staging::{Marked, Staging};
 use crate::start::tests::{Reply, crawl_on, dependencies, engine_with, run_file, run_folder};
 use crate::work_items;
 
-/// A run file in memory under a `same_domain` scope, holding the seed
-/// `http://shop.test/` leased to its first attempt, with the lease epoch
-/// of that attempt.
-fn leased() -> (Connection, u64) {
+fn leased(staging: &Staging) -> (Connection, u64) {
     let connection = Connection::open_in_memory().unwrap();
     for statement in work_items::TABLES
         .statements
@@ -76,8 +73,16 @@ fn leased() -> (Connection, u64) {
         &fixture::checked(&invariants, [seed]),
     )
     .unwrap();
-    let leased = work_items::lease(&connection, &["1".to_owned()]).unwrap();
-    (connection, leased[0].lease_epoch)
+    let [item]: [_; 1] = work_items::lease(&connection, &["1".to_owned()])
+        .unwrap()
+        .try_into()
+        .unwrap();
+    staging.open_with_url(
+        crate::lease::request_ref(&item.crawl_request),
+        item.url,
+        item.lease_epoch,
+    );
+    (connection, item.lease_epoch)
 }
 
 fn every_host() -> Policy {
@@ -93,8 +98,11 @@ fn every_host() -> Policy {
 /// Covers: `story:6-224`, `setting:crawl.scope.strategy`
 #[test]
 fn an_enqueue_is_measured_against_the_scope_the_run_recorded() {
-    let (connection, lease_epoch) = leased();
+    let staging = Staging::default();
+    let (connection, lease_epoch) = leased(&staging);
     let invariants = Invariants::read(&connection, Fragments::read(&connection).unwrap()).unwrap();
+    let egress = every_host();
+    let work = CountedWork::default();
     let enqueue = |url: &str| {
         let params: CrawlRequestEnqueueParams = serde_json::from_value(json!({
             "run_id": "scoped",
@@ -104,17 +112,15 @@ fn an_enqueue_is_measured_against_the_scope_the_run_recorded() {
             "label": "page",
         }))
         .unwrap();
-        let egress = every_host();
-        let work = CountedWork::default();
         Enqueue {
             request: params,
             payload: None,
             document: None,
             from: None,
         }
-        .admit(
+        .stage(
             &connection,
-            &mut work_items::Positions::of(&connection).unwrap(),
+            &staging,
             AdmissionContext {
                 egress: &egress,
                 invariants: &invariants,
@@ -162,7 +168,8 @@ fn a_staged_enqueue_is_checked_once_and_its_commit_adds_it_with_its_payload() {
         Row::BatchInvariantReads,
         Row::BatchCompilations,
     ];
-    let (connection, lease_epoch) = leased();
+    let staging = Staging::default();
+    let (connection, lease_epoch) = leased(&staging);
     connection
         .execute(
             "UPDATE payload_labels SET schema = ?1, hash = 'h' WHERE label = 'page'",
@@ -180,16 +187,6 @@ fn a_staged_enqueue_is_checked_once_and_its_commit_adds_it_with_its_payload() {
     }))
     .unwrap();
     let payload = Arc::new(Payload::of(json!({ "sku": 7 }), &work));
-    let staging = Staging::default();
-    staging.open(
-        goodfetch_protocol::run::CrawlRequestRef {
-            id: "1".to_owned(),
-            url: "http://shop.test/a".to_owned(),
-            label: "page".to_owned(),
-        },
-        lease_epoch,
-    );
-
     let egress = every_host();
     let answered = Enqueue {
         request: params,

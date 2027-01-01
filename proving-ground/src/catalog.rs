@@ -8,13 +8,16 @@ use std::fmt::Write as _;
 
 use crate::generator;
 use crate::route::{NumberedId, canonical_number};
-use crate::task::{Effect, Expected, Kind, Record, Task};
+use crate::task::{Effect, Expected, Kind, Record, Task, TaskFamily};
 
 /// The host name the family is served on, which tests map to loopback with
 /// the `resolve` setting (ADR 0059).
 pub(crate) const HOST: &str = "catalog.test";
 
-const FAMILY: &str = "catalog";
+const FAMILY: TaskFamily = TaskFamily {
+    host: HOST,
+    name: "catalog",
+};
 const PRODUCT_ID: NumberedId = NumberedId::new("P-", 4);
 
 const LISTING_PAGES: u64 = 10;
@@ -168,8 +171,7 @@ pub(crate) fn tasks(seed: u64, port: Option<u16>) -> Vec<Task> {
     let extracted = 1 + generator::below(seed, &[FAMILY_PLACE, 0, EXTRACT_PLACE], PRODUCTS);
     let ordered = 1 + generator::below(seed, &[FAMILY_PLACE, 0, ORDER_PLACE], PRODUCTS);
     vec![
-        Task::at_path(
-            (HOST, FAMILY),
+        FAMILY.at_path(
             1,
             port,
             Kind::Crawl,
@@ -179,8 +181,7 @@ pub(crate) fn tasks(seed: u64, port: Option<u16>) -> Vec<Task> {
                 with the fields `id`, `name` and `price`.",
             |_| Expected::records((1..=PRODUCTS).map(|number| record(seed, number)).collect()),
         ),
-        Task::at_path(
-            (HOST, FAMILY),
+        FAMILY.at_path(
             2,
             port,
             Kind::Extract,
@@ -189,8 +190,7 @@ pub(crate) fn tasks(seed: u64, port: Option<u16>) -> Vec<Task> {
                 `id`, `name` and `price`.",
             |_| Expected::records(vec![record(seed, extracted)]),
         ),
-        Task::at_path(
-            (HOST, FAMILY),
+        FAMILY.at_path(
             3,
             port,
             Kind::Submit,

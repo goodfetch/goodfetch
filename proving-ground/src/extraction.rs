@@ -27,12 +27,15 @@ use serde_json::json;
 use self::listed::Collection;
 use crate::generator;
 use crate::route::{NumberedId, canonical_number};
-use crate::task::{Expected, Kind, Record, Task};
+use crate::task::{Expected, Kind, Record, Task, TaskFamily};
 
 /// The host name the family is served on.
 pub(crate) const HOST: &str = "extraction.test";
 
-const FAMILY: &str = "extraction";
+const FAMILY: TaskFamily = TaskFamily {
+    host: HOST,
+    name: "extraction",
+};
 const PRODUCT_ID: NumberedId = NumberedId::new("X-", 4);
 const FAMILY_PLACE: u64 = 21;
 
@@ -640,15 +643,9 @@ fn regional_records(seed: u64) -> Vec<Record> {
 /// Ordinals are append-only (ADR 0063).
 pub(crate) fn tasks(seed: u64, port: Option<u16>) -> Vec<Task> {
     let task = |ordinal, kind, path: &str, description, records| {
-        Task::at_path(
-            (HOST, FAMILY),
-            ordinal,
-            port,
-            kind,
-            path,
-            description,
-            |_| Expected::records(records),
-        )
+        FAMILY.at_path(ordinal, port, kind, path, description, |_| {
+            Expected::records(records)
+        })
     };
     let listing =
         |range: std::ops::RangeInclusive<u64>| range.map(|number| listed(seed, number)).collect();
@@ -710,8 +707,7 @@ pub(crate) fn tasks(seed: u64, port: Option<u16>) -> Vec<Task> {
         ),
     ];
     tasks.extend(COLLECTIONS.map(|pages| {
-        Task::at_path(
-            (HOST, FAMILY),
+        FAMILY.at_path(
             pages.ordinal,
             port,
             Kind::Crawl,

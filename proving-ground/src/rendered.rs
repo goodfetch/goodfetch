@@ -20,12 +20,15 @@ use serde_json::json;
 use crate::exchange::{Reply, Request};
 use crate::generator;
 use crate::route::{NumberedId, canonical_number};
-use crate::task::{Expected, Kind, Record, Task};
+use crate::task::{Expected, Kind, Record, Task, TaskFamily};
 
 /// The host name the family is served on.
 pub(crate) const HOST: &str = "rendered.test";
 
-const FAMILY: &str = "rendered";
+const FAMILY: TaskFamily = TaskFamily {
+    host: HOST,
+    name: "rendered",
+};
 const ITEM_ID: NumberedId = NumberedId::new("I-", 4);
 
 const FEED_PAGES: u64 = 4;
@@ -276,8 +279,7 @@ fn details_page(description: &str) -> String {
 pub(crate) fn tasks(seed: u64, port: Option<u16>) -> Vec<Task> {
     let extracted = 1 + generator::below(seed, &[FAMILY_PLACE, 0, EXTRACT_PLACE], ITEMS);
     vec![
-        Task::at_path(
-            (HOST, FAMILY),
+        FAMILY.at_path(
             1,
             port,
             Kind::Crawl,
@@ -288,8 +290,7 @@ pub(crate) fn tasks(seed: u64, port: Option<u16>) -> Vec<Task> {
                 root), `price` and `description` (in the page's frame).",
             |_| Expected::records((1..=ITEMS).map(|number| record(seed, number)).collect()),
         ),
-        Task::at_path(
-            (HOST, FAMILY),
+        FAMILY.at_path(
             2,
             port,
             Kind::Extract,

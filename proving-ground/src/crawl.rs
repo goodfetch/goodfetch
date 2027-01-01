@@ -72,7 +72,7 @@ use crate::generator;
 use crate::observation::Observations;
 use crate::route::canonical_number;
 use crate::sync::Mutex;
-use crate::task::{Expected, Finding, Kind, Record, Task};
+use crate::task::{Expected, Finding, Kind, Record, Task, TaskFamily};
 
 pub(crate) use limits::Held;
 
@@ -408,15 +408,14 @@ pub(crate) fn tasks(seed: u64, port: Option<u16>) -> Vec<Task> {
 /// A crawl task of `family`, served on `<ordinal>.<host>`, starting at
 /// `start` (a path) and expecting `records`.
 fn crawl_task(
-    (host, family): (&str, &'static str),
+    (host, family): (&'static str, &'static str),
     ordinal: u32,
     port: Option<u16>,
     start: &str,
     description: &'static str,
     records: Vec<Record>,
 ) -> Task {
-    Task::at_path(
-        (host, family),
+    TaskFamily { host, name: family }.at_path(
         ordinal,
         port,
         Kind::Crawl,

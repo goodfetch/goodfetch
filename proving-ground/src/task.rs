@@ -35,21 +35,27 @@ pub(crate) struct Task {
     pub(crate) expected: Expected,
 }
 
-impl Task {
+pub(crate) struct TaskFamily {
+    pub(crate) host: &'static str,
+    pub(crate) name: &'static str,
+}
+
+impl TaskFamily {
     /// An HTTP task on its own host. Build expectations from the same
     /// origin the client sees, including the port selected by `serve`.
     pub(crate) fn at_path(
-        (host, family): (&str, &'static str),
+        &self,
         ordinal: u32,
         port: Option<u16>,
         kind: Kind,
         path: &str,
         description: &'static str,
         expected: impl FnOnce(&str) -> Expected,
-    ) -> Self {
-        let host = task_host(ordinal, host);
+    ) -> Task {
+        let family = self.name;
+        let host = task_host(ordinal, self.host);
         let origin = origin(&host, port);
-        Self {
+        Task {
             host,
             entry: Entry {
                 id: format!("{family}/{ordinal}"),

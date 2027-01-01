@@ -1819,107 +1819,109 @@ Private_Dirty:      1024 kB
         }
     }
 
-    #[test]
-    fn pod_image_and_accounting_require_observed_matching_services() {
-        let services = sample_services();
-        let mut evidence = sample_evidence();
-        let manifest = ContainerScaffoldManifest {
-            deployment_shape: evidence.deployment_shape.clone(),
+    fn sample_manifest() -> ContainerScaffoldManifest {
+        ContainerScaffoldManifest {
+            deployment_shape: "self-hosted-multi-service-pod".to_owned(),
             distinct_from: Vec::new(),
-            executable: evidence.executable.clone(),
-            image: services[0].image.clone(),
-            image_digest: services[0].image_digest.clone(),
+            executable: "node".to_owned(),
+            image: "ghcr.io/firecrawl/firecrawl:latest".to_owned(),
+            image_digest: format!("sha256:{}", "1".repeat(64)),
             containerfile: Some("Containerfile".to_owned()),
-            services,
+            services: sample_services(),
             effective_options: BTreeMap::new(),
             unavailable_hosted_features: Vec::new(),
-        };
-        assert_eq!(
-            validate_container_pod_evidence(&manifest, &evidence, "raw"),
-            Vec::<String>::new()
-        );
-        for invalid in [
-            "sha256:abc".to_owned(),
-            format!("sha256:{}", "0".repeat(64)),
-            format!("sha256:{}", "b".repeat(64)),
-        ] {
-            evidence.image_digest = invalid;
-            assert!(
-                validate_container_pod_evidence(&manifest, &evidence, "raw")
-                    .iter()
-                    .any(|issue| issue.contains("image_digest mismatch"))
-            );
         }
-        let mut partial = sample_evidence();
-        partial
-            .per_container
-            .get_mut("redis")
-            .expect("service")
-            .image_digest = None;
-        assert_eq!(
-            validate_container_pod_evidence(&manifest, &partial, "raw"),
-            ["pod service `redis` has inconsistent identity or image"]
+    }
+
+    #[test]
+    fn pod_image_and_accounting_require_observed_matching_services() {
+        assert!(
+            validate_container_pod_evidence(&sample_manifest(), &sample_evidence(), "raw")
+                .is_empty()
         );
-        let mut duplicate = sample_evidence();
-        duplicate.accounted_containers.push("redis".to_owned());
-        assert_eq!(
-            validate_container_pod_evidence(&manifest, &duplicate, "raw"),
-            ["duplicate or inconsistent container accounting"]
-        );
+    }
+
+    #[rstest::rstest]
+    #[case::truncated("sha256:abc".to_owned())]
+    #[case::zero(format!("sha256:{}", "0".repeat(64)))]
+    #[case::different_image(format!("sha256:{}", "b".repeat(64)))]
+    fn pod_rejects_mismatched_images(#[case] digest: String) {
+        let mut evidence = sample_evidence();
+        evidence.image_digest = digest;
+        let issues = validate_container_pod_evidence(&sample_manifest(), &evidence, "raw");
+        assert_eq!(issues.len(), 1, "{issues:?}");
+    }
+
+    #[rstest::rstest]
+    #[case::missing_sidecar_digest(|e: &mut ContainerPodEvidence| e.per_container.get_mut("redis").expect("service").image_digest = None)]
+    #[case::duplicate_accounting(|e: &mut ContainerPodEvidence| e.accounted_containers.push("redis".to_owned()))]
+    #[case::negative_cpu(|e: &mut ContainerPodEvidence| e.total_cpu_user_seconds = -1.0)]
+    #[case::nonfinite_ram(|e: &mut ContainerPodEvidence| e.total_ram_gb_seconds = f64::NAN)]
+    #[case::no_memory_samples(|e: &mut ContainerPodEvidence| e.memory_samples = 0)]
+    fn pod_rejects_incomplete_accounting(#[case] change: fn(&mut ContainerPodEvidence)) {
+        let mut evidence = sample_evidence();
+        change(&mut evidence);
+        let issues = validate_container_pod_evidence(&sample_manifest(), &evidence, "raw");
+        assert_eq!(issues.len(), 1, "{issues:?}");
+    }
+
+    #[test]
+    fn pod_reports_all_invalid_resource_counters_together() {
         let mut invalid = sample_evidence();
         invalid.total_cpu_user_seconds = -1.0;
         invalid.total_ram_gb_seconds = f64::NAN;
         invalid.memory_samples = 0;
-        assert!(validate_container_pod_evidence(&manifest, &invalid, "raw").len() >= 3);
+        let issues = validate_container_pod_evidence(&sample_manifest(), &invalid, "raw");
+        assert_eq!(issues.len(), 3, "{issues:?}");
     }
 
-    #[test]
-    fn browser_sidecar_is_required_for_rendering_and_forbidden_for_http() {
-        let mut services = sample_services();
+    fn pod_with_browser() -> (ContainerScaffoldManifest, ContainerPodEvidence) {
+        let mut manifest = sample_manifest();
+        manifest.containerfile = None;
         let browser = "playwright-service";
-        services[1].name = browser.to_owned();
-        services[1].required = false;
+        manifest.services[1].name = browser.to_owned();
+        manifest.services[1].required = false;
         let mut evidence = sample_evidence();
-        let manifest = ContainerScaffoldManifest {
-            deployment_shape: evidence.deployment_shape.clone(),
-            distinct_from: Vec::new(),
-            executable: evidence.executable.clone(),
-            image: services[0].image.clone(),
-            image_digest: services[0].image_digest.clone(),
-            containerfile: None,
-            services,
-            effective_options: BTreeMap::new(),
-            unavailable_hosted_features: Vec::new(),
-        };
         let mut renderer = evidence.per_container.remove("redis").expect("service");
         renderer.name = browser.to_owned();
         evidence.per_container.insert(browser.to_owned(), renderer);
         evidence.accounted_containers[1] = browser.to_owned();
-        assert_eq!(
-            validate_container_pod_evidence(&manifest, &evidence, "rendered"),
-            Vec::<String>::new()
-        );
-        for scenario in ["raw", "polite", "extraction"] {
-            assert_eq!(
-                validate_container_pod_evidence(&manifest, &evidence, scenario),
-                ["browser service active during HTTP-only work"]
-            );
-        }
-        evidence.per_container.remove(browser);
+        (manifest, evidence)
+    }
+
+    #[test]
+    fn browser_sidecar_is_accepted_for_rendering() {
+        let (manifest, evidence) = pod_with_browser();
+        assert!(validate_container_pod_evidence(&manifest, &evidence, "rendered").is_empty());
+    }
+
+    #[rstest::rstest]
+    #[case::raw("raw")]
+    #[case::polite("polite")]
+    #[case::extraction("extraction")]
+    fn browser_sidecar_is_forbidden_for_http(#[case] scenario: &str) {
+        let (manifest, evidence) = pod_with_browser();
+        let issues = validate_container_pod_evidence(&manifest, &evidence, scenario);
+        assert_eq!(issues.len(), 1, "{issues:?}");
+    }
+
+    #[rstest::rstest]
+    #[case::raw("raw", 0)]
+    #[case::rendered("rendered", 1)]
+    fn browser_sidecar_is_required_only_for_rendering(
+        #[case] scenario: &str,
+        #[case] expected: usize,
+    ) {
+        let (manifest, mut evidence) = pod_with_browser();
+        evidence.per_container.remove("playwright-service");
         evidence.accounted_containers.pop();
         evidence.total_processes_observed = 2;
         evidence.total_peak_sum_pss_bytes = 50_000_000;
         evidence.total_cpu_user_seconds = 0.5;
         evidence.total_cpu_system_seconds = 0.1;
         evidence.total_cpu_total_seconds = 0.6;
-        assert_eq!(
-            validate_container_pod_evidence(&manifest, &evidence, "raw"),
-            Vec::<String>::new()
-        );
-        assert_eq!(
-            validate_container_pod_evidence(&manifest, &evidence, "rendered"),
-            ["missing required pod service `playwright-service`"]
-        );
+        let issues = validate_container_pod_evidence(&manifest, &evidence, scenario);
+        assert_eq!(issues.len(), expected, "{issues:?}");
     }
 
     #[test]

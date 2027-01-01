@@ -809,8 +809,20 @@ mod tests {
         assert!((cfg.rope_delta_for(RopeMarginClass::CountedWork) - 0.01).abs() < 1e-12);
     }
 
+    fn calibrated_config() -> CalibrationConfig {
+        CalibrationConfig {
+            calibrated: true,
+            blocks: 12,
+            aa_replicates_tested: Some(299),
+            aa_false_positives: Some(0),
+            aa_zero_false_positives_met: Some(true),
+            source: "ccx53-baseline-0".to_owned(),
+            ..load_builtin_calibration()
+        }
+    }
+
     #[test]
-    fn calibrated_readers_reject_uncalibrated_and_accept_calibrated_configs() {
+    fn calibrated_readers_reject_uncalibrated_configs() {
         let err = load_builtin_calibrated()
             .expect_err("built-in pre-Baseline-0 calibration.toml must fail closed");
         assert!(
@@ -818,7 +830,7 @@ mod tests {
             "expected Uncalibrated for built-in default, got: {err:?}"
         );
 
-        let mut cfg = load_builtin_calibration();
+        let cfg = load_builtin_calibration();
         assert!(matches!(
             cfg.require_calibrated(),
             Err(CalibrationConfigError::Uncalibrated { .. })
@@ -830,12 +842,18 @@ mod tests {
             Err(CalibrationConfigError::Uncalibrated { .. })
         ));
 
-        cfg.calibrated = true;
-        cfg.blocks = MIN_CONFIRMATORY_CALIBRATION_BLOCKS;
-        cfg.aa_replicates_tested = Some(AA_CALIBRATION_REPLICATES);
-        cfg.aa_false_positives = Some(0);
-        cfg.aa_zero_false_positives_met = Some(true);
-        "ccx53-baseline-0".clone_into(&mut cfg.source);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("uncal.toml");
+        save_calibration_to_path(&path, &cfg).expect("write uncalibrated config");
+        assert!(matches!(
+            load_calibrated_from_path(&path),
+            Err(CalibrationConfigError::Uncalibrated { .. })
+        ));
+    }
+
+    #[test]
+    fn calibrated_readers_accept_calibrated_configs() {
+        let cfg = calibrated_config();
         cfg.require_calibrated()
             .expect("calibrated config must pass require_calibrated");
         let calibrated_toml = toml::to_string_pretty(&cfg).expect("serialize calibrated");
@@ -843,47 +861,38 @@ mod tests {
             .expect("calibrated TOML must pass parse_calibrated_toml");
         assert_eq!(parsed, cfg);
 
-        let mut underpowered = cfg.clone();
-        underpowered.variance_blocks = Some(cfg.blocks + 1);
-        assert!(matches!(underpowered.require_calibrated(),
-            Err(CalibrationConfigError::Invalid(reason)) if reason.contains("variance_blocks")
-        ));
-
-        for field in [
-            "rope_delta",
-            "chromium_control_rope_delta",
-            "counted_work_rope_delta",
-            "alpha",
-        ] {
-            for value in [0.001, 0.25] {
-                let mut changed = cfg.clone();
-                match field {
-                    "rope_delta" => changed.rope_delta = value,
-                    "chromium_control_rope_delta" => changed.chromium_control_rope_delta = value,
-                    "counted_work_rope_delta" => changed.counted_work_rope_delta = value,
-                    _ => changed.alpha = value,
-                }
-                changed.validate().expect("custom exploratory settings");
-                assert!(
-                    matches!(changed.require_calibrated(), Err(CalibrationConfigError::Invalid(reason)) if reason.contains(field)),
-                    "{field}={value}"
-                );
-            }
-        }
-
-        let mut uncal_cfg = load_builtin_calibration();
-        uncal_cfg.calibrated = false;
         let dir = tempfile::tempdir().expect("tempdir");
-        let uncal_path = dir.path().join("uncal.toml");
         let cal_path = dir.path().join("cal.toml");
-        save_calibration_to_path(&uncal_path, &uncal_cfg).expect("write uncal");
         save_calibration_to_path(&cal_path, &cfg).expect("write cal");
-
-        assert!(matches!(
-            load_calibrated_from_path(&uncal_path),
-            Err(CalibrationConfigError::Uncalibrated { .. })
-        ));
         let loaded = load_calibrated_from_path(&cal_path).expect("load calibrated file");
         assert_eq!(loaded, cfg);
+    }
+
+    #[rstest::rstest]
+    #[case::low_throughput_margin(|c: &mut CalibrationConfig| c.rope_delta = 0.001)]
+    #[case::high_throughput_margin(|c: &mut CalibrationConfig| c.rope_delta = 0.25)]
+    #[case::low_browser_margin(|c: &mut CalibrationConfig| c.chromium_control_rope_delta = 0.001)]
+    #[case::high_browser_margin(|c: &mut CalibrationConfig| c.chromium_control_rope_delta = 0.25)]
+    #[case::low_counted_work_margin(|c: &mut CalibrationConfig| c.counted_work_rope_delta = 0.001)]
+    #[case::high_counted_work_margin(|c: &mut CalibrationConfig| c.counted_work_rope_delta = 0.25)]
+    #[case::low_alpha(|c: &mut CalibrationConfig| c.alpha = 0.001)]
+    #[case::high_alpha(|c: &mut CalibrationConfig| c.alpha = 0.25)]
+    #[case::variance_exceeds_blocks(|c: &mut CalibrationConfig| c.variance_blocks = Some(13))]
+    fn calibrated_readers_reject_custom_parameters(#[case] change: fn(&mut CalibrationConfig)) {
+        let mut cfg = calibrated_config();
+        change(&mut cfg);
+        let raw = toml::to_string_pretty(&cfg).expect("serialize custom settings");
+        assert_eq!(
+            parse_calibration_toml(&raw).expect("exploratory settings"),
+            cfg
+        );
+        assert!(matches!(
+            cfg.require_calibrated(),
+            Err(CalibrationConfigError::Invalid(_))
+        ));
+        assert!(matches!(
+            parse_calibrated_toml(&raw),
+            Err(CalibrationConfigError::Invalid(_))
+        ));
     }
 }

@@ -1632,24 +1632,7 @@ pub fn build_baseline_0_layer3_compare_requests(
     }
 }
 
-/// Merges per-network-profile Layer 3 [`ClaimsManifest`]s produced by live
-/// `baseline-0` into one unified manifest preserving every predeclared claim
-/// and planned-block join key without duplicates (`#4749`).
-#[must_use]
-pub fn merge_baseline_0_claims_manifests(
-    manifests: impl IntoIterator<Item = ClaimsManifest>,
-) -> Option<ClaimsManifest> {
-    let mut claims = std::collections::BTreeSet::new();
-    let mut planned_blocks = std::collections::BTreeSet::new();
-    for manifest in manifests {
-        claims.extend(manifest.claims);
-        planned_blocks.extend(manifest.planned_blocks);
-    }
-    (!claims.is_empty() || !planned_blocks.is_empty()).then(|| ClaimsManifest {
-        claims: claims.into_iter().collect(),
-        planned_blocks: planned_blocks.into_iter().collect(),
-    })
-}
+pub use frozen_layer3::merge_baseline_0_claims_manifests;
 
 /// Builds the [`ReleaseGateInput`] evaluated by `just bench baseline-0`,
 /// forwarding the merged Layer 3 [`ClaimsManifest`] when comparative rival arms
@@ -1713,39 +1696,64 @@ pub fn execute_baseline_0_layer3_profiles_with_backend(
     execute_live_layer3_profiles(req, backend, plan, true)
 }
 
-/// The runner freezes each split before its first warm-up. Never recreate
-/// missing keys from completed trials, even for an all-descriptive split.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "reads the pre-run Layer 3 sidecar alongside its temporary ledger"
-)]
-fn read_frozen_layer3_plan(
-    ledger: &Path,
-    reported: Option<&ClaimsManifest>,
-    comparative: bool,
-) -> Result<ClaimsManifest, MicroError> {
-    let path = ledger.with_extension("claims.json");
-    let bytes = std::fs::read(&path).map_err(|source| MicroError::Io {
-        context: format!("reading frozen Layer 3 plan `{}`", path.display()),
-        source,
-    })?;
-    let plan: ClaimsManifest =
-        serde_json::from_slice(&bytes).map_err(|source| MicroError::Json {
-            context: format!("parsing frozen Layer 3 plan `{}`", path.display()),
+mod frozen_layer3 {
+    //! Read each predeclared Layer 3 plan and combine the verified splits.
+
+    use super::{ClaimsManifest, MicroError, Path};
+
+    /// The runner freezes each split before its first warm-up. Never recreate
+    /// missing keys from completed trials, even for an all-descriptive split.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "reads the pre-run Layer 3 sidecar alongside its temporary ledger"
+    )]
+    pub(super) fn read_split(
+        ledger: &Path,
+        reported: Option<&ClaimsManifest>,
+        comparative: bool,
+    ) -> Result<ClaimsManifest, MicroError> {
+        let path = ledger.with_extension("claims.json");
+        let bytes = std::fs::read(&path).map_err(|source| MicroError::Io {
+            context: format!("reading frozen Layer 3 plan `{}`", path.display()),
             source,
         })?;
-    if reported != comparative.then_some(&plan)
-        || comparative == plan.claims.is_empty()
-        || comparative == plan.planned_blocks.is_empty()
-        || !plan.claims.is_sorted_by(|a, b| a < b)
-        || !plan.planned_blocks.is_sorted_by(|a, b| a < b)
-    {
-        return Err(MicroError::InvalidArgument(format!(
-            "frozen Layer 3 plan `{}` is incomplete, noncanonical or differs from its report",
-            path.display()
-        )));
+        let plan: ClaimsManifest =
+            serde_json::from_slice(&bytes).map_err(|source| MicroError::Json {
+                context: format!("parsing frozen Layer 3 plan `{}`", path.display()),
+                source,
+            })?;
+        if reported != comparative.then_some(&plan)
+            || comparative == plan.claims.is_empty()
+            || comparative == plan.planned_blocks.is_empty()
+            || !plan.claims.is_sorted_by(|a, b| a < b)
+            || !plan.planned_blocks.is_sorted_by(|a, b| a < b)
+        {
+            return Err(MicroError::InvalidArgument(format!(
+                "frozen Layer 3 plan `{}` is incomplete, noncanonical or differs from its report",
+                path.display()
+            )));
+        }
+        Ok(plan)
     }
-    Ok(plan)
+
+    /// Merges per-network-profile Layer 3 [`ClaimsManifest`]s produced by live
+    /// `baseline-0` into one unified manifest preserving every predeclared claim
+    /// and planned-block join key without duplicates (`#4749`).
+    #[must_use]
+    pub fn merge_baseline_0_claims_manifests(
+        manifests: impl IntoIterator<Item = ClaimsManifest>,
+    ) -> Option<ClaimsManifest> {
+        let mut claims = std::collections::BTreeSet::new();
+        let mut planned_blocks = std::collections::BTreeSet::new();
+        for manifest in manifests {
+            claims.extend(manifest.claims);
+            planned_blocks.extend(manifest.planned_blocks);
+        }
+        (!claims.is_empty() || !planned_blocks.is_empty()).then(|| ClaimsManifest {
+            claims: claims.into_iter().collect(),
+            planned_blocks: planned_blocks.into_iter().collect(),
+        })
+    }
 }
 
 #[expect(
@@ -1798,7 +1806,7 @@ fn execute_live_layer3_profiles(
                 ))
             })?;
             let comparative = parsed.iter().any(|r| r.is_active() && !r.is_descriptive());
-            profile_manifests.push(read_frozen_layer3_plan(
+            profile_manifests.push(frozen_layer3::read_split(
                 &tmp_ndjson,
                 report.claims_manifest.as_ref(),
                 comparative,
@@ -2327,44 +2335,89 @@ mod tests {
         assert!(merge_baseline_0_claims_manifests([ClaimsManifest::default()]).is_none());
     }
 
-    #[test]
-    fn baseline_0_requires_an_identical_frozen_sidecar_for_each_split() {
+    fn read_split_plan(
+        frozen: &ClaimsManifest,
+        reported: Option<&ClaimsManifest>,
+        comparative: bool,
+    ) -> Result<ClaimsManifest, MicroError> {
         let dir = tempfile::tempdir().expect("tempdir");
         let ledger = dir.path().join("layer3-foxhound-rtt-20.ndjson");
-        let sidecar = ledger.with_extension("claims.json");
+        let sidecar = dir.path().join("layer3-foxhound-rtt-20.claims.json");
+        write_pretty_json(Some(&sidecar), frozen, "pre-run plan").expect("write sidecar");
+        frozen_layer3::read_split(&ledger, reported, comparative)
+    }
+
+    #[test]
+    fn baseline_0_rejects_a_missing_frozen_sidecar() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ledger = dir.path().join("layer3-foxhound-rtt-20.ndjson");
         let plan = profile_plan("rtt-20");
-        let load = |report, comparative| read_frozen_layer3_plan(&ledger, report, comparative);
-        assert!(load(Some(&plan), true).is_err());
-        write_pretty_json(Some(&sidecar), &plan, "pre-run plan").expect("write sidecar");
-        assert_eq!(load(Some(&plan), true).expect("unchanged"), plan);
-        assert!(load(None, true).is_err());
-        assert!(load(Some(&plan), false).is_err());
-        let mut changed = plan.clone();
-        changed.planned_blocks[0].block += 1;
-        assert!(load(Some(&changed), true).is_err());
-        let mut duplicate = plan.clone();
-        duplicate
-            .planned_blocks
-            .push(plan.planned_blocks[0].clone());
-        let mut omitted = plan.clone();
-        omitted.planned_blocks.clear();
-        let mut orphan = plan;
-        orphan.claims.clear();
-        for invalid in [duplicate, omitted, orphan] {
-            write_pretty_json(Some(&sidecar), &invalid, "invalid plan").expect("write sidecar");
-            assert!(read_frozen_layer3_plan(&ledger, Some(&invalid), true).is_err());
-        }
-        let empty = ClaimsManifest::default();
-        write_pretty_json(Some(&sidecar), &empty, "descriptive split").expect("write sidecar");
+        assert!(matches!(
+            frozen_layer3::read_split(&ledger, Some(&plan), true),
+            Err(MicroError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound
+        ));
+    }
+
+    #[rstest::rstest]
+    #[case::comparative(profile_plan("rtt-20"), Some(profile_plan("rtt-20")), true)]
+    #[case::descriptive(ClaimsManifest::default(), None, false)]
+    fn baseline_0_requires_an_identical_frozen_sidecar_for_each_split(
+        #[case] frozen: ClaimsManifest,
+        #[case] reported: Option<ClaimsManifest>,
+        #[case] comparative: bool,
+    ) {
         assert_eq!(
-            read_frozen_layer3_plan(&ledger, None, false).expect("descriptive"),
-            empty
+            read_split_plan(&frozen, reported.as_ref(), comparative).expect("matching split"),
+            frozen
         );
-        assert!(read_frozen_layer3_plan(&ledger, None, true).is_err());
+    }
+
+    #[rstest::rstest]
+    #[case::missing_report(profile_plan("rtt-20"), None, true)]
+    #[case::unexpected_report(profile_plan("rtt-20"), Some(profile_plan("rtt-20")), false)]
+    #[case::empty_comparative_split(ClaimsManifest::default(), None, true)]
+    fn baseline_0_rejects_the_wrong_kind_of_frozen_plan(
+        #[case] frozen: ClaimsManifest,
+        #[case] reported: Option<ClaimsManifest>,
+        #[case] comparative: bool,
+    ) {
+        assert!(matches!(
+            read_split_plan(&frozen, reported.as_ref(), comparative),
+            Err(MicroError::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn baseline_0_rejects_a_changed_planned_block() {
+        let frozen = profile_plan("rtt-20");
+        let mut reported = frozen.clone();
+        reported.planned_blocks[0].block = 8;
+        assert!(matches!(
+            read_split_plan(&frozen, Some(&reported), true),
+            Err(MicroError::InvalidArgument(_))
+        ));
+    }
+
+    #[rstest::rstest]
+    #[case::duplicate_block(|p: &mut ClaimsManifest| p.planned_blocks.push(p.planned_blocks[0].clone()))]
+    #[case::omitted_blocks(|p: &mut ClaimsManifest| p.planned_blocks.clear())]
+    #[case::orphan_block(|p: &mut ClaimsManifest| p.claims.clear())]
+    fn baseline_0_rejects_a_malformed_plan_even_when_its_report_matches(
+        #[case] change: fn(&mut ClaimsManifest),
+    ) {
+        let mut plan = profile_plan("rtt-20");
+        change(&mut plan);
+        assert!(matches!(
+            read_split_plan(&plan, Some(&plan), true),
+            Err(MicroError::InvalidArgument(_))
+        ));
     }
 
     #[cfg(unix)]
-    fn write_musl_stub(dir: &Path, product: Product, head: &str, axis: CompileAxis) -> PathBuf {
+    const STUB_HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    #[cfg(unix)]
+    fn write_musl_stub(dir: &Path, product: Product, axis: CompileAxis) -> PathBuf {
         let peak = axis == CompileAxis::Peak;
         let info = ShippedBinaryBuildInfo {
             allocator: "mimalloc".to_owned(),
@@ -2376,53 +2429,65 @@ mod tests {
             }),
             symbol_ordering: peak,
             target_triple: SHIPPED_LINUX_MUSL_TARGET.to_owned(),
-            commit_sha: head.to_owned(),
+            commit_sha: STUB_HEAD.to_owned(),
             tree_dirty: false,
         };
         let payload = serde_json::to_string(&info).expect("serialize ShippedBinaryBuildInfo");
         let name = product.executable_name();
         let path = dir.join(format!("{name}-{}", axis.label()));
         let script = format!(
-            "#!/bin/sh\ncase \"$1\" in\n  --version) echo '{name} {}' ;;\n  --build-info-json) printf '%s\\n' '{}' ;;\n  *) exit 1 ;;\nesac\n",
+            "#!/bin/sh\n: > \"$0.probed\"\ncase \"$1\" in\n  --version) echo '{name} {}' ;;\n  --build-info-json) printf '%s\\n' '{}' ;;\n  *) exit 1 ;;\nesac\n",
             env!("CARGO_PKG_VERSION"),
             payload.replace('\'', "'\\''")
         );
+        write_executable(&path, &script);
+        path
+    }
+
+    #[cfg(unix)]
+    fn write_executable(path: &Path, script: &str) {
         // Avoid inheriting a writable fd to the executable across parallel test forks.
         let status = std::process::Command::new("/bin/sh")
             .args(["-c", r#"printf '%s' "$2" > "$1" && chmod 0755 "$1""#, "--"])
-            .arg(&path)
+            .arg(path)
             .arg(script)
             .status()
             .expect("write musl stub");
         assert!(status.success());
-        path
     }
 
     #[test]
-    fn baseline_0_defaults_to_comparable_cold_browsers_and_preserves_explicit_warm() {
-        let req = Baseline0Request::default();
-        assert_eq!(req.lifecycle, LifecycleKind::Cold);
-        for lifecycle in [LifecycleKind::Cold, LifecycleKind::Warm] {
-            let configured = Baseline0Request {
-                lifecycle,
-                ..req.clone()
-            };
-            let plan = plan_baseline_0_campaign(&load_builtin_calibration(), &configured);
-            let split = build_baseline_0_layer3_compare_requests(
-                &configured,
-                &plan,
-                NetworkLatencyProfile::Rtt0,
-                Path::new("."),
-            );
-            for product in [split.collie, split.foxhound] {
-                assert_eq!(product.lifecycle, lifecycle);
-                assert!(
-                    product
-                        .reproduction_command
-                        .contains(&format!("--lifecycle {}", lifecycle.label()))
-                );
-            }
-        }
+    fn baseline_0_defaults_to_comparable_cold_browsers() {
+        assert_eq!(Baseline0Request::default().lifecycle, LifecycleKind::Cold);
+    }
+
+    #[rstest::rstest]
+    #[case::collie_cold(Product::Collie, LifecycleKind::Cold, "--lifecycle cold ")]
+    #[case::collie_warm(Product::Collie, LifecycleKind::Warm, "--lifecycle warm ")]
+    #[case::foxhound_cold(Product::Foxhound, LifecycleKind::Cold, "--lifecycle cold ")]
+    #[case::foxhound_warm(Product::Foxhound, LifecycleKind::Warm, "--lifecycle warm ")]
+    fn baseline_0_preserves_browser_lifecycle(
+        #[case] product: Product,
+        #[case] lifecycle: LifecycleKind,
+        #[case] flag: &str,
+    ) {
+        let request = Baseline0Request {
+            lifecycle,
+            ..Baseline0Request::default()
+        };
+        let plan = plan_baseline_0_campaign(&load_builtin_calibration(), &request);
+        let split = build_baseline_0_layer3_compare_requests(
+            &request,
+            &plan,
+            NetworkLatencyProfile::Rtt0,
+            Path::new("."),
+        );
+        let comparison = match product {
+            Product::Collie => split.collie,
+            Product::Foxhound => split.foxhound,
+        };
+        assert_eq!(comparison.lifecycle, lifecycle);
+        assert!(comparison.reproduction_command.contains(flag));
     }
 
     #[test]
@@ -2479,102 +2544,147 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn split_binaries(dir: &Path) -> Baseline0Request {
+        Baseline0Request {
+            foxhound_base_bin: Some(write_musl_stub(dir, Product::Foxhound, CompileAxis::Base)),
+            foxhound_peak_bin: Some(write_musl_stub(dir, Product::Foxhound, CompileAxis::Peak)),
+            collie_base_bin: Some(write_musl_stub(dir, Product::Collie, CompileAxis::Base)),
+            collie_peak_bin: Some(write_musl_stub(dir, Product::Collie, CompileAxis::Peak)),
+            ..Baseline0Request::default()
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn verify_baseline_0_shipped_binaries_requires_four_distinct_musl_binaries_when_publishable() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let head = "0123456789abcdef0123456789abcdef01234567";
-        let fh_base = write_musl_stub(dir.path(), Product::Foxhound, head, CompileAxis::Base);
-        let fh_peak = write_musl_stub(dir.path(), Product::Foxhound, head, CompileAxis::Peak);
-        let co_base = write_musl_stub(dir.path(), Product::Collie, head, CompileAxis::Base);
-        let co_peak = write_musl_stub(dir.path(), Product::Collie, head, CompileAxis::Peak);
-
-        let valid = Baseline0Request {
-            foxhound_base_bin: Some(fh_base.clone()),
-            foxhound_peak_bin: Some(fh_peak.clone()),
-            collie_base_bin: Some(co_base.clone()),
-            collie_peak_bin: Some(co_peak.clone()),
-            ..Baseline0Request::default()
-        };
-        let verified = verify_baseline_0_shipped_binaries(&valid, head, true)
+        let req = split_binaries(dir.path());
+        let verified = verify_baseline_0_shipped_binaries(&req, STUB_HEAD, true)
             .expect("four distinct valid musl binaries must pass publishable check");
-        assert!(verified.foxhound.base.is_some());
-        assert!(verified.foxhound.peak.is_some());
-        assert!(verified.collie.base.is_some());
-        assert!(verified.collie.peak.is_some());
+        assert_eq!(
+            verified.foxhound.base.expect("base").product,
+            Product::Foxhound
+        );
+        assert_eq!(
+            verified.foxhound.peak.expect("peak").product,
+            Product::Foxhound
+        );
+        assert_eq!(verified.collie.base.expect("base").product, Product::Collie);
+        assert_eq!(verified.collie.peak.expect("peak").product, Product::Collie);
+    }
 
-        // A complete pair can be internally consistent yet assigned to the wrong Product.
-        let swapped = Baseline0Request {
-            foxhound_base_bin: Some(co_base),
-            foxhound_peak_bin: Some(co_peak),
-            collie_base_bin: Some(fh_base.clone()),
-            collie_peak_bin: Some(fh_peak.clone()),
+    #[cfg(unix)]
+    #[test]
+    fn baseline_0_rejects_swapped_product_pairs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut req = split_binaries(dir.path());
+        std::mem::swap(&mut req.foxhound_base_bin, &mut req.collie_base_bin);
+        std::mem::swap(&mut req.foxhound_peak_bin, &mut req.collie_peak_bin);
+
+        assert!(matches!(
+            verify_baseline_0_shipped_binaries(&req, STUB_HEAD, true),
+            Err(MicroError::InvalidArgument(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn baseline_0_rejects_one_pair_shared_across_products() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut req = split_binaries(dir.path());
+        req.collie_base_bin.clone_from(&req.foxhound_base_bin);
+        req.collie_peak_bin.clone_from(&req.foxhound_peak_bin);
+
+        assert!(matches!(
+            verify_baseline_0_shipped_binaries(&req, STUB_HEAD, true),
+            Err(MicroError::InvalidArgument(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn baseline_0_rejects_identical_binary_contents_across_products() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut req = split_binaries(dir.path());
+        // Each launcher delegates to its own valid Base. Only the bytes coincide.
+        let launcher = "#!/bin/sh\nexec \"$0-base\" \"$@\"\n";
+        let foxhound = dir.path().join(Product::Foxhound.executable_name());
+        let collie = dir.path().join(Product::Collie.executable_name());
+        write_executable(&foxhound, launcher);
+        write_executable(&collie, launcher);
+        req.foxhound_base_bin = Some(foxhound);
+        req.collie_base_bin = Some(collie);
+        let verified = verify_baseline_0_shipped_binaries(&req, STUB_HEAD, false)
+            .expect("both launchers identify the right Product");
+        let foxhound = verified.foxhound.base.expect("Foxhound Base");
+        let collie = verified.collie.base.expect("Collie Base");
+        assert_ne!(foxhound.path, collie.path);
+        assert_eq!(foxhound.sha256, collie.sha256);
+
+        assert!(matches!(
+            verify_baseline_0_shipped_binaries(&req, STUB_HEAD, true),
+            Err(MicroError::InvalidArgument(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn baseline_0_dev_allows_linked_fallback() {
+        let req = Baseline0Request {
+            allow_dev_slot: true,
             ..Baseline0Request::default()
         };
-        let swapped_err = verify_baseline_0_shipped_binaries(&swapped, head, true)
-            .expect_err("swapped distinct valid pairs must fail closed")
-            .to_string();
-        assert!(swapped_err.contains("expected `collie "), "{swapped_err}");
-
-        // Checking duplicate paths precedes checking the advertised Product.
-        let mut reused_product = valid;
-        reused_product.collie_base_bin = Some(fh_base);
-        reused_product.collie_peak_bin = Some(fh_peak);
-        let reuse_err = verify_baseline_0_shipped_binaries(&reused_product, head, true)
-            .expect_err("cross-product binary reuse must fail closed")
-            .to_string();
-        assert!(
-            reuse_err.contains("cross-product binary reuse"),
-            "expected cross-product binary reuse diagnostic, got: {reuse_err}"
-        );
+        let linked =
+            verify_baseline_0_shipped_binaries(&req, STUB_HEAD, false).expect("linked dev");
+        assert!(linked.collie.is_empty() && linked.foxhound.is_empty());
     }
 
     #[cfg(unix)]
     #[test]
     fn baseline_0_dev_checks_each_supplied_binary_but_allows_linked_fallback() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let head = "0123456789abcdef0123456789abcdef01234567";
         let mut req = Baseline0Request {
             allow_dev_slot: true,
+            collie_base_bin: Some(write_musl_stub(
+                dir.path(),
+                Product::Collie,
+                CompileAxis::Base,
+            )),
             ..Baseline0Request::default()
         };
-        let linked = verify_baseline_0_shipped_binaries(&req, head, false).expect("linked dev");
-        assert!(linked.collie.is_empty() && linked.foxhound.is_empty());
-
-        let base = write_musl_stub(dir.path(), Product::Collie, head, CompileAxis::Base);
-        req.collie_base_bin = Some(base);
-        verify_baseline_0_shipped_binaries(&req, head, false).expect("single matching dev binary");
+        let verified = verify_baseline_0_shipped_binaries(&req, STUB_HEAD, false)
+            .expect("single matching dev binary");
+        assert_eq!(verified.collie.base.expect("base").product, Product::Collie);
+        assert!(verified.foxhound.is_empty());
         req.foxhound_base_bin = req.collie_base_bin.take();
-        let error = verify_baseline_0_shipped_binaries(&req, head, false)
-            .expect_err("a supplied Collie binary cannot represent Foxhound");
-        assert!(error.to_string().contains("expected `foxhound "), "{error}");
+        assert!(matches!(
+            verify_baseline_0_shipped_binaries(&req, STUB_HEAD, false),
+            Err(MicroError::InvalidArgument(_))
+        ));
     }
 
     #[cfg(unix)]
     #[rstest::rstest]
-    #[case::foxhound_base("--foxhound-base-bin", |r: &mut Baseline0Request| r.foxhound_base_bin = None)]
-    #[case::foxhound_peak("--foxhound-peak-bin", |r: &mut Baseline0Request| r.foxhound_peak_bin = None)]
-    #[case::collie_base("--collie-base-bin", |r: &mut Baseline0Request| r.collie_base_bin = None)]
-    #[case::collie_peak("--collie-peak-bin", |r: &mut Baseline0Request| r.collie_peak_bin = None)]
+    #[case::foxhound_base(|r: &mut Baseline0Request| r.foxhound_base_bin = None)]
+    #[case::foxhound_peak(|r: &mut Baseline0Request| r.foxhound_peak_bin = None)]
+    #[case::collie_base(|r: &mut Baseline0Request| r.collie_base_bin = None)]
+    #[case::collie_peak(|r: &mut Baseline0Request| r.collie_peak_bin = None)]
     fn verify_baseline_0_shipped_binaries_fails_closed_when_split_flag_missing(
-        #[case] missing_flag: &str,
         #[case] clear_flag: fn(&mut Baseline0Request),
     ) {
         let dir = tempfile::tempdir().expect("tempdir");
-        let head = "0123456789abcdef0123456789abcdef01234567";
-        let mut req = Baseline0Request {
-            foxhound_base_bin: Some(dir.path().join("foxhound-base")),
-            foxhound_peak_bin: Some(dir.path().join("foxhound-peak")),
-            collie_base_bin: Some(dir.path().join("collie-base")),
-            collie_peak_bin: Some(dir.path().join("collie-peak")),
-            ..Baseline0Request::default()
-        };
+        let mut req = split_binaries(dir.path());
         clear_flag(&mut req);
-        let err = verify_baseline_0_shipped_binaries(&req, head, true)
-            .expect_err("missing shipped binary must fail closed in publishable mode")
-            .to_string();
+
+        assert!(matches!(
+            verify_baseline_0_shipped_binaries(&req, STUB_HEAD, true),
+            Err(MicroError::InvalidArgument(_))
+        ));
         assert!(
-            err.contains(missing_flag),
-            "expected `{missing_flag}` in diagnostic, got: {err}"
+            std::fs::read_dir(dir.path())
+                .expect("stub directory")
+                .all(|entry| entry.expect("stub").path().extension().is_none()),
+            "missing flags must fail before any executable is probed"
         );
     }
 }

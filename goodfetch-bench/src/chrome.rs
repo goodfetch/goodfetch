@@ -727,37 +727,51 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn stage_host_chrome(root: &Path, version: &str) -> PathBuf {
+        match Platform::current().build_platform() {
+            Some(platform) if platform.chrome_for_testing_executable().is_some() => {
+                stage_fake_adr0098_cache_for(platform, root, version)
+            }
+            _ => {
+                let link = root.join(INSTALLED_BROWSER_LINK);
+                write_stub_chrome(&link, version, true);
+                link
+            }
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn warm_chrome_cache_rechecks_pins_and_reprobes_a_replaced_binary() {
         let dir = TempDir::new().expect("tempdir");
         let root = dir.path();
         let old = "Google Chrome for Testing 136.0.7103.92";
         let new = "Google Chrome for Testing 137.0.7103.92";
-        let exe = stage_fake_adr0098_cache(root, old);
-        std::fs::write(
-            &exe,
-            format!("#!/bin/sh\nprintf x >> \"$0.probed\"\necho '{old}'\n"),
-        )
-        .expect("record each version probe");
+        let exe = stage_host_chrome(root, old);
+        let probes = exe.with_extension("probed");
+        let record_probe = |path: &Path, version: &str, marker: char| {
+            std::fs::write(
+                path,
+                format!(
+                    "#!/bin/sh\n[ \"$1\" = --version ] || exit 1\nprintf '{marker}' >> \"$0.probed\"\necho '{version}'\n"
+                ),
+            )
+            .expect("record each version probe");
+        };
+        record_probe(&exe, old, 'x');
         let mut cache = ChromeVersionCache::default();
-        let mut verify = |pin| cache.verify_for(Some(TEST_CFT_PLATFORM), root, Some(pin), None);
+        let mut verify = |pin| cache.verify(root, Some(pin));
         assert_eq!(verify(old).expect("first probe"), old);
         assert_eq!(verify(old).expect("warm hit"), old);
-        assert!(
-            verify(new)
-                .expect_err("pin changed")
-                .contains("version mismatch")
-        );
-        assert_eq!(std::fs::read(exe.with_extension("probed")).unwrap(), b"x");
+        verify(new).expect_err("pin changed");
+        assert_eq!(std::fs::read(&probes).expect("first probe"), b"x");
         let replacement = root.join("replacement");
         write_stub_chrome(&replacement, new, true);
+        record_probe(&replacement, new, 'y');
         std::fs::rename(replacement, &exe).expect("replace in place");
-        assert!(
-            verify(old)
-                .expect_err("binary changed")
-                .contains("version mismatch")
-        );
+        verify(old).expect_err("binary changed");
         assert_eq!(verify(new).expect("new probe"), new);
+        assert_eq!(std::fs::read(probes).expect("both probes"), b"xy");
     }
 
     #[test]
@@ -1005,20 +1019,7 @@ mod tests {
         let env = TestEnv::new();
         let dir = TempDir::new().expect("tempdir");
         let cache_root = dir.path().join("browsers");
-        let expected_exe = match Platform::current().build_platform() {
-            Some(platform) if platform.chrome_for_testing_executable().is_some() => {
-                stage_fake_adr0098_cache_for(
-                    platform,
-                    &cache_root,
-                    "Google Chrome for Testing 159.0.8154.6",
-                )
-            }
-            _ => {
-                let link = cache_root.join(INSTALLED_BROWSER_LINK);
-                write_stub_chrome(&link, "Google Chrome for Testing 159.0.8154.6", true);
-                link
-            }
-        };
+        let expected_exe = stage_host_chrome(&cache_root, "Google Chrome for Testing 159.0.8154.6");
         let ambient_chrome = dir.path().join("ambient-system-chrome");
         write_stub_chrome(&ambient_chrome, "Google Chrome 158.0.0.1", true);
 

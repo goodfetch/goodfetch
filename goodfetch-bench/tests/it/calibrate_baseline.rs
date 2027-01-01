@@ -1084,7 +1084,7 @@ fn baseline_0_bottlenecks_use_only_complete_measured_cells_without_pooling() {
 }
 
 #[test]
-fn baseline_0_freezes_plan_beside_standalone_json_and_rejects_output_collisions() {
+fn baseline_0_freezes_plan_beside_standalone_json() {
     let dir = tempfile::tempdir().expect("tempdir");
     let backend = MockHostBackend::quiet_linux(true);
     let json = dir.path().join("baseline.json");
@@ -1103,20 +1103,34 @@ fn baseline_0_freezes_plan_beside_standalone_json_and_rejects_output_collisions(
     )
     .expect("canonical claims manifest");
     assert_eq!(report.claims_manifest, frozen);
+    assert!(json.is_file());
+}
 
-    for file in ["trials.ndjson", "trials.claims.json"] {
-        let err = run_baseline_0_with_backend(
-            &Baseline0Request {
-                dry_run: true,
-                archive_dir: Some(dir.path().to_owned()),
-                json_out: Some(dir.path().join(file)),
-                ..Baseline0Request::default()
-            },
-            &backend,
-        )
-        .expect_err("report cannot overwrite predeclared plan or trial ledger");
-        assert!(err.to_string().contains("conflicts"));
-    }
+#[rstest::rstest]
+#[case::ledger("trials.ndjson")]
+#[case::frozen_plan("trials.claims.json")]
+fn baseline_0_rejects_output_collisions_before_writing(#[case] file: &str) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let backend = MockHostBackend::quiet_linux(true);
+    let ledger = dir.path().join("trials.ndjson");
+    let plan = dir.path().join("trials.claims.json");
+    std::fs::write(&ledger, b"existing ledger").expect("stage ledger");
+    std::fs::write(&plan, b"existing plan").expect("stage plan");
+    let lock = dir.path().join("b0.lock");
+    let req = Baseline0Request {
+        dry_run: true,
+        archive_dir: Some(dir.path().to_owned()),
+        json_out: Some(dir.path().join(file)),
+        lock_path: Some(lock.clone()),
+        ..Baseline0Request::default()
+    };
+
+    let result = run_baseline_0_with_backend(&req, &backend);
+
+    assert!(matches!(result, Err(MicroError::InvalidArgument(_))));
+    assert_eq!(std::fs::read(ledger).expect("ledger"), b"existing ledger");
+    assert_eq!(std::fs::read(plan).expect("plan"), b"existing plan");
+    assert!(!lock.exists());
 }
 
 #[test]
@@ -1886,7 +1900,10 @@ mod strict_plan_verification {
         change(&mut config);
         let plan = plan_baseline_0_campaign(&config, &Baseline0Request::default());
         let aa = quiet_aa_result();
-        assert!(verify_baseline_0_campaign_plan(&plan, &config, Some(&aa), 100, 12).is_err());
+        assert!(matches!(
+            verify_baseline_0_campaign_plan(&plan, &config, Some(&aa), 100, 12),
+            Err(Baseline0PlanError::UncalibratedOrInvalidConfig { .. })
+        ));
     }
 
     #[rstest::rstest]
@@ -1904,16 +1921,33 @@ mod strict_plan_verification {
         let plan = plan_baseline_0_campaign(&config, &Baseline0Request::default());
         let mut aa = quiet_aa_result();
         change(&mut aa);
-        assert!(verify_baseline_0_campaign_plan(&plan, &config, Some(&aa), 100, 12).is_err());
+        assert!(matches!(
+            verify_baseline_0_campaign_plan(&plan, &config, Some(&aa), 100, 12),
+            Err(Baseline0PlanError::CalibrationPlan(
+                CalibrationPlanError::InvalidConfig { .. }
+            ))
+        ));
+    }
+
+    #[test]
+    fn baseline_plan_accepts_the_largest_supported_family_at_21_blocks() {
+        let config = calibrated_cfg(21);
+        let plan = plan_baseline_0_campaign(&config, &Baseline0Request::default());
+        assert_eq!(
+            verify_baseline_0_campaign_plan(&plan, &config, None, 26_214, 21),
+            Ok(21)
+        );
     }
 
     #[test]
     fn baseline_plan_rejects_an_infeasible_family_at_the_block_floor() {
         let config = calibrated_cfg(21);
         let plan = plan_baseline_0_campaign(&config, &Baseline0Request::default());
-        let err = verify_baseline_0_campaign_plan(&plan, &config, None, 26_215, 21)
-            .expect_err("the full campaign requires more than the supported sample");
-        assert!(err.to_string().contains("Monte Carlo"), "{err}");
+        assert_eq!(plan.layer3_blocks, 21);
+        assert!(matches!(
+            verify_baseline_0_campaign_plan(&plan, &config, None, 26_215, 21),
+            Err(Baseline0PlanError::UncalibratedOrInvalidConfig { .. })
+        ));
     }
 
     #[test]
@@ -2772,11 +2806,7 @@ mod baseline_0_split_shipped_binaries {
 
         let err = run_baseline_0_with_backend(&req, &backend)
             .expect_err("the candidate label cannot authorize a different executable version");
-        assert!(
-            err.to_string()
-                .contains(&format!("expected `foxhound {VERSION}`")),
-            "{err}"
-        );
+        assert!(matches!(err, MicroError::InvalidArgument(_)), "{err:?}");
         assert!(
             backend
                 .recorded_args

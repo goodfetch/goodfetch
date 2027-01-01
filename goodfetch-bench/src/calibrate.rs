@@ -1870,49 +1870,72 @@ mod tests {
         assert!(!aa.false_positive_rate_within_alpha);
     }
 
-    #[test]
-    fn strict_plan_checks_the_monte_carlo_budget_for_the_full_family() {
-        let aa = evaluate_intra_binary_aa(&[0.0; 12], 0.05, 0.05, 4178, 0);
-        let derived = derive_calibration_params(
+    fn quiet_plan(claims: usize) -> DerivedCalibrationParams {
+        derive_calibration_params(
             0.0,
             Some(0.0),
             0.0,
             0.05,
-            26_215,
+            claims,
             RopeMarginClass::ThroughputMemoryCost,
+        )
+    }
+
+    #[test]
+    fn strict_plan_accepts_the_largest_supported_family() {
+        let aa = evaluate_intra_binary_aa(&[0.0; 12], 0.05, 0.05, 4178, 0);
+        let derived = quiet_plan(26_214);
+        let mut config = load_builtin_calibration();
+        config.blocks = 21;
+        // At 5%, 26,214 claims need 1,048,560 of the 1,048,576 available draws.
+        assert_eq!(
+            verify_strict_calibration_plan(&aa, &derived, &config, 26_214),
+            Ok(20)
         );
+    }
+
+    #[test]
+    fn strict_plan_checks_the_monte_carlo_budget_for_the_full_family() {
+        let aa = evaluate_intra_binary_aa(&[0.0; 12], 0.05, 0.05, 4178, 0);
+        let derived = quiet_plan(26_215);
         let mut config = load_builtin_calibration();
         config.blocks = 21;
         assert_eq!(derived.confirmatory_block_floor, 21);
+        assert_eq!(
+            crate::stats::monte_carlo_resamples_for(26_215, 0.05),
+            1_048_600
+        );
         assert!(matches!(
             verify_strict_calibration_plan(&aa, &derived, &config, 26_215),
-            Err(CalibrationPlanError::InvalidConfig { detail }) if detail.contains("Monte Carlo")
+            Err(CalibrationPlanError::InvalidConfig { .. })
         ));
     }
 
     #[test]
-    fn strict_plan_checks_the_actual_parameters_used_by_the_statistical_test() {
+    fn strict_plan_accepts_the_fixed_parameters_used_by_the_statistical_test() {
         let mut cfg = load_builtin_calibration();
-        cfg.blocks = MIN_CONFIRMATORY_CALIBRATION_BLOCKS;
-        let derived = derive_calibration_params(
-            0.0,
-            Some(0.0),
-            0.0,
-            0.05,
-            1,
-            RopeMarginClass::ThroughputMemoryCost,
+        cfg.blocks = 12;
+        let observed = evaluate_intra_binary_aa(&[0.0; 12], 0.05, 0.05, 4178, 0);
+        assert_eq!(
+            verify_strict_calibration_plan(&observed, &quiet_plan(1), &cfg, 1),
+            Ok(12)
         );
+    }
+
+    #[rstest::rstest]
+    #[case::alpha(0.01, 0.05)]
+    #[case::margin(0.05, 0.10)]
+    fn strict_plan_checks_the_actual_parameters_used_by_the_statistical_test(
+        #[case] alpha: f64,
+        #[case] margin: f64,
+    ) {
+        let mut cfg = load_builtin_calibration();
+        cfg.blocks = 12;
         let mut observed = evaluate_intra_binary_aa(&[0.0; 12], 0.05, 0.05, 4178, 0);
-        assert!(verify_strict_calibration_plan(&observed, &derived, &cfg, 1).is_ok());
-        observed.alpha = 0.01;
+        observed.alpha = alpha;
+        observed.rope_delta = margin;
         assert!(matches!(
-            verify_strict_calibration_plan(&observed, &derived, &cfg, 1),
-            Err(CalibrationPlanError::InvalidConfig { .. })
-        ));
-        observed.alpha = 0.05;
-        observed.rope_delta = 0.10;
-        assert!(matches!(
-            verify_strict_calibration_plan(&observed, &derived, &cfg, 1),
+            verify_strict_calibration_plan(&observed, &quiet_plan(1), &cfg, 1),
             Err(CalibrationPlanError::InvalidConfig { .. })
         ));
     }

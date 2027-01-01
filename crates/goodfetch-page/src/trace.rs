@@ -9,7 +9,7 @@
 //! CDP module's.
 
 use goodfetch_counted_work::Row;
-use goodfetch_engine::run_trace::RunTrace;
+use goodfetch_engine::run_trace::{PROVENANCE_WRITE_FAILURE, RunTrace};
 
 use crate::browser_run::BrowserRun;
 
@@ -35,7 +35,7 @@ pub async fn provenance(trace: &RunTrace, entry: serde_json::Value) {
 /// Dropping the future never stops a line being written once it began.
 pub async fn provenance_with(trace: &RunTrace, build: impl FnOnce() -> serde_json::Value) {
     if let Err(error) = trace.provenance_with(build).await {
-        tracing::warn!(%error, "a Provenance entry of the Run trace cannot be written");
+        tracing::warn!(%error, "{PROVENANCE_WRITE_FAILURE}");
     }
 }
 

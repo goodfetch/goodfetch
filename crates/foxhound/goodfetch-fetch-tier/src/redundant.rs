@@ -27,7 +27,7 @@ use goodfetch_engine::admission::{Room, SecondCopies};
 use goodfetch_engine::governor::RunGovernor;
 use goodfetch_engine::ledger::RunCharging;
 use goodfetch_engine::run_identity::RunIdentity;
-use goodfetch_engine::run_trace::RunTrace;
+use goodfetch_engine::run_trace::{PROVENANCE_WRITE_FAILURE, RunTrace};
 use goodfetch_engine::settings::Resolved;
 use goodfetch_protocol::foxhound::fetch::{
     FETCH_COALESCE, FETCH_HEDGE_ENABLED, FETCH_HEDGE_MAX_PERCENT,
@@ -483,5 +483,5 @@ async fn record_shared(trace: &RunTrace, hop: &Hop, requester: &Requester<'_>, s
 }
 
 fn warn_provenance(error: &std::io::Error) {
-    tracing::warn!(%error, "a Provenance entry of the Run trace cannot be written");
+    tracing::warn!(%error, "{PROVENANCE_WRITE_FAILURE}");
 }

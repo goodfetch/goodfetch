@@ -12,7 +12,7 @@ use goodfetch_engine::clock::Clock;
 use goodfetch_engine::known_certificates::ExceptionKind;
 use goodfetch_engine::retry_after::{self, RetryAfter};
 use goodfetch_engine::run_identity::RunIdentity;
-use goodfetch_engine::run_trace::RunTrace;
+use goodfetch_engine::run_trace::{PROVENANCE_WRITE_FAILURE, RunTrace};
 use goodfetch_engine::settings::{Resolved, RunSettings, get_or_default};
 use goodfetch_engine::tls::ExceptionUsed;
 use goodfetch_engine::{CallError, ParsedUrl, named};
@@ -158,7 +158,7 @@ pub async fn record_tier(
 }
 
 fn warn_provenance(error: &std::io::Error) {
-    tracing::warn!(%error, "a Provenance entry of the Run trace cannot be written");
+    tracing::warn!(%error, "{PROVENANCE_WRITE_FAILURE}");
 }
 
 /// Provenance's action for a race of a crawl request's tiers.

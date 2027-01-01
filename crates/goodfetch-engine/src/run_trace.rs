@@ -103,6 +103,10 @@ use crate::wire;
 /// host back to its engine's Run trace (ticket #753).
 pub const RUN_TRACE_NOTIFICATION: &str = "$/run_trace";
 
+/// Callers of [`RunTrace::provenance_with`] report failed writes under
+/// their own tracing targets so operators can filter by the source.
+pub const PROVENANCE_WRITE_FAILURE: &str = "a Provenance entry of the Run trace cannot be written";
+
 type AttachedMirror = Option<(mpsc::Sender<wire::Line>, TaskStarter)>;
 
 /// Forwards a Browser host's Run trace lines over its active JSON-RPC

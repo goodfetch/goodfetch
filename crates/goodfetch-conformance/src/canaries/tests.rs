@@ -8,8 +8,9 @@ use std::collections::BTreeSet;
 use goodfetch_test_support::TestEnv;
 use serde::Deserialize;
 
-use super::{
-    ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, held_under, is_lock_metadata_file,
+use super::held_under;
+use super::scan::{
+    ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, is_lock_metadata_file,
     is_windows_lock_or_sharing_error, read_unlocked_ranges,
 };
 

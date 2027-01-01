@@ -3,6 +3,10 @@ use std::collections::BTreeSet;
 use rstest::rstest;
 use serde::Deserialize;
 
+use super::scan::{
+    ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, is_lock_metadata_file, is_windows_lock_error,
+    is_windows_lock_or_sharing_error, read_unlocked_ranges,
+};
 use super::*;
 use crate::env::TestEnv;
 

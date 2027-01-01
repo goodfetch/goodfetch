@@ -1258,6 +1258,16 @@ pub fn is_first_party_arm_name(arm: &str) -> bool {
     ArmProductKind::from_arm(arm) != ArmProductKind::Competitor
 }
 
+const DESCRIPTIVE_PREFIX: &str = "descriptive/";
+
+pub(crate) fn descriptive_profile(label: &str) -> String {
+    format!("{DESCRIPTIVE_PREFIX}{label}")
+}
+
+pub(crate) fn descriptive_controls(profile: &str) -> Option<&str> {
+    profile.strip_prefix(DESCRIPTIVE_PREFIX)
+}
+
 /// Returns `true` when `family` names a descriptive Proving ground site-ledger
 /// observation pass (`#2439`, `#4883`) that MUST stay strictly separate from
 /// reference timing (`views`), measured targets (`targets_summary`),

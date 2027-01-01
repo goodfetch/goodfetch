@@ -15,6 +15,59 @@ const SPIDER_PATH: &str = "goodfetch-bench/competitors/spider/competitor.toml";
 const SPIDER_MANIFEST: &str = include_str!("../../../competitors/spider/competitor.toml");
 
 /// Covers: story:2-20
+#[rstest::rstest]
+#[case::untouched("intact", Ok(0))]
+#[case::lost_one_block("block", Err(()))]
+#[case::lost_one_allocator("allocator", Err(()))]
+#[case::swapped_allocator("swap", Err(()))]
+#[case::wrong_work("workload", Err(()))]
+#[case::wrong_count("total", Err(()))]
+fn descriptive_trials_must_match_the_frozen_schedule(
+    #[case] change: &str,
+    #[case] expected: Result<usize, ()>,
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    let run = tmp.path().join("run");
+    let root = tmp.path().join("repo");
+    let git = setup_repo_competitors(&root, FakeGitInspector::standard(), VERSION_COMMIT);
+    let (mut report, mut trials) = build_synthetic_run(
+        &run,
+        VERSION_COMMIT,
+        3,
+        sample_host("Hetzner CCX53", ExecutionClass::StrictExclusive),
+        true,
+    );
+    trials.retain(|row| row.key.arm == "spider" && row.key.compile_axis == CompileAxis::Peak);
+    assert_eq!(trials.len(), 6);
+    for row in &mut trials {
+        row.key.settings_profile = Some("descriptive/matched".into());
+        row.provenance.as_mut().unwrap().descriptive_reason = Some(NO_PEER.into());
+    }
+    report.claims_manifest = None;
+    let selection = git.selection(VERSION_COMMIT, &trials);
+    match change {
+        "block" => {
+            trials.pop().unwrap();
+        }
+        "allocator" => trials.retain(|row| row.key.allocator.as_deref() == Some("jemalloc")),
+        "swap" => trials[0].key.allocator = Some("system".into()),
+        "workload" => trials[0].key.concurrency += 1,
+        "intact" | "total" => {}
+        _ => unreachable!(),
+    }
+    report.total_trial_records = trials.len() + usize::from(change == "total");
+    write_campaign_with_selection(&run, &report, &trials, &selection);
+    let mut req = PublishRequest::new(run, root);
+    req.version = Some("0.2.0".into());
+    let result = match publish_run_with_git(&req, &git) {
+        Ok(outcome) => Ok(outcome.summary.standings.len()),
+        Err(super::PublishError::InvalidRunData { .. }) => Err(()),
+        Err(error) => panic!("unexpected failure: {error}"),
+    };
+    assert_eq!(result, expected);
+}
+
+/// Covers: story:2-20
 #[test]
 fn the_reviewed_adapter_must_match_the_measured_program_even_at_the_same_version() {
     let tmp = tempfile::tempdir().unwrap();

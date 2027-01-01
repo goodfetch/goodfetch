@@ -191,6 +191,7 @@ impl PlanningContext<'_> {
             selection: super::CampaignSelection {
                 profiles,
                 configuration_digests,
+                descriptive_blocks: Vec::new(),
             },
             unsupported_rivals,
         };
@@ -230,6 +231,7 @@ impl PlanningContext<'_> {
         }
         campaign.manifest.claims.sort();
         campaign.manifest.planned_blocks.sort();
+        campaign.selection.descriptive_blocks.sort();
         campaign.persist(self.req)?;
         Ok(campaign)
     }
@@ -343,11 +345,9 @@ impl<'a> CampaignPlan<'a> {
                 };
                 scheduled.insert((i, claim.concurrency));
                 scheduled.insert((j, claim.concurrency));
-                blocks.extend(planned_blocks(ctx, &claim));
                 self.manifest.claims.push(claim);
             }
         }
-        self.manifest.planned_blocks.extend(blocks);
         // Keep the requested work for each tool. Add the reference at a serial
         // rival's ceiling when needed, once per level across all matching peers.
         let mut cells = BTreeMap::<(u32, bool), Vec<PlannedRow<'a>>>::new();
@@ -355,6 +355,9 @@ impl<'a> CampaignPlan<'a> {
             for &(_, concurrency) in scheduled.range((i, 0)..=(i, u32::MAX)) {
                 let mut peer = row.clone();
                 peer.spec.concurrency = concurrency;
+                if peer.reference() {
+                    blocks.extend(planned_blocks(ctx, &peer));
+                }
                 cells.entry((concurrency, false)).or_default().push(peer);
             }
             if !scheduled.contains(&(i, row.spec.concurrency)) {
@@ -362,12 +365,23 @@ impl<'a> CampaignPlan<'a> {
                     "no peer with the same task, guarantees and lifecycle at this concurrency"
                         .into()
                 });
+                self.selection
+                    .descriptive_blocks
+                    .extend(
+                        planned_blocks(ctx, &row).map(|slot| super::DescriptiveBlock {
+                            slot,
+                            arm: row.arm.clone(),
+                            product: row.comp.manifest.name.clone(),
+                            allocator: Some(row.profile.allocator.clone()),
+                        }),
+                    );
                 cells
                     .entry((row.spec.concurrency, true))
                     .or_default()
                     .push(row);
             }
         }
+        self.manifest.planned_blocks.extend(blocks);
         for rows in cells.into_values() {
             if let Some(first) = rows.first() {
                 self.cells.push(Cell {
@@ -480,19 +494,27 @@ fn pair(
 
 fn planned_blocks<'a>(
     ctx: &'a PlanningContext<'_>,
-    claim: &'a PreRegisteredClaim,
+    row: &'a PlannedRow<'_>,
 ) -> impl Iterator<Item = PlannedBlockJoinKey> + 'a {
+    let spec = &row.spec;
+    let digest = workload::digest(ctx.req, spec, ctx.req.lifecycle);
+    let label = spec.guarantee_axis.label();
+    let profile = if row.descriptive_reason.is_some() {
+        crate::types::descriptive_profile(label)
+    } else {
+        label.to_owned()
+    };
     (0..ctx.req.blocks.max(1)).map(move |block| PlannedBlockJoinKey {
         experiment: ctx.req.campaign.clone(),
-        family: Some(claim.family.clone()),
+        family: Some(spec.scenario.clone()),
         host_hard_hash: ctx.host.to_owned(),
         lifecycle: ctx.req.lifecycle,
-        workload_digest: claim.workload_digest.clone().unwrap_or_default(),
-        workload_size: claim.workload_size,
-        compile_axis: claim.compile_axis,
-        guarantee_axis: claim.guarantee_axis,
-        settings_profile: claim.settings_profile.clone(),
-        concurrency: claim.concurrency,
+        workload_digest: digest.clone(),
+        workload_size: Some(spec.expected_pages),
+        compile_axis: spec.compile_axis,
+        guarantee_axis: spec.guarantee_axis,
+        settings_profile: Some(profile.clone()),
+        concurrency: spec.concurrency,
         block,
         task_id: "primary".to_owned(),
     })

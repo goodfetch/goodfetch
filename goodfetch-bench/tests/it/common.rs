@@ -68,6 +68,7 @@ pub(crate) fn pin_fixture_registry(root: &Path) {
 #[derive(serde::Serialize)]
 pub(crate) struct FixtureSelection {
     pub profiles: Vec<RequestedRivalProfile>,
+    pub descriptive_blocks: Vec<serde_json::Value>,
     pub configuration_digests: BTreeMap<String, String>,
 }
 
@@ -132,6 +133,20 @@ impl FakeGitInspector {
             .collect();
         FixtureSelection {
             profiles: profiles.into_iter().collect(),
+            descriptive_blocks: trials
+                .iter()
+                .filter(|row| {
+                    row.is_descriptive() && RequestedRivalProfile::from_trial(row).is_some()
+                })
+                .map(|row| {
+                    serde_json::json!({
+                        "slot": row.planned_block_join_key(),
+                        "arm": row.key.arm,
+                        "product": row.product,
+                        "allocator": row.key.allocator,
+                    })
+                })
+                .collect(),
             configuration_digests: self.program_digests(commit),
         }
     }

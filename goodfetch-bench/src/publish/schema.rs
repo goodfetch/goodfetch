@@ -437,7 +437,8 @@ impl PublishedCellRow {
             || self
                 .settings_profile
                 .as_deref()
-                .is_some_and(|p| p.starts_with("descriptive/"))
+                .and_then(crate::types::descriptive_controls)
+                .is_some()
     }
 }
 

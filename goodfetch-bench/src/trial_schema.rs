@@ -478,7 +478,8 @@ impl Layer3TrialRecord {
                 .key
                 .settings_profile
                 .as_deref()
-                .is_some_and(|s| s.starts_with("descriptive/"))
+                .and_then(crate::types::descriptive_controls)
+                .is_some()
     }
 
     /// Returns `true` when an attached `action_witness` recorded an invalid

@@ -926,6 +926,42 @@ pub struct RequestedRivalProfile {
 pub(crate) struct CampaignSelection {
     pub profiles: Vec<RequestedRivalProfile>,
     pub configuration_digests: BTreeMap<String, String>,
+    pub descriptive_blocks: Vec<DescriptiveBlock>,
+}
+
+/// Exact arm inventory outside the family of statistical claims.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DescriptiveBlock {
+    pub slot: PlannedBlockJoinKey,
+    pub arm: String,
+    pub product: String,
+    pub allocator: Option<String>,
+}
+
+impl CampaignSelection {
+    /// Each selected diagnostic block needs exactly one current attempt.
+    /// Redo history and appended baselines are checked separately.
+    pub(crate) fn matches_descriptive_blocks(&self, trials: &[Layer3TrialRecord]) -> bool {
+        let mut planned: BTreeSet<_> = self.descriptive_blocks.iter().collect();
+        if planned.len() != self.descriptive_blocks.len() {
+            return false;
+        }
+        for row in trials {
+            if row.is_descriptive()
+                && RequestedRivalProfile::from_trial(row).is_some()
+                && !planned.remove(&DescriptiveBlock {
+                    slot: row.planned_block_join_key(),
+                    arm: row.key.arm.clone(),
+                    product: row.product.clone(),
+                    allocator: row.key.allocator.clone(),
+                })
+            {
+                return false;
+            }
+        }
+        planned.is_empty()
+    }
 }
 
 /// Unsupported rival recorded transparently in [`CompetitiveReport`] with its
@@ -1662,7 +1698,7 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                 }
                 if let Some(reason) = &row.descriptive_reason {
                     record.key.settings_profile =
-                        Some(format!("descriptive/{}", guarantee.label()));
+                        Some(crate::types::descriptive_profile(guarantee.label()));
                     if let Some(provenance) = &mut record.provenance {
                         provenance.descriptive_reason = Some(reason.clone());
                     }
@@ -1779,6 +1815,11 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                 "adapter configuration changed during comparison".into(),
             ));
         }
+    }
+    if !campaign.selection.matches_descriptive_blocks(&new_records) {
+        return Err(MicroError::InvalidArgument(
+            "descriptive attempts differ from the predeclared schedule".into(),
+        ));
     }
     let final_records = trial_order.finish(req, new_records)?;
 
@@ -3977,6 +4018,22 @@ mod tests {
         let trials =
             parse_ndjson(&std::fs::read_to_string(req.ndjson_out.unwrap()).expect("trials"))
                 .expect("NDJSON");
+        let planned = selection["descriptive_blocks"].as_array().unwrap();
+        assert_eq!(
+            planned.len(),
+            trials.iter().filter(|row| row.is_descriptive()).count()
+        );
+        assert!(planned.iter().any(|entry| {
+            entry["arm"] == "missing-guarantee"
+                && entry["slot"]["concurrency"] == 4
+                && entry["slot"]["block"] == 0
+                && entry["slot"]["settings_profile"] == "descriptive/matched"
+        }));
+        assert!(
+            planned
+                .iter()
+                .any(|entry| { entry["arm"] == "serial" && entry["slot"]["concurrency"] == 1 })
+        );
         let mut ids = BTreeSet::new();
         for row in &trials {
             assert!(ids.insert(&row.key.attempt_id), "duplicate attempt id");

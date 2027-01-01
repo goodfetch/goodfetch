@@ -493,7 +493,8 @@ impl CellThreePlusOneViews {
             || self
                 .settings_profile
                 .as_deref()
-                .is_some_and(|p| p.starts_with("descriptive/"))
+                .and_then(crate::types::descriptive_controls)
+                .is_some()
     }
 }
 
@@ -600,7 +601,7 @@ impl CellGroupKey<'_> {
     fn settings_label(self) -> Option<String> {
         self.settings_profile.map(|label| {
             if self.descriptive {
-                format!("descriptive/{label}")
+                crate::types::descriptive_profile(label)
             } else {
                 label.to_owned()
             }
@@ -651,7 +652,7 @@ fn group_cells<'a>(
                 .settings_profile
                 .as_deref()
                 .unwrap_or_else(|| rec.key.guarantee_axis.label());
-            Some(label.strip_prefix("descriptive/").unwrap_or(label))
+            Some(crate::types::descriptive_controls(label).unwrap_or(label))
         } else {
             rec.key.settings_profile.as_deref()
         };

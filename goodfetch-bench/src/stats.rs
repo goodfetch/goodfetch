@@ -1294,7 +1294,8 @@ fn validate_claims_manifest<'m>(
             || claim
                 .settings_profile
                 .as_deref()
-                .is_some_and(|p| p.starts_with("descriptive/"))
+                .and_then(crate::types::descriptive_controls)
+                .is_some()
         {
             return Err(PairingError::InvalidManifest {
                 detail: format!(

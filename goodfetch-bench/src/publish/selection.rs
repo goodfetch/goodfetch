@@ -12,6 +12,7 @@ use crate::trial_schema::Layer3TrialRecord;
 
 fn read_profile_selection(
     run_dir: &Path,
+    trials: &[Layer3TrialRecord],
     reviewed: &BTreeMap<String, super::lockfile::VerifiedArmInfo>,
 ) -> Result<BTreeSet<RequestedRivalProfile>, PublishError> {
     let path = run_dir.join("trials.profiles.json");
@@ -28,14 +29,17 @@ fn read_profile_selection(
             }
         }
     })?;
-    let crate::compare::CampaignSelection {
-        profiles,
-        configuration_digests,
-    } = serde_json::from_slice(&raw).map_err(|err| PublishError::InvalidRunData {
-        reason: format!("parsing `{}`: {err}", path.display()),
-    })?;
-    let count = profiles.len();
-    let selected: BTreeSet<_> = profiles.into_iter().collect();
+    let plan: crate::compare::CampaignSelection =
+        serde_json::from_slice(&raw).map_err(|err| PublishError::InvalidRunData {
+            reason: format!("parsing `{}`: {err}", path.display()),
+        })?;
+    if !plan.matches_descriptive_blocks(trials) {
+        return Err(PublishError::InvalidRunData {
+            reason: "descriptive attempts differ from the predeclared schedule".into(),
+        });
+    }
+    let count = plan.profiles.len();
+    let selected: BTreeSet<_> = plan.profiles.into_iter().collect();
     if selected.is_empty() || selected.len() != count {
         return Err(PublishError::InvalidRunData {
             reason: "trials.profiles.json contains an empty or duplicate selection".into(),
@@ -56,7 +60,7 @@ fn read_profile_selection(
             .ok_or_else(|| PublishError::InvalidRunData {
                 reason: format!("invalid manifest path for {arm}"),
             })?;
-        if configuration_digests.get(name) != Some(&reviewed.config_digest) {
+        if plan.configuration_digests.get(name) != Some(&reviewed.config_digest) {
             return Err(PublishError::InvalidClaimsEvidence {
                 reason: format!(
                     "measured configuration digest for {arm} differs from the reviewed program at {path}"
@@ -112,7 +116,12 @@ pub(super) fn verified_unsupported_profiles(
     reviewed: &BTreeMap<String, super::lockfile::VerifiedArmInfo>,
     git: &dyn super::GitInspector,
 ) -> Result<Vec<UnsupportedRivalRecord>, PublishError> {
-    let selected = read_profile_selection(&req.run_dir, reviewed)?;
+    if report.total_trial_records != trials.len() {
+        return Err(PublishError::InvalidRunData {
+            reason: "reported trial count differs from the ledger".into(),
+        });
+    }
+    let selected = read_profile_selection(&req.run_dir, trials, reviewed)?;
     let measured: BTreeSet<_> = trials
         .iter()
         .filter_map(RequestedRivalProfile::from_trial)

@@ -58,6 +58,8 @@ pub(super) fn command(
 struct ColdClient {
     runtime: Runtime,
     child: Child,
+    input: BufReader<tokio::process::ChildStdout>,
+    stderr: StderrTail,
     label: String,
     settings: Value,
     _home: TempDir,
@@ -85,7 +87,7 @@ impl ColdClient {
             .stdin(Stdio::null())
             .stderr(Stdio::piped());
         let runtime = build_runtime(&label, 1, 1)?;
-        let child = {
+        let mut child = {
             let _guard = runtime.enter();
             tokio::process::Command::from(cmd)
                 .kill_on_drop(true)
@@ -95,9 +97,13 @@ impl ColdClient {
                     source,
                 })?
         };
+        let input = BufReader::new(child.stdout.take().expect("invariant: piped Node stdout"));
+        let stderr = StderrTail::new(child.stderr.take().expect("invariant: piped Node stderr"));
         Ok(Self {
             runtime,
             child,
+            input,
+            stderr,
             label,
             settings,
             _home: home,
@@ -106,20 +112,13 @@ impl ColdClient {
 }
 
 async fn read(
-    child: &mut Child,
+    input: &mut BufReader<tokio::process::ChildStdout>,
     budget: Budget,
     label: &str,
 ) -> Result<HandledTrialOutput, MicroError> {
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| MicroError::WorkerFailed {
-            brick: label.to_owned(),
-            detail: "handled Node stdout unavailable".to_owned(),
-        })?;
-    let mut input = BufReader::new(stdout).take(MAX_REPLY_BYTES as u64);
+    let mut limited = input.take(MAX_REPLY_BYTES as u64);
     let mut frame = Vec::new();
-    timeout(budget.remaining(), input.read_until(b'\n', &mut frame))
+    timeout(budget.remaining(), limited.read_until(b'\n', &mut frame))
         .await
         .map_err(|_| MicroError::WorkerFailed {
             brick: label.to_owned(),
@@ -141,6 +140,54 @@ async fn read(
     })
 }
 
+// Keep the original buffer, including any bytes read ahead of the first LF.
+// Drain through exit even after a violation so closing our pipe cannot turn
+// a bad frame into a second, driver-induced worker failure.
+async fn reap(
+    mut input: BufReader<tokio::process::ChildStdout>,
+    child: &mut Child,
+    label: &str,
+    budget: Budget,
+    deadline: tokio::time::Instant,
+) -> (Option<MicroError>, Result<(), MicroError>) {
+    let mut error = None;
+    let exit = {
+        let drain = async {
+            loop {
+                let bytes = match input.fill_buf().await {
+                    Ok([]) => return,
+                    Ok(bytes) => bytes,
+                    Err(source) => {
+                        error.get_or_insert_with(|| MicroError::Io {
+                            context: "checking handled stdout after reply".into(),
+                            source,
+                        });
+                        return;
+                    }
+                };
+                if error.is_none() && !bytes.iter().all(u8::is_ascii_whitespace) {
+                    error = Some(MicroError::WorkerFailed {
+                        brick: label.to_owned(),
+                        detail: "unexpected output after the handled reply".into(),
+                    });
+                }
+                let n = bytes.len();
+                input.consume(n);
+            }
+        };
+        let wait = budget.wait_until(child, label, deadline);
+        tokio::pin!(wait, drain);
+        tokio::select! {
+            status = &mut wait => {
+                let _ = tokio::time::timeout_at(deadline, budget.settle(drain)).await;
+                status
+            }
+            () = &mut drain => wait.await,
+        }
+    };
+    (error, exit)
+}
+
 pub(super) fn run_cold(
     spec: &AdapterTrialSpec,
     mut trial: FoxhoundTrial,
@@ -149,6 +196,8 @@ pub(super) fn run_cold(
     let ColdClient {
         runtime,
         mut child,
+        mut input,
+        mut stderr,
         label,
         settings,
         _home,
@@ -158,43 +207,45 @@ pub(super) fn run_cold(
     };
 
     let budget = trial.budget;
-    budget.drive(runtime, async {
-        let stderr = child.stderr.take().map(StderrTail::start);
-        let reply = read(&mut child, budget, &label).await;
-        let deadline = budget.exit_deadline();
-        let delivered = reply.is_ok();
-        let verified = reply.map(|reply| {
-            verify_handled_delivery(reply, spec.expected_pages, &settings, &mut trial)
-        });
-        let mut output = trial.finish(verified.map_err(Into::into));
-        let published = if delivered {
-            write_cold_output(file, &output)
-        } else {
-            Ok(())
-        };
+    let reply = runtime.block_on(stderr.during(read(&mut input, budget, &label)));
+    let deadline = budget.exit_deadline();
+    let delivered = reply.is_ok();
+    let verified = reply
+        .map(|reply| verify_handled_delivery(reply, spec.expected_pages, &settings, &mut trial));
+    let mut output = trial.finish(verified.map_err(Into::into));
+    let published = if delivered {
+        write_cold_output(file, &output)
+    } else {
+        Ok(())
+    };
 
-        // Always reap the worker, even if publishing failed. A completed
-        // reply plus a late exit error is distinct from a missing reply.
-        let exit = budget.wait_until(&mut child, &label, deadline).await;
-        published?;
-        if let Err(error) = exit {
-            let bytes = match stderr {
-                Some(tail) => tail.finish(budget).await,
-                None => Vec::new(),
-            };
+    // Always reap the worker, even if publishing failed. A completed
+    // reply plus a late exit error is distinct from a missing reply.
+    let (extra, failure) = budget.drive(runtime, async {
+        let (extra, exit) = stderr
+            .during(reap(input, &mut child, &label, budget, deadline))
+            .await;
+        let failure = if let Err(error) = exit {
+            let bytes = stderr.finish(budget).await;
             let tail = String::from_utf8_lossy(&bytes);
-            let failure = MicroError::WorkerFailed {
+            Some(MicroError::WorkerFailed {
                 brick: label,
                 detail: format!("TypeScript handled program: {error}: {}", tail.trim()),
-            };
-            if delivered {
-                shutdown::annotate(&mut output, Some(failure));
-            } else {
-                crate::adapter::append_failed_reason(&mut output.error, &failure.to_string());
-            }
-        } else if delivered {
+            })
+        } else {
+            None
+        };
+        (extra, failure)
+    });
+    published?;
+    if delivered {
+        if extra.is_none() && failure.is_none() {
             return Ok(());
         }
-        write_cold_output(file, &output)
-    })
+        shutdown::annotate(&mut output, extra);
+        shutdown::annotate(&mut output, failure);
+    } else if let Some(error) = failure {
+        crate::adapter::append_failed_reason(&mut output.error, &error.to_string());
+    }
+    write_cold_output(file, &output)
 }

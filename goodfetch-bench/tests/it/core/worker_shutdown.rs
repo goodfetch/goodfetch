@@ -154,6 +154,44 @@ fn assert_retained(env: &TestEnv, result: &AdapterTrialOutput, url: &str) {
     );
 }
 
+// Invoke the driver directly so a controller timeout cannot mask a missing
+// RPC deadline. A Default job retains the SDK-independent native read limit.
+#[rstest::rstest]
+#[case::matched(GuaranteeAxis::Matched, json!({"unanswered": true}), "waiting for `hello` reply")]
+#[case::native(
+    GuaranteeAxis::Default,
+    json!({"error":{"code":-32000, "message":"native reply"}}),
+    "native reply"
+)]
+fn the_first_rpc_uses_the_job_profile(
+    #[case] axis: GuaranteeAxis,
+    #[case] response: serde_json::Value,
+    #[case] expected: &str,
+    #[values(false, true)] persistent: bool,
+) {
+    let env = TestEnv::new();
+    let script = [("hello", response)];
+    let (driver, mut spec) = scripted_driver(&env, "raw", RAW, &script, 0);
+    spec.guarantee_axis = axis;
+    spec.timeout_ms = 1;
+
+    let detail = if persistent {
+        let (replies, _) = warm(driver, &spec, FOXHOUND, &["first"]);
+        let [
+            WarmMessageOut::Ready { .. },
+            WarmMessageOut::Error { message, .. },
+        ] = replies.as_slice()
+        else {
+            panic!("expected failed opening: {replies:?}")
+        };
+        message.clone()
+    } else {
+        cold(&env, driver, &spec, FOXHOUND).error.unwrap()
+    };
+    assert!(detail.contains(expected), "{detail}");
+    assert!(!env.folder().join("escaped").exists());
+}
+
 fn raw() -> Vec<Exchange> {
     let mut script = vec![hello()];
     script.extend(crawl_for("compare-layer3"));
@@ -163,19 +201,10 @@ fn raw() -> Vec<Exchange> {
 // Hold a duplicate after the worker exits. The driver has to return its
 // already-read diagnostic even though it cannot receive EOF on stderr.
 #[cfg(target_os = "linux")]
-#[rstest::rstest]
-#[case::attached("raw", RAW, raw())]
-#[case::handled("handled", ARTICLE, vec![handled()])]
-fn late_exit_keeps_the_stderr_suffix_while_another_writer_is_open(
-    #[case] scenario: &str,
-    #[case] url: &str,
-    #[case] script: Vec<Exchange>,
-) {
+fn with_stderr_writer<T>(env: &TestEnv, run: impl FnOnce() -> T) -> T {
     use std::io::{Read as _, Write as _};
     use std::os::fd::AsRawFd as _;
 
-    let env = TestEnv::new();
-    let (driver, spec) = scripted_driver(&env, scenario, url, &script, 17);
     let (mut reader, sender) = std::io::pipe().unwrap();
     let mut gate = fs::File::create_new(env.folder().join("hold-stderr")).unwrap();
     gate.lock().unwrap();
@@ -186,7 +215,7 @@ fn late_exit_keeps_the_stderr_suffix_while_another_writer_is_open(
         sender.as_raw_fd()
     )
     .unwrap();
-    let result = std::thread::scope(|scope| {
+    std::thread::scope(|scope| {
         let writer = scope.spawn(move || {
             let mut pid = [0; 4];
             reader.read_exact(&mut pid).unwrap();
@@ -199,12 +228,79 @@ fn late_exit_keeps_the_stderr_suffix_while_another_writer_is_open(
             drop(gate);
             handle
         });
-        let result = cold(&env, driver, &spec, FOXHOUND);
+        let result = run();
         // Wake the reader even if the worker exited before sending its PID.
         drop(sender);
         drop(writer.join().unwrap());
         result
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[rstest::rstest]
+#[case::clean(0)]
+#[case::failed(17)]
+fn a_warm_exit_is_observable_even_while_another_stderr_writer_is_open(#[case] code: u8) {
+    use std::time::Duration;
+
+    use goodfetch_bench::PageCacheMode;
+    use goodfetch_bench::adapter::{AdapterError, WarmAdapterSession};
+    use goodfetch_bench::session::native_backend;
+
+    use crate::common::driver::python_controller;
+    use crate::common::engine_script::{controller_driver, crawl};
+
+    python_controller(|| {
+        let env = TestEnv::new();
+        let (driver, profile) = controller_driver(&env);
+        let mut script = vec![hello()];
+        script.extend(crawl(1));
+        script.extend(crawl(2));
+        let (_, spec) = scripted_driver(&env, "raw", RAW, &script, code);
+        let backend = native_backend();
+        let mut session = WarmAdapterSession::start(
+            backend.as_ref(),
+            &driver,
+            &profile,
+            &[],
+            PageCacheMode::Unchanged,
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        for job in ["first", "second"] {
+            let execution = session.run_trial(backend.as_ref(), job, &spec).unwrap();
+            let output = execution.output.unwrap();
+            assert!(output.ok, "{output:?}");
+            assert_eq!(output.pages_fetched, 1);
+            assert_eq!(output.items[0].url, RAW);
+        }
+
+        let close = with_stderr_writer(&env, || session.close());
+        if code == 0 {
+            assert_eq!(close.unwrap(), 0);
+        } else {
+            let Err(AdapterError::Protocol { detail, .. }) = close else {
+                panic!("expected failed quit without survivors, got {close:?}");
+            };
+            assert!(detail.contains("17"), "{detail}");
+            assert!(detail.contains("late-failure"), "{detail}");
+            assert!(!detail.contains("discarded-prefix"));
+        }
     });
+}
+
+#[cfg(target_os = "linux")]
+#[rstest::rstest]
+#[case::attached("raw", RAW, raw())]
+#[case::handled("handled", ARTICLE, vec![handled()])]
+fn late_exit_keeps_the_stderr_suffix_while_another_writer_is_open(
+    #[case] scenario: &str,
+    #[case] url: &str,
+    #[case] script: Vec<Exchange>,
+) {
+    let env = TestEnv::new();
+    let (driver, spec) = scripted_driver(&env, scenario, url, &script, 17);
+    let result = with_stderr_writer(&env, || cold(&env, driver, &spec, FOXHOUND));
     assert!(!result.ok);
     assert_eq!(result.pages_fetched, 1);
     assert_eq!(result.items[0].url, url);

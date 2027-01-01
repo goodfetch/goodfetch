@@ -53,6 +53,9 @@ use crate::types::{
     RenderedLifetimeEvidence, RenderedPageEvidence, RunTermination,
 };
 
+/// One exit allowance shared by a native warm driver and its controller.
+pub(crate) const WARM_QUIT_GRACE: Duration = Duration::from_secs(2);
+
 /// Wire protocol version for symmetric `warm` NDJSON sessions.
 pub const WARM_PROTOCOL_VERSION: u32 = 1;
 
@@ -935,7 +938,7 @@ impl WarmAdapterSession {
         let grace = if self.is_container_scaffold {
             Duration::from_secs(15)
         } else {
-            Duration::from_secs(2)
+            WARM_QUIT_GRACE
         };
         let grace_deadline = Instant::now() + grace;
         while !self.pipes.has_panicked() && Instant::now() < grace_deadline {

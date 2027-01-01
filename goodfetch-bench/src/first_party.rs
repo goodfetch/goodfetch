@@ -679,8 +679,7 @@ fn write_cold_output(out_file: &Path, result: &AdapterTrialOutput) -> Result<(),
     let mut tmp = tempfile::NamedTempFile::new_in(out_file.parent().unwrap_or(Path::new(".")))
         .map_err(fail)?;
     tmp.write_all(&encoded).map_err(fail)?;
-    tmp.persist(out_file).map_err(|error| fail(error.error))?;
-    Ok(())
+    goodfetch_engine::durable::persist(tmp, out_file).map_err(fail)
 }
 
 fn write_ndjson_stdout(msg: &WarmMessageOut) -> Result<(), MicroError> {
@@ -905,10 +904,9 @@ impl PersistentAttachedFoxhound {
                 )?;
                 let mut lines = BufReader::new(spawned.stdout).lines();
                 let mut next_rpc_id = 1_u64;
-                if let Err(err) =
-                    foxhound_rpc::hello(&mut lines, &mut spawned.stdin, &mut next_rpc_id, label)
-                        .await
-                {
+                let hello =
+                    foxhound_rpc::hello(&mut lines, &mut spawned.stdin, &mut next_rpc_id, label);
+                if let Err(err) = spawned.stderr.during(hello).await {
                     let _ = spawned.child.kill().await;
                     let _ = spawned.child.wait().await;
                     return Err(err);
@@ -1209,7 +1207,7 @@ impl FoxhoundWarmRunner {
         let eng_proc = attached.engine_process.clone();
         let eng_id = attached.engine_instance_id.clone();
         trial.engine_pid = eng_proc.pid;
-        let res = attached.runtime.block_on(foxhound_rpc::on_session(
+        let job = foxhound_rpc::on_session(
             &mut attached.lines,
             &mut attached.writer,
             &mut attached.next_rpc_id,
@@ -1220,7 +1218,8 @@ impl FoxhoundWarmRunner {
             prep.drain_mode,
             trial,
             &prep.label,
-        ));
+        );
+        let res = attached.runtime.block_on(attached.stderr.during(job));
         let out = res.map_err(WarmTrialError::rpc)?;
         Ok(FoxhoundTransportRun {
             outcome: out,
@@ -1397,7 +1396,7 @@ impl FoxhoundWarmRunner {
                 self.attached = Some(opened);
             }
             let attached = self.attached.as_mut().expect("invariant: opened above");
-            let res = attached.runtime.block_on(w8_antibot::drive_w8_on_session(
+            let job = w8_antibot::drive_w8_on_session(
                 &mut attached.lines,
                 &mut attached.writer,
                 &mut attached.next_rpc_id,
@@ -1405,7 +1404,8 @@ impl FoxhoundWarmRunner {
                 &prepared,
                 started,
                 label,
-            ));
+            );
+            let res = attached.runtime.block_on(attached.stderr.during(job));
             let (items, first_ms, last_ms) = res.map_err(WarmTrialError::rpc)?;
             let launched = !items.is_empty();
             (items, first_ms, last_ms, launched)
@@ -2197,7 +2197,7 @@ fn spawn_attached_engine_child(
             brick: label.to_owned(),
             detail: format!("attached `{}` stderr unavailable", bin.display()),
         })?;
-    let stderr = shutdown::StderrTail::start(stderr);
+    let stderr = shutdown::StderrTail::new(stderr);
     Ok(SpawnedAttachedEngine {
         child,
         identity,
@@ -2226,7 +2226,8 @@ where
 {
     budget.drive(build_foxhound_runtime(label)?, async {
         let mut spawned = spawn_attached_engine_child(bin, home_dir, browsers_path, label)?;
-        let outcome = drive(spawned.stdout, spawned.stdin, spawned.identity.pid).await;
+        let job = drive(spawned.stdout, spawned.stdin, spawned.identity.pid);
+        let outcome = spawned.stderr.during(job).await;
         let interrupted = outcome.as_ref().is_err_and(shutdown::interrupted);
         let exit = if interrupted {
             // A lost frame can force us to kill the worker. That induced
@@ -2234,7 +2235,10 @@ where
             budget.terminate(&mut spawned.child).await;
             Ok(())
         } else {
-            budget.wait(&mut spawned.child, label).await
+            spawned
+                .stderr
+                .during(budget.wait(&mut spawned.child, label))
+                .await
         };
         let stderr_bytes = if outcome.is_err() || exit.is_err() {
             spawned.stderr.finish(budget).await

@@ -53,14 +53,24 @@ if "--url" in sys.argv:
     [(command, payload)] = script
     if command != "read":
         raise RuntimeError("expected a handled trial")
-    line = json.dumps(payload)
+    # A string carries the exact wire bytes, including any delimiters.
+    if isinstance(payload, str):
+        line = payload
+    else:
+        frame_bytes = payload.pop("frame_bytes", 0)
+        line = json.dumps(payload) + "\n"
+        padding = frame_bytes - len(line)
+        while padding > 0:
+            chunk = min(padding, 65536)
+            sys.stdout.write(" " * chunk)
+            padding -= chunk
     if (root / "slow").exists():
         # Active work can legitimately take longer than the shutdown grace.
         sys.stdout.write(line[:6])
         sys.stdout.flush()
         time.sleep(2.5)
         line = line[6:]
-    sys.stdout.write(line + "\n")
+    sys.stdout.write(line)
     sys.stdout.flush()
     if (root / "observe-delivery").exists():
         # The controller's verified result must be visible while we still own
@@ -71,6 +81,10 @@ if "--url" in sys.argv:
         while not published.exists():
             time.sleep(0.01)
         (root / "observed.json").write_bytes(published.read_bytes())
+        late = root / "after-delivery"
+        if late.exists():
+            sys.stdout.write(late.read_text(encoding="utf-8"))
+            sys.stdout.flush()
         signal.alarm(0)
     finish()
 
@@ -84,6 +98,12 @@ with (root / "requests.ndjson").open("x", encoding="utf-8") as trace:
         if isinstance(response, str):
             sys.stdout.write(response)
             sys.exit(22)
+        if response.pop("unanswered", False):
+            # The driver must close the pipe when its job deadline expires.
+            signal.signal(signal.SIGALRM, safety_exit)
+            signal.alarm(10)
+            sys.stdin.read()
+            sys.exit(0)
         if response.pop("oversized", False):
             # Valid JSON whitespace tests the frame boundary independently of syntax.
             for _ in range(1024):

@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::Child;
 use tokio::task::JoinSet;
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at};
+
+use crate::adapter::WARM_QUIT_GRACE;
 
 use super::{
     FoxhoundWarmRunner, MicroError, PersistentAttachedFoxhound, PersistentLinkedFoxhound,
@@ -63,37 +65,46 @@ fn check_exit(
     }
 }
 
-/// Keep the last bytes with the owner. A descendant can keep the write end
-/// open after the worker exits, so EOF cannot be the only way to get them.
+/// Poll the reader as part of the owning operation. There is no separate
+/// task to leak if opening, driving or closing the worker fails.
 pub(super) struct StderrTail {
-    reader: JoinSet<()>,
-    bytes: tokio::sync::watch::Receiver<VecDeque<u8>>,
+    stream: tokio::process::ChildStderr,
+    bytes: VecDeque<u8>,
 }
 
 impl StderrTail {
-    pub(super) fn start(mut stream: tokio::process::ChildStderr) -> Self {
+    pub(super) fn new(stream: tokio::process::ChildStderr) -> Self {
+        Self {
+            stream,
+            bytes: VecDeque::new(),
+        }
+    }
+
+    async fn drain(&mut self) {
         const LIMIT: usize = 4096;
-        let (sender, bytes) = tokio::sync::watch::channel(VecDeque::with_capacity(LIMIT));
-        let mut reader = JoinSet::new();
-        reader.spawn(async move {
-            let mut buf = [0; 1024];
-            while let Ok(n) = stream.read(&mut buf).await {
-                if n == 0 {
-                    break;
-                }
-                sender.send_modify(|tail| {
-                    let overflow = (tail.len() + n).saturating_sub(LIMIT);
-                    tail.drain(..overflow);
-                    tail.extend(&buf[..n]);
-                });
+        let mut buf = [0; 1024];
+        while let Ok(n) = self.stream.read(&mut buf).await {
+            if n == 0 {
+                break;
             }
-        });
-        Self { reader, bytes }
+            let overflow = (self.bytes.len() + n).saturating_sub(LIMIT);
+            self.bytes.drain(..overflow);
+            self.bytes.extend(&buf[..n]);
+        }
+    }
+
+    pub(super) async fn during<F: Future>(&mut self, work: F) -> F::Output {
+        tokio::pin!(work);
+        tokio::select! {
+            biased;
+            result = &mut work => result,
+            () = self.drain() => work.await,
+        }
     }
 
     pub(super) async fn finish(mut self, budget: Budget) -> Vec<u8> {
-        let _ = timeout(budget.grace(), self.reader.join_next()).await;
-        self.bytes.borrow().iter().copied().collect()
+        let _ = budget.settle(self.drain()).await;
+        self.bytes.into()
     }
 }
 
@@ -118,7 +129,7 @@ impl Budget {
     fn session_end() -> Self {
         Self {
             started: Instant::now(),
-            limit: GRACE * 2,
+            limit: WARM_QUIT_GRACE,
         }
     }
 
@@ -128,6 +139,17 @@ impl Budget {
 
     fn grace(self) -> Duration {
         GRACE.min(self.remaining() / 2)
+    }
+
+    // The exit notification can beat the last pipe read. Bound the drain
+    // even when an inherited writer prevents EOF. Never renew a job budget.
+    pub(super) async fn settle<F: Future>(self, read: F) -> Option<F::Output> {
+        let window = self.grace().min(Duration::from_millis(80));
+        timeout(window, read).await.ok()
+    }
+
+    fn session_deadline(self) -> tokio::time::Instant {
+        tokio::time::Instant::from_std(self.started + self.limit)
     }
 
     pub(super) fn drive<F: Future>(self, runtime: tokio::runtime::Runtime, driver: F) -> F::Output {
@@ -142,7 +164,16 @@ impl Budget {
         server: &mut LinkedServer,
         label: &str,
     ) -> Result<(), MicroError> {
-        let detail = match timeout(self.grace(), server.join_next()).await {
+        self.join_until(server, label, self.exit_deadline()).await
+    }
+
+    async fn join_until(
+        self,
+        server: &mut LinkedServer,
+        label: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), MicroError> {
+        let detail = match timeout_at(deadline, server.join_next()).await {
             Ok(Some(Ok(Ok(())))) => return Ok(()),
             Ok(Some(Ok(Err(error)))) => error.to_string(),
             Ok(Some(Err(error))) => error.to_string(),
@@ -179,7 +210,7 @@ impl Budget {
         label: &str,
         deadline: tokio::time::Instant,
     ) -> Result<(), MicroError> {
-        if let Ok(status) = tokio::time::timeout_at(deadline, child.wait()).await {
+        if let Ok(status) = timeout_at(deadline, child.wait()).await {
             check_exit(status, label)
         } else {
             self.terminate(child).await;
@@ -204,7 +235,8 @@ impl Session for PersistentLinkedFoxhound {
         let label = "warm linked Foxhound";
         let budget = Budget::session_end();
         budget.drive(self.runtime, async {
-            let sent = timeout(budget.grace(), self.writer.shutdown())
+            let deadline = budget.session_deadline();
+            let sent = timeout_at(deadline, self.writer.shutdown())
                 .await
                 .map_err(|_| timed_out(label))
                 .and_then(|result| {
@@ -214,7 +246,10 @@ impl Session for PersistentLinkedFoxhound {
                     })
                 });
             drop(self.writer);
-            budget.join(&mut self.server, label).await.and(sent)
+            budget
+                .join_until(&mut self.server, label, deadline)
+                .await
+                .and(sent)
         })
     }
 }
@@ -227,7 +262,8 @@ impl Session for PersistentAttachedFoxhound {
         let budget = Budget::session_end();
         budget.drive(self.runtime, async {
             let label = "warm Attached Foxhound";
-            if let Err(error) = budget.wait(&mut self.child, label).await {
+            let wait = budget.wait_until(&mut self.child, label, budget.session_deadline());
+            if let Err(error) = self.stderr.during(wait).await {
                 let bytes = self.stderr.finish(budget).await;
                 return Err(super::append_attached_stderr(
                     error,
@@ -252,7 +288,7 @@ impl Session for PersistentWarmHandledNode {
                 source,
             });
         drop(self.stdin);
-        let deadline = Instant::now() + GRACE;
+        let deadline = Instant::now() + WARM_QUIT_GRACE;
         let error = loop {
             match self.child.try_wait() {
                 Ok(Some(status)) => return check_exit(Ok(status), label).and(sent),

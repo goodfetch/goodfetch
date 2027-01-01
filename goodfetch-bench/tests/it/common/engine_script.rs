@@ -111,6 +111,48 @@ pub(crate) fn handled() -> Exchange {
     )
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn controller_driver(
+    env: &TestEnv,
+) -> (
+    goodfetch_bench::competitor::LoadedCompetitor,
+    goodfetch_bench::competitor::ProfileMapping,
+) {
+    use std::path::Path;
+
+    use goodfetch_bench::competitor::{
+        default_registry_dir, default_workspace_root, load_competitor_dir,
+    };
+
+    use crate::common::driver::PYTHON;
+
+    // The controller runs with a private PATH.
+    let bin = std::env::var_os("PATH").unwrap();
+    symlink(
+        std::env::var_os(PYTHON).unwrap(),
+        Path::new(&bin).join("python3"),
+    )
+    .unwrap();
+    let root = env.folder();
+    let workspace = default_workspace_root();
+    let mut driver = load_competitor_dir(
+        &default_registry_dir(&workspace).join("foxhound"),
+        &workspace,
+    )
+    .unwrap();
+    driver.manifest.run_cmd.default[0] = crate::bench_bin().to_str().unwrap().to_owned();
+    let mut profile = driver
+        .manifest
+        .profiles
+        .get(CompileAxis::Base, GuaranteeAxis::Matched)
+        .unwrap()
+        .clone();
+    profile
+        .env
+        .insert("PATH".into(), root.to_str().unwrap().into());
+    (driver, profile)
+}
+
 pub(crate) fn scripted_driver(
     env: &TestEnv,
     scenario: &str,

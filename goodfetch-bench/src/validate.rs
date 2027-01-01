@@ -717,9 +717,10 @@ impl ValidationSite<'_> {
         };
         let mut cache = (scenario == "polite" && self.req.guarantee_axis == GuaranteeAxis::Default)
             .then(PoliteSession::default);
+        let clock = goodfetch_engine::clock::Clock::system();
         let result = check_warm_jobs(arm.name, scenario, |attempt| {
             self.pg.reset_observations()?;
-            let began = Instant::now();
+            let began = clock.now().into_std();
             let (exec, pod) =
                 match session.run_trial_with_pod_evidence(self.backend, attempt, &spec) {
                     Ok(pair) => pair,

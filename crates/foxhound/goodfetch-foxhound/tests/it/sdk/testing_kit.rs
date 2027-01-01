@@ -103,6 +103,96 @@ fn run_handler_lends_its_saved_browser_page_for_the_attempt() {
     });
 }
 
+/// Covers: `operation:crawl.run_handler`, `operation:run.add_seed`, `operation:run.add_seeds`
+#[test]
+fn run_handler_keeps_staged_seed_answers_and_payloads_in_order() {
+    use futures_util::TryStreamExt as _;
+    use goodfetch_foxhound::{Enqueued, NotAddedReason};
+
+    let env = TestEnv::new();
+    real_time_runtime().block_on(async {
+        let engine = TestEngine::start(test_options(&env)).await.unwrap();
+        let mut crawl = Crawl::new();
+        let listing = crawl
+            .label(LabelDeclaration::<PagePayload>::new("listing").payload(&Schema::derived()))
+            .unwrap();
+        let pages = listing.clone();
+        crawl
+            .handle(&listing, move |ctx: CrawlContext<PagePayload>| {
+                let pages = pages.clone();
+                async move {
+                    let next = "https://shop.test/next";
+                    let last = "https://shop.test/last";
+                    let first = ctx
+                        .run()
+                        .add_seed(Seed::new(next, &pages, PagePayload { page: 2 }))
+                        .await?;
+                    assert!(matches!(first, Enqueued::Added { .. }));
+                    let batch = futures_util::stream::iter([
+                        Seed::new(next, &pages, PagePayload { page: 3 }),
+                        Seed::new(last, &pages, PagePayload { page: 4 }),
+                    ]);
+                    let answers = ctx.run().add_seeds(batch).try_collect::<Vec<_>>().await?;
+                    assert!(matches!(
+                        answers.as_slice(),
+                        [
+                            Enqueued::NotAdded {
+                                reason: NotAddedReason::Duplicate,
+                                ..
+                            },
+                            Enqueued::Added { .. }
+                        ]
+                    ));
+                    Ok(())
+                }
+            })
+            .unwrap();
+
+        let result = engine
+            .run_handler(
+                &crawl,
+                &listing,
+                HandlerInput::new("https://shop.test/catalog")
+                    .payload(&PagePayload { page: 1 })
+                    .response(SavedResponse {
+                        body: Some("<p>Catalog</p>".to_owned()),
+                        content_type: Some("text/html".to_owned()),
+                        ..SavedResponse::default()
+                    }),
+            )
+            .await
+            .unwrap();
+        engine.close().await.unwrap();
+
+        assert_eq!(result.ended(), &AttemptEnd::Returned);
+        let [first, repeated, last] = result.seeds() else {
+            panic!("expected three staged seeds, got {:?}", result.seeds());
+        };
+        assert!(matches!(
+            &first.answer,
+            Enqueued::Added { url, .. } if url == "https://shop.test/next"
+        ));
+        assert!(matches!(
+            &repeated.answer,
+            Enqueued::NotAdded { url, reason: NotAddedReason::Duplicate }
+                if url == "https://shop.test/next"
+        ));
+        assert!(matches!(
+            &last.answer,
+            Enqueued::Added { url, .. } if url == "https://shop.test/last"
+        ));
+        assert!(
+            result
+                .seeds()
+                .iter()
+                .all(|seed| seed.label.as_deref() == Some("listing"))
+        );
+        assert_eq!(first.payload, Some(json!({ "page": 2 })));
+        assert_eq!(repeated.payload, Some(json!({ "page": 3 })));
+        assert_eq!(last.payload, Some(json!({ "page": 4 })));
+    });
+}
+
 /// Covers: `story:11-1111`, `operation:crawl.run_handler`
 #[test]
 fn run_handler_unit_tests_tracer_crawl_on_inline_and_file_documents_and_keeps_staged_outputs() {

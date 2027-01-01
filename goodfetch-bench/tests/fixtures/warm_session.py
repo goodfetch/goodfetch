@@ -5,7 +5,6 @@ import fcntl
 import json
 import os
 import signal
-import socket
 import sys
 import time
 from pathlib import Path
@@ -27,15 +26,13 @@ def finish() -> None:
         fcntl.flock(marker, fcntl.LOCK_EX)
         marker.write(str(quit_code))
         marker.flush()
-        if (root / "hold-stderr").exists():
-            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as channel:
-                channel.bind(str(root / "writer"))
-                channel.settimeout(10)
-                channel.sendto(
-                    os.getpid().to_bytes(4, "big"), str(root / "hold-stderr")
-                )
-                if channel.recv(2) != b"ok":
-                    raise RuntimeError("stderr not held by test")
+        gate = root / "hold-stderr"
+        if gate.exists():
+            signal.alarm(10)
+            with gate.open(encoding="utf-8") as lock:
+                Path(lock.read()).write_bytes(os.getpid().to_bytes(4, "big"))
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            signal.alarm(0)
             sys.stderr.write("discarded-prefix" + "x" * 8192)
         if quit_code:
             sys.stderr.write("late-failure\n")

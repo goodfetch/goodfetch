@@ -171,31 +171,37 @@ fn late_exit_keeps_the_stderr_suffix_while_another_writer_is_open(
     #[case] url: &str,
     #[case] script: Vec<Exchange>,
 ) {
-    use std::os::unix::net::UnixDatagram;
-    use std::time::Duration;
+    use std::io::{Read as _, Write as _};
+    use std::os::fd::AsRawFd as _;
 
     let env = TestEnv::new();
     let (driver, spec) = scripted_driver(&env, scenario, url, &script, 17);
-    let listener = UnixDatagram::bind(env.folder().join("hold-stderr")).unwrap();
-    listener
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
+    let (mut reader, sender) = std::io::pipe().unwrap();
+    let mut gate = fs::File::create_new(env.folder().join("hold-stderr")).unwrap();
+    gate.lock().unwrap();
+    write!(
+        gate,
+        "/proc/{}/fd/{}",
+        std::process::id(),
+        sender.as_raw_fd()
+    )
+    .unwrap();
     let result = std::thread::scope(|scope| {
-        let writer = scope.spawn(|| {
+        let writer = scope.spawn(move || {
             let mut pid = [0; 4];
-            let (n, from) = listener.recv_from(&mut pid).unwrap();
-            assert_eq!(n, pid.len());
+            reader.read_exact(&mut pid).unwrap();
             let pid = u32::from_be_bytes(pid);
             let handle = fs::OpenOptions::new()
                 .write(true)
                 .open(format!("/proc/{pid}/fd/2"))
                 .unwrap();
-            listener
-                .send_to(b"ok", from.as_pathname().unwrap())
-                .unwrap();
+            // The fixture can exit as soon as we have the duplicate.
+            drop(gate);
             handle
         });
         let result = cold(&env, driver, &spec, FOXHOUND);
+        // Wake the reader even if the worker exited before sending its PID.
+        drop(sender);
         drop(writer.join().unwrap());
         result
     });
@@ -235,7 +241,7 @@ fn a_rejected_finish_keeps_its_own_diagnostic_and_the_worker_exit(
     let result = cold(&env, driver, &spec, FOXHOUND);
     assert!(!result.ok);
     assert_eq!(result.pages_fetched, 0);
-    assert!(result.items.is_empty());
+    assert_eq!(result.items, []);
     assert_eq!(
         result.http_client.unwrap().settings.request_timeout_ms,
         Some(41_500)

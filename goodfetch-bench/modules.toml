@@ -33,8 +33,10 @@ baseline = [
     "stats",
     "trial_schema",
     "types",
+    "validate",
     "valgrind",
     "views",
+    "witness",
 ]
 bricks = ["schema", "telemetry", "types", "workloads"]
 calibrate = [

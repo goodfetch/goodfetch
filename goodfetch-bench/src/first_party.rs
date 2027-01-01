@@ -4435,35 +4435,38 @@ mod tests {
         assert!(outcome.last_consumed_ms.is_some());
     }
 
-    #[test]
-    fn matched_foxhound_disables_retries_without_changing_default_attempts() {
-        let hosts = vec!["article.localhost".to_owned()];
-        for scenario in [
-            "raw",
-            "realistic",
-            "polite",
-            "handled",
-            "extraction",
-            "rendered",
-            "auto",
-        ] {
-            for axis in [GuaranteeAxis::Matched, GuaranteeAxis::Default] {
-                let config = foxhound_settings_for_scenario(
-                    scenario,
-                    axis,
-                    "127.0.0.1",
-                    &hosts,
-                    7,
-                    EngineTransportMode::Linked,
-                );
-                let retries = config.settings_json.pointer("/crawl/retry/max");
-                assert_eq!(
-                    retries,
-                    (axis == GuaranteeAxis::Matched).then_some(&json!(0)),
-                    "{scenario} {axis:?}"
-                );
-            }
-        }
+    #[rstest::rstest]
+    #[case::raw_matched("raw", GuaranteeAxis::Matched, Some(json!(0)))]
+    #[case::raw_default("raw", GuaranteeAxis::Default, None)]
+    #[case::realistic_matched("realistic", GuaranteeAxis::Matched, Some(json!(0)))]
+    #[case::realistic_default("realistic", GuaranteeAxis::Default, None)]
+    #[case::polite_matched("polite", GuaranteeAxis::Matched, Some(json!(0)))]
+    #[case::polite_default("polite", GuaranteeAxis::Default, None)]
+    #[case::handled_matched("handled", GuaranteeAxis::Matched, Some(json!(0)))]
+    #[case::handled_default("handled", GuaranteeAxis::Default, None)]
+    #[case::extraction_matched("extraction", GuaranteeAxis::Matched, Some(json!(0)))]
+    #[case::extraction_default("extraction", GuaranteeAxis::Default, None)]
+    #[case::rendered_matched("rendered", GuaranteeAxis::Matched, Some(json!(0)))]
+    #[case::rendered_default("rendered", GuaranteeAxis::Default, None)]
+    #[case::auto_matched("auto", GuaranteeAxis::Matched, Some(json!(0)))]
+    #[case::auto_default("auto", GuaranteeAxis::Default, None)]
+    fn matched_foxhound_disables_retries_without_changing_default_attempts(
+        #[case] scenario: &str,
+        #[case] axis: GuaranteeAxis,
+        #[case] expected: Option<Value>,
+    ) {
+        let config = foxhound_settings_for_scenario(
+            scenario,
+            axis,
+            "127.0.0.1",
+            &["article.localhost".to_owned()],
+            7,
+            EngineTransportMode::Linked,
+        );
+        assert_eq!(
+            config.settings_json.pointer("/crawl/retry/max"),
+            expected.as_ref()
+        );
     }
 
     #[test]
@@ -4688,15 +4691,16 @@ mod tests {
         }
     }
 
+    fn rendered_settings(spec: &AdapterTrialSpec) -> Result<TrialSettings, MicroError> {
+        TrialSettings::from_spec(spec, "127.0.0.1", &["rendered.localhost".to_owned()])
+    }
+
     #[test]
     fn matched_rendered_keeps_one_public_session_at_the_requested_concurrency() {
         let mut spec = rendered_spec_with_mismatched_expectations();
         spec.expected_pages = 500;
         spec.concurrency = 7;
-        let settings_for = |spec: &AdapterTrialSpec| {
-            TrialSettings::from_spec(spec, "127.0.0.1", &["rendered.localhost".to_owned()])
-        };
-        let matched = settings_for(&spec).unwrap();
+        let matched = rendered_settings(&spec).unwrap();
         let identity = matched.rendered_identity.unwrap();
         assert_eq!(identity.profile.as_str(), "shared_public_identity");
         assert_eq!(identity.concurrent_pages, 7);
@@ -4709,49 +4713,68 @@ mod tests {
         assert_eq!(effective["browser_cache"]["verify"], "changed");
         assert_eq!(matched.crawl.settings_json["crawl"], effective["crawl"]);
         assert_eq!(matched.crawl.settings_json["session"], effective["session"]);
+    }
+
+    #[rstest::rstest]
+    #[case::single_page(1, 2)]
+    #[case::many_pages(500, 7)]
+    fn default_rendered_uses_the_shipped_session_pool_and_rotation(
+        #[case] pages: u64,
+        #[case] concurrency: u32,
+    ) {
+        let mut spec = rendered_spec_with_mismatched_expectations();
+        spec.expected_pages = pages;
+        spec.concurrency = concurrency;
         spec.guarantee_axis = GuaranteeAxis::Default;
-        let default = settings_for(&spec).unwrap().rendered_identity.unwrap();
+
+        let default = rendered_settings(&spec).unwrap().rendered_identity.unwrap();
+
         assert_eq!(default.profile.as_str(), "actual_defaults");
         assert_eq!(default.session_pool_concurrency, Some(1));
         assert_eq!(default.rotation.max_uses, 50);
-        spec.extra
-            .insert("identity_profile".to_owned(), json!("bad-label"));
-        assert!(settings_for(&spec).is_err());
+    }
+
+    #[rstest::rstest]
+    #[case::unknown_profile("identity_profile", json!("bad-label"))]
+    #[case::page_reuse_override("page_reuse", json!(false))]
+    #[case::page_reuse_string("page_reuse", json!("false"))]
+    #[case::different_spare_page("spare_page", json!("blank"))]
+    #[case::contexts_override("contexts_per_process", json!(1))]
+    #[case::contexts_overflow("contexts_per_process", json!(u64::MAX))]
+    #[case::session_age_override("session_max_age_ms", json!(5))]
+    #[case::uses_string("session_max_uses", json!("600"))]
+    #[case::negative_error_score("session_max_error_score", json!(-1))]
+    #[case::zero_height("viewport", json!({ "width": 1280, "height": 0 }))]
+    #[case::missing_height("viewport", json!({ "width": 1280 }))]
+    #[case::unknown_cache_verification("browser_cache_verify", json!("invalid"))]
+    #[case::sandbox_string("require_sandbox", json!("true"))]
+    fn invalid_or_mislabeled_browser_controls_never_turn_into_defaults(
+        #[case] name: &str,
+        #[case] value: Value,
+    ) {
+        let mut spec = rendered_spec_with_mismatched_expectations();
+        spec.guarantee_axis = GuaranteeAxis::Default;
+        spec.extra.insert(name.to_owned(), value);
+
+        assert!(matches!(
+            rendered_settings(&spec),
+            Err(MicroError::InvalidArgument(_))
+        ));
     }
 
     #[test]
-    fn invalid_or_mislabeled_browser_controls_never_turn_into_defaults() {
+    fn sixteen_separate_identities_can_request_one_context_per_browser() {
         let mut spec = rendered_spec_with_mismatched_expectations();
         spec.guarantee_axis = GuaranteeAxis::Default;
-        let settings_for = |spec: &AdapterTrialSpec| {
-            TrialSettings::from_spec(spec, "127.0.0.1", &["rendered.localhost".to_owned()])
-        };
-        assert!(settings_for(&spec).is_ok());
-        for (name, value) in [
-            ("page_reuse", json!(false)),
-            ("page_reuse", json!("false")),
-            ("spare_page", json!("blank")),
-            ("contexts_per_process", json!(1)),
-            ("contexts_per_process", json!(u64::MAX)),
-            ("session_max_age_ms", json!(5)),
-            ("session_max_uses", json!("600")),
-            ("session_max_error_score", json!(-1)),
-            ("viewport", json!({ "width": 1280, "height": 0 })),
-            ("viewport", json!({ "width": 1280 })),
-            ("browser_cache_verify", json!("invalid")),
-            ("require_sandbox", json!("true")),
-        ] {
-            spec.extra.insert(name.to_owned(), value.clone());
-            assert!(settings_for(&spec).is_err(), "{name} = {value}");
-            spec.extra.remove(name);
-        }
         spec.extra.insert(
             "identity_profile".to_owned(),
             json!("sixteen_separate_identities"),
         );
         spec.extra
             .insert("contexts_per_process".to_owned(), json!(1));
-        let diagnostic = settings_for(&spec).unwrap().rendered_identity.unwrap();
+
+        let diagnostic = rendered_settings(&spec).unwrap().rendered_identity.unwrap();
+
         assert_eq!(diagnostic.concurrent_pages, 16);
         assert_eq!(diagnostic.target_browser_processes, 16);
     }
@@ -4858,15 +4881,30 @@ mod tests {
         assert_eq!(rp.sandbox, Some(SandboxCondition::Disabled));
     }
 
+    fn run_cold_trial(
+        spec: &AdapterTrialSpec,
+        run: impl FnOnce(Option<&Path>, Option<&Path>, bool) -> Result<(), MicroError>,
+    ) -> AdapterTrialOutput {
+        let env = goodfetch_test_support::TestEnv::new();
+        let input = env.folder().join("spec.json");
+        let output = env.folder().join("output.json");
+        std::fs::write(&input, serde_json::to_vec(spec).unwrap()).unwrap();
+
+        run(Some(&input), Some(&output), false).unwrap();
+        serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap()
+    }
+
     #[test]
     fn collie_does_not_count_an_invalid_target_as_a_browser_launch() {
         let mut spec = rendered_spec_with_mismatched_expectations();
         spec.scenario = "browser".to_owned();
         spec.proving_ground_addr = "bad addr".to_owned();
-        let output = execute_collie_trial(&spec, &mut ChromeVersionCache::default());
+        let output = run_cold_trial(&spec, run_collie_competitor_cli);
         assert!(!output.ok);
         assert!(!output.browser_launched);
         assert!(output.rendered_lifetime.is_none());
+        assert_eq!(output.pages_fetched, 0);
+        assert!(output.items.is_empty());
     }
 
     #[test]
@@ -4934,7 +4972,7 @@ mod tests {
                 goodfetch_test_support::ROUTES.article_answers
             ))
             .expect("article oracle");
-        let result = execute_foxhound_trial(&spec);
+        let result = run_cold_trial(&spec, run_foxhound_competitor_cli);
         assert!(result.ok, "{:?}", result.error);
         assert!(!result.browser_launched);
         let verdict = crate::witness::snapshot::verify_article_delivery(

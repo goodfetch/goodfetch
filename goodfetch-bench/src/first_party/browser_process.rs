@@ -118,47 +118,61 @@ impl BrowserObservation {
             let Ok(cmdline) = std::fs::read_to_string(format!("/proc/{pid}/cmdline")) else {
                 continue;
             };
-            let Some(sandbox) = root_sandbox(&cmdline) else {
-                continue;
-            };
-            let Some(identity) = read_process_start_identity(pid) else {
-                continue;
-            };
-            result.sandbox = if result.processes.is_empty() || result.sandbox == sandbox {
-                sandbox
-            } else {
-                SandboxCondition::Incompatible {
-                    reason: "browser processes used different sandbox settings".to_owned(),
-                }
-            };
-            result.processes.push(identity);
+            chromium::observe(&mut result, &cmdline, || read_process_start_identity(pid));
         }
         result
     }
 }
 
 #[cfg(any(test, target_os = "linux"))]
-fn root_sandbox(cmdline: &str) -> Option<SandboxCondition> {
-    // Chromium can rewrite argv as a single process title.
-    let mut args = cmdline.split(|c: char| c == '\0' || c.is_whitespace());
-    if cmdline.trim_matches('\0').trim().is_empty()
-        || args.clone().any(|arg| arg.starts_with("--type="))
-    {
-        return None;
+mod chromium {
+    //! Keep independently identified browser roots, ignoring Chromium subprocesses.
+
+    use super::{BrowserObservation, ProcessStartIdentity, SandboxCondition};
+
+    pub(super) fn observe(
+        observed: &mut BrowserObservation,
+        cmdline: &str,
+        identity: impl FnOnce() -> Option<ProcessStartIdentity>,
+    ) {
+        let Some(sandbox) = root_sandbox(cmdline) else {
+            return;
+        };
+        let Some(identity) = identity() else {
+            return;
+        };
+        observed.sandbox = if observed.processes.is_empty() || observed.sandbox == sandbox {
+            sandbox
+        } else {
+            SandboxCondition::Incompatible {
+                reason: "browser processes used different sandbox settings".to_owned(),
+            }
+        };
+        observed.processes.push(identity);
     }
-    if args.clone().any(|arg| arg == "--no-sandbox") {
-        Some(SandboxCondition::Disabled)
-    } else if args.any(|arg| {
-        matches!(
-            arg,
-            "--disable-setuid-sandbox"
-                | "--disable-seccomp-filter-sandbox"
-                | "--disable-namespace-sandbox"
-        )
-    }) {
-        Some(SandboxCondition::Reduced)
-    } else {
-        Some(SandboxCondition::Full)
+
+    fn root_sandbox(cmdline: &str) -> Option<SandboxCondition> {
+        // Chromium can rewrite argv as a single process title.
+        let mut args = cmdline.split(|c: char| c == '\0' || c.is_whitespace());
+        if cmdline.trim_matches('\0').trim().is_empty()
+            || args.clone().any(|arg| arg.starts_with("--type="))
+        {
+            return None;
+        }
+        if args.clone().any(|arg| arg == "--no-sandbox") {
+            Some(SandboxCondition::Disabled)
+        } else if args.any(|arg| {
+            matches!(
+                arg,
+                "--disable-setuid-sandbox"
+                    | "--disable-seccomp-filter-sandbox"
+                    | "--disable-namespace-sandbox"
+            )
+        }) {
+            Some(SandboxCondition::Reduced)
+        } else {
+            Some(SandboxCondition::Full)
+        }
     }
 }
 
@@ -223,22 +237,32 @@ mod tests {
         assert!(cancelled.is_cancelled());
     }
 
-    #[test]
-    fn sandbox_uses_browser_root_arguments_only() {
-        assert_eq!(root_sandbox("chrome\0--type=renderer\0--no-sandbox"), None);
-        assert_eq!(root_sandbox("chrome --type=zygote --no-sandbox"), None);
-        assert_eq!(root_sandbox(""), None);
-        assert_eq!(
-            root_sandbox("chrome\0--headless"),
-            Some(SandboxCondition::Full)
-        );
-        assert_eq!(
-            root_sandbox("chrome --disable-setuid-sandbox"),
-            Some(SandboxCondition::Reduced)
-        );
-        assert_eq!(
-            root_sandbox("chrome --disable-setuid-sandbox --no-sandbox"),
-            Some(SandboxCondition::Disabled)
-        );
+    #[rstest::rstest]
+    #[case::renderer("chrome\0--type=renderer\0--no-sandbox", SandboxCondition::Unknown, 0)]
+    #[case::zygote("chrome --type=zygote --no-sandbox", SandboxCondition::Unknown, 0)]
+    #[case::missing_command("", SandboxCondition::Unknown, 0)]
+    #[case::headless_root("chrome\0--headless", SandboxCondition::Full, 1)]
+    #[case::reduced("chrome --disable-setuid-sandbox", SandboxCondition::Reduced, 1)]
+    #[case::disabled_takes_precedence(
+        "chrome --disable-setuid-sandbox --no-sandbox",
+        SandboxCondition::Disabled,
+        1
+    )]
+    fn sandbox_uses_browser_root_arguments_only(
+        #[case] arguments: &str,
+        #[case] expected: SandboxCondition,
+        #[case] roots: usize,
+    ) {
+        let mut observed = BrowserObservation::default();
+        chromium::observe(&mut observed, arguments, || {
+            Some(ProcessStartIdentity {
+                pid: 123,
+                start_time_ticks: Some(456),
+                boot_id: None,
+            })
+        });
+
+        assert_eq!(observed.sandbox, expected);
+        assert_eq!(observed.processes.len(), roots);
     }
 }

@@ -587,9 +587,12 @@ mod native {
 
     fn run_in_process_group(spec: &CommandSpec) -> Result<WorkloadRun, HostError> {
         let (numerator, denominator) = read_timebase();
-        let (clock, root_pid) = ColdClock::launch(spec.timeout, spec.sample_interval, || {
-            spawn_in_process_group(spec)
-        })?;
+        let (clock, root_pid) = ColdClock::launch(
+            spec.timeout,
+            spec.sample_interval,
+            |&pid| wait_for_exit(pid),
+            || spawn_in_process_group(spec),
+        )?;
         let root_u32 = u32::try_from(root_pid).unwrap_or(0);
         let mut guard = ProcessGroupGuard {
             root_pid,
@@ -601,7 +604,7 @@ mod native {
         let finish = clock
             .observe(
                 &mut guard,
-                move || wait_for_exit(root_u32),
+                root_u32,
                 |guard, _, dt| sample_macos_tree(&mut acc, guard, numerator, denominator, dt),
                 ProcessGroupGuard::signal_group,
             )

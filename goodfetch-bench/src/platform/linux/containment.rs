@@ -526,9 +526,12 @@ pub(super) fn run_in_rootless_cgroup(
         .map_or(0, |d| d.as_nanos());
     let leaf_name = format!("goodfetch-bench-{}-{stamp}", std::process::id());
     let unit_name = format!("{leaf_name}.scope");
-    let (clock, launch) = ColdClock::launch(spec.timeout, spec.sample_interval, || {
-        launch_contained_child(spec, &leaf_name, &unit_name)
-    })?;
+    let (clock, launch) = ColdClock::launch(
+        spec.timeout,
+        spec.sample_interval,
+        |&pid| wait_for_exit(pid),
+        || launch_contained_child(spec, &leaf_name, &unit_name),
+    )?;
     let root_pid = launch.child.id();
     let mut guard = ScopeGuard {
         child: launch.child,
@@ -550,7 +553,7 @@ pub(super) fn run_in_rootless_cgroup(
     let finish = clock
         .observe(
             &mut guard,
-            move || wait_for_exit(root_pid),
+            root_pid,
             |guard, elapsed, dt| {
                 guard.refresh_scope_cgroup();
                 sample_linux_tree(guard, dt, &mut acc);

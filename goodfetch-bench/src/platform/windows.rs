@@ -195,7 +195,7 @@ mod native {
     use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt as _;
-    use std::os::windows::io::{AsRawHandle as _, BorrowedHandle};
+    use std::os::windows::io::{AsRawHandle as _, BorrowedHandle, OwnedHandle};
     use std::path::Path;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
@@ -640,9 +640,9 @@ mod native {
         }
     }
 
-    fn wait_for_exit(process: BorrowedHandle<'_>) -> std::io::Result<()> {
-        // SAFETY: the owner holds this synchronizable process handle open
-        // through the scoped wait, including while terminating the Job Object.
+    fn wait_for_exit(process: &OwnedHandle) -> std::io::Result<()> {
+        // SAFETY: the worker owns this duplicate of the synchronizable
+        // process handle through the wait, including during job termination.
         if unsafe { WaitForSingleObject(process.as_raw_handle(), INFINITE) } == WAIT_OBJECT_0 {
             Ok(())
         } else {
@@ -652,16 +652,22 @@ mod native {
 
     fn run_in_job_object(spec: &CommandSpec) -> Result<WorkloadRun, HostError> {
         let (clock, mut guard) =
-            ColdClock::launch(spec.timeout, spec.sample_interval, || launch_job(spec))?;
+            ColdClock::launch(spec.timeout, spec.sample_interval, wait_for_exit, || {
+                launch_job(spec)
+            })?;
         let mut acc = JobAccumulator::default();
-        // SAFETY: JobGuard exclusively owns the handle and closes it only in
-        // Drop. The waiter joins before observe returns, even on timeout.
-        let process = unsafe { BorrowedHandle::borrow_raw(guard.process) };
+        // SAFETY: JobGuard owns the live process handle while it is duplicated.
+        let process = unsafe { BorrowedHandle::borrow_raw(guard.process) }
+            .try_clone_to_owned()
+            .map_err(|source| HostError::Io {
+                context: "duplicating the workload process handle on Windows".to_owned(),
+                source,
+            })?;
         let launch_unix_micros = clock.launch_unix_micros;
         let finish = clock
             .observe(
                 &mut guard,
-                move || wait_for_exit(process),
+                process,
                 |guard, _, dt| acc.sample(guard.job, dt),
                 JobGuard::signal_job,
             )

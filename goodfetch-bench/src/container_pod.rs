@@ -1835,9 +1835,9 @@ Private_Dirty:      1024 kB
 
     #[test]
     fn pod_image_and_accounting_require_observed_matching_services() {
-        assert!(
-            validate_container_pod_evidence(&sample_manifest(), &sample_evidence(), "raw")
-                .is_empty()
+        assert_eq!(
+            validate_container_pod_evidence(&sample_manifest(), &sample_evidence(), "raw"),
+            Vec::<String>::new()
         );
     }
 
@@ -1892,7 +1892,10 @@ Private_Dirty:      1024 kB
     #[test]
     fn browser_sidecar_is_accepted_for_rendering() {
         let (manifest, evidence) = pod_with_browser();
-        assert!(validate_container_pod_evidence(&manifest, &evidence, "rendered").is_empty());
+        assert_eq!(
+            validate_container_pod_evidence(&manifest, &evidence, "rendered"),
+            Vec::<String>::new()
+        );
     }
 
     #[rstest::rstest]

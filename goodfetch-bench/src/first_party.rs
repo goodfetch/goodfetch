@@ -3691,7 +3691,7 @@ mod tests {
         assert!(!out.ok);
         assert!(out.error.is_some());
         assert_eq!(out.browser_launched, expected);
-        assert!(out.items.is_empty());
+        assert_eq!(out.items, Vec::<AdapterItem>::new());
     }
 
     #[test]
@@ -3897,7 +3897,7 @@ mod tests {
 
         assert!(matches!(result, Err(MicroError::WorkerFailed { .. })));
         assert_eq!(methods, ["hello", "run.start", "run.new_page", "page.goto"]);
-        assert!(formats.is_empty());
+        assert_eq!(formats, Vec::<Value>::new());
     }
 
     #[rstest::rstest]
@@ -4352,16 +4352,12 @@ mod tests {
                 }
             ))
         ));
-        assert!(failed.items.is_empty());
+        assert_eq!(failed.items, Vec::<AdapterItem>::new());
         assert_eq!(failed.first_result_ms, None);
         assert_eq!(failed.last_consumed_ms, None);
     }
 
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "in-memory JSON-RPC mock server drives hello, crawl.start, run.finish, and 4 pages of run.outcomes"
-    )]
     fn drive_foxhound_crawl_drains_1001_raw_outcomes_without_dataset_records() {
         let rt = build_foxhound_runtime("test-drive-raw-1001").expect("rt");
         let (outcome, saw_dataset_page) = rt.block_on(async {
@@ -4968,7 +4964,7 @@ mod tests {
         assert!(!output.browser_launched);
         assert!(output.rendered_lifetime.is_none());
         assert_eq!(output.pages_fetched, 0);
-        assert!(output.items.is_empty());
+        assert_eq!(output.items, Vec::<AdapterItem>::new());
     }
 
     #[test]

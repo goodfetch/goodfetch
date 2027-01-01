@@ -1368,7 +1368,7 @@ mod tests {
 
     const ARTICLE_URL: &str = "http://article.localhost:8080/sites/1/1";
 
-    fn drain_one_record(mode: SnapshotPayloadMode, record: Value) -> AdapterItem {
+    fn drain_one_record(mode: SnapshotPayloadMode, record: &Value) -> AdapterItem {
         let mut drain = SnapshotDrainState::with_mode(1, mode, Instant::now());
         let response = json!({
             "result": { "records": [record], "through": 1, "next": null }
@@ -1401,7 +1401,7 @@ mod tests {
             }
         });
 
-        let item = drain_one_record(mode, record);
+        let item = drain_one_record(mode, &record);
 
         assert_eq!(item.url, ARTICLE_URL);
         assert_eq!(item.status, 0);
@@ -1410,7 +1410,7 @@ mod tests {
     fn text_article() -> AdapterItem {
         drain_one_record(
             SnapshotPayloadMode::Extraction(ExtractionFormat::Text),
-            fake_record_json(1, 1, ExtractionFormat::Text),
+            &fake_record_json(1, 1, ExtractionFormat::Text),
         )
     }
 
@@ -1512,6 +1512,6 @@ mod tests {
         assert!(!report.ok);
         assert_eq!(report.format_mismatches.len(), 5);
         assert_eq!(report.verified_pages, 0);
-        assert!(report.content_failures.is_empty());
+        assert_eq!(report.content_failures, Vec::<String>::new());
     }
 }

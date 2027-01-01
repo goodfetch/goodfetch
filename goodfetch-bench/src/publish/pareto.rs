@@ -1172,9 +1172,12 @@ mod tests {
         ));
         assert!(scope.hypervolume.is_none());
         assert!(scope.reference_box.is_none());
-        assert!(scope.frontier_arms.is_empty());
-        assert!(scope.feasible_arms.is_empty());
-        assert!(scope.canonical_projections.is_empty());
+        assert_eq!(scope.frontier_arms, Vec::<String>::new());
+        assert_eq!(scope.feasible_arms, Vec::<Pareto6dArmEntry>::new());
+        assert_eq!(
+            scope.canonical_projections,
+            Vec::<Pareto2dProjection>::new()
+        );
     }
 
     #[rstest::rstest]
@@ -1301,7 +1304,7 @@ mod tests {
             scopes[0].status,
             DependentConclusionStatus::Unavailable { .. }
         ));
-        assert!(scopes[0].frontier_arms.is_empty());
+        assert_eq!(scopes[0].frontier_arms, Vec::<String>::new());
         assert!(scopes[0].hypervolume.is_none());
     }
 

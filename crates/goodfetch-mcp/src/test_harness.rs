@@ -1,12 +1,13 @@
 //! Shared in-memory duplex `FakeEngine` and paused-clock test helpers for
 //! `goodfetch-mcp` unit and integration tests.
 
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::task::Poll;
 
 use goodfetch_protocol::catalog::Product;
-use goodfetch_protocol::connection::ProductVersion;
+use goodfetch_protocol::connection::{CANCEL, CancelParams, ProductVersion};
 use goodfetch_protocol::jsonrpc::{ErrorObject, Message, Request, RequestId};
 use goodfetch_protocol::log::{LOG, LogEvent, LogLevel};
 use rmcp::service::{RoleClient, RunningService, Service, ServiceExt as _};
@@ -189,24 +190,30 @@ pub(crate) async fn write_json_line<W: AsyncWrite + Unpin>(writer: &mut W, value
     writer.flush().await.expect("duplex flush succeeds");
 }
 
-/// Reads the next JSON-RPC message from `lines`, returning `None` on EOF or parse error.
-pub(crate) async fn try_read_json_message<R: AsyncRead + Unpin>(
+/// Only a clean end of stream terminates a scripted engine loop.
+async fn next_json_message<R: AsyncRead + Unpin>(
     lines: &mut tokio::io::Lines<BufReader<R>>,
 ) -> Option<Message> {
-    let line = lines.next_line().await.ok()??;
-    serde_json::from_str(&line).ok()
+    let line = lines.next_line().await.expect("duplex read succeeds")?;
+    Some(serde_json::from_str(&line).expect("valid JSON-RPC message"))
 }
 
-/// Reads the next JSON-RPC message from `lines`, panicking on EOF or invalid JSON.
 pub(crate) async fn read_json_message<R: AsyncRead + Unpin>(
     lines: &mut tokio::io::Lines<BufReader<R>>,
 ) -> Message {
-    let line = lines
-        .next_line()
+    next_json_message(lines)
         .await
-        .expect("duplex read succeeds")
-        .expect("expected JSON-RPC message before EOF");
-    serde_json::from_str(&line).expect("valid JSON-RPC message")
+        .expect("expected JSON-RPC message before EOF")
+}
+
+fn cancel_id(message: Message) -> RequestId {
+    let Message::Notification(cancel) = message else {
+        panic!("expected $/cancel notification, got {message:?}");
+    };
+    assert_eq!(cancel.method, CANCEL);
+    serde_json::from_value::<CancelParams>(cancel.params.expect("$/cancel params"))
+        .expect("valid $/cancel params")
+        .id
 }
 
 /// Credits can still arrive for the call before its cancellation.
@@ -217,11 +224,10 @@ pub(crate) async fn expect_tool_cancel<R: AsyncRead + Unpin>(
     loop {
         match read_json_message(lines).await {
             Message::Notification(n) if n.method == "$/credit" => {}
-            Message::Notification(n) if n.method == "$/cancel" => {
-                assert_eq!(n.params.expect("$/cancel params")["id"], json!(expected));
+            other => {
+                assert_eq!(cancel_id(other), *expected);
                 return;
             }
-            other => panic!("expected $/cancel notification, got {other:?}"),
         }
     }
 }
@@ -246,7 +252,7 @@ pub(crate) async fn try_read_tool_request_from_lines<R: AsyncRead + Unpin>(
     lines: &mut tokio::io::Lines<BufReader<R>>,
 ) -> Option<Request> {
     loop {
-        match try_read_json_message(lines).await? {
+        match next_json_message(lines).await? {
             Message::Request(req) if req.method == "events.subscribe" => {}
             Message::Notification(notif) if notif.method == "$/credit" => {}
             Message::Request(req) => return Some(req),
@@ -259,6 +265,7 @@ pub(crate) async fn try_read_tool_request_from_lines<R: AsyncRead + Unpin>(
 pub(crate) struct FakeEngine {
     lines: tokio::io::Lines<BufReader<ReadHalf<DuplexStream>>>,
     write: WriteHalf<DuplexStream>,
+    subscriptions: BTreeSet<RequestId>,
 }
 
 impl FakeEngine {
@@ -267,6 +274,7 @@ impl FakeEngine {
         Self {
             lines: BufReader::new(read).lines(),
             write,
+            subscriptions: BTreeSet::new(),
         }
     }
 
@@ -275,43 +283,44 @@ impl FakeEngine {
         (mcp_io, Self::new(engine_io))
     }
 
-    /// Reads the next message without advancing a paused Tokio clock, returning
-    /// `None` on EOF.
-    pub(crate) async fn next_message(&mut self) -> Option<Message> {
-        for _ in 0..800 {
-            if let Some(outcome) = poll_once(Box::pin(self.lines.next_line())).await {
-                return outcome
-                    .expect("engine read error")
-                    .map(|line| serde_json::from_str(&line).expect("valid JSON-RPC message"));
+    // A standard read would let Tokio advance to the next call deadline
+    // while the peer checks that the wire is still idle.
+    async fn poll_message(&mut self, turns: usize) -> Poll<Option<Message>> {
+        let mut next = std::pin::pin!(next_json_message(&mut self.lines));
+        for _ in 0..turns {
+            if let Some(frame) = poll_once(next.as_mut()).await {
+                return Poll::Ready(frame);
             }
             tokio::task::yield_now().await;
         }
-        panic!("expected a JSON-RPC message from MCP link, but none arrived within 800 yields");
+        Poll::Pending
     }
 
-    /// Reads the next message without advancing a paused Tokio clock, panicking on EOF.
+    fn observe(&mut self, message: Message) -> Message {
+        if let Message::Request(req) = &message
+            && req.method == "events.subscribe"
+        {
+            self.subscriptions.insert(req.id.clone());
+        }
+        message
+    }
+
+    async fn next_message(&mut self) -> Option<Message> {
+        match self.poll_message(800).await {
+            Poll::Ready(frame) => frame.map(|message| self.observe(message)),
+            Poll::Pending => panic!("expected a JSON-RPC message or EOF within 800 yields"),
+        }
+    }
+
     pub(crate) async fn read_message(&mut self) -> Message {
         self.next_message()
             .await
             .expect("engine stream closed unexpectedly")
     }
 
-    /// Polls briefly without advancing a paused clock; returns `None` if idle or closed.
-    pub(crate) async fn try_read_message(&mut self) -> Option<Message> {
-        for _ in 0..40 {
-            if let Some(outcome) = poll_once(Box::pin(self.lines.next_line())).await {
-                return outcome
-                    .expect("engine read error")
-                    .map(|line| serde_json::from_str(&line).expect("valid JSON-RPC message"));
-            }
-            tokio::task::yield_now().await;
-        }
-        None
-    }
-
-    /// Awaits the next message via standard `.await` (for real-clock or actor tests).
     pub(crate) async fn read_message_blocking(&mut self) -> Message {
-        read_json_message(&mut self.lines).await
+        let message = read_json_message(&mut self.lines).await;
+        self.observe(message)
     }
 
     /// Awaits the next JSON-RPC request via standard `.await`, skipping notifications.
@@ -353,65 +362,36 @@ impl FakeEngine {
     }
 
     pub(crate) async fn expect_cancel(&mut self, id: &RequestId) {
-        let Message::Notification(notif) = self.read_message().await else {
-            panic!("expected $/cancel notification");
-        };
-        assert_eq!(notif.method, "$/cancel");
-        let params = notif.params.expect("$/cancel params");
-        assert_eq!(params["id"], json!(id));
+        assert_eq!(cancel_id(self.read_message().await), *id);
     }
 
-    /// Waits for `$/cancel` targeting `expected_id`, skipping any cancellation
-    /// of the internal `events.subscribe` stream (`id = 2`).
-    pub(crate) async fn expect_cancel_ignoring_sub(&mut self, expected_id: &RequestId) {
+    pub(crate) async fn expect_cancel_ignoring_sub(&mut self, expected: &RequestId) {
         loop {
-            let msg = self
-                .next_message()
-                .await
-                .expect("$/cancel expected before EOF");
-            let Message::Notification(notif) = msg else {
-                panic!("expected $/cancel notification, got {msg:?}");
-            };
-            assert_eq!(notif.method, "$/cancel");
-            let id = notif.params.unwrap()["id"].clone();
-            if id == json!(2) && *expected_id != RequestId::Number(2) {
+            let id = cancel_id(self.read_message().await);
+            if !self.subscriptions.remove(&id) {
+                assert_eq!(id, *expected);
+                return;
+            }
+        }
+    }
+
+    /// The peer may still receive replenishment credits and cancellation
+    /// of subscriptions opened on this link.
+    pub(crate) async fn expect_eof(&mut self) {
+        while let Some(message) = self.next_message().await {
+            if matches!(&message, Message::Notification(n) if n.method == "$/credit") {
                 continue;
             }
-            assert_eq!(id, json!(expected_id));
-            return;
+            let id = cancel_id(message);
+            assert!(
+                self.subscriptions.remove(&id),
+                "unexpected cancellation of {id:?} before EOF"
+            );
         }
-    }
-
-    /// Waits for EOF on a paused clock, ignoring trailing `$/credit` and
-    /// `events.subscribe` (`id = 2`) cancellation frames.
-    pub(crate) async fn expect_eof(&mut self) {
-        for _ in 0..800 {
-            if let Some(outcome) = poll_once(Box::pin(self.lines.next_line())).await {
-                match outcome.expect("duplex read ok") {
-                    None => return,
-                    Some(line) => {
-                        let msg: Message = serde_json::from_str(&line).expect("valid json");
-                        if matches!(
-                            msg,
-                            Message::Notification(ref n)
-                                if n.method == "$/credit"
-                                    || (n.method == "$/cancel"
-                                        && n.params.as_ref().and_then(|p| p.get("id"))
-                                            == Some(&json!(2)))
-                        ) {
-                            continue;
-                        }
-                        panic!("expected EOF, got message: {msg:?}");
-                    }
-                }
-            }
-            tokio::task::yield_now().await;
-        }
-        panic!("expected peer EOF within 800 yields");
     }
 
     pub(crate) async fn assert_no_message(&mut self, context: &str) {
-        if let Some(msg) = self.try_read_message().await {
+        if let Poll::Ready(Some(msg)) = self.poll_message(40).await {
             panic!("expected no engine message ({context}), got {msg:?}");
         }
     }

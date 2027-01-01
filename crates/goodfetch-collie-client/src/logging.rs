@@ -91,7 +91,7 @@ pub fn engine_log_level() -> LogLevel {
         .into_iter()
         .filter_map(|told| {
             let level = level_of(told)?;
-            (level <= STATIC_MAX_LEVEL).then(|| (told, relayed("", level).kept()))
+            (level <= STATIC_MAX_LEVEL).then(|| (told, relayed("", level).metadata()))
         })
         .collect()
     });
@@ -262,14 +262,6 @@ fn relayed(target: &str, level: Level) -> &'static Relayed {
 
 struct Relayed {
     metadata: OnceLock<Metadata<'static>>,
-}
-
-impl Relayed {
-    fn kept(&'static self) -> &'static Metadata<'static> {
-        self.metadata
-            .get()
-            .expect("invariant: a relayed callsite's metadata is set before it is registered")
-    }
 }
 
 impl Callsite for Relayed {

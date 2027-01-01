@@ -67,6 +67,7 @@ compare = [
     "network",
     "pgo",
     "proving_ground",
+    "publication_inputs",
     "schema",
     "session",
     "stats",
@@ -116,7 +117,25 @@ pgo = ["competitor", "types", "workloads"]
 platform = ["backend", "competitor", "identity", "network", "types"]
 profiler = ["schema", "types"]
 proving_ground = ["network", "platform", "schema", "types"]
-publish = ["antibot_w8", "bricks", "calibration", "chrome", "compare", "competitor", "identity", "open_loop", "pgo", "stats", "trial_schema", "types", "validate", "views", "witness"]
+publication_inputs = ["calibration", "competitor"]
+publish = [
+    "antibot_w8",
+    "bricks",
+    "calibration",
+    "chrome",
+    "compare",
+    "competitor",
+    "identity",
+    "open_loop",
+    "pgo",
+    "publication_inputs",
+    "stats",
+    "trial_schema",
+    "types",
+    "validate",
+    "views",
+    "witness",
+]
 release_gate = ["calibration", "collie_actions", "competitor", "publish", "stats", "trial_schema", "types", "views"]
 runner = [
     "backend",

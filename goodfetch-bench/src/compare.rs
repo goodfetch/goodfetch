@@ -3961,7 +3961,7 @@ mod tests {
         )
         .unwrap();
         let program = dir.path().join("registry/parallel");
-        let digest = crate::publish::compute_competitor_config_digest(&program).unwrap();
+        let digest = crate::publication_inputs::compute_competitor_config_digest(&program).unwrap();
         assert_eq!(selection["configuration_digests"]["parallel"], digest);
         let matched: BTreeSet<_> = plan
             .claims

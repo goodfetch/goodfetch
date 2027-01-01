@@ -36,33 +36,54 @@ import {
 
 const script = fileURLToPath(new URL("./handled.ts", import.meta.url));
 const finishThenAbort = ["hello", "crawl.start", "run.finish", "run.abort"];
+const coldArgs = [
+  "--url=http://article.localhost/a",
+  "--settings={}",
+  "--run=cold",
+  "--dataset=pages",
+];
+const warmInput = `${JSON.stringify(coldJob())}\n{"type":"quit"}\n`;
 
-async function handledConnectionError(t, args) {
-  const { cwd, env } = await adapterTestEnv(t);
-  // Project loading precedes engine selection. A malformed project must
-  // not hide the deliberately missing engine in either CLI lifecycle.
-  writeFileSync(join(cwd, "goodfetch.toml"), "[invalid\n");
+async function handledTestEnv(t) {
+  const context = await adapterTestEnv(t);
+  // Both CLI lifecycles must ignore the working directory's project, even
+  // when the SDK would reject it before selecting an engine.
+  writeFileSync(join(context.cwd, "goodfetch.toml"), "[invalid\n");
+  return context;
+}
+
+function connectionFailure(args, options) {
   const probe = `
     import { pathToFileURL } from "node:url";
     try {
       await import(pathToFileURL(process.argv[1]));
-    } catch (error) {
-      process.stdout.write(error.code);
+    } catch ({ code, limit, details }) {
+      process.stdout.write(JSON.stringify({ code, limit, details }));
     }
   `;
-  return execFileSync(process.execPath, ["--input-type=module", "-e", probe, script, ...args], {
+  const line = execFileSync(
+    process.execPath,
+    ["--input-type=module", "-e", probe, script, ...args],
+    options,
+  );
+  return JSON.parse(line);
+}
+
+async function missingEngineCode(t, args) {
+  const { cwd, env } = await handledTestEnv(t);
+  return connectionFailure(args, {
     cwd,
     encoding: "utf8",
     env: { ...env, GOODFETCH_FOXHOUND_ENGINE_PATH: join(cwd, "absent-engine") },
-  });
+  }).code;
 }
 
 void test("a warm handled connection ignores the ambient project", async (t) => {
-  assert.equal(await handledConnectionError(t, ["--warm"]), "engine_not_found");
+  assert.equal(await missingEngineCode(t, ["--warm"]), "engine_not_found");
 });
 
 void test("a cold handled connection ignores the ambient project", async (t) => {
-  const error = await handledConnectionError(t, [
+  const error = await missingEngineCode(t, [
     "--url=http://article.localhost/sites/1/1",
     "--settings={}",
     "--run=cold",
@@ -71,67 +92,62 @@ void test("a cold handled connection ignores the ambient project", async (t) => 
   assert.equal(error, "engine_not_found");
 });
 
-for (const { mode, args, timeout } of [
-  { mode: "warm", args: ["--warm"], timeout: 90_000 },
-  {
-    mode: "cold",
-    args: ["--url=http://article.localhost/a", "--settings={}", "--run=cold", "--dataset=pages"],
-    timeout: 300_000,
-  },
+for (const { mode, args, input, timeout } of [
+  { mode: "warm", args: ["--warm"], input: warmInput, timeout: 500 },
+  { mode: "cold", args: coldArgs, timeout: 750 },
 ]) {
+  const matchedArgs = [...args, `--connect-timeout-ms=${timeout}`];
+
   void test(`a ${mode} handled job passes the matched deadline to the SDK hello`, async (t) => {
-    const { cwd, env } = await adapterTestEnv(t);
-    const sdk = new URL("../../../sdks/typescript/foxhound/src/index.ts", import.meta.url);
-    const probe = `
-      import { pathToFileURL } from "node:url";
-      import { mock } from "node:test";
-      import { Foxhound } from ${JSON.stringify(sdk.href)};
-      const stop = new Error("stop before connecting");
-      mock.method(Foxhound, "connect", (options) => {
-        process.stdout.write(JSON.stringify(options));
-        throw stop;
-      });
-      try {
-        await import(pathToFileURL(process.argv[1]));
-      } catch (error) {
-        if (error !== stop) throw error;
-      }
-    `;
-    const options = execFileSync(
-      process.execPath,
-      [
-        "--input-type=module",
-        "-e",
-        probe,
-        script,
-        ...args,
-        `--connect-timeout-ms=${String(timeout)}`,
-      ],
-      { cwd, env, encoding: "utf8" },
-    );
-    assert.deepEqual(JSON.parse(options), { project: null, timeout });
+    // Keep only the Foxhound hello expectation so the engine never answers it.
+    const { home, options } = await scriptedHandledClient(t, (steps) => steps.splice(1));
+
+    const failure = connectionFailure(matchedArgs, options);
+
+    assert.deepEqual(scriptedEngineClientMethods(home), ["hello"]);
+    assert.partialDeepStrictEqual(failure, {
+      code: "deadline_exceeded",
+      limit: { key: "timeout.connect", value: timeout, layer: "run", origin: "argument" },
+      details: { waited_for: "hello" },
+    });
+  });
+
+  void test(`a ${mode} Matched job starts a crawl when the engine answers hello`, async (t) => {
+    const { home, options } = await scriptedHandledClient(t, answerAbort);
+
+    const trial = handledTrial(matchedArgs, { ...options, input });
+
+    assert.deepEqual(scriptedEngineClientMethods(home), finishThenAbort);
+    assert.equal(trial.crawl_dispatched, true);
+    assert.equal(Object.hasOwn(trial, "teardown_error"), false);
   });
 }
 
-async function scriptedHandledClient(t) {
-  const { cwd, env, description } = await adapterTestEnv(t);
+function answerAbort(steps) {
+  steps.at(-1).reply = { result: finishedReport(coldJob()) };
+}
+
+async function scriptedHandledClient(t, prepareSteps) {
+  const { cwd, env, description } = await handledTestEnv(t);
   const attached = scriptedEngineEnv(
     { ...description, env },
     "foxhound",
     "run/foxhound-handled-finish-close-failed.json",
   );
+  if (prepareSteps) {
+    const path = join(description.home, "scripted-engine", "script.json");
+    const exchange = JSON.parse(readFileSync(path, "utf8"));
+    prepareSteps(exchange.steps);
+    writeFileSync(path, JSON.stringify(exchange));
+  }
   return {
     home: description.home,
     options: { cwd, env: attached, stdio: "pipe", timeout: 30_000, encoding: "utf8" },
   };
 }
 
-function coldTrial(options) {
-  const line = execFileSync(
-    process.execPath,
-    [script, "--url=http://article.localhost/a", "--settings={}", "--run=cold", "--dataset=pages"],
-    options,
-  );
+function handledTrial(args, options) {
+  const line = execFileSync(process.execPath, [script, ...args], options);
   assert.match(line, /^[^\n]+\n$/u);
   return JSON.parse(line);
 }
@@ -139,7 +155,7 @@ function coldTrial(options) {
 void test("a cold handled trial keeps its confirmed start when finish and close both fail", async (t) => {
   const { home, options } = await scriptedHandledClient(t);
 
-  const trial = coldTrial(options);
+  const trial = handledTrial(coldArgs, options);
 
   assert.deepEqual(scriptedEngineClientMethods(home), finishThenAbort);
   const replies = readFileSync(join(home, "scripted-engine", "record.jsonl"), "utf8")
@@ -163,14 +179,9 @@ void test("a cold handled trial keeps its confirmed start when finish and close 
 });
 
 void test("a failed cold finish with a clean close carries no teardown error", async (t) => {
-  const { home, options } = await scriptedHandledClient(t);
-  const path = join(home, "scripted-engine", "script.json");
-  const exchange = JSON.parse(readFileSync(path, "utf8"));
-  // Change only the abort reply in this test's copy of the script.
-  exchange.steps.at(-1).reply = { result: finishedReport(coldJob()) };
-  writeFileSync(path, JSON.stringify(exchange));
+  const { home, options } = await scriptedHandledClient(t, answerAbort);
 
-  const trial = coldTrial(options);
+  const trial = handledTrial(coldArgs, options);
 
   assert.deepEqual(scriptedEngineClientMethods(home), finishThenAbort);
   assertEmptyFailure(trial, true);
@@ -183,7 +194,7 @@ void test("a failed warm close exits unsuccessfully after the negative job reply
 
   const child = spawnSync(process.execPath, [script, "--warm"], {
     ...options,
-    input: `${JSON.stringify(coldJob())}\n{"type":"quit"}\n`,
+    input: warmInput,
   });
 
   assert.ifError(child.error);

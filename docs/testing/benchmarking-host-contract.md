@@ -96,6 +96,25 @@ HTTP worker limit, browser engine, viewport or sandbox. These cause `passed` to 
 even when the driver delivered the work. Passing validation alone confers no
 Standing. Pairing also requires the same workload and process lifecycle.
 
+For an action job, `controls` records the plan, timeout, guard mode and
+force flag sent to the driver. Ordinary Collie and Playwright validation
+uses guard-on. Puppeteer and its `puppeteer-stagehand` compatibility entry
+use guard-off and request forced dispatch. Read the driver's `collie_actions`
+summary alongside `action_witness`, the strict per-task verdict. The verdict
+remains available if the summary is missing. In the external guard-off
+smoke check, a duplicate-target violation on `/9` is allowed. A driver may
+also report success on the form on `/20` without producing the expected
+effect. In these cases the scenario can pass the smoke check while the
+strict verdict records the error and withholds eligibility to win.
+
+An unanswered job leaves `adapter_reported_browser_launch` null. An explicit
+false records a driver report of no launch. A closed warm session stops
+validation at the last attempted job. The report retains the checked jobs
+and their traffic even if shutdown fails. The controller gives each driver
+process a temporary directory through `TMPDIR`, `TMP` and `TEMP`, keeping any
+explicit settings in the manifest or profile. It removes its own directory
+after shutdown, including forced shutdown.
+
 `baseline-0` defaults to cold jobs because the required Collie page load
 has a compatible browser peer at that boundary. An explicit warm run
 retains unmatched observations as diagnostics. `compare` still defaults to
@@ -107,9 +126,13 @@ image and service checks apply to warmups and recorded container jobs.
 A failed warmup invalidates the block even if the next job succeeds.
 Replay checks the recorded warmup counts again. For a descriptive cell,
 the report retains the invalidation, the later response and the measured
-window. It withholds the completion estimate, interval, feasibility and
-delivery rate for the invalid cell. A failed job after valid preparation
-still counts against completion.
+window. Even one invalid active block makes the cell's feasibility
+unavailable and withholds its completion interval and per-result costs.
+Direct and replayed JSON omit `completion_rate`, `view1_raw.throughput_verified_per_sec`
+and `view1_raw.harmonic_mean_rate_per_sec`. The same rule omits
+`descriptive_delivery.completion_rate` and `descriptive_delivery.delivered_per_sec`
+for descriptive browser results. A failed job after valid preparation
+still counts against completion and can produce a measured rate of zero.
 An incompatible browser profile can warm its own descriptive row only
 when the site and client both confirm delivery.
 
@@ -292,8 +315,10 @@ the content verdict while excluding that attempt from comparative credit.
 
 The Node and Python adapter tests that launch processes use
 `goodfetch-test-env` to prepare a fresh home and a cleared child environment.
-From the workspace root, run `just _test-tools --tool test_env` and set
+From the workspace root, run
+`just _test-tools --tool test_env --tool scripted_engine` and set
 `GOODFETCH_TEST_TOOLS` to the absolute path of `target/test-tools.json`.
+The Foxhound SDK checks use the scripted engine for protocol replies.
 Use the frozen workspace and selected adapter installs. For browser tests,
 set `CHROME_BIN` to the canonical Chrome executable. Keep crash detection
 enabled during teardown.

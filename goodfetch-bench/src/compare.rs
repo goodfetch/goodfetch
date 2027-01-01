@@ -2335,16 +2335,7 @@ pub(crate) fn invalidate_mislabeled_lifecycle_records(
         for idx in indices {
             let rec = &mut cell_records[idx];
             rec.invalidation = rec.invalidation.combine(&breach);
-            rec.same_work_ok = false;
-            rec.oracle_ok = false;
-            rec.verified_results = 0;
-            match &mut rec.failed_reason {
-                Some(existing) => {
-                    existing.push_str("; ");
-                    existing.push_str(&detail);
-                }
-                None => rec.failed_reason = Some(detail.clone()),
-            }
+            invalidate_delivery(rec, &detail);
         }
     }
     any_invalidated
@@ -2381,10 +2372,7 @@ pub(crate) fn propagate_surviving_containers_to_records(
     for rec in records {
         if rec.product == product && rec.lifecycle == lifecycle {
             rec.surviving_children = rec.surviving_children.saturating_add(leaked_count);
-            rec.same_work_ok = false;
-            rec.oracle_ok = false;
-            rec.verified_results = 0;
-            append_failed_reason(&mut rec.failed_reason, reason);
+            invalidate_delivery(rec, reason);
         }
     }
 }
@@ -2411,6 +2399,16 @@ fn verify_and_propagate_surviving_containers(
             propagate_surviving_containers_to_records(records, product, lifecycle, 1, &reason);
         }
     }
+}
+
+fn invalidate_delivery(row: &mut Layer3TrialRecord, reason: &str) {
+    row.same_work_ok = false;
+    row.oracle_ok = false;
+    row.verified_results = 0;
+    if let Some(timing) = &mut row.delivery_timing {
+        timing.steady_rate_per_sec = None;
+    }
+    append_failed_reason(&mut row.failed_reason, reason);
 }
 
 fn append_failed_reason(slot: &mut Option<String>, addition: &str) {
@@ -2831,11 +2829,6 @@ fn build_trial_record_with_allocator(
     allocator_override: Option<&str>,
 ) -> Layer3TrialRecord {
     let w = evaluate_scenario_witnesses(arm_name, scenario, spec, exec, &evidence);
-    let delivery_timing = exec
-        .output
-        .as_ref()
-        .and_then(|o| o.delivery_timing)
-        .map(|timing| timing.with_verified_steady_rate(w.verified));
     let wall_ms = exec.usage.wall_seconds * 1000.0;
     let key = build_trial_pairing_key(
         req,
@@ -2854,7 +2847,13 @@ fn build_trial_record_with_allocator(
 
     let (container_violations, container_survivors) =
         evaluate_container_pod_contract(comp, exec, scenario);
-    let mut verified_results = w.verified;
+    // Preserve partial work. Full credit plus a contradicted success would
+    // make an adapter's bad total invalidate the entire publication.
+    let mut verified_results = if w.false_success > 0 && w.verified >= spec.expected_pages {
+        0
+    } else {
+        w.verified
+    };
     let mut same_work_ok = w.same_work_ok;
     let mut oracle_ok = w.oracle_ok;
     let mut failed_reason = resolve_trial_failed_reason(exec, w.verification_err);
@@ -2866,6 +2865,11 @@ fn build_trial_record_with_allocator(
         append_failed_reason(&mut failed_reason, &container_violations.join("; "));
     }
 
+    let delivery_timing = exec
+        .output
+        .as_ref()
+        .and_then(|o| o.delivery_timing)
+        .map(|timing| timing.with_verified_steady_rate(verified_results));
     let mut provenance = build_trial_provenance(
         spec,
         host,
@@ -6873,7 +6877,7 @@ done\n",
         (spec, exec, serde_json::json!({"requests": requests}))
     }
 
-    fn browser_pod(
+    fn fixture_pod(
         manifest: &crate::competitor::ContainerScaffoldManifest,
     ) -> crate::container_pod::ContainerPodEvidence {
         use crate::container_pod::{
@@ -6900,7 +6904,7 @@ done\n",
         let processes = u32::try_from(per_container.len()).unwrap();
         ContainerPodEvidence {
             deployment_shape: manifest.deployment_shape.clone(),
-            pod_name: "browser-fixture".into(),
+            pod_name: "fixture".into(),
             executable: manifest.executable.clone(),
             image_digest: manifest.image_digest.clone(),
             effective_options: manifest.effective_options.clone(),
@@ -6923,13 +6927,23 @@ done\n",
     fn browser_record(
         arm: &str,
         spec: &AdapterTrialSpec,
+        exec: AdapterTrialExecution,
+        observations: &serde_json::Value,
+    ) -> Layer3TrialRecord {
+        captured_record(arm, spec, exec, observations, None)
+    }
+
+    fn captured_record(
+        arm: &str,
+        spec: &AdapterTrialSpec,
         mut exec: AdapterTrialExecution,
         observations: &serde_json::Value,
+        answers: Option<&goodfetch_test_support::ArticleAnswers>,
     ) -> Layer3TrialRecord {
         let ws = default_workspace_root();
         let comp = load_competitor_dir(&default_registry_dir(&ws).join(arm), &ws).unwrap();
         if let Some(manifest) = &comp.manifest.container {
-            exec.output.as_mut().unwrap().container_pod = Some(browser_pod(manifest));
+            exec.output.as_mut().unwrap().container_pod = Some(fixture_pod(manifest));
         }
         let mut req = test_compare_request(ws, arm, &spec.scenario, spec.expected_pages, 91);
         req.lifecycle = exec.lifecycle;
@@ -6947,7 +6961,7 @@ done\n",
             spec,
             &exec,
             Some(observations),
-            None,
+            answers,
             &InvalidationState::Valid,
         )
     }
@@ -6979,26 +6993,112 @@ done\n",
         assert_eq!(row.witness_eligibility.is_eligible(), eligible);
     }
 
+    fn overstate_deliveries(exec: &mut AdapterTrialExecution) {
+        let reply = exec.output.as_mut().expect("two delivered items");
+        reply.pages_fetched = 3;
+        reply.delivery_timing = Some(crate::types::DeliveryTiming::from_milestones(
+            Some(20.0),
+            Some(80.0),
+            100.0,
+            3,
+        ));
+    }
+
+    fn assert_contradicted_job(row: &Layer3TrialRecord) {
+        assert!(row.witness_eligibility.is_eligible());
+        assert!(!row.oracle_ok && !row.same_work_ok);
+        assert!(row.failed_reason.is_some());
+        assert_eq!(row.false_success_count, 1);
+        assert_eq!(row.verified_results, 0);
+        let timing = row.delivery_timing.expect("retain the delivery window");
+        assert_eq!(timing.first_result_ms, Some(20.0));
+        assert_eq!(timing.last_consumed_ms, Some(80.0));
+        assert_eq!(timing.steady_rate_per_sec, None);
+    }
+
+    fn handled_articles(answers: &goodfetch_test_support::ArticleAnswers) -> AdapterTrialExecution {
+        handled_test_exec(handled_test_items(answers, false), Some(2))
+    }
+
+    fn extracted_articles(
+        answers: &goodfetch_test_support::ArticleAnswers,
+    ) -> AdapterTrialExecution {
+        make_extraction_exec(full_body_items_from_answers(answers))
+    }
+
+    #[rstest::rstest]
+    #[case::handled("handled", false, handled_articles)]
+    #[case::extraction("extraction", true, extracted_articles)]
+    fn overreported_articles_preserve_the_cost_without_full_credit(
+        #[case] scenario: &str,
+        #[case] extract: bool,
+        #[case] run: fn(&goodfetch_test_support::ArticleAnswers) -> AdapterTrialExecution,
+    ) {
+        let (answers, obs) = sample_extraction_answers_and_obs();
+        let spec = article_test_spec(scenario, extract);
+        let mut exec = run(&answers);
+        overstate_deliveries(&mut exec);
+        let row = captured_record("foxhound", &spec, exec, &obs, Some(&answers));
+        assert_contradicted_job(&row);
+    }
+
+    fn rendered_work() -> (AdapterTrialSpec, AdapterTrialExecution, serde_json::Value) {
+        let (mut spec, _, _) = browser_work();
+        spec.scenario = "rendered".into();
+        spec.seed_url = "http://rendered.localhost:8080/sites/2/1".into();
+        spec.expected_pages = 2;
+        let exec = rendered_warm_test_exec(2, 9101, "eng-1");
+        let obs = serde_json::json!({
+            "requests": [
+                test_observed_request(1, "rendered.localhost", "/sites/2/1", 200),
+                test_observed_request(2, "rendered.localhost", "/sites/2/2", 200)
+            ],
+            "unrecorded_requests": 0
+        });
+        (spec, exec, obs)
+    }
+
+    #[test]
+    fn leaked_containers_remove_the_verified_delivery_rate() {
+        let (answers, obs) = sample_extraction_answers_and_obs();
+        let spec = article_test_spec("extraction", true);
+        let mut exec = extracted_articles(&answers);
+        exec.output.as_mut().unwrap().delivery_timing = Some(
+            crate::types::DeliveryTiming::from_milestones(Some(20.0), Some(80.0), 100.0, 2),
+        );
+        let mut row = captured_record("firecrawl-local", &spec, exec, &obs, Some(&answers));
+        assert_eq!(row.verified_results, 2);
+        propagate_surviving_containers_to_records(
+            std::slice::from_mut(&mut row),
+            "firecrawl-local",
+            LifecycleKind::Cold,
+            1,
+            "container cleanup",
+        );
+        assert_eq!(row.surviving_children, 1);
+        assert_eq!(row.verified_results, 0);
+        assert_eq!(row.delivery_timing.unwrap().steady_rate_per_sec, None);
+    }
+
+    #[test]
+    fn overreported_rendered_job_preserves_the_cost_without_full_credit() {
+        let (spec, mut exec, obs) = rendered_work();
+        overstate_deliveries(&mut exec);
+        let row = browser_record("playwright", &spec, exec, &obs);
+        assert_contradicted_job(&row);
+    }
+
     fn alternative_browser_work(
         arm: &str,
         scenario: &str,
     ) -> (AdapterTrialSpec, AdapterTrialExecution, serde_json::Value) {
         use crate::types::{SandboxCondition, ViewportSize};
 
-        let (mut spec, mut exec, mut obs) = browser_work();
-        if scenario == "rendered" {
-            spec.scenario = "rendered".into();
-            spec.seed_url = "http://rendered.localhost:8080/sites/2/1".into();
-            spec.expected_pages = 2;
-            exec = rendered_warm_test_exec(2, 9101, "eng-1");
-            obs = serde_json::json!({
-                "requests": [
-                    test_observed_request(1, "rendered.localhost", "/sites/2/1", 200),
-                    test_observed_request(2, "rendered.localhost", "/sites/2/2", 200)
-                ],
-                "unrecorded_requests": 0
-            });
-        }
+        let (spec, mut exec, obs) = if scenario == "rendered" {
+            rendered_work()
+        } else {
+            browser_work()
+        };
         let output = exec.output.as_mut().expect("trial output");
         let life = output.rendered_lifetime.as_mut().expect("lifetime");
         life.chrome_version = None;
@@ -9152,6 +9252,9 @@ done\n",
         });
         let foxhound_job = |pid, label| {
             let mut exec = rendered_warm_test_exec(5, pid, label);
+            exec.output.as_mut().unwrap().delivery_timing = Some(
+                crate::types::DeliveryTiming::from_milestones(Some(20.0), Some(80.0), 100.0, 5),
+            );
             let life = exec
                 .output
                 .as_mut()
@@ -9213,7 +9316,18 @@ done\n",
             ),
         ];
         assert!(records[0].same_work_ok && records[1].same_work_ok);
+        assert!(
+            records[0]
+                .delivery_timing
+                .unwrap()
+                .steady_rate_per_sec
+                .is_some()
+        );
         assert!(invalidate_mislabeled_lifecycle_records(&mut records));
+        assert_eq!(
+            records[0].delivery_timing.unwrap().steady_rate_per_sec,
+            None
+        );
         assert!(!records[0].invalidation.is_valid() && !records[1].invalidation.is_valid());
         assert!(!records[0].same_work_ok && !records[1].same_work_ok);
         assert_eq!(records[0].verified_results, 0);

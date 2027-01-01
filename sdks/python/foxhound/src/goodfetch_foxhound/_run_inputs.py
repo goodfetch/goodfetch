@@ -35,6 +35,10 @@ if TYPE_CHECKING:
     from goodfetch_foxhound.generated.settings import CrawlSettings
 
 
+FINISH_TIMEOUT_SETTING = "timeout.run"
+STOP_TIMEOUT_SETTING = "timeout.close"
+
+
 def wire_model(model: BaseModel) -> dict[str, object]:
     """`model` as the wire spells it, a field left unset left out."""
     return model.model_dump(
@@ -48,7 +52,7 @@ def finish_params(
     """The Run lifetime bounds finish unless the caller supplied a timeout."""
     params = RunFinishParams(run_id=run_id)
     if not isinstance(timeout, NotGiven):
-        params.timeout = timeout_of(timeout, "timeout.run")
+        params.timeout = timeout_of(timeout, FINISH_TIMEOUT_SETTING)
     return params
 
 
@@ -61,7 +65,7 @@ def stop_params(
     """Stop has a close deadline and an optional expected Run instance."""
     params = RunStopParams(run_id=run_id)
     if not isinstance(timeout, NotGiven):
-        params.timeout = timeout_of(timeout, "timeout.close")
+        params.timeout = timeout_of(timeout, STOP_TIMEOUT_SETTING)
     if not isinstance(expected_instance, NotGiven):
         params.expected_instance = (
             None if expected_instance is None else RunInstance(expected_instance)

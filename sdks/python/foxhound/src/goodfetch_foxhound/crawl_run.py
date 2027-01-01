@@ -76,6 +76,8 @@ from goodfetch_foxhound._internal import (
     register_crawl_run,
 )
 from goodfetch_foxhound._run_inputs import (
+    FINISH_TIMEOUT_SETTING,
+    STOP_TIMEOUT_SETTING,
     async_prepare_run_inputs,
     finish_params,
     stop_params,
@@ -671,7 +673,7 @@ class AsyncCrawlRun(AsyncRun):
         warn_experimental("run.finish")
         params = finish_params(self._host.id, timeout)
         answer = await self._host.call(
-            "run.finish", params, timeout_setting="timeout.run"
+            "run.finish", params, timeout_setting=FINISH_TIMEOUT_SETTING
         )
         report = result_of(CrawlRunReport, answer)
         if self._workers is not None:
@@ -706,7 +708,7 @@ class AsyncCrawlRun(AsyncRun):
             expected_instance=_crawl_instance(expected_instance),
         )
         answer = await self._host.call(
-            "run.stop", params, timeout_setting="timeout.close"
+            "run.stop", params, timeout_setting=STOP_TIMEOUT_SETTING
         )
         report = result_of(CrawlRunReport, answer)
         if self._workers is not None:
@@ -1258,7 +1260,9 @@ class CrawlRun(Run):
         """
         warn_experimental("run.finish")
         params = finish_params(self._host.id, timeout)
-        answer = self._host.call("run.finish", params, timeout_setting="timeout.run")
+        answer = self._host.call(
+            "run.finish", params, timeout_setting=FINISH_TIMEOUT_SETTING
+        )
         return result_of(CrawlRunReport, answer)
 
     def stop(
@@ -1288,7 +1292,9 @@ class CrawlRun(Run):
             timeout,
             expected_instance=_crawl_instance(expected_instance),
         )
-        answer = self._host.call("run.stop", params, timeout_setting="timeout.close")
+        answer = self._host.call(
+            "run.stop", params, timeout_setting=STOP_TIMEOUT_SETTING
+        )
         return result_of(CrawlRunReport, answer)
 
     def report(self) -> CrawlRunReport:

@@ -34,6 +34,8 @@ from goodfetch_collie_client.run_view import AsyncRunView, RunView
 from goodfetch_collie_client.settings import settings_on_wire
 
 from goodfetch_foxhound._run_inputs import (
+    FINISH_TIMEOUT_SETTING,
+    STOP_TIMEOUT_SETTING,
     async_prepare_run_inputs,
     finish_params,
     stop_params,
@@ -434,7 +436,7 @@ class AsyncBatchRun(AsyncRun):
         warn_experimental("run.finish")
         params = finish_params(self._host.id, timeout)
         answer = await self._host.call(
-            "run.finish", params, timeout_setting="timeout.run"
+            "run.finish", params, timeout_setting=FINISH_TIMEOUT_SETTING
         )
         return result_of(CrawlRunReport, answer)
 
@@ -463,7 +465,7 @@ class AsyncBatchRun(AsyncRun):
             self._host.id, timeout, expected_instance=expected_instance
         )
         answer = await self._host.call(
-            "run.stop", params, timeout_setting="timeout.close"
+            "run.stop", params, timeout_setting=STOP_TIMEOUT_SETTING
         )
         return result_of(CrawlRunReport, answer)
 

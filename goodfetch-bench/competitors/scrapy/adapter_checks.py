@@ -292,9 +292,10 @@ class ScrapyAdapterTests(unittest.TestCase):
             ):
                 adapter.resolve_canonical_chrome({}, env={"CHROME_BIN": missing})
 
-    @unittest.skipUnless(os.environ.get("CHROME_BIN"), "requires canonical Chrome")
     def test_rendered_jobs_share_one_context_only_within_the_trial(self) -> None:
         """Check storage, viewport and actual Chrome identities on two warm jobs."""
+        if not os.environ.get("CHROME_BIN", "").strip():
+            self.fail("Set CHROME_BIN to the canonical Chrome executable")
         with _ReuseThreadingServer(("127.0.0.1", 0), _FixtureHandler) as server:
             thread = threading.Thread(target=server.serve_forever)
             thread.start()
@@ -343,6 +344,7 @@ class ScrapyAdapterTests(unittest.TestCase):
         for job in messages[1:]:
             result = job["result"]
             self.assertTrue(result["ok"], result)
+            self.assertNotIn("http_client", result)
             self.assertEqual(
                 [i["script_marker"] for i in result["items"]], ["fresh", "shared"]
             )

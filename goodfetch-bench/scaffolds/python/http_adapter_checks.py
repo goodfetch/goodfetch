@@ -17,6 +17,10 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 ADAPTER = Path.cwd().name
+if ADAPTER not in {"scrapy", "crawlee-py", "crawl4ai", "scrapling"}:
+    raise RuntimeError(f"Unsupported directory for HTTP adapter checks: {ADAPTER}")
+EXTRACTION = ADAPTER in {"scrapling", "crawl4ai"}
+SESSION_POOL = ADAPTER == "scrapling"
 # Linux loopback spans 127/8. A second address exposes clients that would
 # silently connect to 127.0.0.1 instead of the selected network peer.
 PEER = "127.0.0.2" if sys.platform.startswith("linux") else "127.0.0.1"
@@ -156,9 +160,9 @@ def trials(port: int) -> list[dict[str, Any]]:
     add("handled", "handled", "/article")
     add("handled-missing", "handled", "/status/404", host="article.localhost")
     add("handled-drop", "handled", "/drop", host="article.localhost")
-    if ADAPTER in {"scrapling", "crawl4ai"}:
+    if EXTRACTION:
         add("extraction", "extraction", "/article")
-    if ADAPTER == "scrapling":
+    if SESSION_POOL:
         add("fan", "raw", "/fan", 13)
     return messages
 
@@ -299,22 +303,24 @@ class HttpAdapterChecks(unittest.TestCase):
         self.assertEqual(timing["first_result_ms"], timing["last_consumed_ms"])
         self.assertLessEqual(timing["last_consumed_ms"], timing["close_completed_ms"])
 
-    @unittest.skipUnless(ADAPTER in {"scrapling", "crawl4ai"}, "no extraction arm")
-    def test_clean_text(self) -> None:
-        """Check actual text and title without article headings or advertisements."""
-        result = self.results["extraction"]
-        self.assertTrue(result.get("ok"), result)
-        item = result["items"][0]
-        self.assertEqual(item["format"], "text")
-        self.assertEqual(item["title"], "Oak & Co.")
-        self.assertEqual(item["main_text"], "\n\n".join(PARAGRAPHS))
+    if EXTRACTION:
 
-    @unittest.skipUnless(ADAPTER == "scrapling", "Scrapling session pool")
-    def test_transport_pool(self) -> None:
-        """Observe twelve simultaneous requests at the server without a timed run."""
-        result = self.results["fan"]
-        self.assertTrue(result.get("ok"), result)
-        self.assertFalse(Fixture.fan.broken)
+        def test_clean_text(self) -> None:
+            """Check text and title without article headings or advertisements."""
+            result = self.results["extraction"]
+            self.assertTrue(result.get("ok"), result)
+            item = result["items"][0]
+            self.assertEqual(item["format"], "text")
+            self.assertEqual(item["title"], "Oak & Co.")
+            self.assertEqual(item["main_text"], "\n\n".join(PARAGRAPHS))
+
+    if SESSION_POOL:
+
+        def test_transport_pool(self) -> None:
+            """Observe twelve concurrent requests without a timed run."""
+            result = self.results["fan"]
+            self.assertTrue(result.get("ok"), result)
+            self.assertFalse(Fixture.fan.broken)
 
 
 if __name__ == "__main__":

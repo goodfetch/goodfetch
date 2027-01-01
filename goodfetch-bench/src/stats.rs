@@ -2123,27 +2123,17 @@ pub fn exact_sign_flip_p(diffs: &[f64], hypotheses: usize, alpha: f64, seed: u64
         return None;
     }
     let t_obs = finite.iter().copied().sum::<f64>().abs();
-    let abs_scale = finite.iter().map(|d| d.abs()).sum::<f64>();
-    let eps = 64.0 * f64::EPSILON * abs_scale.max(1.0);
+    let eps = sign_flip_tolerance(&finite, 0.0);
     if t_obs <= eps {
         return Some(1.0);
     }
     let threshold = (t_obs - eps).max(0.0);
 
     if n <= EXACT_SIGN_FLIP_MAX_BLOCKS {
-        let mid = n / 2;
-        let left = all_signed_sums(&finite[..mid]);
-        let right = all_signed_sums(&finite[mid..]);
-        let mut count_ge = 0u64;
-        let mut j = right.len();
-        for &a in &left {
-            while j > 0 && a + right[j - 1] >= threshold {
-                j -= 1;
-            }
-            count_ge += (right.len() - j) as u64;
-        }
+        // Every pattern has an opposite, so either tail gives the same count.
+        let lower_tail = HalfSums::default().count_le(&finite, -threshold, |d| (-d, d));
         let total = 1u64 << n;
-        let extreme = (count_ge.saturating_mul(2)).clamp(2, total);
+        let extreme = lower_tail.saturating_mul(2).clamp(2, total);
         return Some(extreme as f64 / total as f64);
     }
 
@@ -2152,26 +2142,31 @@ pub fn exact_sign_flip_p(diffs: &[f64], hypotheses: usize, alpha: f64, seed: u64
     let mut extreme = 0usize;
     for _ in 0..resamples {
         let mut sum = 0.0_f64;
-        let mut idx = 0;
-        while idx < n {
-            let mut bits = rng.next_u64();
-            let chunk = (n - idx).min(64);
-            for _ in 0..chunk {
-                let d = finite[idx];
-                if (bits & 1) != 0 {
-                    sum += d;
-                } else {
-                    sum -= d;
-                }
-                bits >>= 1;
-                idx += 1;
-            }
+        for (d, positive) in sampled_signs(&finite, &mut rng) {
+            sum += if positive { d } else { -d };
         }
         if sum.abs() >= threshold {
             extreme += 1;
         }
     }
     Some((1 + extreme) as f64 / (1 + resamples) as f64)
+}
+
+fn sign_flip_tolerance(diffs: &[f64], shift: f64) -> f64 {
+    let scale = diffs.iter().map(|d| (d - shift).abs()).sum::<f64>();
+    64.0 * f64::EPSILON * scale.max(1.0)
+}
+
+/// One sign per block, least significant bit first. Each draw starts on a
+/// fresh word even if the previous draw used only part of its last word.
+fn sampled_signs(diffs: &[f64], rng: &mut ChaCha20Rng) -> impl Iterator<Item = (f64, bool)> {
+    diffs.chunks(64).flat_map(move |chunk| {
+        let signs = rng.next_u64();
+        chunk
+            .iter()
+            .enumerate()
+            .map(move |(bit, &d)| (d, signs & (1 << bit) != 0))
+    })
 }
 
 struct DecisionIntervals {
@@ -2268,89 +2263,77 @@ pub(crate) fn exact_inversion_target(n: usize, tail_alpha: f64) -> Option<u64> {
 
 fn exact_sign_flip_ci_exhaustive(diffs: &[f64], tail_alpha: f64) -> Option<(f64, f64)> {
     let target = exact_inversion_target(diffs.len(), tail_alpha)?;
-    let low = exact_sign_flip_lower_bound(diffs, target);
-    let neg: Vec<f64> = diffs.iter().map(|&d| -d).collect();
-    let high = -exact_sign_flip_lower_bound(&neg, target);
+    let min = diffs.iter().copied().fold(f64::INFINITY, f64::min);
+    let max = diffs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let span = max - min;
+    if span <= 1e-15 {
+        return Some((min, max));
+    }
+
+    // A nonempty subset has mean <= theta iff its sum after shifting by
+    // theta is <= 0. The target already includes the empty subset's tie.
+    let mut sums = HalfSums::default();
+    let mut lower_bound = |values: &[f64], start: f64, end: f64| {
+        let mut lo = start - span * 1e-12 - 1e-12;
+        let mut hi = end;
+        for _ in 0..56 {
+            let theta = f64::midpoint(lo, hi);
+            let tolerance = sign_flip_tolerance(values, theta);
+            if sums.count_le(values, tolerance, |d| (0.0, d - theta)) >= target {
+                hi = theta;
+            } else {
+                lo = theta;
+            }
+        }
+        hi.clamp(start, end)
+    };
+    let low = lower_bound(diffs, min, max);
+    let negated: Vec<_> = diffs.iter().map(|&d| -d).collect();
+    let high = -lower_bound(&negated, -max, -min);
     Some((low.min(high), low.max(high)))
 }
 
-fn exact_sign_flip_lower_bound(diffs: &[f64], target: u64) -> f64 {
-    let min_d = diffs.iter().copied().fold(f64::INFINITY, f64::min);
-    let max_d = diffs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    if (max_d - min_d).abs() <= 1e-15 {
-        return min_d;
-    }
-    let mid_idx = diffs.len() / 2;
-    let mut left_buf = Vec::with_capacity(1usize << mid_idx);
-    let mut right_buf = Vec::with_capacity(1usize << (diffs.len() - mid_idx));
-    let span = max_d - min_d;
-    let mut lo = min_d - span * 1e-12 - 1e-12;
-    let mut hi = max_d;
-    for _ in 0..56 {
-        let mid = f64::midpoint(lo, hi);
-        if count_shifted_subset_sums_le(diffs, mid, &mut left_buf, &mut right_buf) >= target {
-            hi = mid;
-        } else {
-            lo = mid;
-        }
-    }
-    hi.clamp(min_d, max_d)
+/// Meet-in-the-middle storage reused across both tails of an interval.
+#[derive(Default)]
+struct HalfSums {
+    left: Vec<f64>,
+    right: Vec<f64>,
 }
 
-fn count_shifted_subset_sums_le(
-    diffs: &[f64],
-    theta: f64,
-    left: &mut Vec<f64>,
-    right: &mut Vec<f64>,
-) -> u64 {
-    let mid = diffs.len() / 2;
-    fill_subset_sums_shifted(&diffs[..mid], theta, left);
-    fill_subset_sums_shifted(&diffs[mid..], theta, right);
-    let scale = diffs.iter().map(|d| (d - theta).abs()).sum::<f64>();
-    let eps = 64.0 * f64::EPSILON * scale.max(1.0);
-    let mut count = 0u64;
-    let mut j = right.len();
-    for &a in left.iter() {
-        while j > 0 && a + right[j - 1] > eps {
-            j -= 1;
+impl HalfSums {
+    /// Each value contributes one of two terms (either sign, or omit/include).
+    /// Enumerate each half separately to keep at most `2^10` sums per side.
+    fn count_le(&mut self, values: &[f64], limit: f64, terms: impl Fn(f64) -> (f64, f64)) -> u64 {
+        let (left, right) = values.split_at(values.len() / 2);
+        for (half, sums) in [(left, &mut self.left), (right, &mut self.right)] {
+            sums.clear();
+            sums.reserve(1 << half.len());
+            sums.push(0.0);
+            for &value in half {
+                let (a, b) = terms(value);
+                for i in 0..sums.len() {
+                    let base = sums[i];
+                    sums[i] = base + a;
+                    sums.push(base + b);
+                }
+            }
+            sums.sort_unstable_by(f64::total_cmp);
         }
-        count += j as u64;
-    }
-    count
-}
 
-fn all_signed_sums(slice: &[f64]) -> Vec<f64> {
-    let mut sums = Vec::with_capacity(1usize << slice.len());
-    sums.push(0.0);
-    for &d in slice {
-        let len = sums.len();
-        for i in 0..len {
-            let v = sums[i];
-            sums[i] = v - d;
-            sums.push(v + d);
+        // The eligible right prefix only shrinks as the left sum increases.
+        let mut count = 0u64;
+        let mut end = self.right.len();
+        for &a in &self.left {
+            while end > 0 && a + self.right[end - 1] > limit {
+                end -= 1;
+            }
+            if end == 0 {
+                break;
+            }
+            count += end as u64;
         }
+        count
     }
-    sums.sort_unstable_by(f64::total_cmp);
-    sums
-}
-
-fn fill_subset_sums_shifted(slice: &[f64], theta: f64, sums: &mut Vec<f64>) {
-    sums.clear();
-    sums.push(0.0);
-    for &d in slice {
-        let shifted = d - theta;
-        let len = sums.len();
-        for i in 0..len {
-            sums.push(sums[i] + shifted);
-        }
-    }
-    sums.sort_unstable_by(f64::total_cmp);
-}
-
-fn all_subset_sums_shifted(slice: &[f64], theta: f64) -> Vec<f64> {
-    let mut sums = Vec::with_capacity(1usize << slice.len());
-    fill_subset_sums_shifted(slice, theta, &mut sums);
-    sums
 }
 
 #[expect(
@@ -2358,23 +2341,15 @@ fn all_subset_sums_shifted(slice: &[f64], theta: f64) -> Vec<f64> {
     reason = "subset sizes stay small and convert cleanly to f64"
 )]
 fn mc_sign_flip_subset_means(diffs: &[f64], resamples: usize, seed: u64) -> Vec<f64> {
-    let n = diffs.len();
     let mut rng = rng_from_u64(seed ^ 0x9E37_79B9_7F4A_7C15);
     let mut means = Vec::with_capacity(resamples);
     for _ in 0..resamples {
         let mut sum = 0.0_f64;
         let mut count = 0usize;
-        let mut idx = 0;
-        while idx < n {
-            let mut bits = rng.next_u64();
-            let chunk = (n - idx).min(64);
-            for _ in 0..chunk {
-                if (bits & 1) != 0 {
-                    sum += diffs[idx];
-                    count += 1;
-                }
-                bits >>= 1;
-                idx += 1;
+        for (d, selected) in sampled_signs(diffs, &mut rng) {
+            if selected {
+                sum += d;
+                count += 1;
             }
         }
         if count > 0 {
@@ -2478,19 +2453,8 @@ pub fn exact_wilcoxon_signed_rank_p(diffs: &[f64]) -> Option<f64> {
     let total_rank = (n * (n + 1)) as f64 / 2.0;
     let w_obs = w_pos.min(total_rank - w_pos);
 
-    if n <= 20 {
-        let mid = n / 2;
-        let left = all_subset_sums_shifted(&ranks[..mid], 0.0);
-        let right = all_subset_sums_shifted(&ranks[mid..], 0.0);
-        let threshold = w_obs + 1e-9;
-        let mut extreme = 0u64;
-        let mut j = right.len();
-        for &a in &left {
-            while j > 0 && a + right[j - 1] > threshold {
-                j -= 1;
-            }
-            extreme += j as u64;
-        }
+    if n <= EXACT_SIGN_FLIP_MAX_BLOCKS {
+        let extreme = HalfSums::default().count_le(&ranks, w_obs + 1e-9, |rank| (0.0, rank));
         let total = 1u64 << n;
         let p = (2.0 * extreme as f64 / total as f64).min(1.0);
         return Some(p);
@@ -2786,6 +2750,31 @@ mod tests {
         let interval = sign_flip_inversion_ci(&[2.0; 21], 0.025, 1, 0.05, 0);
 
         assert_eq!(interval, Some((2.0, 2.0)));
+    }
+
+    // Place the nonzero differences on both sides of the 64-bit draw boundary.
+    const LONG_DIFFS: [f64; 65] = {
+        let mut diffs = [0.0; 65];
+        diffs[0] = 1.0;
+        diffs[63] = -2.0;
+        diffs[64] = 4.0;
+        diffs
+    };
+
+    #[test]
+    fn sampled_sign_flip_p_preserves_the_seeded_draws_across_words() {
+        // Of 9,999 draws with seed 42, only 2,472 give |sum| = 1.
+        // The other 7,527 reach the observed |sum| of 3.
+        let p = exact_sign_flip_p(&LONG_DIFFS, 1, 0.05, 42);
+        assert_eq!(p, Some(0.7528));
+    }
+
+    #[test]
+    fn sampled_interval_counts_selected_zero_differences_across_words() {
+        // In the independently seeded interval stream the 250th subset
+        // from each end includes 29 blocks, including the selected zeros.
+        let interval = sign_flip_inversion_ci(&LONG_DIFFS, 0.025, 1, 0.05, 42);
+        assert_eq!(interval, Some((-2.0 / 29.0, 5.0 / 29.0)));
     }
 
     #[test]

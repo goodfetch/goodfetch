@@ -856,8 +856,95 @@ fn build_failure_to_call_error(failure: BuildFailure, run_id: &RunId) -> CallErr
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use goodfetch_saved_file::unpack_bundle_to_folder;
+    use goodfetch_engine::run_state::RunStateOptions;
+    use goodfetch_engine::run_trace::CommittedWarcFile;
+    use goodfetch_engine::warc;
+    use goodfetch_protocol::foxhound::static_export::StaticExport;
+    use goodfetch_test_support::TestEnv;
+    use serde_json::{Value, json};
+    use sha2::{Digest as _, Sha256};
+
+    use crate::start::tests::{Reply, crawl, default_dependencies, run_file, run_folder, seeds};
+    use crate::warc::record_committed;
+
+    const RUN: &str = "static-export";
+
+    fn captures(responses: &[(&str, u16, &str, &[u8])]) -> warc::Writer<Vec<u8>> {
+        let mut writer = warc::Writer::new(Vec::new(), false);
+        let date = "2026-01-01T00:00:00Z".parse().unwrap();
+        for (index, &(path, status, mime, body)) in responses.iter().enumerate() {
+            writer
+                .write_response(&warc::ResponseRecord {
+                    record_id: &format!("urn:capture-{index}"),
+                    concurrent_to: None,
+                    target_uri: &format!("https://example.test/{path}"),
+                    date,
+                    status,
+                    headers: &[("content-type".to_owned(), mime.to_owned())],
+                    body,
+                    truncated: None,
+                })
+                .unwrap();
+        }
+        writer
+    }
+
+    /// Install the captures on a finished Run before a fresh engine takes the snapshot.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "synchronous fixture setup between two in-memory engine sessions"
+    )]
+    fn export(
+        env: &TestEnv,
+        captures: impl IntoIterator<Item = warc::Writer<Vec<u8>>>,
+        mut params: Value,
+    ) -> StaticExport {
+        let dependencies = || default_dependencies(env, RunStateOptions::default());
+        crawl(dependencies, async |client| {
+            let started = client
+                .call(
+                    "crawl.start",
+                    json!({"run_id": RUN, "seeds": seeds(1), "labels": {"page": {}}}),
+                    &mut |_| Reply::Records(Vec::new()),
+                )
+                .await;
+            assert_eq!(started["result"]["run_id"], RUN, "{started}");
+            let finished = client
+                .call("run.finish", json!({"run_id": RUN}), &mut |_| {
+                    Reply::Records(Vec::new())
+                })
+                .await;
+            assert_eq!(finished["result"]["lifecycle"], "finished", "{finished}");
+        });
+
+        let dir = run_folder(env, RUN).join("warc");
+        std::fs::create_dir_all(&dir).unwrap();
+        let files: Vec<_> = captures
+            .into_iter()
+            .enumerate()
+            .map(|(index, writer)| {
+                let sequence = u64::try_from(index).unwrap() + 1;
+                let filename = format!("captures-{sequence}.warc");
+                let bytes = writer.into_inner();
+                std::fs::write(dir.join(&filename), &bytes).unwrap();
+                CommittedWarcFile {
+                    sequence,
+                    filename,
+                    committed_length: u64::try_from(bytes.len()).unwrap(),
+                }
+            })
+            .collect();
+        record_committed(&run_file(env, RUN), &files).unwrap();
+
+        params["run_id"] = json!(RUN);
+        let mut reply = crawl(dependencies, async |client| {
+            client
+                .call("run.export_static", params, &mut |_| Reply::Silent)
+                .await
+        });
+        assert!(reply.get("error").is_none(), "{reply}");
+        serde_json::from_value(reply["result"].take()).unwrap()
+    }
 
     #[expect(
         clippy::disallowed_methods,
@@ -867,75 +954,48 @@ mod tests {
     fn build_export_reports_separate_source_and_rewritten_hashes_and_unpacks_bundle() {
         let html = b"<html><body><script>alert(1)</script><img src=\"/logo.png\"><img src=\"/gone.png\"></body></html>";
         let png = b"\x89PNG\r\n\x1a\nBODY";
-        let mut acc = SnapshotAccumulator::default();
-        acc.ingest_exchange(
-            "GET",
-            "https://example.test/",
-            200,
-            &[("content-type".to_owned(), "text/html".to_owned())],
-            Cow::Borrowed(html),
-            false,
-        );
-        acc.ingest_exchange(
-            "GET",
-            "https://example.test/logo.png",
-            200,
-            &[("content-type".to_owned(), "image/png".to_owned())],
-            Cow::Borrowed(png),
-            false,
-        );
-        acc.ingest_exchange(
-            "GET",
-            "https://example.test/secret",
-            403,
-            &[("content-type".to_owned(), "text/html".to_owned())],
-            Cow::Borrowed(b"forbidden"),
-            false,
-        );
-
-        let snapshot = acc.finish(2, 5, 1);
-        let work = CountedWork::default();
-        let run_id: RunId = serde_json::from_str("\"run-static-test\"").unwrap();
-        let built = build_export(
-            &run_id,
-            snapshot,
-            BuildOptions {
-                include_assets: true,
-                max_pages: None,
-                max_bytes: None,
-            },
-            &work,
-            &|| false,
-        )
-        .unwrap_or_else(|_| panic!("build_export should succeed"));
-
+        let env = TestEnv::new();
+        let out = env.folder().join("published");
+        let archive = captures(&[
+            ("", 200, "text/html", html),
+            ("logo.png", 200, "image/png", png),
+            ("secret", 403, "text/html", b"forbidden"),
+        ]);
+        let built = export(&env, [archive], json!({"path": out}));
+        assert!(built.written);
         assert_eq!(built.entry_point, "index.html");
         assert_eq!(built.files.len(), 2);
-
         let page = built
             .files
             .iter()
             .find(|f| f.local_path == "index.html")
             .unwrap();
-        assert_eq!(page.source_sha256, sha256_hex(html));
-
+        assert_eq!(
+            page.source_sha256,
+            "016caedd6aabecd3f33528f083095445065901cadff9153a7f3152597a62fa9c"
+        );
+        assert_ne!(page.source_sha256, page.rewritten_sha256);
         let logo = built
             .files
             .iter()
             .find(|f| f.url == "https://example.test/logo.png")
             .unwrap();
-        assert_eq!(logo.source_sha256, sha256_hex(png));
+        assert_eq!(
+            logo.source_sha256,
+            "c20afeb8f0757cbb43ad0b3b46deda23f9c1337f1006a0221e62af2ddc8d6b55"
+        );
         assert_eq!(logo.source_sha256, logo.rewritten_sha256);
 
-        let env = goodfetch_test_support::TestEnv::new();
-        let out = env.folder().join("published");
-        let mut cursor = Cursor::new(&built.bundle_bytes);
-        unpack_bundle_to_folder(&mut cursor, &out, &|| false).unwrap();
-
-        let manifest_bytes = std::fs::read(out.join("manifest.json")).unwrap();
-        assert_eq!(sha256_hex(&manifest_bytes), built.manifest_sha256);
+        let manifest = std::fs::read(out.join("manifest.json")).unwrap();
+        assert_eq!(
+            format!("{:x}", Sha256::digest(manifest)),
+            built.manifest_sha256
+        );
         let index_html = std::fs::read_to_string(out.join("index.html")).unwrap();
-        assert_eq!(page.rewritten_sha256, sha256_hex(index_html.as_bytes()));
+        assert_eq!(
+            page.rewritten_sha256,
+            format!("{:x}", Sha256::digest(index_html.as_bytes()))
+        );
         assert_eq!(std::fs::read(out.join(&logo.local_path)).unwrap(), png);
         assert!(!index_html.contains("<script"));
         assert!(index_html.contains("assets/example.test/logo.png"));
@@ -944,35 +1004,17 @@ mod tests {
 
     #[test]
     fn static_export_reserves_room_for_pages_and_skips_assets_that_do_not_fit() {
-        let mut captures = SnapshotAccumulator::default();
-        for (path, mime, body) in [
-            ("large.png", "image/png", "abc"),
-            ("first", "text/html", "<p>A</p>"),
-            ("second", "text/html", "B"),
-            ("small.png", "image/png", "xy"),
-        ] {
-            captures.ingest_exchange(
-                "GET",
-                &format!("https://example.test/{path}"),
-                200,
-                &[("content-type".to_owned(), mime.to_owned())],
-                Cow::Borrowed(body.as_bytes()),
-                false,
-            );
-        }
-        let built = build_export(
-            &serde_json::from_str("\"run-bounded\"").unwrap(),
-            captures.finish(1, 4, 1),
-            BuildOptions {
-                include_assets: true,
-                max_pages: Some(1),
-                max_bytes: Some(10),
-            },
-            &CountedWork::default(),
-            &|| false,
-        )
-        .unwrap_or_else(|_| panic!("bounded export should succeed"));
-
+        let archive = captures(&[
+            ("large.png", 200, "image/png", b"abc"),
+            ("first", 200, "text/html", b"<p>A</p>"),
+            ("second", 200, "text/html", b"B"),
+            ("small.png", 200, "image/png", b"xy"),
+        ]);
+        let built = export(
+            &TestEnv::new(),
+            [archive],
+            json!({"max_pages": 1, "max_bytes": 10}),
+        );
         let urls: Vec<_> = built.files.iter().map(|file| file.url.as_str()).collect();
         assert_eq!(
             urls,
@@ -983,23 +1025,8 @@ mod tests {
         );
     }
 
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "synchronous test of committed WARC files across a rollover"
-    )]
     #[test]
     fn head_response_after_get_does_not_overwrite_captured_body() {
-        let env = goodfetch_test_support::TestEnv::new();
-        let commit = |sequence, writer: warc::Writer<Vec<u8>>| {
-            let filename = format!("captures-{sequence}.warc");
-            let bytes = writer.into_inner();
-            std::fs::write(env.folder().join(&filename), &bytes).unwrap();
-            CommittedWarcFile {
-                sequence,
-                filename,
-                committed_length: u64::try_from(bytes.len()).unwrap(),
-            }
-        };
         let date = "2026-01-01T00:00:00Z".parse().unwrap();
         let target_uri = "https://example.test/";
         let response = warc::ResponseRecord {
@@ -1049,27 +1076,18 @@ mod tests {
         };
         second.write_revisit(&revisit).unwrap();
 
-        let snapshot = load_snapshot(
-            SnapshotPlan {
-                run_epoch: 1,
-                warc_folder: env.folder().to_path_buf(),
-                warc_files: vec![commit(1, first), commit(2, second)],
-                recorded: Vec::new(),
-            },
-            &|| false,
-        )
-        .unwrap();
-        let captures: Vec<_> = snapshot
-            .items
+        let result = export(&TestEnv::new(), [first, second], json!({}));
+        assert_eq!(result.captured_files, 2);
+        assert_eq!(result.snapshot_sequence, 2);
+        let full_body = "0881b2725398359d6b3d468b6873eaff9dcb1b16166f4d8ab1af16d6c4c7e430";
+        let sources: Vec<_> = result
+            .files
             .iter()
-            .map(|item| (item.url.as_str(), item.raw_body.as_slice()))
+            .map(|file| (file.url.as_str(), file.source_sha256.as_str()))
             .collect();
         assert_eq!(
-            captures,
-            [
-                (target_uri, response.body),
-                (revisit.target_uri, response.body)
-            ]
+            sources,
+            [(target_uri, full_body), (revisit.target_uri, full_body)]
         );
     }
 }

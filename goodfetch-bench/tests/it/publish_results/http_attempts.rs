@@ -461,7 +461,7 @@ fn published_unprimed_job_uses_a_frozen_zero_warmup_plan() {
 
     let published = publish_run_with_git(&request, &git).unwrap();
 
-    assert!(published.summary.standings.is_empty());
+    assert_eq!(published.summary.standings, []);
     let cell = &published.summary.cells[0];
     assert!(cell.completion_ci95.is_some());
     let view = cell.views.as_ref().unwrap();

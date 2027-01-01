@@ -129,16 +129,11 @@ pub fn read_process_start_identity(pid: u32) -> Option<ProcessStartIdentity> {
     #[cfg(target_os = "linux")]
     {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        let start_time_ticks = parse_linux_proc_stat_start_time(&stat);
-        let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-        Some(ProcessStartIdentity {
+        Some(identity_from_stat(
+            std::path::Path::new("/proc"),
             pid,
-            start_time_ticks,
-            boot_id,
-        })
+            &stat,
+        ))
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -147,6 +142,24 @@ pub fn read_process_start_identity(pid: u32) -> Option<ProcessStartIdentity> {
             start_time_ticks: None,
             boot_id: None,
         })
+    }
+}
+
+/// Use the same stat snapshot for start time and any caller-side parent check.
+#[cfg(target_os = "linux")]
+pub(crate) fn identity_from_stat(
+    proc_root: &std::path::Path,
+    pid: u32,
+    stat: &str,
+) -> ProcessStartIdentity {
+    let boot_id = std::fs::read_to_string(proc_root.join("sys/kernel/random/boot_id"))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    ProcessStartIdentity {
+        pid,
+        start_time_ticks: parse_linux_proc_stat_start_time(stat),
+        boot_id,
     }
 }
 

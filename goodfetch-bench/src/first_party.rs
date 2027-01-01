@@ -1108,6 +1108,7 @@ struct PreparedFoxhoundTrial {
 // result. A failed RPC can still have applied the crawl's settings.
 struct FoxhoundTrial {
     started: Instant,
+    engine_pid: u32,
     http_client: Option<Box<HttpClientEvidence>>,
 }
 
@@ -1117,6 +1118,9 @@ impl FoxhoundTrial {
         let native_http = crate::types::is_http_scenario(scenario);
         Self {
             started: Instant::now(),
+            // A Linked engine runs in the driver. Attached transports replace
+            // this with the spawned engine's PID before the first RPC.
+            engine_pid: std::process::id(),
             http_client: native_http.then(|| {
                 Box::new(HttpClientEvidence {
                     // Counts describe outcomes. Usage can charge an unsent
@@ -1249,6 +1253,7 @@ impl FoxhoundWarmRunner {
         let attached = self.attached.as_mut().expect("invariant: opened above");
         let eng_proc = attached.engine_process.clone();
         let eng_id = attached.engine_instance_id.clone();
+        trial.engine_pid = eng_proc.pid;
         let res = attached.runtime.block_on(foxhound_rpc::on_session(
             &mut attached.lines,
             &mut attached.writer,
@@ -2194,8 +2199,10 @@ where
     F: FnOnce(tokio::process::ChildStdout, tokio::process::ChildStdin) -> Fut,
     Fut: std::future::Future<Output = Result<T, MicroError>>,
 {
-    run_attached_engine_with_identity(bin, home_dir, browsers_path, label, drive)
-        .map(|run| run.value)
+    run_attached_engine_with_identity(bin, home_dir, browsers_path, label, |stdout, stdin, _| {
+        drive(stdout, stdin)
+    })
+    .map(|run| run.value)
 }
 
 struct SpawnedAttachedEngine {
@@ -2287,13 +2294,13 @@ fn run_attached_engine_with_identity<T, F, Fut>(
     drive: F,
 ) -> Result<AttachedEngineOutcome<T>, MicroError>
 where
-    F: FnOnce(tokio::process::ChildStdout, tokio::process::ChildStdin) -> Fut,
+    F: FnOnce(tokio::process::ChildStdout, tokio::process::ChildStdin, u32) -> Fut,
     Fut: std::future::Future<Output = Result<T, MicroError>>,
 {
     let runtime = build_foxhound_runtime(label)?;
     runtime.block_on(async {
         let mut spawned = spawn_attached_engine_child(bin, home_dir, browsers_path, label)?;
-        let outcome = drive(spawned.stdout, spawned.stdin).await;
+        let outcome = drive(spawned.stdout, spawned.stdin, spawned.identity.pid).await;
         if outcome.is_err() {
             let _ = spawned.child.kill().await;
         }
@@ -2529,7 +2536,8 @@ fn run_foxhound_attached_crawl_with_mode(
         home_dir,
         browsers_path,
         label,
-        |stdout, stdin| {
+        |stdout, stdin, engine_pid| {
+            trial.engine_pid = engine_pid;
             foxhound_rpc::cold(stdout, stdin, start_url, settings, drain_mode, trial, label)
         },
     )
@@ -2622,7 +2630,11 @@ mod foxhound_rpc {
         let params = json!({ "run_id": run_id });
         let finish = rpc_call(lines, writer, finish_id, "run.finish", &params, label);
         let (finish, browser) = if drain_mode == FoxhoundCrawlDrainMode::RenderedMarker {
-            BrowserObservation::during(finish, BrowserObservation::capture).await
+            let engine_pid = trial.engine_pid;
+            BrowserObservation::during(finish, move |owner| {
+                BrowserObservation::capture(owner, engine_pid)
+            })
+            .await
         } else {
             (finish.await, BrowserObservation::default())
         };
@@ -2944,11 +2956,13 @@ fn execute_collie_browser(
     let mut settings = row.run_settings_json(&site_ip);
     settings["browser"]["viewport"] = json!(requested_viewport_from_spec(spec)?);
     let driver = current_driver_process_identity();
-    let consume = async |delivery| {
-        let browser = BrowserObservation::snapshot().await;
-        let item = collie_browser_item(delivery, &browser);
-        let first = started.elapsed().as_secs_f64() * 1000.0;
-        (item, first, browser)
+    let consume = |engine_pid| {
+        async move |delivery| {
+            let browser = BrowserObservation::snapshot(engine_pid).await;
+            let item = collie_browser_item(delivery, &browser);
+            let first = started.elapsed().as_secs_f64() * 1000.0;
+            (item, first, browser)
+        }
     };
     let ((item, first, browser), engine_process, digests) = if let Some(shipped_bin) =
         spec_shipped_bin(spec, label)?
@@ -2958,7 +2972,7 @@ fn execute_collie_browser(
             home.path(),
             Some(&browsers_root),
             label,
-            |stdout, stdin| {
+            |stdout, stdin, engine_pid| {
                 drive_collie_jsonrpc(
                     stdout,
                     stdin,
@@ -2966,7 +2980,7 @@ fn execute_collie_browser(
                     &settings,
                     label,
                     ColliePageRead::BrowserDom,
-                    consume,
+                    consume(engine_pid),
                 )
             },
         )?;
@@ -2987,7 +3001,7 @@ fn execute_collie_browser(
                     &settings,
                     label,
                     ColliePageRead::BrowserDom,
-                    consume,
+                    consume(driver.pid),
                 )
             },
         )?;

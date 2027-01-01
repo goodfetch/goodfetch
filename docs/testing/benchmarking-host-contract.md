@@ -100,6 +100,15 @@ HTTP worker limit, browser engine, viewport or sandbox. These cause `passed` to 
 even when the driver delivered the work. Passing validation alone confers no
 Standing. Pairing also requires the same workload and process lifecycle.
 
+On Linux, Collie samples Chromium while the page is open. Foxhound keeps
+the first nonempty sample during the crawl's finish call, with a final
+check if it found none. Each recorded root must be a direct child of the
+Linked or Attached engine with the local launch pipe and profile arguments.
+The sample excludes version probes and browser subprocesses, including a
+child that briefly inherits its parent's arguments. It can contain several
+independent roots. The process target describes the settings. A sample
+cannot establish the total launches or assign every page to a process.
+
 For an action job, `controls` records the plan, timeout, guard mode and
 force flag sent to the driver. Ordinary Collie and Playwright validation
 uses guard-on. Puppeteer and its `puppeteer-stagehand` compatibility entry

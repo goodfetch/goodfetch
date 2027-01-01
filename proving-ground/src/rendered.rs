@@ -19,12 +19,14 @@ use serde_json::json;
 
 use crate::exchange::{Reply, Request};
 use crate::generator;
+use crate::route::{NumberedId, canonical_number};
 use crate::task::{Expected, Kind, Record, Task};
 
 /// The host name the family is served on.
 pub(crate) const HOST: &str = "rendered.test";
 
 const FAMILY: &str = "rendered";
+const ITEM_ID: NumberedId = NumberedId::new("I-", 4);
 
 const FEED_PAGES: u64 = 4;
 const ITEMS_PER_PAGE: u64 = 6;
@@ -157,7 +159,7 @@ fn item(seed: u64, number: u64) -> Item {
     };
     let cents = 100 + generator::below(seed, &[FAMILY_PLACE, number, PRICE_PLACE], 99_900);
     Item {
-        id: item_id(number),
+        id: ITEM_ID.format(number),
         name: format!(
             "{} {}",
             ADJECTIVES[draw(ADJECTIVE_PLACE, ADJECTIVES.len())],
@@ -172,23 +174,9 @@ fn item(seed: u64, number: u64) -> Item {
     }
 }
 
-fn item_id(number: u64) -> String {
-    format!("I-{number:04}")
-}
-
 /// The item number an ID such as `I-0001` names, if the family has it.
 fn item_number(id: &str) -> Option<u64> {
-    let digits = id.strip_prefix("I-")?;
-    let number = digits.parse::<u64>().ok()?;
-    (digits.len() == 4 && digits.bytes().all(|byte| byte.is_ascii_digit()))
-        .then_some(number)
-        .filter(|number| (1..=ITEMS).contains(number))
-}
-
-/// A number written without a sign or leading zeros, so each page has one URL.
-fn canonical_number(text: &str) -> Option<u64> {
-    let number = text.parse::<u64>().ok()?;
-    (number.to_string() == text).then_some(number)
+    ITEM_ID.parse(id, 1..=ITEMS)
 }
 
 /// Answers a request on the family's host name.
@@ -235,7 +223,7 @@ pub(crate) fn respond(seed: u64, request: &Request<'_>) -> Reply {
             None => (rest, false),
         };
         return match (item_number(id), details) {
-            (Some(number), false) => Reply::html(item_page(&item_id(number))),
+            (Some(number), false) => Reply::html(item_page(&ITEM_ID.format(number))),
             (Some(number), true) => Reply::html(details_page(&item(seed, number).description)),
             (None, _) => Reply::not_found(),
         };
@@ -305,7 +293,7 @@ pub(crate) fn tasks(seed: u64, port: Option<u16>) -> Vec<Task> {
             2,
             port,
             Kind::Extract,
-            &format!("/items/{}", item_id(extracted)),
+            &format!("/items/{}", ITEM_ID.format(extracted)),
             "Extract the item this page shows once its scripts have run, as one \
                 Record with the fields `id`, `name` (in the page's shadow root), `price` and \
                 `description` (in the page's frame).",

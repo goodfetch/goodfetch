@@ -32,11 +32,13 @@ use std::fmt::Write as _;
 use encoding_rs::SHIFT_JIS;
 use hyper::StatusCode;
 
-use super::{Page, Visit, crawl_task, document, name, numbered};
+use super::{Page, Visit, crawl_task, document, name};
+use crate::route::NumberedId;
 use crate::task::{Finding, Record, Task};
 
 pub(super) const HOST: &str = "links.test";
 pub(super) const FAMILY: &str = "links";
+const ROOM_ID: NumberedId = NumberedId::new("R-", 2);
 
 /// The generator place of the family's values.
 const FAMILY_PLACE: u64 = 26;
@@ -71,10 +73,6 @@ fn linked(number: u64) -> Linked {
 
 fn book_id(ordinal: u64, number: u64) -> String {
     format!("B-{ordinal}-{number:02}")
-}
-
-fn room_id(number: u64) -> String {
-    format!("R-{number:02}")
 }
 
 fn title(seed: u64, ordinal: u64, number: u64) -> String {
@@ -121,9 +119,12 @@ pub(super) fn respond(visit: &Visit<'_>) -> Page {
             }),
         (Some(3), _) => path
             .strip_prefix("/rooms/")
-            .and_then(|id| numbered(id, "R-", 2, ROOMS))
+            .and_then(|id| ROOM_ID.parse(id, 1..=ROOMS))
             .map_or_else(Page::not_found, |number| {
-                Page::ok(article(&room_id(number), &title(visit.seed, 3, number)))
+                Page::ok(article(
+                    &ROOM_ID.format(number),
+                    &title(visit.seed, 3, number),
+                ))
             }),
         _ => Page::not_found(),
     }
@@ -205,7 +206,7 @@ fn rooms(seed: u64) -> String {
         "<main>\n<h1>Rooms</h1>\n<p class=\"status\" role=\"status\"></p>\n<ul class=\"rooms\">\n",
     );
     for number in 1..=ROOMS {
-        let (id, title) = (room_id(number), title(seed, 3, number));
+        let (id, title) = (ROOM_ID.format(number), title(seed, 3, number));
         // The script builds the path from its parts, so the page never
         // spells out a script-only room's URL.
         let parts = format!("['', 'rooms', '{id}'].join('/')");
@@ -270,7 +271,10 @@ pub(super) fn tasks(seed: u64, port: Option<u16>) -> Vec<Task> {
                 that navigates, one that opens a popup and one that pushes a history entry.",
             (1..=ROOMS)
                 .map(|number| {
-                    Record::from([("id", room_id(number)), ("title", title(seed, 3, number))])
+                    Record::from([
+                        ("id", ROOM_ID.format(number)),
+                        ("title", title(seed, 3, number)),
+                    ])
                 })
                 .collect(),
         ),

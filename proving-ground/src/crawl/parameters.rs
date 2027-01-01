@@ -9,12 +9,14 @@
 
 use std::fmt::Write as _;
 
-use super::{Page, Visit, canonical_number, crawl_task, document, name, numbered};
+use super::{Page, Visit, canonical_number, crawl_task, document, name};
 use crate::generator;
+use crate::route::NumberedId;
 use crate::task::{Record, Task};
 
 pub(super) const HOST: &str = "parameters.test";
 pub(super) const FAMILY: &str = "parameters";
+const PRODUCT_ID: NumberedId = NumberedId::new("P-", 4);
 
 /// The generator places of the family's values.
 const FAMILY_PLACE: u64 = 24;
@@ -26,10 +28,6 @@ const LISTING_PAGES: u64 = 4;
 const PER_PAGE: u64 = 12;
 const PRODUCTS: u64 = LISTING_PAGES * PER_PAGE;
 const COLOURS: [&str; 3] = ["Ivory", "Slate", "Coral"];
-
-fn product_id(number: u64) -> String {
-    format!("P-{number:04}")
-}
 
 /// How many colours product `number` comes in: one on the first listing
 /// page, and one, two or three further on, one product in three for sure.
@@ -61,7 +59,7 @@ fn sku(seed: u64, number: u64, colour: u64) -> Sku {
     let colour_name = COLOURS[usize::try_from(colour - 1).expect("invariant: a colour below 4")];
     let cents = 100 + generator::below(seed, &[FAMILY_PLACE, number, PRICE_PLACE, colour], 99_900);
     Sku {
-        id: format!("{}-{colour}", product_id(number)),
+        id: format!("{}-{colour}", PRODUCT_ID.format(number)),
         name: format!("{}, {colour_name}", name(seed, &[FAMILY_PLACE, number])),
         price: format!("{}.{:02}", cents / 100, cents % 100),
     }
@@ -83,7 +81,7 @@ pub(super) fn respond(visit: &Visit<'_>) -> Page {
         "/product" => {
             let number = request
                 .parameter("id")
-                .and_then(|id| numbered(id, "P-", 4, PRODUCTS));
+                .and_then(|id| PRODUCT_ID.parse(id, 1..=PRODUCTS));
             let colour = request
                 .parameter("colour")
                 .map_or(Some(1), canonical_number);
@@ -108,7 +106,7 @@ fn listing(seed: u64, page: u64) -> String {
         "<main>\n<h1>Products, page {page} of {LISTING_PAGES}</h1>\n<ul class=\"products\">\n"
     );
     for number in (page - 1) * PER_PAGE + 1..=page * PER_PAGE {
-        let id = product_id(number);
+        let id = PRODUCT_ID.format(number);
         write!(
             body,
             "<li class=\"product\">{}",

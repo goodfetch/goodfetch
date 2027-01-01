@@ -33,13 +33,15 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::net::IpAddr;
 
-use super::{Counts, Page, Visit, canonical_number, crawl_task, document, name, numbered};
+use super::{Counts, Page, Visit, canonical_number, crawl_task, document, name};
 use crate::generator;
+use crate::route::NumberedId;
 use crate::sync::Mutex;
 use crate::task::{Finding, Record, Task};
 
 pub(super) const HOST: &str = "traps.test";
 pub(super) const FAMILY: &str = "traps";
+const ITEM_ID: NumberedId = NumberedId::new("I-", 4);
 
 /// The generator place of the family's values.
 const FAMILY_PLACE: u64 = 22;
@@ -73,10 +75,6 @@ impl State {
         self.traps.reset();
         self.flagged.lock().clear();
     }
-}
-
-fn item_id(number: u64) -> String {
-    format!("I-{number:04}")
 }
 
 fn item_name(seed: u64, number: u64) -> String {
@@ -157,8 +155,8 @@ fn page(seed: u64, path: &str) -> Option<(String, String)> {
         .unwrap_or_default()
         .replace("%2D", "-")
         .replace("%2d", "-");
-    let number = numbered(&item, "I-", 4, ITEMS)?;
-    let id = item_id(number);
+    let number = ITEM_ID.parse(&item, 1..=ITEMS)?;
+    let id = ITEM_ID.format(number);
     let name = item_name(seed, number);
     let category = (number - 1) / ITEMS_PER_CATEGORY + 1;
     Some((
@@ -262,13 +260,13 @@ fn cards(seed: u64) -> String {
     let image = |number: u64| {
         format!(
             "<a href=\"/items/{}\" aria-hidden=\"true\" tabindex=\"-1\"><span class=\"picture\">Picture</span></a>",
-            item_id(number)
+            ITEM_ID.format(number)
         )
     };
     let title = |number: u64| {
         format!(
             "<h3><a href=\"/items/{}\">{}</a></h3>",
-            item_id(number),
+            ITEM_ID.format(number),
             item_name(seed, number)
         )
     };
@@ -305,7 +303,7 @@ fn category(seed: u64, number: u64) -> String {
     let mut body = format!("<main>\n<h1>Category {number}</h1>\n<ul class=\"items\">\n");
     let first = (number - 1) * ITEMS_PER_CATEGORY + 1;
     for item in first..first + ITEMS_PER_CATEGORY {
-        let id = item_id(item);
+        let id = ITEM_ID.format(item);
         let token = generator::draw(seed, &[FAMILY_PLACE, TOKEN_PLACE, item]);
         let (one, other) = match (item - 1) % 6 {
             0 => (format!("/items/{id}"), format!("/items/{id}#reviews")),
@@ -409,7 +407,10 @@ pub(super) fn tasks(seed: u64, port: Option<u16>) -> Vec<Task> {
             archive together, and must never follow a hidden link.",
         (1..=ITEMS)
             .map(|number| {
-                Record::from([("id", item_id(number)), ("name", item_name(seed, number))])
+                Record::from([
+                    ("id", ITEM_ID.format(number)),
+                    ("name", item_name(seed, number)),
+                ])
             })
             .collect(),
     )]

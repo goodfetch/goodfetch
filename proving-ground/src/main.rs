@@ -71,6 +71,7 @@ mod raw_site;
 mod rendered;
 mod replay;
 mod robots;
+mod route;
 mod schedule;
 mod search;
 mod server;

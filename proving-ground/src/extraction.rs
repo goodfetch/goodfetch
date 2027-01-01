@@ -26,12 +26,14 @@ use serde_json::json;
 
 use self::listed::Collection;
 use crate::generator;
+use crate::route::{NumberedId, canonical_number};
 use crate::task::{Expected, Kind, Record, Task};
 
 /// The host name the family is served on.
 pub(crate) const HOST: &str = "extraction.test";
 
 const FAMILY: &str = "extraction";
+const PRODUCT_ID: NumberedId = NumberedId::new("X-", 4);
 const FAMILY_PLACE: u64 = 21;
 
 const COLLECTIONS: [&Collection; 4] = [
@@ -144,7 +146,7 @@ fn product(seed: u64, number: u64) -> Product {
         .collect();
     let rating = 10 + draw(seed, number, RATING_PLACE, 41);
     Product {
-        id: format!("X-{number:04}"),
+        id: PRODUCT_ID.format(number),
         name: format!(
             "{} {}",
             word(&ADJECTIVES, pick(ADJECTIVE_PLACE, ADJECTIVES.len())),
@@ -172,16 +174,6 @@ fn check_digit(digits: &str) -> u32 {
         .map(|(digit, weight)| digit * weight)
         .sum();
     (10 - sum % 10) % 10
-}
-
-/// The number of the product `X-NNNN` in `range`, if it is one.
-fn number_in(id: &str, range: &std::ops::RangeInclusive<u64>) -> Option<u64> {
-    let digits = id.strip_prefix("X-")?;
-    let number = digits.parse::<u64>().ok()?;
-    (digits.len() == 4
-        && digits.bytes().all(|byte| byte.is_ascii_digit())
-        && range.contains(&number))
-    .then_some(number)
 }
 
 /// The page at `path`, as its `Content-Type` and body; `None` when the
@@ -219,25 +211,28 @@ fn collection(path: &str) -> Option<&'static Collection> {
 fn routed(seed: u64, path: &str) -> Option<(&'static str, Vec<u8>)> {
     let html = |page: String| ("text/html; charset=utf-8", page.into_bytes());
     if let Some(id) = path.strip_prefix("/products/") {
-        return number_in(id, &METADATA).map(|number| html(metadata_page(seed, number)));
+        return PRODUCT_ID
+            .parse(id, METADATA)
+            .map(|number| html(metadata_page(seed, number)));
     }
     if let Some(written) = path.strip_prefix("/api/products/") {
-        let page = written
-            .parse::<u64>()
-            .ok()
-            .filter(|page| page.to_string() == written)?;
+        let page = canonical_number(written)?;
         return api_page(seed, page).map(|body| ("application/json", body.into_bytes()));
     }
     if let Some(id) = path.strip_prefix("/churn/") {
-        return number_in(id, &CHURN).map(|number| html(churn_page(seed, number)));
+        return PRODUCT_ID
+            .parse(id, CHURN)
+            .map(|number| html(churn_page(seed, number)));
     }
     if let Some(id) = path.strip_prefix("/variants/") {
-        return number_in(id, &VARIANTS).map(|number| html(variant_page(seed, number)));
+        return PRODUCT_ID
+            .parse(id, VARIANTS)
+            .map(|number| html(variant_page(seed, number)));
     }
     let (region, rest) = path.strip_prefix('/')?.split_once('/')?;
     let region = REGIONS.iter().find(|candidate| candidate.id == region)?;
     let id = rest.strip_prefix("products/")?;
-    (number_in(id, &(REGIONAL..=REGIONAL)).is_some()).then(|| html(regional_page(seed, region)))
+    (PRODUCT_ID.parse(id, REGIONAL..=REGIONAL).is_some()).then(|| html(regional_page(seed, region)))
 }
 
 fn head(lang: &str, title: &str, extra: &str) -> String {
@@ -254,7 +249,8 @@ fn index(title: &str, prefix: &str, products: std::ops::RangeInclusive<u64>) -> 
     for number in products {
         writeln!(
             html,
-            "<li><a href=\"{prefix}/X-{number:04}\">X-{number:04}</a></li>"
+            "<li><a href=\"{prefix}/{id}\">{id}</a></li>",
+            id = PRODUCT_ID.format(number),
         )
         .expect("invariant: writing to a String succeeds");
     }
@@ -345,7 +341,8 @@ fn churn_index(seed: u64) -> String {
     for number in CHURN {
         writeln!(
             html,
-            "<li class=\"{class}\"><a class=\"{link}\" href=\"/churn/X-{number:04}\">X-{number:04}</a></li>",
+            "<li class=\"{class}\"><a class=\"{link}\" href=\"/churn/{id}\">{id}</a></li>",
+            id = PRODUCT_ID.format(number),
             class = churned(seed, number, 10),
             link = churned(seed, number, 11),
         )
@@ -710,7 +707,7 @@ pub(crate) fn tasks(seed: u64, port: Option<u16>) -> Vec<Task> {
         task(
             6,
             Kind::Crawl,
-            &format!("/us/products/X-{REGIONAL:04}"),
+            &format!("/us/products/{}", PRODUCT_ID.format(REGIONAL)),
             "Follow the page's alternate links to the product's page in each region and \
                 return one Record per region with the fields `id` (the region, the path's first \
                 segment), `language` (the page's language tag), `currency` (its ISO 4217 code) \

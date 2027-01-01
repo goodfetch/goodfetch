@@ -70,6 +70,7 @@ use crate::clock::Stopwatch;
 use crate::exchange::Reply;
 use crate::generator;
 use crate::observation::Observations;
+use crate::route::canonical_number;
 use crate::sync::Mutex;
 use crate::task::{Expected, Finding, Kind, Record, Task};
 
@@ -450,24 +451,6 @@ fn name(seed: u64, place: &[u64]) -> String {
             .expect("invariant: a word index is below 16")]
     };
     format!("{} {}", word(1, &ADJECTIVES), word(2, &NOUNS))
-}
-
-/// A number written without a sign or leading zeros, so each page has one
-/// URL.
-fn canonical_number(text: &str) -> Option<u64> {
-    let number = text.parse::<u64>().ok()?;
-    (number.to_string() == text).then_some(number)
-}
-
-/// The number of an ID `<prefix><digits>`, `digits` of them, within
-/// `1..=last`.
-fn numbered(id: &str, prefix: &str, digits: usize, last: u64) -> Option<u64> {
-    let text = id.strip_prefix(prefix)?;
-    let number = text.parse::<u64>().ok()?;
-    (text.len() == digits
-        && text.bytes().all(|b| b.is_ascii_digit())
-        && (1..=last).contains(&number))
-    .then_some(number)
 }
 
 /// Counts per task host, such as the requests to a trap.

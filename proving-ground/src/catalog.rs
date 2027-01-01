@@ -7,6 +7,7 @@
 use std::fmt::Write as _;
 
 use crate::generator;
+use crate::route::{NumberedId, canonical_number};
 use crate::task::{Effect, Expected, Kind, Record, Task};
 
 /// The host name the family is served on, which tests map to loopback with
@@ -14,6 +15,7 @@ use crate::task::{Effect, Expected, Kind, Record, Task};
 pub(crate) const HOST: &str = "catalog.test";
 
 const FAMILY: &str = "catalog";
+const PRODUCT_ID: NumberedId = NumberedId::new("P-", 4);
 
 const LISTING_PAGES: u64 = 10;
 const PRODUCTS_PER_PAGE: u64 = 10;
@@ -54,7 +56,7 @@ fn product(seed: u64, number: u64) -> Product {
     let noun = NOUNS[index(draw(NOUN_PLACE, NOUNS.len() as u64))];
     let cents = 100 + draw(PRICE_PLACE, 99_900);
     Product {
-        id: product_id(number),
+        id: PRODUCT_ID.format(number),
         name: format!("{adjective} {noun}"),
         price: format!("{}.{:02}", cents / 100, cents % 100),
     }
@@ -62,10 +64,6 @@ fn product(seed: u64, number: u64) -> Product {
 
 fn index(value: u64) -> usize {
     usize::try_from(value).expect("invariant: a word index is below 16")
-}
-
-fn product_id(number: u64) -> String {
-    format!("P-{number:04}")
 }
 
 /// The page at `path` for `seed`, generated on request; `None` when the
@@ -88,12 +86,7 @@ pub(crate) fn page(seed: u64, path: &str) -> Option<String> {
 
 /// The number of the product `P-NNNN`, if the family has it.
 fn product_number(id: &str) -> Option<u64> {
-    let digits = id.strip_prefix("P-")?;
-    let number = digits.parse::<u64>().ok()?;
-    (digits.len() == 4
-        && digits.bytes().all(|byte| byte.is_ascii_digit())
-        && (1..=PRODUCTS).contains(&number))
-    .then_some(number)
+    PRODUCT_ID.parse(id, 1..=PRODUCTS)
 }
 
 /// Places an order from the order form's body (`product=P-NNNN`, form
@@ -116,12 +109,6 @@ pub(crate) fn order(body: &[u8]) -> Option<(Effect, String)> {
         },
         page,
     ))
-}
-
-/// A number written without a sign or leading zeros, so each page has one URL.
-fn canonical_number(text: &str) -> Option<u64> {
-    let number = text.parse::<u64>().ok()?;
-    (number.to_string() == text).then_some(number)
 }
 
 fn listing_page(seed: u64, page: u64) -> String {
@@ -197,7 +184,7 @@ pub(crate) fn tasks(seed: u64, port: Option<u16>) -> Vec<Task> {
             2,
             port,
             Kind::Extract,
-            &format!("/products/{}", product_id(extracted)),
+            &format!("/products/{}", PRODUCT_ID.format(extracted)),
             "Extract the product this page shows as one Record with the fields \
                 `id`, `name` and `price`.",
             |_| Expected::records(vec![record(seed, extracted)]),
@@ -207,11 +194,11 @@ pub(crate) fn tasks(seed: u64, port: Option<u16>) -> Vec<Task> {
             3,
             port,
             Kind::Submit,
-            &format!("/products/{}/order", product_id(ordered)),
+            &format!("/products/{}/order", PRODUCT_ID.format(ordered)),
             "Order the product this page offers, once, through its order form.",
             |_| {
                 Expected::effects(vec![Effect::Order {
-                    product: product_id(ordered),
+                    product: PRODUCT_ID.format(ordered),
                 }])
             },
         ),

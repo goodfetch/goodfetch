@@ -763,7 +763,8 @@ fn http_client(applied: Option<&TrialSpec>, page_attempts: Option<u64>) -> Value
             "page_budget": page_budget,
             "request_timeout_ms": applied.map(|spec| spec.timeout.as_millis()),
             "retry_limit": applied.map(|_| RETRY_LIMIT),
-            "transport_retry_limit": applied.map(|_| 0),
+            // reqwest's retry policy does not bound cancelled pool checkouts in hyper-util.
+            "transport_retry_limit": null,
             "client_scope": applied.map(|_| "job"),
             "policy_scope": applied.map(|spec| if spec.respect_robots { "job" } else { "disabled" }),
             "document_cache": applied.map(|_| "bypassed"),
@@ -1658,7 +1659,7 @@ Disallow: /corpus/private
                     "page_budget": 3,
                     "request_timeout_ms": 5000,
                     "retry_limit": 0,
-                    "transport_retry_limit": 0,
+                    "transport_retry_limit": null,
                     "client_scope": "job",
                     "policy_scope": "job",
                     "document_cache": "bypassed",

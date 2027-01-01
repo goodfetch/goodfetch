@@ -222,8 +222,10 @@ of milliseconds does not make these intervals interchangeable.
 A verified Matched delivery requires the assigned worker and timeout limits,
 no application retries, no known transport retry allowance, job-local client
 state, the assigned robots policy and no prepopulated response cache.
-An unavailable transport retry ceiling remains unknown. Clients may recover
-a stale connection internally. Matched never credits extra page attempts as
+An unavailable transport retry ceiling remains unknown. For example, Spider
+disables the reqwest retry policy, but its pool can still retry a cancelled
+checkout. Spider and Foxhound both report an unknown transport limit.
+Matched never credits extra page attempts as
 more deliveries. The settings must be present for credit, including when the
 ledger is read for publication or a release. Default keeps its own policy,
 retry and timeout settings. Browser jobs, Collie's browser extraction and

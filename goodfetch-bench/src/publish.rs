@@ -26,6 +26,7 @@ mod price_table;
 mod render;
 mod review;
 mod schema;
+mod selection;
 mod types;
 mod validation;
 
@@ -377,7 +378,7 @@ pub fn publish_run_with_git(
     )?;
 
     let unsupported_rivals =
-        validation::verified_unsupported_profiles(req, &report, &trials, &arm_configs, git)?;
+        selection::verified_unsupported_profiles(req, &report, &trials, &arm_configs, git)?;
 
     // 6. The first 14 days cover the entire report. Later holds apply per arm.
     let review_registry = ReviewWindowsRegistry::load(&req.repo_root)?;

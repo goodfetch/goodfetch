@@ -17,106 +17,18 @@ use crate::ablation::{AblationProduct, AblationReport};
 pub use crate::collie_actions::{
     ActionOutcomeTotals, ActionTaskExpectation, ActionTaskOutcome, ActionTaskOutcomeKind,
     ActionTrialVerdict, ActionabilityPageResult, ActionabilityTaskPlan, COLLIE_ACTION_TIMEOUT_MS,
-    CollieActionSummary, CollieGuardMode, CollieSameWorkVerdict, CollieStep,
-    ForcedDispatchGuarantee, ForcedDispatchViolation, PlannedActionTask, ProvenanceGuardAudit,
-    ToolActionReply, audit_provenance_unguarded, canonical_actionability_expectation,
-    collie_actionability_tasks, collie_smoke_actionability_tasks, total_planned_actions,
+    COLLIE_GUARD_OFF_ARM, COLLIE_GUARD_ON_ARM, COLLIE_SCENARIO_NAME, CollieActionSummary,
+    CollieGuardMode, CollieRowSpec, CollieSameWorkVerdict, CollieStep, ForcedDispatchGuarantee,
+    ForcedDispatchViolation, PLAYWRIGHT_GUARD_OFF_ARM, PLAYWRIGHT_GUARD_ON_ARM, PlannedActionTask,
+    ProvenanceGuardAudit, ToolActionReply, audit_provenance_unguarded,
+    canonical_actionability_expectation, collie_actionability_tasks, collie_scenario_rows,
+    collie_smoke_actionability_tasks, expand_collie_competitor_rows, total_planned_actions,
     verify_collie_same_work,
 };
 use crate::competitor::{CompileAxis, GuaranteeAxis};
 use crate::schema::MicroError;
 use crate::trial_schema::Layer3TrialRecord;
 use crate::views::{TrialResourceAccumulator, combined_trial_sum_pss_bytes};
-
-/// Canonical scenario identifier for the Collie Guard-on / Guard-off comparison.
-pub const COLLIE_SCENARIO_NAME: &str = "collie";
-
-/// Arm identifier for Collie with the Guard enabled (`force: false`).
-pub const COLLIE_GUARD_ON_ARM: &str = "collie";
-
-/// Arm identifier for Collie with the Guard disabled (`force: true` on every action).
-pub const COLLIE_GUARD_OFF_ARM: &str = "collie-guard-off";
-
-/// Arm identifier for Playwright default (`force: false`).
-pub const PLAYWRIGHT_GUARD_ON_ARM: &str = "playwright";
-
-/// Playwright requests force on click and fill. A key press has no force option.
-pub const PLAYWRIGHT_GUARD_OFF_ARM: &str = "playwright-guard-off";
-
-/// Static specification of one built-in row in the Collie scenario.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-pub struct CollieRowSpec {
-    /// Arm identifier recorded in trial ledgers and reports.
-    pub arm: &'static str,
-    /// Underlying competitor manifest slug in `goodfetch-bench/competitors/`.
-    pub competitor: &'static str,
-    /// Guard mode (`guard-on` or `guard-off`).
-    pub guard_mode: CollieGuardMode,
-    /// Whether `force` is passed on every locator action.
-    pub force_every_action: bool,
-    /// Transport used to drive the browser (`raw-json-rpc` or `playwright-api`).
-    pub transport: &'static str,
-}
-
-const COLLIE_SCENARIO_ROWS: [CollieRowSpec; 4] = [
-    CollieRowSpec {
-        arm: COLLIE_GUARD_ON_ARM,
-        competitor: "collie",
-        guard_mode: CollieGuardMode::GuardOn,
-        force_every_action: false,
-        transport: "raw-json-rpc",
-    },
-    CollieRowSpec {
-        arm: COLLIE_GUARD_OFF_ARM,
-        competitor: "collie",
-        guard_mode: CollieGuardMode::GuardOff,
-        force_every_action: true,
-        transport: "raw-json-rpc",
-    },
-    CollieRowSpec {
-        arm: PLAYWRIGHT_GUARD_ON_ARM,
-        competitor: "playwright",
-        guard_mode: CollieGuardMode::GuardOn,
-        force_every_action: false,
-        transport: "playwright-api",
-    },
-    CollieRowSpec {
-        arm: PLAYWRIGHT_GUARD_OFF_ARM,
-        competitor: "playwright",
-        guard_mode: CollieGuardMode::GuardOff,
-        force_every_action: false,
-        transport: "playwright-api",
-    },
-];
-
-/// Returns the Guard-on and Guard-off rows for Collie and Playwright.
-/// With the Guard off, Collie forces every action over raw JSON-RPC.
-/// Playwright sets `force: true` on clicks and fills only. Key presses
-/// have no force option.
-#[must_use]
-pub const fn collie_scenario_rows() -> &'static [CollieRowSpec] {
-    &COLLIE_SCENARIO_ROWS
-}
-
-/// Expands a competitor participating in the `"collie"` scenario into the
-/// `(arm_name, guard_mode)` execution rows scheduled in each paired block.
-#[must_use]
-pub fn expand_collie_competitor_rows(competitor_name: &str) -> Vec<(String, CollieGuardMode)> {
-    match competitor_name {
-        "collie" => vec![
-            (COLLIE_GUARD_ON_ARM.to_owned(), CollieGuardMode::GuardOn),
-            (COLLIE_GUARD_OFF_ARM.to_owned(), CollieGuardMode::GuardOff),
-        ],
-        "playwright" => vec![
-            (PLAYWRIGHT_GUARD_ON_ARM.to_owned(), CollieGuardMode::GuardOn),
-            (
-                PLAYWRIGHT_GUARD_OFF_ARM.to_owned(),
-                CollieGuardMode::GuardOff,
-            ),
-        ],
-        other => vec![(other.to_owned(), CollieGuardMode::GuardOff)],
-    }
-}
 
 /// Guard behavior supported by the recorded dispatch and independent witness.
 /// Success or failure alone never establishes this classification.

@@ -1,7 +1,5 @@
 //! Canonical comparison inputs and independently observed site activity.
 
-use std::collections::BTreeMap;
-
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -13,32 +11,6 @@ use crate::witness::traffic::site_traffic;
 fn normalized_target(spec: &AdapterTrialSpec) -> String {
     NormalizedIdentity::parse_url(&spec.seed_url)
         .map_or_else(|_| spec.seed_url.clone(), |id| id.display_key())
-}
-
-pub(crate) fn shared_controls(spec: &AdapterTrialSpec) -> BTreeMap<String, Value> {
-    [
-        "action_timeout_ms",
-        "force",
-        "guard_mode",
-        "plan",
-        "format",
-        "extraction_method",
-        "extraction_format",
-        "identity_profile",
-        "fixture_dns_verified",
-        super::cache::CONTROL,
-        "require_sandbox",
-        "viewport",
-        crate::chrome::EXPECTED_CHROME_VERSION_SPEC_KEY,
-        crate::witness::antibot_w8::W8_PLAN_SPEC_KEY,
-    ]
-    .into_iter()
-    .filter_map(|key| {
-        spec.extra
-            .get(key)
-            .map(|value| (key.to_owned(), value.clone()))
-    })
-    .collect()
 }
 
 impl JobInputs {
@@ -57,7 +29,7 @@ impl JobInputs {
             respect_robots: spec.respect_robots,
             render_js: spec.render_js,
             extract_main_content: spec.extract_main_content,
-            controls: shared_controls(spec),
+            controls: crate::validate::shared_controls(spec),
         }
     }
 
@@ -158,7 +130,10 @@ pub(crate) fn verify_recorded(
     }
     // Confirmatory direct crawls and targets use the shipped Linux host.
     // Replaying them on another OS must enforce the same cache contract.
-    let control = workload.inputs.controls.get(super::cache::CONTROL);
+    let control = workload
+        .inputs
+        .controls
+        .get(crate::validate::EXECUTABLE_PAGE_CACHE);
     if trial.family == "raw" && trial.lifecycle == LifecycleKind::Cold {
         if control.and_then(Value::as_str) != Some(crate::types::PageCacheMode::Cold.label())
             || !super::cache::verified_cold(proof)

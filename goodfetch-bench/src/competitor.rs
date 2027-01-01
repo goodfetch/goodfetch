@@ -614,6 +614,48 @@ pub struct CompetitorManifest {
 }
 
 impl CompetitorManifest {
+    /// Resolve the builds for a compile and guarantee pair (#4790).
+    /// If the matrix has no Base cell with the same guarantees, include
+    /// the Base allocator variants in the Peak cell.
+    #[must_use]
+    pub fn resolve_cell_profiles(
+        &self,
+        compile: CompileAxis,
+        guarantee: GuaranteeAxis,
+        has_base_axis_for_guarantee: bool,
+    ) -> Vec<ProfileMapping> {
+        let Some(base_profile) = self.profiles.get(compile, guarantee) else {
+            return Vec::new();
+        };
+        if self.build_variants.is_empty() {
+            return vec![base_profile.clone()];
+        }
+        let has_base_axis_for_guarantee = has_base_axis_for_guarantee
+            && self.profiles.get(CompileAxis::Base, guarantee).is_some();
+        let mut resolved = Vec::new();
+        for variant in &self.build_variants {
+            let include = variant.compile_axis == compile
+                || (compile == CompileAxis::Peak
+                    && !has_base_axis_for_guarantee
+                    && variant.compile_axis == CompileAxis::Base);
+            if !include {
+                continue;
+            }
+            let mut prof = base_profile.clone();
+            prof.allocator.clone_from(&variant.allocator);
+            prof.row_class = variant.row_class;
+            prof.build_args.clone_from(&variant.build_args);
+            if let Some(notes) = &variant.notes {
+                prof.notes = Some(notes.clone());
+            }
+            resolved.push(prof);
+        }
+        if resolved.is_empty() {
+            resolved.push(base_profile.clone());
+        }
+        resolved
+    }
+
     /// Returns the workload-preselected documented primary allocator for `workload`,
     /// if declared in `primary_allocator_by_workload` (`#4790`).
     #[must_use]

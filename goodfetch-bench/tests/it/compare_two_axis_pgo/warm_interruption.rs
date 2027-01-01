@@ -1,4 +1,5 @@
 //! A persistent child is part of the warm session even when the driver stays alive.
+//! Runs on Unix with an isolated environment and a scripted process.
 
 use std::io::Write as _;
 use std::process::{Command, Stdio};

@@ -13,7 +13,6 @@ use crate::adapter::resolve_competitor_run_command;
 use crate::competitor::{Ecosystem, ProfileMapping};
 use crate::types::{ExecutableCacheEvidence, RenderedLifetimeEvidence, TrialProvenance};
 
-pub(crate) const CONTROL: &str = "executable_page_cache";
 pub(crate) const METHOD: &str = "posix_fadvise_dontneed";
 
 #[derive(Clone)]
@@ -45,8 +44,10 @@ impl CachePlan {
         } else {
             shipped.map(|bin| bin.path.clone())
         };
-        spec.extra
-            .insert(CONTROL.to_owned(), PageCacheMode::Cold.label().into());
+        spec.extra.insert(
+            crate::validate::EXECUTABLE_PAGE_CACHE.to_owned(),
+            PageCacheMode::Cold.label().into(),
+        );
         Ok(Self::Cold { auxiliary })
     }
 

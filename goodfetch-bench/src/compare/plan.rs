@@ -9,8 +9,7 @@ use super::{
     LoadedCompetitor, MicroError, PlannedBlockJoinKey, PreRegisteredClaim, PrimaryMetric,
     ProvingGroundHandle, ShippedBinariesMetadata, apply_collie_scenario_spec,
     apply_competitor_controls, build_smoke_spec_with_w8_options, collie,
-    inject_canonical_chrome_env, inject_expected_chrome_version_spec,
-    resolve_cell_profiles_for_competitor, workload, write_pretty_json,
+    inject_canonical_chrome_env, inject_expected_chrome_version_spec, workload, write_pretty_json,
 };
 use crate::competitor::{
     CompetitorManifest, DeclaredGuarantee, LifecycleKind, ProfileMapping, RowClass,
@@ -249,8 +248,9 @@ impl PlanningContext<'_> {
             .iter()
             .filter(|c| supports(c, self.req, scenario, compile, guarantee))
         {
-            for profile in
-                resolve_cell_profiles_for_competitor(&comp.manifest, compile, guarantee, base)
+            for profile in comp
+                .manifest
+                .resolve_cell_profiles(compile, guarantee, base)
             {
                 for (arm, guard) in arms(comp, scenario, self.req) {
                     let mut spec = template.clone();

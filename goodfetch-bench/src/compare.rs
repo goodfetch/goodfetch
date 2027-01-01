@@ -1223,12 +1223,10 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                 continue;
             }
             let has_base_for_guarantee = axes.contains(&(CompileAxis::Base, guarantee));
-            for profile in resolve_cell_profiles_for_competitor(
-                &comp.manifest,
-                compile,
-                guarantee,
-                has_base_for_guarantee,
-            ) {
+            for profile in
+                comp.manifest
+                    .resolve_cell_profiles(compile, guarantee, has_base_for_guarantee)
+            {
                 if let Some(pgo) = strict.as_mut()
                     && let Some(binary) = shipped_binaries.for_axis(compile)
                     && binary.product.as_str() == comp.manifest.name
@@ -2074,58 +2072,6 @@ fn filter_competitors(
                 }
         })
         .collect())
-}
-
-/// Resolves all build/allocator profiles scheduled for `manifest` on
-/// `(compile, guarantee)` (`#4790`).
-///
-/// Competitors without explicit `[[build_variants]]` resolve their single
-/// 2-axis profile mapping. Competitors declaring `[[build_variants]]` (such as
-/// Spider's `{system (Base), jemalloc (Peak), mimalloc (Peak)}`) expand every
-/// variant for `compile` and, when `(CompileAxis::Base, guarantee)` is not in
-/// the active matrix (such as `Peak x Default` with `include_base_default == false`),
-/// include the `Base` allocator variants alongside `Peak` so the full
-/// `{system, jemalloc, mimalloc}` set is collected under identical guarantees.
-#[must_use]
-pub fn resolve_cell_profiles_for_competitor(
-    manifest: &crate::competitor::CompetitorManifest,
-    compile: CompileAxis,
-    guarantee: GuaranteeAxis,
-    has_base_axis_for_guarantee: bool,
-) -> Vec<crate::competitor::ProfileMapping> {
-    let Some(base_profile) = manifest.profiles.get(compile, guarantee) else {
-        return Vec::new();
-    };
-    if manifest.build_variants.is_empty() {
-        return vec![base_profile.clone()];
-    }
-    let has_base_axis_for_guarantee = has_base_axis_for_guarantee
-        && manifest
-            .profiles
-            .get(CompileAxis::Base, guarantee)
-            .is_some();
-    let mut resolved = Vec::new();
-    for variant in &manifest.build_variants {
-        let include = variant.compile_axis == compile
-            || (compile == CompileAxis::Peak
-                && !has_base_axis_for_guarantee
-                && variant.compile_axis == CompileAxis::Base);
-        if !include {
-            continue;
-        }
-        let mut prof = base_profile.clone();
-        prof.allocator.clone_from(&variant.allocator);
-        prof.row_class = variant.row_class;
-        prof.build_args.clone_from(&variant.build_args);
-        if let Some(notes) = &variant.notes {
-            prof.notes = Some(notes.clone());
-        }
-        resolved.push(prof);
-    }
-    if resolved.is_empty() {
-        resolved.push(base_profile.clone());
-    }
-    resolved
 }
 
 fn warm_session_key(comp_name: &str, allocator: &str) -> String {
@@ -9496,12 +9442,10 @@ done\n",
         let ws = default_workspace_root();
         let spider =
             load_competitor_dir(&default_registry_dir(&ws).join("spider"), &ws).expect("registry");
-        let variants = resolve_cell_profiles_for_competitor(
-            &spider.manifest,
-            CompileAxis::Peak,
-            GuaranteeAxis::Default,
-            true,
-        );
+        let variants =
+            spider
+                .manifest
+                .resolve_cell_profiles(CompileAxis::Peak, GuaranteeAxis::Default, true);
         assert_eq!(
             variants
                 .iter()

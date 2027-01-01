@@ -3,6 +3,8 @@
 //! Foxhound and Collie competitive adapters (spec #4144, ticket #4174).
 
 mod targets;
+#[cfg(unix)]
+mod warm_interruption;
 
 use std::collections::BTreeMap;
 

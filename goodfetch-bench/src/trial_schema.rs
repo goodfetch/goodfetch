@@ -658,8 +658,8 @@ fn validate_product(row: &Layer3TrialRecord) -> Result<(), TrialLedgerError> {
     let control = row.is_descriptive()
         && base == row.key.arm
         && match row.family.as_str() {
-            crate::compare::collie::COLLIE_SCENARIO_NAME => {
-                crate::compare::collie::collie_scenario_rows()
+            crate::collie_actions::COLLIE_SCENARIO_NAME => {
+                crate::collie_actions::collie_scenario_rows()
                     .iter()
                     .any(|entry| entry.arm == base && entry.competitor == row.product)
             }

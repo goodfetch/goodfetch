@@ -87,6 +87,35 @@ impl KnownScenario {
     }
 }
 
+pub(crate) const EXECUTABLE_PAGE_CACHE: &str = "executable_page_cache";
+
+/// Effective task controls that both validation and the trial ledger disclose.
+pub(crate) fn shared_controls(spec: &AdapterTrialSpec) -> BTreeMap<String, Value> {
+    [
+        "action_timeout_ms",
+        "force",
+        "guard_mode",
+        "plan",
+        "format",
+        "extraction_method",
+        "extraction_format",
+        "identity_profile",
+        "fixture_dns_verified",
+        EXECUTABLE_PAGE_CACHE,
+        "require_sandbox",
+        "viewport",
+        crate::chrome::EXPECTED_CHROME_VERSION_SPEC_KEY,
+        crate::witness::antibot_w8::W8_PLAN_SPEC_KEY,
+    ]
+    .into_iter()
+    .filter_map(|key| {
+        spec.extra
+            .get(key)
+            .map(|value| (key.to_owned(), value.clone()))
+    })
+    .collect()
+}
+
 pub(crate) fn is_known_scenario(name: &str) -> bool {
     KnownScenario::parse(name).is_some()
 }
@@ -289,7 +318,7 @@ impl ValidateJob {
             timeout_ms: spec.timeout_ms,
             respect_robots: spec.respect_robots,
             render_js: spec.render_js,
-            controls: crate::compare::workload::shared_controls(spec),
+            controls: shared_controls(spec),
             fixture_dns_verified: spec
                 .extra
                 .get("fixture_dns_verified")
@@ -403,12 +432,10 @@ pub fn validate_competitor_with_backend(
         Ok(c) => c,
         Err(err) => return Ok(manifest_error_report(req, &err)),
     };
-    let mut profiles = crate::compare::resolve_cell_profiles_for_competitor(
-        &competitor.manifest,
-        req.compile_axis,
-        req.guarantee_axis,
-        true,
-    );
+    let mut profiles =
+        competitor
+            .manifest
+            .resolve_cell_profiles(req.compile_axis, req.guarantee_axis, true);
     if profiles.is_empty() {
         return Ok(failed_stage_report(
             req,

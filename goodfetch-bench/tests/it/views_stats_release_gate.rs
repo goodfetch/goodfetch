@@ -8931,7 +8931,7 @@ mod adversarial_disproval_regressions {
         use goodfetch_bench::baseline::{
             build_baseline_0_release_gate_input, merge_baseline_0_claims_manifests,
         };
-        use goodfetch_bench::compare::{resolve_cell_profiles_for_competitor, selected_axis_pairs};
+        use goodfetch_bench::compare::selected_axis_pairs;
         use goodfetch_bench::competitor::{
             default_registry_dir, default_workspace_root, load_competitor_dir,
         };
@@ -8939,7 +8939,7 @@ mod adversarial_disproval_regressions {
         use goodfetch_bench::types::ExecutionClass;
         use goodfetch_bench::views::audit_trials_provenance;
 
-        // 1. Live Spider manifest expanded through compare::resolve_cell_profiles_for_competitor
+        // 1. Live Spider manifest expanded through CompetitorManifest::resolve_cell_profiles
         // across the default 3-cell matrix satisfies BOTH provenance and primary-allocator audits
         // for pure crawl (`raw`) AND parse/extract (`handled`).
         let ws = default_workspace_root();
@@ -8955,12 +8955,9 @@ mod adversarial_disproval_regressions {
             let mut profile_planned = Vec::new();
             for &(compile, guarantee) in &axes {
                 let has_base = axes.contains(&(CompileAxis::Base, guarantee));
-                let spider_profiles = resolve_cell_profiles_for_competitor(
-                    &spider.manifest,
-                    compile,
-                    guarantee,
-                    has_base,
-                );
+                let spider_profiles = spider
+                    .manifest
+                    .resolve_cell_profiles(compile, guarantee, has_base);
                 if compile == CompileAxis::Base && guarantee == GuaranteeAxis::Matched {
                     assert_eq!(
                         spider_profiles

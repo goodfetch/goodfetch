@@ -20,7 +20,11 @@
     reason = "goodfetch-bench spawns adapter processes, manages bounded pipe threads, and reads OS process metrics synchronously (STYLE.md)"
 )]
 
+mod teardown;
 mod warm_pipe;
+
+use teardown::shutdown_result;
+pub(crate) use teardown::{MeasuredTrial, TeardownFailure, append_failed_reason};
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -276,6 +280,14 @@ pub enum AdapterError {
     /// Warm NDJSON protocol handshake or framing violation.
     #[error("warm protocol error for `{competitor}`: {detail}")]
     Protocol { competitor: String, detail: String },
+    /// A driver error was compounded by failed cleanup.
+    #[error("{detail}")]
+    Shutdown {
+        /// Observed survivors at warm quit or after failed startup cleanup.
+        surviving_children: u32,
+        /// All observed failures from this shutdown.
+        detail: String,
+    },
     /// A measured job ended with a cleanup failure. Its result cannot earn credit.
     #[error("adapter teardown failed after measurement: {source}")]
     Teardown {
@@ -299,31 +311,6 @@ pub enum AdapterError {
         #[source]
         source: serde_json::Error,
     },
-}
-
-/// A dispatched job may have usable evidence even when its driver could not
-/// shut down cleanly. The caller must record the job and abort further work.
-pub(crate) struct MeasuredTrial {
-    pub execution: AdapterTrialExecution,
-    pub teardown_error: Option<String>,
-}
-
-impl MeasuredTrial {
-    pub(crate) fn retain(
-        trial: Result<AdapterTrialExecution, AdapterError>,
-    ) -> Result<Self, AdapterError> {
-        match trial {
-            Ok(execution) => Ok(Self {
-                execution,
-                teardown_error: None,
-            }),
-            Err(AdapterError::Teardown { execution, source }) => Ok(Self {
-                execution: *execution,
-                teardown_error: Some(source.to_string()),
-            }),
-            Err(error) => Err(error),
-        }
-    }
 }
 
 impl AdapterTrialExecution {
@@ -736,28 +723,25 @@ impl WarmAdapterSession {
         ) {
             Ok(channel) => channel,
             Err(error) => {
-                session.force_kill()?;
-                return Err(match error {
+                return Err(session.abort_startup(|driver| match error {
                     AdapterError::Io { context, source } => AdapterError::Io {
-                        context: session.append_stderr_tail(context),
+                        context: driver.append_stderr_tail(context),
                         source,
                     },
                     other => other,
-                });
+                }));
             }
         };
         let ready = channel.wait_for_ready(&session.pipes, window);
         session.channel = Some(channel);
         if let Err(detail) = ready {
-            session.force_kill()?;
-            return Err(session.protocol_error(detail));
+            return Err(session.abort_startup(|driver| driver.protocol_error(detail)));
         }
         if let Err(error) = session
             .containment
             .finalize_after_ready(root_pid, execution_class)
         {
-            session.force_kill()?;
-            return Err(error);
+            return Err(session.abort_startup(|_| error));
         }
         Ok(session)
     }
@@ -905,8 +889,8 @@ impl WarmAdapterSession {
             let sent = channel.send(warm_pipe::encode(&WarmMessageIn::Quit)?);
             drop(channel);
             if let Err(detail) = sent {
-                self.force_kill()?;
-                return Err(self.protocol_error(detail));
+                let (survivors, cleanup) = self.force_kill_recording(None);
+                return shutdown_result(survivors, Some(self.protocol_error(detail)), cleanup);
             }
         }
 
@@ -921,11 +905,12 @@ impl WarmAdapterSession {
                 Ok(Some(status)) => return self.finish_shutdown(status),
                 Ok(None) => std::thread::sleep(Duration::from_millis(15)),
                 Err(source) => {
-                    self.force_kill()?;
-                    return Err(AdapterError::Io {
+                    let (survivors, cleanup) = self.force_kill_recording(None);
+                    let error = AdapterError::Io {
                         context: self.append_stderr_tail("waiting for warm adapter exit".into()),
                         source,
-                    });
+                    };
+                    return shutdown_result(survivors, Some(error), cleanup);
                 }
             }
         }
@@ -936,8 +921,8 @@ impl WarmAdapterSession {
             .containment
             .count_all_live_members(self.root_pid)
             .max(1);
-        let post_kill = self.force_kill()?;
-        Ok(pre_kill.max(post_kill))
+        let (post_kill, cleanup) = self.force_kill_recording(None);
+        shutdown_result(pre_kill.max(post_kill), None, cleanup)
     }
 
     fn finish_shutdown(&mut self, status: std::process::ExitStatus) -> Result<u32, AdapterError> {
@@ -952,19 +937,23 @@ impl WarmAdapterSession {
             leaked = leaked.max(self.containment.terminate_residuals(self.root_pid));
         }
         // Descendants may inherit the pipes, so reap them before joining.
-        self.finish_driver()?;
-        if !status.success() {
-            return Err(self.protocol_error(format!("warm adapter quit failed: {status}")));
-        }
-        Ok(leaked)
+        let cleanup = self.finish_driver();
+        let cause = (!status.success())
+            .then(|| self.protocol_error(format!("warm adapter quit failed: {status}")));
+        shutdown_result(leaked, cause, cleanup)
     }
 
     fn finish_driver(&mut self) -> Result<(), AdapterError> {
         self.closed = true;
         let pipes = self.pipes.join();
         let cleanup = self.scratch.take().map_or(Ok(()), remove_trial_directory);
-        self.stderr_tail = pipes?;
-        cleanup
+        match pipes {
+            Ok(tail) => {
+                self.stderr_tail = tail;
+                cleanup
+            }
+            Err(error) => Err(error.with_cleanup(cleanup.err(), None)),
+        }
     }
 
     fn protocol_error(&self, detail: String) -> AdapterError {
@@ -978,9 +967,9 @@ impl WarmAdapterSession {
         append_stderr_tail_to_detail(detail, &self.stderr_tail)
     }
 
-    fn force_kill(&mut self) -> Result<u32, AdapterError> {
+    fn abort_startup(&mut self, cause: impl FnOnce(&Self) -> AdapterError) -> AdapterError {
         let (survivors, cleanup) = self.force_kill_recording(None);
-        cleanup.map(|()| survivors)
+        cause(self).with_cleanup(cleanup.err(), TeardownFailure::remaining(survivors))
     }
 
     fn force_kill_recording(
@@ -1013,7 +1002,7 @@ impl WarmAdapterSession {
 impl Drop for WarmAdapterSession {
     fn drop(&mut self) {
         if !self.closed {
-            let _ = self.force_kill();
+            let _ = self.force_kill_recording(None);
         }
     }
 }

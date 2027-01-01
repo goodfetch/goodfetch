@@ -814,12 +814,10 @@ impl ContainerRunLabelGuard {
     ///
     /// # Errors
     ///
-    /// Returns [`ContainerPodError`] if inspecting the container runtime fails.
+    /// Returns [`ContainerPodError`] if the runtime is missing or cannot be inspected.
     pub fn verify_and_cleanup(mut self) -> Result<u32, ContainerPodError> {
         self.cleaned = true;
-        let Some(runtime) = self.runtime else {
-            return Ok(0);
-        };
+        let runtime = self.runtime.ok_or(ContainerPodError::RuntimeUnavailable)?;
         count_and_cleanup_surviving_containers_by_label(
             runtime,
             BENCH_POD_RUN_LABEL,

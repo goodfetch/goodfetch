@@ -144,6 +144,8 @@ descriptive arms. Readers recompute the pairing digest from the recorded
 inputs before accepting the count. Cold jobs require zero warmups. A warm
 job with no warmups is descriptive and needs a recorded plan with zero
 requested and verified. Missing evidence cannot establish that plan.
+Two matched zero counts and a valid digest still leave a competitive warm
+pair unprimed. The direct readers withhold the estimates and Standing.
 Where cold executable cache conditioning was assigned, the recorded mode
 and method must also agree. For a descriptive cell, the report retains
 the invalidation, the later response and the measured
@@ -205,11 +207,19 @@ pairs prevent confirmation.
   `compare` saves measured attempts in an invalidated `.partial.ndjson` file
   beside the ledger or, without a ledger, beside the report. If teardown
   fails after dispatch, the file includes that attempt, any response, site
-  traffic and resource usage. It earns no delivery credit. A discarded
-  warmup never creates a measured attempt. `validate` keeps the checked
-  jobs, reports `teardown_error` and stops before the next dispatch.
-  Ordinary failed results count
-  against completion and consume their measured windows. A cold timeout
+  traffic and resource usage. The affected attempt or warm session earns
+  no delivery credit. A discarded warmup never creates a measured attempt.
+  `validate` keeps the checked jobs and stops before the next dispatch.
+  A missing or malformed warm reply ends the session. A complete negative
+  reply allows another job. Any cleanup failure also sets `teardown_error`.
+- Cold drivers report survivors after process cleanup. At warm quit the
+  controller also counts a driver that needs a forced stop and descendants
+  still present after the grace period. A later successful cleanup does
+  not erase those counts. The controller checks the service label after
+  each cold attempt or warm session. An unavailable runtime or a failed
+  inspection stops dispatch without adding an unobserved survivor.
+- Ordinary failed results count against completion and consume their
+  measured windows. A cold timeout
   without output, launch or site traffic earns zero delivery credit and
   counts as a missed block. HTTP requires a complete, empty site log.
   A cold process exiting with an error before any reply or activity also
@@ -291,8 +301,10 @@ test ran. A reliability failure stops it early.
 
 A previous release is a separate baseline of the same Product. It needs its
 own tagged source and build identity, paired with the named candidate.
-Its rows cannot win a competitor ranking. A harness correction cannot count
-the release it corrects as a previous version.
+Its rows cannot win a competitor ranking. The current fixed-rate window,
+deliveries, client work and costs exclude `@previous` rows, even when both
+releases share a run ID. A harness correction cannot count the release it
+corrects as a previous version.
 
 ### Native HTTP client evidence
 

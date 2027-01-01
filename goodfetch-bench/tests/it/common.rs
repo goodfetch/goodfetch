@@ -6,6 +6,8 @@
 //! `Layer3TrialRecord` builder so integration tests never duplicate test doubles.
 
 pub(crate) mod driver;
+#[cfg(target_os = "linux")]
+pub(crate) mod shutdown;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;

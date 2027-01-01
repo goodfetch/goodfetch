@@ -14,7 +14,7 @@ def _emit(frame: dict[str, object]) -> None:
 
 
 adapter = sys.argv.pop(1)
-interrupt_at = int(sys.argv.pop(1))
+interrupt = sys.argv.pop(1)
 scratch = Path(tempfile.gettempdir())
 if scratch.parent != Path(__file__).parent / "tmp":
     raise RuntimeError("expected private scratch")
@@ -22,6 +22,10 @@ profile = scratch / "locked-profile"
 profile.mkdir()
 (profile / "Preferences").write_text("{}", encoding="utf-8")
 profile.chmod(0o500)
+
+if interrupt == "startup":
+    sys.stderr.write("startup failed before ready\n")
+    raise SystemExit(25)
 
 if "--warm" not in sys.argv:
     runpy.run_path(adapter, run_name="__main__")
@@ -41,7 +45,7 @@ else:
             if result.code != 0:
                 raise
         reply = json.loads(output.read_text(encoding="utf-8"))
-        if ordinal == interrupt_at:
+        if str(ordinal) == interrupt:
             # Leave the completed result unsent until the real deadline expires.
             signal.pause()
         _emit({"type": "done", "id": job["id"], "result": reply})

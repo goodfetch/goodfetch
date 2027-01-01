@@ -1,18 +1,32 @@
 //! Check consecutive jobs dispatched through a single warm adapter session.
 
 use super::ValidateScenarioReport;
+use crate::adapter::{TeardownFailure, append_failed_reason};
 use crate::competitor::LifecycleKind;
 use crate::schema::MicroError;
 
 impl ValidateScenarioReport {
-    pub(super) fn fail_teardown(&mut self, reason: String) {
-        self.functional_smoke_ok = false;
-        self.passed = false;
-        self.teardown_error = Some(reason.clone());
-        self.violations.push(reason);
+    pub(super) fn stops_dispatch(&self) -> bool {
+        self.teardown_error.is_some()
+            || (self.lifecycle == LifecycleKind::Warm
+                && self
+                    .jobs
+                    .iter()
+                    .any(|job| job.adapter_reported_success.is_none()))
     }
 
-    fn fail_warm_session(&mut self, reason: String) {
+    pub(super) fn record_shutdown(&mut self, failure: TeardownFailure) {
+        self.surviving_children = self.surviving_children.saturating_add(failure.survivors);
+        self.fail_teardown(failure.detail);
+    }
+
+    pub(super) fn fail_teardown(&mut self, reason: String) {
+        append_failed_reason(&mut self.teardown_error, &reason);
+        self.oracle_ok = false;
+        self.fail_checks(reason);
+    }
+
+    fn fail_checks(&mut self, reason: String) {
         self.guarantees_ok = false;
         self.same_work_ok = false;
         self.functional_smoke_ok = false;
@@ -39,7 +53,7 @@ pub(super) fn check_jobs(
         .first()
         .is_some_and(|job| job.adapter_reported_success.is_none())
     {
-        report.fail_warm_session(
+        report.fail_checks(
             "warm validation incomplete because the session closed before job 2".into(),
         );
         return Ok(report);
@@ -87,7 +101,7 @@ pub(super) fn check_jobs(
         vec!["could not verify both warm browser jobs".to_owned()]
     };
     for reason in violations {
-        report.fail_warm_session(reason);
+        report.fail_checks(reason);
     }
     Ok(report)
 }

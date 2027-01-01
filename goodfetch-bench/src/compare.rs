@@ -21,6 +21,7 @@ mod ledger;
 pub(crate) mod plan;
 mod registry;
 mod targets;
+mod teardown;
 pub use crate::types::ShippedBinaryBuildInfo;
 pub use targets::compute_targets_summary;
 pub(crate) mod workload;
@@ -37,8 +38,8 @@ use goodfetch_protocol::connection::ProductVersion;
 use serde::{Deserialize, Serialize};
 
 use crate::adapter::{
-    AdapterTrialExecution, AdapterTrialSpec, MeasuredTrial, WarmAdapterSession, build_competitor,
-    run_cold_trial,
+    AdapterTrialExecution, AdapterTrialSpec, MeasuredTrial, WarmAdapterSession,
+    append_failed_reason, build_competitor, run_cold_trial,
 };
 use crate::backend::HostBackend;
 use crate::chrome::{
@@ -49,7 +50,7 @@ use crate::competitor::{
     ProfileMapping, default_registry_dir, default_workspace_root,
 };
 use crate::container_pod::{
-    BENCH_POD_RUN_ENV, BENCH_POD_RUN_LABEL, ContainerRunLabelGuard, validate_container_pod_evidence,
+    BENCH_POD_RUN_ENV, ContainerRunLabelGuard, validate_container_pod_evidence,
 };
 use crate::gate::{
     GateDecision, GateRequest, QuietThresholds, evaluate_block_start_with_topology,
@@ -1452,362 +1453,285 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
         let guarantee = cell.guarantee;
         let scenario = &cell.scenario;
         let scheduled_rows = &cell.rows;
-        // Declare container run-label guards BEFORE warm_sessions so Rust's
-        // reverse drop order closes adapter processes first and then
-        // force-removes any surviving containers/pods on early `?` or panic.
-        let mut warm_container_labels: BTreeMap<String, (String, ContainerRunLabelGuard)> =
-            BTreeMap::new();
-        let mut warm_sessions: BTreeMap<String, WarmAdapterSession> = BTreeMap::new();
-        if req.lifecycle == LifecycleKind::Warm {
-            for row in scheduled_rows {
-                let comp = row.comp;
-                let session_key = warm_session_key(&row.arm, &row.profile.allocator);
-                let mut effective_profile = row.profile.clone();
-                let container_scope = row.attempt_id(&trial_order.suffix("warm"));
-                if let Some(run_label) = inject_compare_container_run_label(
-                    comp,
-                    &mut effective_profile,
-                    pg.address().port(),
-                    &container_scope,
-                ) {
-                    warm_container_labels.insert(
-                        session_key.clone(),
-                        (
-                            comp.manifest.name.clone(),
-                            ContainerRunLabelGuard::new(run_label),
-                        ),
-                    );
-                }
-                let warm_startup_timeout = if comp.manifest.container.is_some() {
-                    Duration::from_secs(120)
-                } else {
-                    Duration::from_secs(30)
-                };
-                match WarmAdapterSession::start_with_class(
-                    backend,
-                    comp,
-                    &effective_profile,
-                    &session_tool_cores,
-                    PageCacheMode::Unchanged,
-                    warm_startup_timeout,
-                    execution_class,
-                ) {
-                    Ok(warm) => {
-                        warm_sessions.insert(session_key, warm);
+        teardown::run_cell(req, &mut new_records, |drivers, new_records| {
+            if req.lifecycle == LifecycleKind::Warm {
+                for row in scheduled_rows {
+                    let comp = row.comp;
+                    let session_key = warm_session_key(&row.arm, &row.profile.allocator);
+                    let mut effective_profile = row.profile.clone();
+                    let container_scope = row.attempt_id(&trial_order.suffix("warm"));
+                    if let Some(run_label) = inject_compare_container_run_label(
+                        comp,
+                        &mut effective_profile,
+                        pg.address().port(),
+                        &container_scope,
+                    ) {
+                        drivers
+                            .labels
+                            .insert(session_key.clone(), ContainerRunLabelGuard::new(run_label));
                     }
-                    Err(err) => {
-                        return Err(interrupted_session(
-                            req,
-                            &mut new_records,
-                            &session_key,
-                            format!("warm startup: {err}"),
-                        ));
+                    let warm_startup_timeout = if comp.manifest.container.is_some() {
+                        Duration::from_secs(120)
+                    } else {
+                        Duration::from_secs(30)
+                    };
+                    match WarmAdapterSession::start_with_class(
+                        backend,
+                        comp,
+                        &effective_profile,
+                        &session_tool_cores,
+                        PageCacheMode::Unchanged,
+                        warm_startup_timeout,
+                        execution_class,
+                    ) {
+                        Ok(warm) => {
+                            drivers.warm.insert(session_key, warm);
+                        }
+                        Err(err) => {
+                            return Err(teardown::stopped(
+                                &session_key,
+                                format!("warm startup: {err}"),
+                            ));
+                        }
                     }
                 }
             }
-        }
 
-        let cell_records_start = new_records.len();
-        // Policy history never crosses a Proving ground, workload, build,
-        // allocator, or process. Matched trials start with empty caches.
-        let mut policies = BTreeMap::<String, crate::witness::raw_visit::PoliteSession>::new();
-        let mut verified_warmups = BTreeMap::<String, u32>::new();
-        if req.lifecycle == LifecycleKind::Warm && req.warmup_iterations > 0 {
-            for warmup_idx in 0..req.warmup_iterations {
-                for row in scheduled_rows {
-                    if let Err(err) = pg.reset_observations() {
-                        return Err(close_warm_sessions(warm_sessions, err));
+            // Policy history never crosses a Proving ground, workload, build,
+            // allocator, or process. Matched trials start with empty caches.
+            let mut policies = BTreeMap::<String, crate::witness::raw_visit::PoliteSession>::new();
+            let mut verified_warmups = BTreeMap::<String, u32>::new();
+            if req.lifecycle == LifecycleKind::Warm && req.warmup_iterations > 0 {
+                for warmup_idx in 0..req.warmup_iterations {
+                    for row in scheduled_rows {
+                        pg.reset_observations()?;
+                        let warmup_attempt_id =
+                            row.attempt_id(&trial_order.suffix(&format!("warmup{warmup_idx}")));
+                        let began = Instant::now();
+                        let MeasuredTrial {
+                            execution: discarded,
+                            teardown_error,
+                        } = execute_trial_symmetric(
+                            backend,
+                            row,
+                            &row.profile,
+                            req.lifecycle,
+                            &session_tool_cores,
+                            &mut drivers.warm,
+                            &warmup_attempt_id,
+                        )
+                        .map_err(|detail| teardown::stopped(&warmup_attempt_id, detail))?;
+                        if let Some(detail) =
+                            interruption_reason(&discarded, teardown_error.as_deref())
+                        {
+                            return Err(teardown::stopped(&warmup_attempt_id, detail));
+                        }
+                        warmup_iterations_discarded = warmup_iterations_discarded.saturating_add(1);
+                        let key = warm_session_key(&row.arm, &row.profile.allocator);
+                        let observations = pg.observations()?;
+                        if workload::verified_warmup(
+                            row.comp,
+                            &row.arm,
+                            &row.spec,
+                            &discarded,
+                            &TrialEvidence {
+                                observations: Some(&observations),
+                                extraction_answers: extraction_answers.as_ref(),
+                                previous_policies: policies.get(&key).map(|cache| (cache, began)),
+                                ..TrialEvidence::default()
+                            },
+                            row.descriptive_reason.is_some(),
+                        ) {
+                            *verified_warmups.entry(key.clone()).or_default() += 1;
+                            if row.spec.tracks_policy_origins(req.lifecycle) {
+                                policies.entry(key).or_default().learn(&observations, began);
+                            }
+                        }
                     }
-                    let warmup_attempt_id =
-                        row.attempt_id(&trial_order.suffix(&format!("warmup{warmup_idx}")));
+                }
+            }
+            for block in 0..req.blocks.max(1) {
+                let block_wait_started = Instant::now();
+                let block_decision = evaluate_block_start_with_topology(
+                    &caps,
+                    &block_gate_req,
+                    host_topology.as_ref(),
+                    &block_thresholds,
+                    || probe_for_class(backend, execution_class, &req.quiet_cores),
+                    sleep_seconds,
+                    || block_wait_started.elapsed().as_secs(),
+                )
+                .map_err(MicroError::Host)?;
+                let (block_cores, mut block_invalidation) = match block_decision {
+                    GateDecision::Proceed {
+                        core_assignment, ..
+                    } => {
+                        let cores = core_assignment
+                            .as_ref()
+                            .or(session_core_assignment.as_ref())
+                            .map_or_else(Vec::new, |c| c.tool_cores.clone());
+                        (cores, session_invalidation.clone())
+                    }
+                    GateDecision::Invalidated { reasons, .. } => {
+                        any_invalidation = true;
+                        host_identity =
+                            host_identity.invalidated(HostFailureStatus::InvalidatedHost);
+                        let inv =
+                            session_invalidation.combine(&InvalidationState::InvalidatedHost {
+                                reason: reasons.join("; "),
+                            });
+                        (session_tool_cores.clone(), inv)
+                    }
+                };
+
+                let block_records_start = new_records.len();
+                let mut order: Vec<usize> = (0..scheduled_rows.len()).collect();
+                shuffle_indices(&mut order, &mut rng);
+                let mid_checkpoint = (order.len() > 1).then_some(order.len() / 2);
+                for (pos, idx) in order.iter().copied().enumerate() {
+                    let row = &scheduled_rows[idx];
+                    let comp = row.comp;
+                    let arm_name = &row.arm;
+                    let spec = &row.spec;
+                    pg.reset_observations()?;
+                    let mut effective_profile = row.profile.clone();
+                    let attempt_id = row.attempt_id(&trial_order.suffix(&format!("b{block}")));
+                    drivers.cold = if req.lifecycle == LifecycleKind::Cold {
+                        inject_compare_container_run_label(
+                            comp,
+                            &mut effective_profile,
+                            pg.address().port(),
+                            &attempt_id,
+                        )
+                        .map(ContainerRunLabelGuard::new)
+                    } else {
+                        None
+                    };
                     let began = Instant::now();
                     let MeasuredTrial {
-                        execution: discarded,
+                        execution: exec,
                         teardown_error,
                     } = execute_trial_symmetric(
                         backend,
                         row,
-                        &row.profile,
+                        &effective_profile,
                         req.lifecycle,
-                        &session_tool_cores,
-                        &mut warm_sessions,
-                        &warmup_attempt_id,
+                        &block_cores,
+                        &mut drivers.warm,
+                        &attempt_id,
                     )
-                    .map_err(|detail| {
-                        interrupted_session(req, &mut new_records, &warmup_attempt_id, detail)
-                    })?;
-                    if let Some(detail) = interruption_reason(&discarded, teardown_error.as_deref())
-                    {
-                        return Err(interrupted_session(
-                            req,
-                            &mut new_records,
-                            &warmup_attempt_id,
-                            detail,
+                    .map_err(|detail| teardown::stopped(&attempt_id, detail))?;
+                    let wall_ms = exec.usage.wall_seconds * 1000.0;
+                    if !wall_ms.is_finite() || wall_ms <= 0.0 {
+                        return Err(teardown::stopped(
+                            &attempt_id,
+                            format!("invalid measurement window: {wall_ms} ms"),
                         ));
                     }
-                    warmup_iterations_discarded = warmup_iterations_discarded.saturating_add(1);
-                    let key = warm_session_key(&row.arm, &row.profile.allocator);
-                    let observations = pg.observations()?;
-                    if workload::verified_warmup(
-                        row.comp,
-                        &row.arm,
-                        &row.spec,
-                        &discarded,
-                        &TrialEvidence {
-                            observations: Some(&observations),
-                            extraction_answers: extraction_answers.as_ref(),
-                            previous_policies: policies.get(&key).map(|cache| (cache, began)),
-                            ..TrialEvidence::default()
-                        },
-                        row.descriptive_reason.is_some(),
-                    ) {
-                        *verified_warmups.entry(key.clone()).or_default() += 1;
-                        if row.spec.tracks_policy_origins(req.lifecycle) {
-                            policies.entry(key).or_default().learn(&observations, began);
-                        }
-                    }
-                }
-            }
-        }
-        for block in 0..req.blocks.max(1) {
-            let block_wait_started = Instant::now();
-            let block_decision = match evaluate_block_start_with_topology(
-                &caps,
-                &block_gate_req,
-                host_topology.as_ref(),
-                &block_thresholds,
-                || probe_for_class(backend, execution_class, &req.quiet_cores),
-                sleep_seconds,
-                || block_wait_started.elapsed().as_secs(),
-            ) {
-                Ok(decision) => decision,
-                Err(err) => {
-                    return Err(close_warm_sessions(warm_sessions, MicroError::Host(err)));
-                }
-            };
-            let (block_cores, mut block_invalidation) = match block_decision {
-                GateDecision::Proceed {
-                    core_assignment, ..
-                } => {
-                    let cores = core_assignment
-                        .as_ref()
-                        .or(session_core_assignment.as_ref())
-                        .map_or_else(Vec::new, |c| c.tool_cores.clone());
-                    (cores, session_invalidation.clone())
-                }
-                GateDecision::Invalidated { reasons, .. } => {
-                    any_invalidation = true;
-                    host_identity = host_identity.invalidated(HostFailureStatus::InvalidatedHost);
-                    let inv = session_invalidation.combine(&InvalidationState::InvalidatedHost {
-                        reason: reasons.join("; "),
-                    });
-                    (session_tool_cores.clone(), inv)
-                }
-            };
-
-            let block_records_start = new_records.len();
-            let mut order: Vec<usize> = (0..scheduled_rows.len()).collect();
-            shuffle_indices(&mut order, &mut rng);
-            let mid_checkpoint = (order.len() > 1).then_some(order.len() / 2);
-            for (pos, idx) in order.iter().copied().enumerate() {
-                let row = &scheduled_rows[idx];
-                let comp = row.comp;
-                let arm_name = &row.arm;
-                let spec = &row.spec;
-                if let Err(err) = pg.reset_observations() {
-                    return Err(close_warm_sessions(warm_sessions, err));
-                }
-                let mut effective_profile = row.profile.clone();
-                let attempt_id = row.attempt_id(&trial_order.suffix(&format!("b{block}")));
-                let cold_container_guard = if req.lifecycle == LifecycleKind::Cold {
-                    inject_compare_container_run_label(
-                        comp,
-                        &mut effective_profile,
-                        pg.address().port(),
-                        &attempt_id,
-                    )
-                    .map(ContainerRunLabelGuard::new)
-                } else {
-                    None
-                };
-                let began = Instant::now();
-                let MeasuredTrial {
-                    execution: exec,
-                    teardown_error,
-                } = execute_trial_symmetric(
-                    backend,
-                    row,
-                    &effective_profile,
-                    req.lifecycle,
-                    &block_cores,
-                    &mut warm_sessions,
-                    &attempt_id,
-                )
-                .map_err(|detail| {
-                    interrupted_session(req, &mut new_records, &attempt_id, detail)
-                })?;
-                let wall_ms = exec.usage.wall_seconds * 1000.0;
-                if !wall_ms.is_finite() || wall_ms <= 0.0 {
-                    return Err(interrupted_session(
+                    let obs = pg.observations().ok();
+                    let w8_oracle_answers =
+                        crate::antibot_w8::is_w8_scenario(scenario).then(|| {
+                            let exited_ok = matches!(
+                                exec.termination,
+                                RunTermination::Exited { code: Some(0) }
+                            );
+                            let (adapter_ok, items) =
+                                exec.output.as_ref().map_or((false, &[][..]), |o| {
+                                    (exited_ok && o.ok, o.items.as_slice())
+                                });
+                            crate::witness::antibot_w8::query_live_proving_ground_w8_oracle(
+                                &pg, arm_name, spec, adapter_ok, items,
+                            )
+                        });
+                    let policy_key = warm_session_key(arm_name, &effective_profile.allocator);
+                    let mut record = build_trial_record_with_allocator(
                         req,
-                        &mut new_records,
-                        &attempt_id,
-                        format!("invalid measurement window: {wall_ms} ms"),
-                    ));
-                }
-                let obs = pg.observations().ok();
-                let w8_oracle_answers = crate::antibot_w8::is_w8_scenario(scenario).then(|| {
-                    let exited_ok =
-                        matches!(exec.termination, RunTermination::Exited { code: Some(0) });
-                    let (adapter_ok, items) = exec.output.as_ref().map_or((false, &[][..]), |o| {
-                        (exited_ok && o.ok, o.items.as_slice())
-                    });
-                    crate::witness::antibot_w8::query_live_proving_ground_w8_oracle(
-                        &pg, arm_name, spec, adapter_ok, items,
-                    )
-                });
-                let policy_key = warm_session_key(arm_name, &effective_profile.allocator);
-                let mut record = build_trial_record_with_allocator(
-                    req,
-                    &commit_sha,
-                    &host_identity,
-                    comp,
-                    arm_name,
-                    scenario,
-                    compile,
-                    guarantee,
-                    trial_order.attempt(block, &attempt_id),
-                    spec,
-                    &exec,
-                    TrialEvidence {
-                        teardown_error: teardown_error.as_deref(),
-                        observations: obs.as_ref(),
-                        extraction_answers: extraction_answers.as_ref(),
-                        w8_oracle_answers: w8_oracle_answers.as_ref(),
-                        verified_warmups: verified_warmups.get(&policy_key).copied().unwrap_or(0),
-                        previous_policies: policies.get(&policy_key).map(|cache| (cache, began)),
-                    },
-                    &block_invalidation,
-                    Some(&effective_profile.allocator),
-                );
-                if let Some(proof) = &mut record.provenance {
-                    row.cache.record(proof);
-                }
-                if let Some(reason) = &row.descriptive_reason {
-                    record.key.settings_profile =
-                        Some(crate::types::descriptive_profile(guarantee.label()));
-                    if let Some(provenance) = &mut record.provenance {
-                        provenance.descriptive_reason = Some(reason.clone());
-                    }
-                }
-                if spec.tracks_policy_origins(req.lifecycle)
-                    && record.same_work_ok
-                    && record.oracle_ok
-                    && let Some(obs) = &obs
-                {
-                    policies.entry(policy_key).or_default().learn(obs, began);
-                }
-                if let Some(guard) = cold_container_guard {
-                    verify_and_propagate_surviving_containers(
-                        std::slice::from_mut(&mut record),
-                        &comp.manifest.name,
-                        LifecycleKind::Cold,
-                        guard,
-                    );
-                }
-                new_records.push(record);
-                if let Some(detail) = interruption_reason(&exec, teardown_error.as_deref()) {
-                    return Err(interrupted_session(
-                        req,
-                        &mut new_records,
-                        &attempt_id,
-                        detail,
-                    ));
-                }
-
-                let done_in_block = pos + 1;
-                let is_mid_or_post =
-                    mid_checkpoint == Some(done_in_block) || done_in_block == order.len();
-                if is_mid_or_post {
-                    let probe =
-                        match probe_mid_block_for_class(backend, execution_class, &req.quiet_cores)
-                        {
-                            Ok(probe) => probe,
-                            Err(err) => {
-                                return Err(close_warm_sessions(
-                                    warm_sessions,
-                                    MicroError::Host(err),
-                                ));
-                            }
-                        };
-                    last_host_probe = Some(probe.clone());
-                    if let Err(boxed) = evaluate_mid_block_breach(
-                        &probe,
-                        &block_gate_req,
-                        &block_thresholds,
+                        &commit_sha,
                         &host_identity,
-                    ) {
-                        let (invalidated_identity, host_err) = *boxed;
-                        if !req.allow_invalidated_artifact {
-                            return Err(close_warm_sessions(
-                                warm_sessions,
-                                MicroError::Host(host_err),
-                            ));
-                        }
-                        any_invalidation = true;
-                        host_identity = invalidated_identity;
-                        let breach = InvalidationState::InvalidatedHost {
-                            reason: host_err.to_string(),
-                        };
-                        block_invalidation = block_invalidation.combine(&breach);
-                        for rec in &mut new_records[block_records_start..] {
-                            rec.invalidation = rec.invalidation.combine(&breach);
+                        comp,
+                        arm_name,
+                        scenario,
+                        compile,
+                        guarantee,
+                        trial_order.attempt(block, &attempt_id),
+                        spec,
+                        &exec,
+                        TrialEvidence {
+                            teardown_error: teardown_error.as_deref(),
+                            observations: obs.as_ref(),
+                            extraction_answers: extraction_answers.as_ref(),
+                            w8_oracle_answers: w8_oracle_answers.as_ref(),
+                            verified_warmups: verified_warmups
+                                .get(&policy_key)
+                                .copied()
+                                .unwrap_or(0),
+                            previous_policies: policies
+                                .get(&policy_key)
+                                .map(|cache| (cache, began)),
+                        },
+                        &block_invalidation,
+                        Some(&effective_profile.allocator),
+                    );
+                    if let Some(proof) = &mut record.provenance {
+                        row.cache.record(proof);
+                    }
+                    if let Some(reason) = &row.descriptive_reason {
+                        record.key.settings_profile =
+                            Some(crate::types::descriptive_profile(guarantee.label()));
+                        if let Some(provenance) = &mut record.provenance {
+                            provenance.descriptive_reason = Some(reason.clone());
                         }
                     }
-                } else {
-                    backend.refresh_mid_block_baseline();
-                }
-            }
-        }
-
-        for (session_key, warm) in warm_sessions {
-            let survivors = warm.close().map_err(|error| {
-                interrupted_session(req, &mut new_records, &session_key, error.to_string())
-            })?;
-            if survivors > 0 {
-                for record in &mut new_records[cell_records_start..] {
-                    if warm_session_key(
-                        &record.key.arm,
-                        record.key.allocator.as_deref().unwrap_or_default(),
-                    ) == session_key
+                    if spec.tracks_policy_origins(req.lifecycle)
+                        && record.same_work_ok
+                        && record.oracle_ok
+                        && let Some(obs) = &obs
                     {
-                        let product = record.product.clone();
-                        propagate_warm_close_orphans(
-                            std::slice::from_mut(record),
-                            &product,
-                            survivors,
-                        );
+                        policies.entry(policy_key).or_default().learn(obs, began);
+                    }
+                    let mut interrupted = interruption_reason(&exec, teardown_error.as_deref());
+                    drivers.finish_cold(&mut record, &mut interrupted);
+                    new_records.push(record);
+                    if let Some(detail) = interrupted {
+                        return Err(teardown::stopped(&attempt_id, detail));
+                    }
+
+                    let done_in_block = pos + 1;
+                    let is_mid_or_post =
+                        mid_checkpoint == Some(done_in_block) || done_in_block == order.len();
+                    if is_mid_or_post {
+                        let probe =
+                            probe_mid_block_for_class(backend, execution_class, &req.quiet_cores)
+                                .map_err(MicroError::Host)?;
+                        last_host_probe = Some(probe.clone());
+                        if let Err(boxed) = evaluate_mid_block_breach(
+                            &probe,
+                            &block_gate_req,
+                            &block_thresholds,
+                            &host_identity,
+                        ) {
+                            let (invalidated_identity, host_err) = *boxed;
+                            if !req.allow_invalidated_artifact {
+                                return Err(MicroError::Host(host_err));
+                            }
+                            any_invalidation = true;
+                            host_identity = invalidated_identity;
+                            let breach = InvalidationState::InvalidatedHost {
+                                reason: host_err.to_string(),
+                            };
+                            block_invalidation = block_invalidation.combine(&breach);
+                            for rec in &mut new_records[block_records_start..] {
+                                rec.invalidation = rec.invalidation.combine(&breach);
+                            }
+                        }
+                    } else {
+                        backend.refresh_mid_block_baseline();
                     }
                 }
             }
-            if let Some((product, guard)) = warm_container_labels.remove(&session_key) {
-                verify_and_propagate_surviving_containers(
-                    &mut new_records[cell_records_start..],
-                    &product,
-                    LifecycleKind::Warm,
-                    guard,
-                );
-            }
-        }
-        for (_session_key, (product, guard)) in warm_container_labels {
-            verify_and_propagate_surviving_containers(
-                &mut new_records[cell_records_start..],
-                &product,
-                LifecycleKind::Warm,
-                guard,
-            );
-        }
-        invalidate_mislabeled_lifecycle_records(&mut new_records[cell_records_start..]);
+
+            Ok(())
+        })?;
     }
 
     if strict_commit.is_some() {
@@ -2035,21 +1959,6 @@ fn probe_mid_block_for_class(
 
 fn sleep_seconds(secs: u64) {
     std::thread::sleep(Duration::from_secs(secs));
-}
-
-fn close_warm_sessions(
-    warm_sessions: BTreeMap<String, WarmAdapterSession>,
-    mut cause: MicroError,
-) -> MicroError {
-    for (brick, warm) in warm_sessions {
-        if let Err(error) = warm.close() {
-            cause = MicroError::WorkerFailed {
-                brick,
-                detail: format!("{cause}; closing warm session: {error}"),
-            };
-        }
-    }
-    cause
 }
 
 // The historic shared launcher selects Puppeteer unless a distinct
@@ -2317,45 +2226,6 @@ pub(crate) fn inject_compare_container_run_label(
     Some(label)
 }
 
-pub(crate) fn propagate_surviving_containers_to_records(
-    records: &mut [Layer3TrialRecord],
-    product: &str,
-    lifecycle: LifecycleKind,
-    leaked_count: u32,
-    reason: &str,
-) {
-    for rec in records {
-        if rec.product == product && rec.lifecycle == lifecycle {
-            rec.surviving_children = rec.surviving_children.saturating_add(leaked_count);
-            invalidate_delivery(rec, reason);
-        }
-    }
-}
-
-fn verify_and_propagate_surviving_containers(
-    records: &mut [Layer3TrialRecord],
-    product: &str,
-    lifecycle: LifecycleKind,
-    guard: ContainerRunLabelGuard,
-) {
-    let run_label = guard.run_label().to_owned();
-    match guard.verify_and_cleanup() {
-        Ok(0) => {}
-        Ok(leaked) => {
-            let reason = format!(
-                "container scaffold left {leaked} surviving container(s) matching {BENCH_POD_RUN_LABEL}={run_label}"
-            );
-            propagate_surviving_containers_to_records(records, product, lifecycle, leaked, &reason);
-        }
-        Err(err) => {
-            let reason = format!(
-                "failed verifying surviving containers for {BENCH_POD_RUN_LABEL}={run_label}: {err}"
-            );
-            propagate_surviving_containers_to_records(records, product, lifecycle, 1, &reason);
-        }
-    }
-}
-
 fn invalidate_delivery(row: &mut Layer3TrialRecord, reason: &str) {
     row.same_work_ok = false;
     row.oracle_ok = false;
@@ -2364,16 +2234,6 @@ fn invalidate_delivery(row: &mut Layer3TrialRecord, reason: &str) {
         timing.steady_rate_per_sec = None;
     }
     append_failed_reason(&mut row.failed_reason, reason);
-}
-
-fn append_failed_reason(slot: &mut Option<String>, addition: &str) {
-    match slot {
-        Some(existing) => {
-            existing.push_str("; ");
-            existing.push_str(addition);
-        }
-        None => *slot = Some(addition.to_owned()),
-    }
 }
 
 fn evaluate_container_pod_contract(
@@ -2398,31 +2258,6 @@ fn evaluate_container_pod_contract(
         Some(evidence) => {
             let violations = validate_container_pod_evidence(container_manifest, evidence, scenario);
             (violations, evidence.surviving_containers)
-        }
-    }
-}
-
-pub(crate) fn propagate_warm_close_orphans(
-    cell_records: &mut [Layer3TrialRecord],
-    product: &str,
-    surviving_children: u32,
-) {
-    if surviving_children == 0 {
-        return;
-    }
-    let reason = format!(
-        "warm session for `{product}` left {surviving_children} surviving child process(es) after quit"
-    );
-    for rec in cell_records {
-        if rec.product == product && rec.lifecycle == LifecycleKind::Warm {
-            rec.surviving_children = rec.surviving_children.saturating_add(surviving_children);
-            match &mut rec.failed_reason {
-                Some(existing) => {
-                    existing.push_str("; ");
-                    existing.push_str(&reason);
-                }
-                None => rec.failed_reason = Some(reason.clone()),
-            }
         }
     }
 }
@@ -4510,7 +4345,20 @@ mod tests {
         assert!(!records[0].is_failed_or_disqualified());
         assert!(!records[1].is_failed_or_disqualified());
 
-        propagate_warm_close_orphans(&mut records, "foxhound", 2);
+        let mut other_allocator = records[0].clone();
+        other_allocator.key.allocator = Some("independent".to_owned());
+        records.push(other_allocator);
+        let id = warm_session_key(
+            "foxhound",
+            records[0].key.allocator.as_deref().unwrap_or_default(),
+        );
+        let failure = crate::adapter::TeardownFailure::after_quit(2);
+        teardown::reject_session(&mut records, &id, &failure);
+        let unaffected = records.pop().unwrap();
+        assert_eq!(unaffected.verified_results, 5);
+        assert_eq!(unaffected.surviving_children, 0);
+        assert!(!unaffected.is_failed_or_disqualified());
+        assert_eq!(records[0].verified_results, 0);
 
         assert_eq!(records[0].surviving_children, 2);
         assert!(records[0].is_failed_or_disqualified());
@@ -7118,12 +6966,12 @@ done\n",
         );
         let mut row = captured_record("firecrawl-local", &spec, exec, &obs, Some(&answers));
         assert_eq!(row.verified_results, 2);
-        propagate_surviving_containers_to_records(
-            std::slice::from_mut(&mut row),
-            "firecrawl-local",
-            LifecycleKind::Cold,
-            1,
-            "container cleanup",
+        teardown::reject(
+            &mut row,
+            &crate::adapter::TeardownFailure {
+                survivors: 1,
+                detail: "container cleanup".to_owned(),
+            },
         );
         assert_eq!(row.surviving_children, 1);
         assert_eq!(row.verified_results, 0);
@@ -10167,12 +10015,12 @@ done\n",
         );
 
         // Surviving container propagation from post-teardown label scan.
-        propagate_surviving_containers_to_records(
-            std::slice::from_mut(&mut bad_rec),
-            "firecrawl-local",
-            LifecycleKind::Cold,
-            1,
-            "container scaffold left 1 surviving container(s)",
+        teardown::reject(
+            &mut bad_rec,
+            &crate::adapter::TeardownFailure {
+                survivors: 1,
+                detail: "container scaffold left 1 surviving container(s)".to_owned(),
+            },
         );
         assert_eq!(bad_rec.surviving_children, 3);
     }
@@ -10213,12 +10061,8 @@ done\n",
         guarded_rec.failed_reason = None;
 
         let guard = ContainerRunLabelGuard::new("compare-firecrawl-local-99-8080-b0");
-        verify_and_propagate_surviving_containers(
-            std::slice::from_mut(&mut guarded_rec),
-            "firecrawl-local",
-            LifecycleKind::Cold,
-            guard,
-        );
+        let failure = crate::adapter::TeardownFailure::containers(guard).expect("reported leak");
+        teardown::reject(&mut guarded_rec, &failure);
         assert!(!guarded_rec.same_work_ok);
         assert!(!guarded_rec.oracle_ok);
         assert_eq!(guarded_rec.verified_results, 0);

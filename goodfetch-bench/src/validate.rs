@@ -29,8 +29,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::adapter::{
-    AdapterTrialExecution, AdapterTrialSpec, MeasuredTrial, WarmAdapterSession, build_competitor,
-    run_cold_trial,
+    AdapterTrialExecution, AdapterTrialSpec, MeasuredTrial, TeardownFailure, WarmAdapterSession,
+    build_competitor, run_cold_trial,
 };
 use crate::backend::HostBackend;
 use crate::chrome::{
@@ -48,7 +48,7 @@ use crate::competitor::{
     default_workspace_root, load_competitor_dir, resolve_competitor,
 };
 use crate::container_pod::{
-    BENCH_POD_RUN_ENV, BENCH_POD_RUN_LABEL, ContainerRunLabelGuard, validate_container_pod_evidence,
+    BENCH_POD_RUN_ENV, ContainerRunLabelGuard, validate_container_pod_evidence,
 };
 use crate::proving_ground::{ProvingGroundHandle, ProvingGroundLaunchOptions};
 use crate::schema::MicroError;
@@ -365,10 +365,10 @@ pub struct ValidateScenarioReport {
     pub oracle_ok: bool,
     /// Whether all declared behavioral guarantees passed.
     pub guarantees_ok: bool,
-    /// Driver teardown failed after at least one dispatch. No further work was scheduled.
+    /// Cleanup failed or could not be verified. No further work was scheduled.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub teardown_error: Option<String>,
-    /// Surviving child process count after teardown (`0` required).
+    /// Observed survivors at warm quit or after cold cleanup, including container leaks.
     pub surviving_children: u32,
     /// Smallest delivered page count across the checked jobs.
     pub adapter_pages: u64,
@@ -482,23 +482,24 @@ pub fn validate_competitor_with_backend(
         pg: &pg,
     };
     let mut scenario_reports = Vec::new();
-    for mut profile in profiles {
-        let guard = inject_container_run_label(&competitor, &mut profile, pg.address().port())
-            .map(ContainerRunLabelGuard::new);
-        let mut stop = false;
-        'lifecycles: for &lifecycle in &competitor.manifest.lifecycles {
+    'profiles: for mut profile in profiles {
+        let label = inject_container_run_label(&competitor, &mut profile, pg.address().port());
+        for &lifecycle in &competitor.manifest.lifecycles {
             for (scenario, cap) in &supported_scenarios {
-                let report = site.check(&profile, scenario, cap, lifecycle, &mut violations)?;
-                stop = report.teardown_error.is_some();
+                // Check the label as soon as its driver exits. Another job in
+                // the profile must never inherit an unverified service.
+                let guard = label.as_ref().map(ContainerRunLabelGuard::new);
+                let mut report = site.check(&profile, scenario, cap, lifecycle, &mut violations)?;
+                if let Some(failure) = guard.and_then(TeardownFailure::containers) {
+                    violations.push(failure.detail.clone());
+                    report.record_shutdown(failure);
+                }
+                let stop = report.stops_dispatch();
                 scenario_reports.push(report);
                 if stop {
-                    break 'lifecycles;
+                    break 'profiles;
                 }
             }
-        }
-        verify_no_surviving_containers(guard, &mut violations);
-        if stop {
-            break;
         }
     }
 
@@ -576,25 +577,6 @@ fn inject_container_run_label(
     Some(label)
 }
 
-fn verify_no_surviving_containers(
-    guard: Option<ContainerRunLabelGuard>,
-    violations: &mut Vec<String>,
-) {
-    let Some(guard) = guard else {
-        return;
-    };
-    let run_label = guard.run_label().to_owned();
-    match guard.verify_and_cleanup() {
-        Ok(0) => {}
-        Ok(leaked) => violations.push(format!(
-            "container scaffold left {leaked} surviving container(s) matching {BENCH_POD_RUN_LABEL}={run_label}"
-        )),
-        Err(err) => violations.push(format!(
-            "failed verifying surviving containers for {BENCH_POD_RUN_LABEL}={run_label}: {err}"
-        )),
-    }
-}
-
 fn check_container_pod_contract(
     competitor: &LoadedCompetitor,
     exec: &AdapterTrialExecution,
@@ -617,6 +599,9 @@ fn check_container_pod_contract(
             report.passed = false;
         }
         Some(evidence) => {
+            report.surviving_children = report
+                .surviving_children
+                .saturating_add(evidence.surviving_containers);
             let pod_violations =
                 validate_container_pod_evidence(container_manifest, evidence, &report.scenario);
             if !pod_violations.is_empty() {
@@ -743,7 +728,18 @@ impl ValidationSite<'_> {
             self.req.trial_timeout,
         ) {
             Ok(session) => session,
-            Err(err) => return Ok(arm.failure(scenario, lifecycle, err.to_string())),
+            Err(error) => {
+                let mut report = arm.failure(scenario, lifecycle, error.to_string());
+                if let crate::adapter::AdapterError::Shutdown {
+                    surviving_children,
+                    detail,
+                } = error
+                {
+                    report.surviving_children = surviving_children;
+                    report.teardown_error = Some(detail);
+                }
+                return Ok(report);
+            }
         };
         let mut cache = spec
             .tracks_policy_origins(lifecycle)
@@ -770,23 +766,13 @@ impl ValidationSite<'_> {
             }
             Ok(report)
         });
-        let survivors = match session.close() {
-            Ok(survivors) => survivors,
-            Err(error) => {
-                let mut report = result?;
-                report.fail_teardown(error.to_string());
-                report.same_work_ok = false;
-                report.guarantees_ok = false;
-                report.oracle_ok = false;
-                return Ok(report);
-            }
-        };
-        if survivors > 0 {
-            violations.push(format!(
-                "warm {scenario} session left {survivors} surviving child process(es) after quit"
-            ));
+        let shutdown = TeardownFailure::warm(session);
+        let mut report = result?;
+        if let Some(failure) = shutdown {
+            violations.push(failure.detail.clone());
+            report.record_shutdown(failure);
         }
-        result
+        Ok(report)
     }
 }
 
@@ -3678,8 +3664,9 @@ mod tests {
         const CHILD_ENV: &str = "GF_TEST_VALIDATE_CONTAINER_GUARD_CHILD";
         if std::env::var_os(CHILD_ENV).is_some() {
             let guard = ContainerRunLabelGuard::new("validate-firecrawl-99-8080");
-            let mut violations = Vec::new();
-            verify_no_surviving_containers(Some(guard), &mut violations);
+            let failure = TeardownFailure::containers(guard).expect("reported leak");
+            assert_eq!(failure.survivors, 2);
+            let violations = [failure.detail];
 
             assert_eq!(
                 violations.len(),

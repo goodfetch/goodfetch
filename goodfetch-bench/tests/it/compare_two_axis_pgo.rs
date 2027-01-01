@@ -4,6 +4,7 @@
 
 mod foxhound_http;
 mod targets;
+mod teardown;
 #[cfg(unix)]
 mod warm_interruption;
 
@@ -1743,6 +1744,9 @@ type LockedScratch = (
 enum ExtractionCompareMockBackend {
     TitleOnly,
     FullBody,
+    AfterCleanup(u32),
+    #[cfg(target_os = "linux")]
+    LostProbe,
     #[cfg(target_os = "linux")]
     WithReadOnlyScratch(std::sync::OnceLock<LockedScratch>),
 }
@@ -1798,6 +1802,19 @@ impl goodfetch_bench::HostBackend for ExtractionCompareMockBackend {
         _reserved_cores: &[u32],
     ) -> Result<goodfetch_bench::types::HostProbe, goodfetch_bench::types::HostError> {
         self.probe()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn probe_mid_block(
+        &self,
+        reserved_cores: &[u32],
+    ) -> Result<goodfetch_bench::types::HostProbe, goodfetch_bench::types::HostError> {
+        if matches!(self, Self::LostProbe) {
+            return Err(goodfetch_bench::types::HostError::InvalidatedHost {
+                reasons: vec!["lost probe".to_owned()],
+            });
+        }
+        self.probe_reserved_cores(reserved_cores)
     }
 
     fn build_identity(
@@ -1969,7 +1986,10 @@ impl goodfetch_bench::HostBackend for ExtractionCompareMockBackend {
                 memory_sample: MemorySample::not_applicable(),
                 processes_observed: 1,
             },
-            surviving_children: 0,
+            surviving_children: match self {
+                Self::AfterCleanup(count) => *count,
+                _ => 0,
+            },
         })
     }
 }

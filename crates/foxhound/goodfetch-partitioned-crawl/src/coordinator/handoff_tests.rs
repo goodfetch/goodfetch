@@ -23,6 +23,7 @@ use goodfetch_engine::home::{Home, RunStateLocation};
 use goodfetch_engine::politeness::PolitenessOptions;
 use goodfetch_engine::run_state::RunStateOptions;
 use goodfetch_engine::secrets::Keychain;
+use goodfetch_engine::sqlite_store::{Access, File};
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner, TaskStarter};
 use goodfetch_engine::transport::{self, Network};
 use goodfetch_engine::user_store::UserStore;
@@ -13643,6 +13644,10 @@ async fn cancelled_and_dropped_opening_clean_unmodified_initial_held_fences() {
     .await;
 }
 
+fn read_partition(file: &Path) -> Connection {
+    File::new(file, None).connect(Access::ReadOnly).unwrap()
+}
+
 async fn stopped_partition(
     mut writer: transport::ConnectionWriter,
     mut lines: tokio::io::Lines<BufReader<transport::ConnectionReader>>,
@@ -13658,7 +13663,7 @@ async fn stopped_partition(
     )
     .await;
     assert_eq!(report["result"]["lifecycle"], "stopped", "{report}");
-    Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap()
+    read_partition(file)
 }
 
 fn link_with_headers(url: &str, header: (&str, &str)) -> TransferredCrawlRequest {
@@ -14107,9 +14112,7 @@ async fn domain_handoff_preserves_headers_secret_headers_retry_budget_and_scope_
 
         tokio::time::timeout(Duration::from_secs(5), async {
             retry_fetches.changed().await.unwrap();
-            let conn =
-                Connection::open_with_flags(&run_file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-                    .unwrap();
+            let conn = read_partition(&run_file);
             loop {
                 runtime.flush_run_state(&target_run_id).await.unwrap();
                 let status: String = conn

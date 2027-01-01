@@ -6,6 +6,8 @@
 //! `Layer3TrialRecord` builder so integration tests never duplicate test doubles.
 
 pub(crate) mod driver;
+#[cfg(unix)]
+pub(crate) mod engine_script;
 #[cfg(target_os = "linux")]
 pub(crate) mod shutdown;
 

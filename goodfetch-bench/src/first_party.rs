@@ -4125,34 +4125,6 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn an_attached_exit_error_overrides_a_complete_reply() {
-        let dir = tempfile::tempdir().unwrap();
-        let engine = write_executable_script(
-            dir.path(),
-            "exit-late.sh",
-            "#!/bin/sh\necho done\necho late-failure >&2\nexit 23\n",
-        );
-        let error = run_attached_engine(
-            &engine,
-            dir.path(),
-            None,
-            "late exit",
-            |stdout, _stdin| async move {
-                let mut lines = BufReader::new(stdout).lines();
-                assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("done"));
-                Ok(1)
-            },
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(
-            error.contains("23") && error.contains("late-failure"),
-            "{error}"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn run_attached_engine_surfaces_bounded_stderr_on_early_exit() {
         let dir = tempfile::tempdir().expect("tempdir");
         let home_dir = dir.path().join("home");

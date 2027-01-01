@@ -2,6 +2,8 @@
 //! invariant validation, and Layer 1 vs Layer 3 disjointness tests (#4163).
 
 mod adapter_lifecycle;
+#[cfg(unix)]
+mod worker_shutdown;
 
 use std::path::Path;
 

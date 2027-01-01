@@ -200,8 +200,17 @@ mod tests {
     async fn a_linked_server_failure_reaches_the_driver_after_the_final_reply() {
         let mut server = LinkedServer::new();
         server.spawn(async { Err(goodfetch_engine::AttachedFailure::Panicked) });
-        let error = join(&mut server, "linked test").await.unwrap_err();
-        assert!(error.to_string().contains("panic"));
+        let reply = Reply {
+            value: "article",
+            exit: join(&mut server, "linked test").await,
+        };
+        let mut failure = None;
+        assert_eq!(reply.record(&mut failure), "article");
+        let Some(MicroError::WorkerFailed { brick, detail }) = failure else {
+            panic!("expected a failed server exit");
+        };
+        assert_eq!(brick, "linked test");
+        assert!(detail.contains("panic"), "{detail}");
         assert!(server.is_empty());
     }
 }

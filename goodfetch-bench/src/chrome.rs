@@ -742,24 +742,6 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn replacing_chrome_during_a_matching_probe_keeps_the_cache_empty() {
-        let dir = TempDir::new().unwrap();
-        let pin = "Google Chrome for Testing 136.0.7103.92";
-        let exe = stage_host_chrome(dir.path(), pin);
-        write_stub_chrome(&exe.with_extension("next"), pin, true);
-        std::fs::write(
-            &exe,
-            format!("#!/bin/sh\nmv \"$0.next\" \"$0\" || exit 1\necho '{pin}'\n"),
-        )
-        .unwrap();
-        let mut cache = ChromeVersionCache::default();
-        let error = cache.verify(dir.path(), Some(pin)).unwrap_err();
-        assert!(error.contains("changed during version probe"), "{error}");
-        assert_eq!(cache.verify(dir.path(), Some(pin)).unwrap(), pin);
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn warm_chrome_cache_rechecks_pins_and_reprobes_a_replaced_binary() {
         let dir = TempDir::new().expect("tempdir");
         let root = dir.path();

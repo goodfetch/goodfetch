@@ -33,4 +33,6 @@ with (root / "requests.ndjson").open("x", encoding="utf-8") as trace:
     elif ending:
         raise RuntimeError("expected EOF")
     (root / "closed").write_text(str(quit_code), encoding="utf-8")
+    if quit_code:
+        sys.stderr.write("late-failure\n")
     sys.exit(quit_code)

@@ -223,7 +223,12 @@ pairs prevent confirmation.
   not change a different allocator's results. Validation reports the
   combined cleanup diagnostics in `teardown_error`. The partial ledger
   retains a driver refusal, any mismatch observed by the site and any
-  shutdown failure, even when all three occur on one job.
+  shutdown failure, even when all three occur on one job. A duplicate
+  visit can hide a missing page in the request total. Use the site
+  evidence available for that scenario, without inferring a site problem
+  from missing client output. The private handled client appends a close
+  failure after `;` and a space when a job has already failed. The ledger
+  reports that exact suffix once under shutdown and keeps the job error.
 - First-party workers that close after each job get up to two seconds
   to exit after the final RPC or a complete handled reply. A matching
   rejection and a later exit failure are separate evidence. Each shutdown
@@ -259,10 +264,14 @@ pairs prevent confirmation.
   Short and full IDs for the same object count once. A conflicting run
   label protects the member and every pod tied to it by a complete
   listing record or by inspection. A missing or contradictory parent
-  in an inspection cannot erase earlier evidence of membership. Other
-  confirmed resources remain eligible for cleanup. An unavailable runtime
-  or a failed inspection stops dispatch and preserves the known survivors
-  and independent cleanup errors without adding an unobserved survivor.
+  in an inspection cannot erase earlier evidence of membership. When two
+  full IDs share a prefix, a short listing can be disambiguated if both
+  inspections confirm distinct members and the exact full parent IDs in
+  their respective listings. An explicit full listing still counts as
+  evidence of membership. Other confirmed resources remain eligible for
+  cleanup. An unavailable runtime or a failed inspection stops dispatch
+  and preserves the known survivors and independent cleanup errors
+  without adding an unobserved survivor.
 - Ordinary failed results count against completion and consume their
   measured windows. A cold timeout
   without output, launch or site traffic earns zero delivery credit and

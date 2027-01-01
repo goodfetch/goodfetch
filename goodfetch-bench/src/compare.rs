@@ -4526,10 +4526,8 @@ mod tests {
         req.json_out = Some(dir.path().join(report));
         let backend = MockCompareBackend::new(vec![MockCompareBackend::quiet_probe()]);
         let error = run_competitive_campaign_with_backend(&req, &backend).unwrap_err();
-        assert!(
-            error.to_string().contains("conflicting output paths"),
-            "{error}"
-        );
+        assert!(matches!(error, MicroError::InvalidArgument(_)));
+        assert_eq!(backend.probe_count(), 0);
         assert!(dir.path().read_dir().unwrap().next().is_none());
     }
 
@@ -4538,13 +4536,11 @@ mod tests {
         let mut req = test_compare_request(default_workspace_root(), "spider", "raw", 10, 1);
         req.redo_ledger = Some(PathBuf::from("nonexistent-ledger.ndjson"));
         req.redo_reason = None;
-        let backend = native_backend();
-        let err = run_competitive_campaign_with_backend(&req, backend.as_ref())
+        let backend = MockCompareBackend::new(vec![MockCompareBackend::quiet_probe()]);
+        let err = run_competitive_campaign_with_backend(&req, &backend)
             .expect_err("--redo without --redo-reason must fail closed");
-        assert!(
-            err.to_string().contains("--redo-reason"),
-            "unexpected error: {err}"
-        );
+        assert!(matches!(err, MicroError::InvalidArgument(_)));
+        assert_eq!(backend.probe_count(), 0);
     }
 
     fn make_passing_warm_trial(
@@ -4713,6 +4709,10 @@ mod tests {
                 thp_state: crate::types::TransparentHugePagesState::Madvise,
                 active_conflicting_processes: Vec::new(),
             }
+        }
+
+        fn probe_count(&self) -> usize {
+            self.probe_calls.load(std::sync::atomic::Ordering::SeqCst)
         }
 
         fn next_probe(&self) -> crate::types::HostProbe {
@@ -5019,22 +5019,21 @@ symbol_ordering = false
         std::fs::write(changed, "changed").unwrap();
         let captured = registry::capture(&[comp], Some(&sha));
         if reject {
-            let error = captured.unwrap_err().to_string();
-            assert!(error.contains("TypeScript"), "{error}");
+            assert!(matches!(captured, Err(MicroError::InvalidArgument(_))));
         } else {
-            captured.unwrap();
+            assert_eq!(captured.unwrap().len(), 1);
         }
     }
 
     #[rstest::rstest]
-    #[case::original(None, None)]
-    #[case::version_only(Some("competitor.toml"), Some("competitor.toml"))]
-    #[case::lock_only(Some("Cargo.lock"), Some("Cargo.lock"))]
-    #[case::different_program(Some("adapter.rs"), Some("configuration digest"))]
-    #[case::alternative_registry(Some("registry"), Some("registry"))]
+    #[case::original(None, true)]
+    #[case::version_only(Some("competitor.toml"), false)]
+    #[case::lock_only(Some("Cargo.lock"), false)]
+    #[case::different_program(Some("adapter.rs"), false)]
+    #[case::alternative_registry(Some("registry"), false)]
     fn strict_campaign_rejects_an_adapter_that_differs_from_its_source(
         #[case] change: Option<&str>,
-        #[case] reason: Option<&str>,
+        #[case] accepted: bool,
     ) {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -5073,11 +5072,10 @@ symbol_ordering = false
         }
         let comp = load_competitor_dir(&selected, root).unwrap();
         let result = registry::capture(&[comp], Some(&tree));
-        if let Some(reason) = reason {
-            let error = result.unwrap_err().to_string();
-            assert!(error.contains(reason), "{error}");
-        } else {
+        if accepted {
             assert_eq!(result.unwrap().len(), 1);
+        } else {
+            assert!(matches!(result, Err(MicroError::InvalidArgument(_))));
         }
     }
 
@@ -5102,9 +5100,9 @@ symbol_ordering = false
         req.lock_path = Some(dir.path().join("compare.lock"));
         req.ndjson_out = Some(dir.path().join("trials.ndjson"));
         let result = run_competitive_campaign_with_backend(&req, &backend);
-        assert!(
-            matches!(result, Err(MicroError::WorkerFailed { detail, .. }) if detail.contains("measurement window"))
-        );
+        assert!(matches!(result, Err(MicroError::WorkerFailed { .. })));
+        assert_eq!(backend.recorded_cores().len(), 1);
+        assert!(!dir.path().join("trials.partial.ndjson").exists());
         assert!(!req.ndjson_out.unwrap().exists());
     }
 
@@ -5189,13 +5187,14 @@ symbol_ordering = false
 
     #[cfg(target_os = "linux")]
     #[rstest::rstest]
-    #[case::selected(false, None)]
-    #[case::missing(true, None)]
-    #[case::interpreter_refused(false, Some("interpreter"))]
-    #[case::launcher_refused(false, Some("launcher"))]
+    #[case::selected(false, None, 6)]
+    #[case::missing(true, None, 0)]
+    #[case::interpreter_refused(false, Some("interpreter"), 1)]
+    #[case::launcher_refused(false, Some("launcher"), 2)]
     fn strict_raw_cold_crawls_condition_the_interpreter_selected_by_uv(
         #[case] missing: bool,
         #[case] refused: Option<&str>,
+        #[case] request_count: usize,
     ) {
         let dir = tempfile::tempdir().unwrap();
         let registry = default_registry_dir(dir.path());
@@ -5253,23 +5252,20 @@ printf '%s\n' "$FIXTURE_INTERPRETER"
 
         let result = run_competitive_campaign_with_backend(&req, &backend);
         let requests = backend.cache_requests.blocking_lock();
+        assert_eq!(requests.len(), request_count);
         if missing {
-            assert!(
-                matches!(result, Err(MicroError::InvalidArgument(msg)) if msg.contains("interpreter"))
-            );
-            assert!(requests.is_empty());
+            assert!(matches!(result, Err(MicroError::InvalidArgument(_))));
+            assert!(backend.recorded_cores().is_empty());
             return;
         }
-        if let Some(which) = refused {
-            assert!(
-                matches!(result, Err(MicroError::WorkerFailed { detail, .. }) if detail.contains("refused executable cache"))
-            );
-            assert_eq!(requests.len(), if which == "launcher" { 2 } else { 1 });
-            assert!(backend.recorded_pinned_cores.blocking_lock().is_empty());
+        if let Some(path) = backend.refuse_cache_for.as_ref() {
+            assert!(matches!(result, Err(MicroError::WorkerFailed { .. })));
+            assert_eq!(requests.first().unwrap().0, interpreter);
+            assert_eq!(&requests.last().unwrap().0, path);
+            assert!(backend.recorded_cores().is_empty());
             return;
         }
         result.unwrap();
-        assert_eq!(requests.len(), 6);
         for pair in requests.as_chunks::<2>().0 {
             assert_eq!(pair[0], (interpreter.clone(), PageCacheMode::Cold));
             assert_eq!(pair[1], (launcher.clone(), PageCacheMode::Cold));
@@ -5400,12 +5396,11 @@ printf '%s\n' "$FIXTURE_INTERPRETER"
             *backend.cache_requests.blocking_lock(),
             Vec::<(PathBuf, PageCacheMode)>::new()
         );
-        assert!(
-            matches!(
-                result,
-                Err(MicroError::InvalidArgument(ref detail)) if detail.contains("--base-bin")
-            ),
-            "expected Base executable mismatch, got {result:?}"
+        assert!(matches!(result, Err(MicroError::InvalidArgument(_))));
+        assert!(backend.recorded_cores().is_empty());
+        assert_eq!(
+            std::fs::read(dir.path().join("base")).unwrap(),
+            std::fs::read(dir.path().join("peak")).unwrap()
         );
     }
 
@@ -10355,22 +10350,29 @@ done\n",
     }
 
     #[rstest::rstest]
-    #[case::zero_jobs(0, 10, 4)]
-    #[case::zero_concurrency(1, 10, 0)]
-    #[case::zero_pages(1, 0, 4)]
+    #[case::zero_jobs(0, 10, 4, 10_000)]
+    #[case::zero_concurrency(1, 10, 0, 10_000)]
+    #[case::zero_pages(1, 0, 4, 10_000)]
+    #[case::unrepresentable_deadline(1, 10, 4, 999)]
     fn invalid_work_amounts_are_not_silently_substituted(
         #[case] blocks: u32,
         #[case] pages: u64,
         #[case] concurrency: u32,
+        #[case] timeout_us: u64,
     ) {
         let mut req = test_compare_request(default_workspace_root(), "foxhound", "raw", pages, 5);
         req.blocks = blocks;
         req.concurrency = concurrency;
-        req.registry_dir = Some(tempfile::tempdir().unwrap().path().join("missing"));
+        req.trial_timeout = Duration::from_micros(timeout_us);
+        let dir = tempfile::tempdir().unwrap();
+        req.lock_path = Some(dir.path().join("host.lock"));
+        req.ndjson_out = Some(dir.path().join("jobs.ndjson"));
         let backend = MockCompareBackend::new(vec![MockCompareBackend::quiet_probe()]);
         let err = run_competitive_campaign_with_backend(&req, &backend)
             .expect_err("invalid amount of work");
-        assert!(err.to_string().contains("positive"), "{err}");
+        assert!(matches!(err, MicroError::InvalidArgument(_)));
+        assert_eq!(backend.probe_count(), 0);
+        assert!(dir.path().read_dir().unwrap().next().is_none());
     }
 
     #[test]

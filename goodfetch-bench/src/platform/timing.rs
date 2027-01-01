@@ -99,7 +99,7 @@ impl<P: Send + 'static> ColdClock<P> {
             signal: Some(signal),
         };
         let finish = self.window.observe(&self.exited, |elapsed, dt| {
-            sample(active.guard, elapsed, dt)
+            sample(active.guard, elapsed, dt);
         });
         if !matches!(finish, Ok(Finish::TimedOut(_))) {
             active.signal = None;

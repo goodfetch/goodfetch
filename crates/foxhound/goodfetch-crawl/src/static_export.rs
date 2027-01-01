@@ -34,6 +34,7 @@ use goodfetch_protocol::foxhound::static_export::{
     RUN_EXPORT_STATIC, RunExportStaticParams, STATIC_EXPORT_SAVE_AS, StaticExport,
     StaticExportSaveAsParams, StaticExportSaved, StaticExportedFile, StaticMissingResource,
 };
+use goodfetch_protocol::foxhound::warc::WARC_FOLDER;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::response_limits::DEFAULT_MAX_DECOMPRESSION_RATIO;
 use goodfetch_protocol::run::{RECORDING_INVALID, RecordingInvalidDetails, RunId};
@@ -79,10 +80,36 @@ struct RecordedRow {
 struct CapturedItem {
     url: String,
     content_type: String,
-    is_html: bool,
-    is_css: bool,
-    is_svg: bool,
+    kind: CaptureKind,
     raw_body: Vec<u8>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptureKind {
+    Document(DocumentKind),
+    Stylesheet,
+    Verbatim,
+}
+
+impl CaptureKind {
+    fn from_content_type(content_type: &str) -> Self {
+        let mime = content_type.split(';').next().unwrap_or_default().trim();
+        if mime.eq_ignore_ascii_case("text/html")
+            || mime.eq_ignore_ascii_case("application/xhtml+xml")
+        {
+            Self::Document(DocumentKind::Html)
+        } else if mime.eq_ignore_ascii_case("image/svg+xml") {
+            Self::Document(DocumentKind::Svg)
+        } else if mime.eq_ignore_ascii_case("text/css") {
+            Self::Stylesheet
+        } else {
+            Self::Verbatim
+        }
+    }
+
+    fn is_html(self) -> bool {
+        self == Self::Document(DocumentKind::Html)
+    }
 }
 
 /// Extracted captures, redirects, and excluded URLs from the bounded snapshot.
@@ -302,9 +329,11 @@ fn read_snapshot_plan(
 ) -> rusqlite::Result<SnapshotPlan> {
     let tx = connection.unchecked_transaction()?;
     let run_epoch = run_row::epoch(&tx)?;
-    let warc_folder = run_row::fixed_setting(&tx, "warc.folder")?
-        .and_then(|value| value.as_str().filter(|s| !s.is_empty()).map(PathBuf::from))
-        .unwrap_or_else(|| run_folder.join("warc"));
+    let configured = run_row::fixed_setting(&tx, WARC_FOLDER.name)?;
+    let warc_folder = crate::warc::resolve_folder(
+        run_folder,
+        configured.as_ref().and_then(serde_json::Value::as_str),
+    );
     let warc_files = crate::warc::read_committed(&tx)?;
     let recorded = if warc_files.is_empty() {
         read_recorded_responses(&tx)?
@@ -554,17 +583,9 @@ impl SnapshotAccumulator {
             return;
         }
 
-        let (headers, decoded_body) = decode_body_if_encoded(headers, body);
+        let decoded_body = Decoding::decode_body_from_headers(&headers, &body).unwrap_or(body);
         let content_type = detect_content_type(&headers, &decoded_body);
-        let mime = content_type
-            .split(';')
-            .next()
-            .map(str::trim)
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let is_html = matches!(mime.as_str(), "text/html" | "application/xhtml+xml");
-        let is_css = mime == "text/css";
-        let is_svg = mime == "image/svg+xml";
+        let kind = CaptureKind::from_content_type(&content_type);
 
         if !self.captures.contains_key(&canon) {
             self.order.push(canon.clone());
@@ -575,9 +596,7 @@ impl SnapshotAccumulator {
             CapturedItem {
                 url: canon,
                 content_type,
-                is_html,
-                is_css,
-                is_svg,
+                kind,
                 raw_body: decoded_body,
             },
         );
@@ -604,20 +623,6 @@ impl SnapshotAccumulator {
             excluded: self.excluded,
         }
     }
-}
-
-fn decode_body_if_encoded(
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
-) -> (Vec<(String, String)>, Vec<u8>) {
-    let Some(decoded) = Decoding::decode_body_from_headers(&headers, &body) else {
-        return (headers, body);
-    };
-    let stripped = headers
-        .into_iter()
-        .filter(|(name, _)| !name.eq_ignore_ascii_case("content-encoding"))
-        .collect();
-    (stripped, decoded)
 }
 
 fn detect_content_type(headers: &[(String, String)], body: &[u8]) -> String {
@@ -648,34 +653,23 @@ fn select_bounded_items(
     let mut selected = Vec::new();
     let mut page_count = 0_u64;
     let mut byte_count = 0_u64;
-    let (html_items, asset_items): (Vec<_>, Vec<_>) =
-        items.into_iter().partition(|item| item.is_html);
+    let (pages, assets): (Vec<_>, Vec<_>) = items.into_iter().partition(|item| item.kind.is_html());
 
-    for item in html_items {
+    for item in pages.into_iter().chain(assets) {
+        let page = item.kind.is_html();
+        let wanted = if page {
+            options.max_pages.is_none_or(|cap| page_count < cap)
+        } else {
+            options.include_assets
+        };
         let len = u64::try_from(item.raw_body.len()).unwrap_or(u64::MAX);
-        let over_pages = options.max_pages.is_some_and(|cap| page_count >= cap);
-        let over_bytes = options
-            .max_bytes
-            .is_some_and(|cap| byte_count.saturating_add(len) > cap);
-        if over_pages || over_bytes {
+        let next_bytes = byte_count.saturating_add(len);
+        if !wanted || options.max_bytes.is_some_and(|cap| next_bytes > cap) {
             excluded.insert(item.url);
             continue;
         }
-        page_count += 1;
-        byte_count = byte_count.saturating_add(len);
-        selected.push(item);
-    }
-
-    for item in asset_items {
-        let len = u64::try_from(item.raw_body.len()).unwrap_or(u64::MAX);
-        let over_bytes = options
-            .max_bytes
-            .is_some_and(|cap| byte_count.saturating_add(len) > cap);
-        if !options.include_assets || over_bytes {
-            excluded.insert(item.url);
-            continue;
-        }
-        byte_count = byte_count.saturating_add(len);
+        page_count += u64::from(page);
+        byte_count = next_bytes;
         selected.push(item);
     }
     selected
@@ -693,12 +687,12 @@ fn build_export(
         return Err(BuildFailure::Empty);
     }
 
-    let specs: Vec<ResourceSpec> = selected
+    let specs: Vec<_> = selected
         .iter()
         .map(|item| ResourceSpec {
-            url: item.url.clone(),
-            content_type: item.content_type.clone(),
-            is_html: item.is_html,
+            url: &item.url,
+            content_type: &item.content_type,
+            is_html: item.kind.is_html(),
         })
         .collect();
     let ns = Arc::new(Namespace::build(
@@ -711,7 +705,7 @@ fn build_export(
     let mut exported_files = Vec::with_capacity(selected.len());
     let mut disk_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
 
-    for mut item in selected {
+    for item in selected {
         if cancelled() {
             return Err(BuildFailure::Cancelled);
         }
@@ -719,14 +713,11 @@ fn build_export(
             continue;
         };
         let source_sha256 = sha256_hex(&item.raw_body);
-        let rewritten_bytes = rewrite_snapshot_item(
-            &mut item,
-            &local_path,
-            &ns,
-            &sanitizer,
-            &mut missing_collector,
-        )?;
-        let rewritten_sha256 = sha256_hex(&rewritten_bytes);
+        let rewritten =
+            rewrite_snapshot_item(&item, &local_path, &ns, &sanitizer, &mut missing_collector)?;
+        let rewritten_sha256 = rewritten
+            .as_deref()
+            .map_or_else(|| source_sha256.clone(), sha256_hex);
         let redirect_from = ns.redirect_sources_for(&item.url);
 
         exported_files.push(StaticExportedFile {
@@ -737,7 +728,7 @@ fn build_export(
             rewritten_sha256,
             redirect_from,
         });
-        disk_files.insert(local_path, rewritten_bytes);
+        disk_files.insert(local_path, rewritten.unwrap_or(item.raw_body));
     }
 
     if cancelled() {
@@ -786,25 +777,23 @@ fn build_export(
 }
 
 fn rewrite_snapshot_item(
-    item: &mut CapturedItem,
+    item: &CapturedItem,
     local_path: &str,
     ns: &Arc<Namespace>,
     sanitizer: &HtmlSanitizer,
     missing: &mut MissingCollector,
-) -> Result<Vec<u8>, BuildFailure> {
-    let raw_body = std::mem::take(&mut item.raw_body);
-    if item.is_html || item.is_svg {
-        let kind = if item.is_svg {
-            DocumentKind::Svg
-        } else {
-            DocumentKind::Html
-        };
-        sanitizer.rewrite_document(&raw_body, &item.url, local_path, ns, kind, missing)
-    } else if item.is_css {
-        let css = String::from_utf8_lossy(&raw_body);
-        Ok(rewrite_css_text(&css, &item.url, local_path, ns, missing).into_bytes())
-    } else {
-        Ok(raw_body)
+) -> Result<Option<Vec<u8>>, BuildFailure> {
+    match item.kind {
+        CaptureKind::Document(kind) => sanitizer
+            .rewrite_document(&item.raw_body, &item.url, local_path, ns, kind, missing)
+            .map(Some),
+        CaptureKind::Stylesheet => {
+            let css = String::from_utf8_lossy(&item.raw_body);
+            Ok(Some(
+                rewrite_css_text(&css, &item.url, local_path, ns, missing).into_bytes(),
+            ))
+        }
+        CaptureKind::Verbatim => Ok(None),
     }
 }
 

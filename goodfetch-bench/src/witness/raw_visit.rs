@@ -41,12 +41,6 @@ const CASE_301_VISIT_DIGEST_DOMAIN: &[u8] = b"goodfetch.proving_ground.case_301_
 /// (`proving-ground/src/crawl/comparison.rs::DOMAINS`).
 pub(crate) const POLITE_DOMAINS: u64 = 1_000;
 
-/// Scenarios whose trials are governed by the raw-visit witness (`#4776`).
-#[must_use]
-pub fn is_raw_visit_scenario(scenario: &str) -> bool {
-    matches!(scenario, "raw" | "polite" | "realistic")
-}
-
 /// Error returned when an independent server-side graph cannot be constructed
 /// for the requested scenario / seed URL, marking the witness ineligible.
 #[non_exhaustive]

@@ -2587,7 +2587,7 @@ fn browser_constraints(
         });
     }
     if browser_launched
-        && (crate::witness::raw_visit::is_raw_visit_scenario(scenario)
+        && (crate::types::is_raw_visit_scenario(scenario)
             || (scenario == "handled" && spec.guarantee_axis == GuaranteeAxis::Matched)
             || (scenario == "extraction" && arm_name != "collie" && arm_name != "collie@previous"))
     {
@@ -3096,7 +3096,7 @@ fn evaluate_raw_visit_if_applicable(
     observations: Option<&serde_json::Value>,
     previous_policies: Option<(&crate::witness::raw_visit::PoliteSession, Instant)>,
 ) -> Option<crate::witness::raw_visit::RawVisitTrialVerdict> {
-    if !crate::witness::raw_visit::is_raw_visit_scenario(scenario) {
+    if !crate::types::is_raw_visit_scenario(scenario) {
         return None;
     }
     Some(crate::witness::raw_visit::evaluate_raw_visit_with_cache(

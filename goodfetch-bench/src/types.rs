@@ -1259,6 +1259,11 @@ pub fn is_first_party_arm_name(arm: &str) -> bool {
     ArmProductKind::from_arm(arm) != ArmProductKind::Competitor
 }
 
+/// Scenarios governed by the raw-visit witness (`#4776`).
+pub(crate) fn is_raw_visit_scenario(scenario: &str) -> bool {
+    matches!(scenario, "raw" | "polite" | "realistic")
+}
+
 const DESCRIPTIVE_PREFIX: &str = "descriptive/";
 
 pub(crate) fn descriptive_profile(label: &str) -> String {

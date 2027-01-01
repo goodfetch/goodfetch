@@ -243,18 +243,15 @@ mod tests {
         overlay.pin("in-flight".to_owned());
         assert!(overlay.insert("c3".to_owned(), "v3", 3));
 
-        // Advancing from 1 -> 3 already pruned c1 while keeping c3 and pin.
         assert_eq!(overlay.get_uncommitted("c1"), None);
         assert_eq!(overlay.get_uncommitted("c3"), Some(&"v3"));
         assert!(overlay.is_pinned("in-flight"));
 
-        // Re-running seen(3) keeps entries tagged at 3; stale commit 2 is rejected.
         overlay.seen(3);
         assert_eq!(overlay.get_uncommitted("c3"), Some(&"v3"));
         assert!(!overlay.insert("stale".to_owned(), "old", 2));
         assert_eq!(overlay.get("stale"), None);
 
-        // Advancing to 4 drops c3, keeps pinned entry; seal also keeps pin.
         overlay.seen(4);
         assert_eq!(overlay.get("c3"), None);
         assert!(overlay.is_pinned("in-flight"));

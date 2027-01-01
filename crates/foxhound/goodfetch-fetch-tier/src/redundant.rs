@@ -459,7 +459,7 @@ async fn hedged(
             })
         })
         .await
-        .unwrap_or_else(warn_provenance);
+        .unwrap_or_else(|error| warn_provenance(&error));
     outcome
 }
 
@@ -479,9 +479,9 @@ async fn record_shared(trace: &RunTrace, hop: &Hop, requester: &Requester<'_>, s
             })
         })
         .await
-        .unwrap_or_else(warn_provenance);
+        .unwrap_or_else(|error| warn_provenance(&error));
 }
 
-fn warn_provenance(error: std::io::Error) {
+fn warn_provenance(error: &std::io::Error) {
     tracing::warn!(%error, "a Provenance entry of the Run trace cannot be written");
 }

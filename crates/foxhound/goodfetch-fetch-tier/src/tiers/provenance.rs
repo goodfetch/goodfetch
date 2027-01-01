@@ -153,11 +153,11 @@ pub async fn record_tier(
             entry
         })
         .await
-        .unwrap_or_else(warn_provenance);
+        .unwrap_or_else(|error| warn_provenance(&error));
     encoding
 }
 
-fn warn_provenance(error: std::io::Error) {
+fn warn_provenance(error: &std::io::Error) {
     tracing::warn!(%error, "a Provenance entry of the Run trace cannot be written");
 }
 
@@ -239,7 +239,7 @@ pub async fn record_race(trace: &RunTrace, race: &Race<'_>) {
             entry
         })
         .await
-        .unwrap_or_else(warn_provenance);
+        .unwrap_or_else(|error| warn_provenance(&error));
 }
 
 /// Refuses a `fetch.redirect.max` outside 1 to 19, as many redirects as

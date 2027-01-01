@@ -247,6 +247,7 @@ struct TappedBody {
     pending: Option<Pending>,
 }
 
+#[derive(Clone, Copy)]
 enum BodyEnd {
     Complete,
     Truncated,
@@ -283,7 +284,7 @@ impl TappedBody {
         match end {
             BodyEnd::Dropped => capture.record_on_drop(request, head, body, truncated),
             BodyEnd::Complete | BodyEnd::Truncated => {
-                capture.record(request, head, body, truncated)
+                capture.record(request, head, body, truncated);
             }
         }
     }

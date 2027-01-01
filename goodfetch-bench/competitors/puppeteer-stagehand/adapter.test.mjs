@@ -19,6 +19,7 @@ const execFileAsync = promisify(execFile);
 const DIR = path.dirname(fileURLToPath(import.meta.url));
 const ADAPTER = path.join(DIR, "adapter.mjs");
 const COMPETITORS_DIR = path.dirname(DIR);
+const sdk = import.meta.resolve("@browserbasehq/stagehand");
 
 function findTestChromeBin() {
   if (process.env.CHROME_BIN && fs.existsSync(process.env.CHROME_BIN)) {
@@ -236,7 +237,7 @@ for (const arm of ["puppeteer", "stagehand"]) {
   });
 }
 
-async function startSandboxedStagehand(t, timeoutMs) {
+async function startSandboxedStagehand(t, timeoutMs, preload = "") {
   const { cwd, env } = await adapterTestEnv(t);
   const server = await startFairnessServer();
   t.after(server.close);
@@ -255,11 +256,173 @@ async function startSandboxedStagehand(t, timeoutMs) {
   );
   const chromeBin = findTestChromeBin();
   const out = path.join(cwd, "out.json");
+  const imports = preload
+    ? ["--import", `data:text/javascript,${encodeURIComponent(preload)}`]
+    : [];
   const trial = observeAdapter(
-    [ADAPTER, "--arm", "stagehand", "--spec", "spec.json", "--out", out],
+    [...imports, ADAPTER, "--arm", "stagehand", "--spec", "spec.json", "--out", out],
     { cwd, env: { ...env, CHROME_BIN: chromeBin }, timeout: 20000 },
   );
   return { ...trial, cwd, server, chromeBin, out };
+}
+
+function failureDetail(trial) {
+  assert.equal(fs.existsSync(trial.out), false);
+  const bytes = fs.readFileSync(`${trial.out}.failure.json`);
+  assert.ok(bytes.length <= 256);
+  return JSON.parse(bytes.toString("utf8"));
+}
+
+void test("a cold Stagehand input failure records setup at the full requested path", async (t) => {
+  const { cwd, env } = await adapterTestEnv(t);
+  const out = path.join(cwd, "trial.result.json");
+  fs.writeFileSync(path.join(cwd, "spec.json"), "{");
+  const trial = observeAdapter(
+    [ADAPTER, "--arm", "stagehand", "--spec", "spec.json", "--out", out],
+    { cwd, env, timeout: 10000 },
+  );
+  await assert.rejects(trial.run, { code: 1, killed: false, signal: null, stdout: "" });
+  assert.deepEqual(trial.launches(), []);
+  assert.deepEqual(failureDetail({ out }), {
+    phase: "setup",
+    reason: "exception",
+    spawn_observed: false,
+    cleanup_failed: false,
+  });
+});
+
+void test("a warm Stagehand error stays on the session even with an output argument", async (t) => {
+  const { cwd, env } = await adapterTestEnv(t);
+  const out = path.join(cwd, "out.json");
+  const trial = observeAdapter([ADAPTER, "--arm", "stagehand", "--warm", "--out", out], {
+    cwd,
+    env: { ...env, CHROME_BIN: findTestChromeBin() },
+    timeout: 10000,
+  });
+  const spec = { extra: { expected_chrome_version: "999.0.0.0" } };
+  trial.run.child.stdin.end(JSON.stringify({ type: "run", id: 1, spec }) + '\n{"type":"quit"}\n');
+  const { stdout } = await trial.run;
+  const [ready, error] = stdout.trim().split("\n");
+  assert.equal(JSON.parse(ready).type, "ready");
+  assert.partialDeepStrictEqual(JSON.parse(error), { type: "error", id: 1 });
+  assert.deepEqual(trial.launches(), []);
+  assert.equal(fs.existsSync(out), false);
+  assert.equal(fs.existsSync(`${out}.failure.json`), false);
+});
+
+void test("an existing reply precludes a cold Stagehand failure file", async (t) => {
+  const preload = `
+    import { writeFileSync } from "node:fs";
+    import { localBrowser } from "${sdk}";
+    writeFileSync("out.json", '{"ok":false}');
+    localBrowser.launch = async () => { throw new Error("launch"); };
+  `;
+  const trial = await startSandboxedStagehand(t, 90000, preload);
+  await assert.rejects(trial.run, { code: 1, killed: false, signal: null, stdout: "" });
+  assert.equal(fs.readFileSync(trial.out, "utf8"), '{"ok":false}');
+  assert.equal(fs.existsSync(`${trial.out}.failure.json`), false);
+});
+
+void test("an unrelated launch error cannot claim the Stagehand initialization timer", async (t) => {
+  const preload = `
+    import { localBrowser } from "${sdk}";
+    localBrowser.launch = async () => {
+      throw new TypeError("Stagehand initialization timed out after 60000ms");
+    };
+  `;
+  const trial = await startSandboxedStagehand(t, 90000, preload);
+  await assert.rejects(trial.run, { code: 1, killed: false, signal: null, stdout: "" });
+  assert.deepEqual(failureDetail(trial), {
+    phase: "launch",
+    reason: "exception",
+    spawn_observed: false,
+    cleanup_failed: false,
+  });
+});
+
+// Fire the pinned SDK's own initialization timer at a known event in this
+// isolated CLI process. The real SDK supplies both the error and the launch.
+function expireInitialization(schedule) {
+  return `
+    import { subscribe } from "node:diagnostics_channel";
+    const original = globalThis.setTimeout;
+    globalThis.setTimeout = (fire, ms, ...args) => {
+      if (ms !== 60000) return original(fire, ms, ...args);
+      globalThis.setTimeout = original;
+      ${schedule}
+    };
+  `;
+}
+
+void test("a Stagehand launch timeout before Chrome leaves only a bounded diagnostic", async (t) => {
+  const trial = await startSandboxedStagehand(
+    t,
+    90000,
+    expireInitialization("queueMicrotask(fire);"),
+  );
+  await assert.rejects(trial.run, { code: 1, killed: false, signal: null, stdout: "" });
+  assert.deepEqual(trial.launches(), []);
+  assert.deepEqual(failureDetail(trial), {
+    phase: "launch",
+    reason: "sdk_init_timeout",
+    spawn_observed: false,
+    cleanup_failed: false,
+  });
+});
+
+if (process.platform === "linux") {
+  void test("a failed Stagehand spawn without a PID is no evidence of Chrome", async (t) => {
+    const preload = `
+      import { spawn } from "node:child_process";
+      import { once } from "node:events";
+      import { localBrowser } from "${sdk}";
+      localBrowser.launch = async ({ executablePath, userDataDir }) => {
+        const child = spawn(executablePath, ["--user-data-dir=" + userDataDir], {
+          cwd: userDataDir + "/missing",
+        });
+        const [error] = await once(child, "error");
+        throw error;
+      };
+    `;
+    const trial = await startSandboxedStagehand(t, 90000, preload);
+    await assert.rejects(trial.run, { code: 1, killed: false, signal: null, stdout: "" });
+    const launches = trial.launches();
+    assert.equal(launches.length, 1);
+    assert.equal(launches[0].pid, undefined);
+    assert.deepEqual(failureDetail(trial), {
+      phase: "launch",
+      reason: "exception",
+      spawn_observed: false,
+      cleanup_failed: false,
+    });
+  });
+
+  void test("a Stagehand launch timeout after the matched Chrome spawn still reaps it", async (t) => {
+    const preload = expireInitialization(`
+      subscribe("child_process", ({ process: child }) => {
+        child.once("spawn", () => {
+          if (child.spawnfile === process.env.CHROME_BIN) fire();
+        });
+      });
+    `);
+    const trial = await startSandboxedStagehand(t, 90000, preload);
+    await assert.rejects(trial.run, { code: 1, killed: false, signal: null, stdout: "" });
+    const launches = trial.launches();
+    assert.equal(launches.length, 1);
+    assert.equal(launches[0].executable, trial.chromeBin);
+    assert.ok(launches[0].pid > 0);
+    assert.ok(launches[0].exitCode !== null || launches[0].signal !== null);
+    assert.deepEqual(
+      fs.readdirSync(trial.cwd).filter((name) => name.startsWith("stagehand-chrome-")),
+      [],
+    );
+    assert.deepEqual(failureDetail(trial), {
+      phase: "launch",
+      reason: "sdk_init_timeout",
+      spawn_observed: true,
+      cleanup_failed: false,
+    });
+  });
 }
 
 function assertStagehandClosed({ launches, cwd, chromeBin }) {
@@ -289,6 +452,7 @@ function assertStagehandClosed({ launches, cwd, chromeBin }) {
 void test("a sandboxed Stagehand job releases its Chrome process and profile before completion", async (t) => {
   const trial = await startSandboxedStagehand(t, 20000);
   await trial.run;
+  assert.equal(fs.existsSync(`${trial.out}.failure.json`), false);
   const observed = assertStagehandClosed(trial);
   assert.equal(trial.server.getLoadChecks(), 1);
   const result = JSON.parse(fs.readFileSync(trial.out, "utf8"));
@@ -301,8 +465,7 @@ void test("a sandboxed Stagehand job releases its Chrome process and profile bef
   }
 });
 
-void test("an expired Stagehand job still shuts Chrome down cleanly", async (t) => {
-  const trial = await startSandboxedStagehand(t, 1);
+async function assertOpenDeadline(trial) {
   await assert.rejects(trial.run, ({ code, killed, signal, stdout, stderr }) => {
     assert.deepEqual(
       { code, killed, signal, stdout },
@@ -317,7 +480,113 @@ void test("an expired Stagehand job still shuts Chrome down cleanly", async (t) 
   assertStagehandClosed(trial);
   assert.equal(trial.server.getLoadChecks(), 0);
   assert.equal(fs.existsSync(trial.out), false);
+}
+
+void test("an expired Stagehand job still shuts Chrome down cleanly", async (t) => {
+  const trial = await startSandboxedStagehand(t, 1);
+  await assertOpenDeadline(trial);
+  assert.deepEqual(failureDetail(trial), {
+    phase: "page",
+    reason: "job_deadline",
+    spawn_observed: process.platform === "linux",
+    cleanup_failed: false,
+  });
 });
+
+void test("an existing failure file stays intact without obscuring a Stagehand deadline", async (t) => {
+  const preload = `
+    import { writeFileSync } from "node:fs";
+    writeFileSync("out.json.failure.json", "untouched");
+  `;
+  const trial = await startSandboxedStagehand(t, 1, preload);
+  await assertOpenDeadline(trial);
+  assert.equal(fs.readFileSync(`${trial.out}.failure.json`, "utf8"), "untouched");
+});
+
+const failClose = `
+  const close = Stagehand.prototype.close;
+  Stagehand.prototype.close = async function () {
+    await close.call(this);
+    throw new Error("close");
+  };`;
+
+void test("a Stagehand disposal failure preserves the typed deadline", async (t) => {
+  const preload = `import { Stagehand } from "${sdk}"; ${failClose}`;
+  const trial = await startSandboxedStagehand(t, 1, preload);
+  await assertOpenDeadline(trial);
+  assert.deepEqual(failureDetail(trial), {
+    phase: "page",
+    reason: "job_deadline",
+    spawn_observed: process.platform === "linux",
+    cleanup_failed: true,
+  });
+});
+
+const initTimeout = 'new Error("Stagehand initialization timed out after 60000ms")';
+
+for (const { name, fault, phase, reason, cleanupFailed } of [
+  {
+    name: "creation timeout",
+    fault: `Stagehand.create = async () => { throw ${initTimeout}; };`,
+    phase: "create",
+    reason: "sdk_init_timeout",
+    cleanupFailed: false,
+  },
+  {
+    name: "creation timeout followed by an SDK invalidation failure",
+    fault: `
+      Stagehand.create = async () => {
+        const cause = ${initTimeout};
+        throw new AggregateError([cause, new Error("cleanup")], "invalidation", { cause });
+      };`,
+    phase: "create",
+    reason: "sdk_init_timeout",
+    cleanupFailed: true,
+  },
+  {
+    name: "viewport setup failure",
+    fault: `Page.prototype.setViewportSize = async () => { throw new Error("viewport"); };`,
+    phase: "page",
+    reason: "exception",
+    cleanupFailed: false,
+  },
+  {
+    name: "navigation failure with the same text as an initialization timeout",
+    fault: `Page.prototype.goto = async () => { throw ${initTimeout}; };`,
+    phase: "navigation",
+    reason: "exception",
+    cleanupFailed: false,
+  },
+  {
+    name: "navigation failure followed by a page close failure",
+    fault: `
+      Page.prototype.goto = async () => { throw new Error("navigation"); };
+      Page.prototype.close = async () => { throw new Error("cleanup"); };`,
+    phase: "navigation",
+    reason: "exception",
+    cleanupFailed: true,
+  },
+  {
+    name: "shutdown failure after a successful visit",
+    fault: failClose,
+    phase: "close",
+    reason: "exception",
+    cleanupFailed: false,
+  },
+]) {
+  void test(`cold Stagehand records a ${name} without publishing a reply`, async (t) => {
+    const preload = `import { Stagehand, Page } from "${sdk}"; ${fault}`;
+    const trial = await startSandboxedStagehand(t, 90000, preload);
+    await assert.rejects(trial.run, { code: 1, killed: false, signal: null, stdout: "" });
+    assertStagehandClosed(trial);
+    assert.deepEqual(failureDetail(trial), {
+      phase,
+      reason,
+      spawn_observed: process.platform === "linux",
+      cleanup_failed: cleanupFailed,
+    });
+  });
+}
 
 async function checkPuppeteerForm(t, options) {
   const { cwd, env } = await adapterTestEnv(t);

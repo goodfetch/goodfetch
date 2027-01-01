@@ -260,8 +260,9 @@ async function closeLinuxChrome(child) {
   if (code !== 0) throw new Error(`Stagehand Chrome exited with ${signal ?? code}`);
 }
 
-async function launchStagehandBrowser(localBrowser, options, cleanup) {
+async function launchStagehandBrowser(localBrowser, options, cleanup, attempt) {
   if (process.platform !== "linux") {
+    attempt.phase = "launch";
     return cleanup.adopt(await localBrowser.launch(options), (browser) => browser.close());
   }
 
@@ -276,6 +277,7 @@ async function launchStagehandBrowser(localBrowser, options, cleanup) {
   let child;
   launches.subscribe(record);
   try {
+    attempt.phase = "launch";
     browser = await localBrowser.launch({ ...options, userDataDir });
   } finally {
     launches.unsubscribe(record);
@@ -285,6 +287,7 @@ async function launchStagehandBrowser(localBrowser, options, cleanup) {
         candidate.spawnargs.includes(`--user-data-dir=${userDataDir}`),
     );
     if (child) {
+      attempt.spawnObserved = Number.isInteger(child.pid) && child.pid > 0;
       cleanup.defer(async () => {
         if (child.exitCode === null && child.signalCode === null && child.kill("SIGKILL")) {
           await once(child, "exit");
@@ -306,7 +309,66 @@ class StagehandDeadlineError extends Error {
   }
 }
 
-async function runStagehandTrial(spec, started) {
+function writeStagehandFailure(out, detail) {
+  if (!out || fs.existsSync(out)) return;
+  try {
+    fs.writeFileSync(`${out}.failure.json`, JSON.stringify(detail), { flag: "wx", mode: 0o600 });
+  } catch {
+    // A diagnostic is secondary. Leave the original error and any existing file intact.
+    return;
+  }
+}
+
+function reportStagehandFailure(attempt, error) {
+  // Async disposal nests earlier failures in suppressed. The SDK also pairs
+  // an initialization error with a failed Chrome cleanup or invalidation.
+  let cause = error;
+  while (cause instanceof SuppressedError) cause = cause.suppressed;
+  const phase = attempt.pageErrors?.has(cause) ? "page" : attempt.phase;
+  const initializing = phase === "launch" || phase === "create";
+  if (
+    initializing &&
+    cause instanceof AggregateError &&
+    cause.cause instanceof Error &&
+    cause.errors.length === 2 &&
+    cause.errors[0] === cause.cause
+  ) {
+    cause = cause.cause;
+  }
+  let reason = "exception";
+  if (cause instanceof StagehandDeadlineError) {
+    reason = "job_deadline";
+  } else if (
+    initializing &&
+    cause instanceof Error &&
+    cause.constructor === Error &&
+    cause.message === "Stagehand initialization timed out after 60000ms"
+  ) {
+    // Stagehand 4.4.0's fixed initialization timer raises a plain Error.
+    reason = "sdk_init_timeout";
+  }
+  writeStagehandFailure(attempt.out, {
+    phase,
+    reason,
+    spawn_observed: attempt.spawnObserved,
+    cleanup_failed: !Object.is(cause, error),
+  });
+  return cause;
+}
+
+async function closeStagehandPage(page, cleanup) {
+  try {
+    await page.close();
+  } catch (error) {
+    // runBoundedCrawl closes in finally. Let disposal combine the close
+    // error with any pending navigation failure instead of replacing it.
+    cleanup.defer(() => {
+      throw error;
+    });
+  }
+}
+
+async function runStagehandTrial(spec, started, attempt = {}) {
   const { Stagehand, localBrowser } = await import("@browserbasehq/stagehand");
   const chromeInfo = resolvePuppeteerChrome(spec);
   const target = Math.max(1, Number(spec.expected_pages || 1));
@@ -339,19 +401,23 @@ async function runStagehandTrial(spec, started) {
         args: launchArgs,
       },
       cleanup,
+      attempt,
     );
     observed = observeChrome(chromeInfo);
+    attempt.phase = "create";
     const stagehand = await Stagehand.create({
       browser,
       logging: { level: "off" },
     });
     cleanup.defer(() => stagehand.close());
+    attempt.phase = "page";
     engineInstanceId = nextInstanceId("stagehand");
     const ctx = stagehand.browser.context;
     const initialPages = await ctx.pages();
     const firstPage = initialPages[0] ?? (await ctx.newPage());
 
     openElapsedMs = elapsedWithinDeadline("open");
+    attempt.phase = "navigation";
     crawlResult = await runBoundedCrawl({
       seedUrl,
       seedOrigin,
@@ -359,12 +425,23 @@ async function runStagehandTrial(spec, started) {
       concurrency,
       started,
       openPage: async (index) => {
-        const page = index === 0 ? firstPage : await ctx.newPage();
-        await page.setViewportSize(viewport.width, viewport.height);
-        return { page, close: () => page.close() };
+        let page;
+        try {
+          page = index === 0 ? firstPage : await ctx.newPage();
+          await page.setViewportSize(viewport.width, viewport.height);
+        } catch (error) {
+          // Other workers can already be navigating.
+          (attempt.pageErrors ??= new Set()).add(error);
+          throw error;
+        }
+        return {
+          page,
+          close: () => (attempt.out ? closeStagehandPage(page, cleanup) : page.close()),
+        };
       },
       visitPage: libraryVisitor({ scenario: spec.scenario, sandbox: observed.sandbox, timeout }),
     });
+    attempt.phase = "close";
   }
 
   return buildRenderedTrialOutput({
@@ -478,10 +555,10 @@ async function runW8AntibotTrial(spec, started, engineInstanceId) {
   });
 }
 
-async function runTrial(spec, warmEngineInstanceId, arm) {
+async function runTrial(spec, warmEngineInstanceId, { arm, coldStagehand }) {
   const started = performance.now();
   if (arm === "stagehand") {
-    return runStagehandTrial(spec, started);
+    return runStagehandTrial(spec, started, coldStagehand);
   }
   const engineInstanceId = warmEngineInstanceId ?? nextInstanceId(`${arm}-cold`);
   if (spec.scenario === "collie") {
@@ -542,33 +619,46 @@ async function runTrial(spec, warmEngineInstanceId, arm) {
   });
 }
 
-runAdapterCli({
-  parseExtraArgs: (args) => {
-    const arm = argValue(args, "--arm") || "puppeteer";
-    if (arm !== "puppeteer" && arm !== "stagehand") {
-      process.stderr.write(`invalid --arm value: ${arm} (expected puppeteer or stagehand)\n`);
-      process.exit(2);
-    }
-    // Stagehand's local launcher disables the sandbox when CI is set, even
-    // with chromiumSandbox: true. This process runs one arm only.
-    if (arm === "stagehand") delete process.env.CI;
-    return { arm };
-  },
-  onWarmStart: async ({ arm }) => {
-    resolvePuppeteerChrome(null);
-    if (arm === "stagehand") {
-      // Only Node and the module persist. Each job owns a new Stagehand instance.
-      await import("@browserbasehq/stagehand");
-      return null;
-    }
-    await import("puppeteer-core");
-    return nextInstanceId("puppeteer-warm");
-  },
-  runTrial: (spec, warmEngineInstanceId, { arm }) => runTrial(spec, warmEngineInstanceId, arm),
-  usage:
-    "usage: adapter.mjs [--arm puppeteer|stagehand] --spec <in.json> --out <out.json> | --warm\n",
-  ignoreInvalidWarmJson: true,
-}).catch((err) => {
+async function main() {
+  let coldStagehand;
+  try {
+    await runAdapterCli({
+      parseExtraArgs: (args) => {
+        const arm = argValue(args, "--arm") || "puppeteer";
+        if (arm !== "puppeteer" && arm !== "stagehand") {
+          process.stderr.write(`invalid --arm value: ${arm} (expected puppeteer or stagehand)\n`);
+          process.exit(2);
+        }
+        if (arm === "stagehand") {
+          // Stagehand disables the sandbox when CI is set. This process runs one arm only.
+          delete process.env.CI;
+          if (!args.includes("--warm")) {
+            coldStagehand = { out: argValue(args, "--out"), phase: "setup", spawnObserved: false };
+          }
+        }
+        return { arm, coldStagehand };
+      },
+      onWarmStart: async ({ arm }) => {
+        resolvePuppeteerChrome(null);
+        if (arm === "stagehand") {
+          // Only Node and the module persist. Each job owns a new Stagehand instance.
+          await import("@browserbasehq/stagehand");
+          return null;
+        }
+        await import("puppeteer-core");
+        return nextInstanceId("puppeteer-warm");
+      },
+      runTrial,
+      usage:
+        "usage: adapter.mjs [--arm puppeteer|stagehand] --spec <in.json> --out <out.json> | --warm\n",
+      ignoreInvalidWarmJson: true,
+    });
+  } catch (error) {
+    throw coldStagehand ? reportStagehandFailure(coldStagehand, error) : error;
+  }
+}
+
+main().catch((err) => {
   const detail = err instanceof Error ? err.stack || err.message : String(err);
   const diagnostic =
     err instanceof StagehandDeadlineError

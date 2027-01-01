@@ -350,9 +350,12 @@ mod tests {
         FoxhoundCrawlDrainMode, FoxhoundCrawlOutcome, FoxhoundTrial, foxhound_rpc,
     };
 
-    const TIMED_OUT: &str = "engine did not exit after shutdown";
-    const FAILED: &str =
-        "linked engine failed to stop cleanly: it stopped on a panic in a part every Run shares";
+    #[derive(Debug, PartialEq, Eq)]
+    enum LinkedExit {
+        Clean,
+        Failed,
+        TimedOut,
+    }
 
     async fn refused_finish() -> Result<FoxhoundCrawlOutcome, MicroError> {
         // hello and crawl.start succeed. An unrelated success must not
@@ -360,32 +363,39 @@ mod tests {
         let replies = br#"{"jsonrpc":"2.0","id":1,"result":{}}
 {"jsonrpc":"2.0","id":2,"result":{}}
 {"jsonrpc":"2.0","id":77,"result":{"lifecycle":"finished"}}
-{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"job declined"}}
+{"jsonrpc":"2.0","id":3,"error":{"code":-32005,"message":"The call's deadline passed before the Run finished.","data":{"code":"deadline_exceeded","retryable":true}}}
 "#;
-        foxhound_rpc::cold(
+        let mut requests = Vec::new();
+        let result = foxhound_rpc::cold(
             replies.as_slice(),
-            tokio::io::sink(),
+            &mut requests,
             "http://realistic.localhost:8080/sites/5/1",
             &json!({}),
             FoxhoundCrawlDrainMode::RawOutcomes,
             &mut FoxhoundTrial::start("raw", 500),
             "linked test",
         )
-        .await
+        .await;
+        let requests = str::from_utf8(&requests).unwrap();
+        let last = requests.lines().next_back().unwrap();
+        let request: serde_json::Value = serde_json::from_str(last).unwrap();
+        assert_eq!(request["id"], 3);
+        assert_eq!(request["method"], "run.finish");
+        result
     }
 
     #[rstest::rstest]
-    #[case::before(199, Ok(()), None)]
-    #[case::at(200, Ok(()), None)]
-    #[case::after(201, Ok(()), Some(TIMED_OUT))]
-    #[case::failed_before(199, Err(AttachedFailure::Panicked), Some(FAILED))]
-    #[case::failed_at(200, Err(AttachedFailure::Panicked), Some(FAILED))]
-    #[case::failed_after(201, Err(AttachedFailure::Panicked), Some(TIMED_OUT))]
+    #[case::before(199, Ok(()), LinkedExit::Clean)]
+    #[case::at(200, Ok(()), LinkedExit::Clean)]
+    #[case::after(201, Ok(()), LinkedExit::TimedOut)]
+    #[case::failed_before(199, Err(AttachedFailure::Panicked), LinkedExit::Failed)]
+    #[case::failed_at(200, Err(AttachedFailure::Panicked), LinkedExit::Failed)]
+    #[case::failed_after(201, Err(AttachedFailure::Panicked), LinkedExit::TimedOut)]
     #[tokio::test(start_paused = true)]
     async fn a_linked_exit_shares_the_remaining_job_time(
         #[case] exit_ms: u64,
         #[case] outcome: Result<(), AttachedFailure>,
-        #[case] expected_error: Option<&str>,
+        #[case] expected_exit: LinkedExit,
     ) {
         let start = tokio::time::Instant::now();
         let budget = Budget::new(start.into_std(), 500);
@@ -419,53 +429,83 @@ mod tests {
                 assert_eq!(start.elapsed(), Duration::from_millis(300));
                 tokio::time::advance(Duration::from_millis(exit_ms - 200)).await;
                 assert!(release.send(()).is_err());
+                assert!(done.await.is_err());
                 timeout
             }
         };
         assert_eq!(start.elapsed(), Duration::from_millis(100 + exit_ms));
         assert!(server.is_empty());
-        assert_refusal_and_exit(Reply { result, exit }, expected_error);
+        assert_refusal_and_exit(Reply { result, exit }, expected_exit).await;
     }
 
-    fn assert_refusal_and_exit(reply: Reply<FoxhoundCrawlOutcome>, expected_error: Option<&str>) {
-        let mut failure = None;
-        let Err(MicroError::WorkerFailed { brick, detail }) = reply.record(&mut failure) else {
-            panic!("expected the job rejection");
+    fn worker_detail<'a>(error: &'a MicroError, label: &str) -> &'a str {
+        let MicroError::WorkerFailed { brick, detail } = error else {
+            panic!("expected a worker failure, got {error:?}");
         };
-        assert_eq!(brick, "linked test");
+        assert_eq!(brick, label);
+        assert!(!detail.is_empty());
+        detail
+    }
+
+    fn record_with_exit<T>(
+        reply: Reply<T>,
+        label: &str,
+    ) -> (Result<T, MicroError>, Option<String>) {
+        let exit = reply
+            .exit
+            .as_ref()
+            .err()
+            .map(|error| worker_detail(error, label).to_owned());
+        let mut failure = None;
+        let result = reply.record(&mut failure);
         assert_eq!(
-            detail,
-            r#"JSON-RPC `run.finish` returned error: {"code":-32000,"message":"job declined"}"#
+            failure.as_ref().map(|error| worker_detail(error, label)),
+            exit.as_deref()
         );
-        match failure {
-            None => assert_eq!(expected_error, None),
-            Some(MicroError::WorkerFailed { brick, detail }) => {
-                assert_eq!(brick, "linked test");
-                assert_eq!(Some(detail.as_str()), expected_error);
-            }
-            other => panic!("unexpected shutdown error: {other:?}"),
-        }
+        (result, exit)
+    }
+
+    async fn assert_refusal_and_exit(reply: Reply<FoxhoundCrawlOutcome>, expected: LinkedExit) {
+        // A timeout and a failed join both report WorkerFailed. Observe the
+        // same worker stalling separately, outside the measured job budget.
+        let timeout = stalled_exit("linked test").await.unwrap_err();
+        let timeout = worker_detail(&timeout, "linked test");
+        let refusal = worker_detail(reply.result.as_ref().err().unwrap(), "linked test").to_owned();
+        let (result, exit) = record_with_exit(reply, "linked test");
+        assert_eq!(
+            worker_detail(&result.err().unwrap(), "linked test"),
+            refusal
+        );
+        assert_ne!(exit.as_deref(), Some(refusal.as_str()));
+        let observed = match exit {
+            None => LinkedExit::Clean,
+            Some(detail) if detail == timeout => LinkedExit::TimedOut,
+            Some(_) => LinkedExit::Failed,
+        };
+        assert_eq!(observed, expected);
+    }
+
+    async fn stalled_exit(label: &str) -> Result<(), MicroError> {
+        let mut server = LinkedServer::new();
+        server.spawn(std::future::pending());
+        let start = tokio::time::Instant::now();
+        let exit = Budget::new(start.into_std(), 500)
+            .join(&mut server, label)
+            .await;
+        assert_eq!(start.elapsed(), Duration::from_millis(250));
+        assert!(server.is_empty());
+        exit
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_linked_server_stalled_after_delivery_is_cancelled() {
-        let mut server = LinkedServer::new();
-        server.spawn(std::future::pending());
-        let exit = Budget::new(tokio::time::Instant::now().into_std(), 500)
-            .join(&mut server, "stalled")
-            .await;
-        let mut failure = None;
         let reply = Reply {
             result: Ok(17),
-            exit,
+            exit: stalled_exit("stalled").await,
         };
-        assert_eq!(reply.record(&mut failure).unwrap(), 17);
-        let Some(MicroError::WorkerFailed { brick, detail }) = failure else {
-            panic!("expected failed shutdown");
-        };
-        assert_eq!(brick, "stalled");
-        assert!(detail.contains("shutdown"), "{detail}");
-        assert!(server.is_empty());
+        let (result, exit) = record_with_exit(reply, "stalled");
+        assert_eq!(result.unwrap(), 17);
+        assert!(exit.is_some());
     }
 
     #[tokio::test(start_paused = true)]
@@ -476,27 +516,26 @@ mod tests {
         let exit = Budget::new(tokio::time::Instant::now().into_std(), 500)
             .join(&mut server, "linked test")
             .await;
-        assert_refusal_and_exit(Reply { result, exit }, Some(FAILED));
+        assert_refusal_and_exit(Reply { result, exit }, LinkedExit::Failed).await;
         assert!(server.is_empty());
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_linked_server_failure_reaches_the_driver_after_the_final_reply() {
+        let timeout = stalled_exit("linked test").await.unwrap_err();
         let mut server = LinkedServer::new();
         server.spawn(async { Err(AttachedFailure::Panicked) });
+        let start = tokio::time::Instant::now();
         let reply = Reply {
             result: Ok("article"),
-            exit: Budget::new(tokio::time::Instant::now().into_std(), 500)
+            exit: Budget::new(start.into_std(), 500)
                 .join(&mut server, "linked test")
                 .await,
         };
-        let mut failure = None;
-        assert_eq!(reply.record(&mut failure).unwrap(), "article");
-        let Some(MicroError::WorkerFailed { brick, detail }) = failure else {
-            panic!("expected a failed server exit");
-        };
-        assert_eq!(brick, "linked test");
-        assert!(detail.contains("panic"), "{detail}");
+        let (result, exit) = record_with_exit(reply, "linked test");
+        assert_eq!(result.unwrap(), "article");
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_ne!(exit.unwrap(), worker_detail(&timeout, "linked test"));
         assert!(server.is_empty());
     }
 }

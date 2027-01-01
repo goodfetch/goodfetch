@@ -45,6 +45,14 @@ impl MemberId {
                 .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
         .then(|| Self(id.to_owned()))
     }
+
+    fn short(&self) -> Self {
+        Self(self.0[..Self::SHORT].to_owned())
+    }
+
+    fn overlaps(&self, other: &Self) -> bool {
+        self.0.starts_with(&other.0) || other.0.starts_with(&self.0)
+    }
 }
 
 type Ids = BTreeSet<MemberId>;
@@ -52,6 +60,11 @@ type Ids = BTreeSet<MemberId>;
 struct Reply {
     stdout: Vec<u8>,
     status: Result<(), ContainerPodError>,
+}
+
+enum Verification {
+    Owned(MemberId),
+    Conflict { id: MemberId, pod: Option<MemberId> },
 }
 
 #[derive(Default)]
@@ -70,7 +83,7 @@ impl Members {
             .known
             .iter()
             .filter(|id| id.0.len() == MemberId::FULL)
-            .map(|id| MemberId(id.0[..MemberId::SHORT].to_owned()))
+            .map(MemberId::short)
             .collect();
         for alias in aliases {
             self.known.remove(&alias);
@@ -84,6 +97,7 @@ pub(super) struct Discovery<'a> {
     binary: &'a OsStr,
     label_key: &'a str,
     label_value: &'a str,
+    protected_pods: Ids,
     failures: Vec<String>,
 }
 
@@ -99,6 +113,7 @@ impl<'a> Discovery<'a> {
             binary,
             label_key,
             label_value,
+            protected_pods: Ids::new(),
             failures: Vec::new(),
         }
     }
@@ -123,16 +138,19 @@ impl<'a> Discovery<'a> {
             ContainerRuntime::Docker => Kind::Network,
         };
         self.discover(kind, &filter, &mut groups);
-        let groups = self.resolve(kind, groups, &Ids::new());
+        let mut groups = self.resolve(kind, groups, &Ids::new());
         let known = match self.runtime {
             ContainerRuntime::Podman => {
                 for pod in &groups {
                     self.discover(Kind::Container, &format!("pod={}", pod.0), &mut containers);
                 }
                 let containers = self.resolve(Kind::Container, containers, &groups);
+                let known = containers.len().max(groups.len());
+                // Force-removing a pod would also remove its foreign member.
+                groups.retain(|pod| !self.protected_pods.iter().any(|other| pod.overlaps(other)));
                 self.remove(&["rm", "-f", "--volumes", "-t", "0"], &containers);
                 self.remove(&["pod", "rm", "-f", "-t", "0"], &groups);
-                containers.len().max(groups.len())
+                known
             }
             ContainerRuntime::Docker => {
                 let containers = self.resolve(Kind::Container, containers, &Ids::new());
@@ -231,20 +249,26 @@ impl<'a> Discovery<'a> {
     }
 
     fn resolve(&mut self, kind: Kind, mut members: Members, pods: &Ids) -> Ids {
-        // A successful sibling query already proves membership. Resolve full
-        // candidates before their short aliases so each identity is checked once.
+        // A successful pod query establishes membership but cannot rule out a
+        // conflicting run label. Inspect partial results even when lists overlap.
         while let Some(candidate) = members.candidates.pop_last() {
-            if members
-                .known
-                .range::<MemberId, _>(&candidate..)
-                .next()
-                .is_some_and(|id| id.0.starts_with(&candidate.0))
-            {
-                continue;
-            }
             match self.confirm(kind, &candidate, pods) {
-                Ok(id) => {
+                Ok(Verification::Owned(id)) => {
+                    members.candidates.remove(&id.short());
                     members.known.insert(id);
+                }
+                Ok(Verification::Conflict { id, pod }) => {
+                    members.candidates.remove(&id.short());
+                    members.known.retain(|member| !member.overlaps(&id));
+                    self.failures
+                        .push(format!("container {} has a conflicting run label", id.0));
+                    if let Some(pod) = pod {
+                        self.failures.push(format!(
+                            "skipped pod {} to preserve its conflicting member",
+                            pod.0
+                        ));
+                        self.protected_pods.insert(pod);
+                    }
                 }
                 Err(error) => self.failures.push(error.to_string()),
             }
@@ -257,7 +281,7 @@ impl<'a> Discovery<'a> {
         kind: Kind,
         candidate: &MemberId,
         pods: &Ids,
-    ) -> Result<MemberId, ContainerPodError> {
+    ) -> Result<Verification, ContainerPodError> {
         // Generic inspect can resolve a name or an object of a different kind.
         let command = [kind.name(), "inspect", &candidate.0];
         let out = self.run(&command);
@@ -278,11 +302,19 @@ impl<'a> Discovery<'a> {
                 // Podman can leave the infra container unlabelled. A conflicting
                 // run label is never evidence for this run.
                 let labels = &item["Config"]["Labels"];
-                if labels.get(self.label_key).is_none()
-                    && let Some(pod) = item["Pod"].as_str().and_then(MemberId::parse)
-                    && pods.contains(&pod)
+                let pod = item["Pod"].as_str().and_then(MemberId::parse);
+                if let Some(label) = labels[self.label_key].as_str()
+                    && label != self.label_value
                 {
-                    return Ok(id);
+                    return Ok(Verification::Conflict {
+                        id,
+                        pod: pod.filter(|pod| pods.iter().any(|group| group.overlaps(pod))),
+                    });
+                }
+                if labels.get(self.label_key).is_none()
+                    && pod.is_some_and(|pod| pods.contains(&pod))
+                {
+                    return Ok(Verification::Owned(id));
                 }
                 labels
             }
@@ -293,6 +325,6 @@ impl<'a> Discovery<'a> {
         if labels[self.label_key].as_str() != Some(self.label_value) {
             return Err(failure("unconfirmed label".to_owned()));
         }
-        Ok(id)
+        Ok(Verification::Owned(id))
     }
 }

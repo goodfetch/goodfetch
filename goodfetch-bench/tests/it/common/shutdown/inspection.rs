@@ -145,11 +145,8 @@ const NETWORK: &str = "dddddddddddd000000000000000000000000000000000000000000000
             "Id": CONTAINER, "Pod": POD, "Config": {"Labels": {"goodfetch.bench.run": "other-run"}}
         }]
     }),
-    1, &["list interrupted"],
-    &[
-        "container inspect 123456abcdef",
-        "pod rm -f -t 0 1111111111110000000000000000000000000000000000000000000000000000"
-    ]
+    1, &["list interrupted", "conflict", "skipped pod"],
+    &["container inspect 123456abcdef"]
 )]
 #[case::ambiguous_confirmation(
     ContainerRuntime::Docker,
@@ -167,12 +164,19 @@ const NETWORK: &str = "dddddddddddd000000000000000000000000000000000000000000000
     json!({
         "containers": {"stdout": "123456abcdef\n", "stderr": "list interrupted"},
         "pods": ["111111111111"],
-        "pod=111111111111": ["123456abcdef"],
-        "rm -f --volumes -t 0 123456abcdef": "container removal failed",
+        "pod=111111111111": [CONTAINER],
+        "container inspect 123456abcdef": [{
+            "Id": CONTAINER, "Pod": POD, "Config": {"Labels": {"goodfetch.bench.run": "this-run"}}
+        }],
+        (format!("rm -f --volumes -t 0 {CONTAINER}")): "container removal failed",
         "pod rm -f -t 0 111111111111": "pod removal failed"
     }),
     1, &["list interrupted", "container removal failed", "pod removal failed"],
-    &["rm -f --volumes -t 0 123456abcdef", "pod rm -f -t 0 111111111111"]
+    &[
+        "container inspect 123456abcdef",
+        "rm -f --volumes -t 0 123456abcdef0000000000000000000000000000000000000000000000000000",
+        "pod rm -f -t 0 111111111111"
+    ]
 )]
 #[case::healthy_overlap(
     ContainerRuntime::Podman,
@@ -186,6 +190,20 @@ const NETWORK: &str = "dddddddddddd000000000000000000000000000000000000000000000
         "rm -f --volumes -t 0 123456abcdef0000000000000000000000000000000000000000000000000000",
         "pod rm -f -t 0 111111111111"
     ]
+)]
+#[case::confirmed_member_conflicts_with_successful_pod_listing(
+    ContainerRuntime::Podman,
+    json!({
+        "containers": {"stdout": "123456abcdef\n", "stderr": "list interrupted"},
+        "pods": ["111111111111"],
+        "pod=111111111111": [CONTAINER, "123456abcdef", "aaaaaaaaaaaa"],
+        "container inspect 123456abcdef": [{
+            "Id": CONTAINER, "Pod": POD,
+            "Config": {"Labels": {"goodfetch.bench.run": "other-run", "other-key": "other-value"}}
+        }]
+    }),
+    1, &["list interrupted", "conflict", "skipped pod"],
+    &["container inspect 123456abcdef", "rm -f --volumes -t 0 aaaaaaaaaaaa"]
 )]
 fn guard_removes_only_confirmed_members(
     #[case] runtime: ContainerRuntime,
@@ -212,6 +230,8 @@ fn guard_removes_only_confirmed_members(
                 for diagnostic in diagnostics {
                     assert!(detail.contains(diagnostic), "{detail}");
                 }
+                assert!(!detail.contains("other-run") && !detail.contains("other-key"));
+                assert!(!detail.contains("other-value"));
             }
             other => panic!("unexpected inspection result: {other:?}"),
         }
@@ -289,6 +309,20 @@ fn guard_removes_only_confirmed_members(
         "pod rm -f -t 0 1111111111110000000000000000000000000000000000000000000000000000"
     ]
 )]
+#[case::foreign_member_protects_only_its_own_pod(
+    LifecycleKind::Warm, 2,
+    json!({
+        "containers": ["aaaaaaaaaaaa"],
+        "pods": [POD, "222222222222"],
+        (format!("pod={POD}")): {"stdout": format!("{CONTAINER}\n"), "stderr": "members-partial"},
+        "pod=222222222222": ["cccccccccccc"],
+        (format!("container inspect {CONTAINER}")): [{
+            "Id": CONTAINER, "Pod": POD, "Config": {"Labels": {"goodfetch.bench.run": "other-run"}}
+        }]
+    }),
+    &["members-partial", "conflict", "skipped pod"], 2,
+    &["rm -f --volumes -t 0 aaaaaaaaaaaa cccccccccccc", "pod rm -f -t 0 222222222222"]
+)]
 fn partial_inspection_stops_dispatch_and_removes_known_members(
     #[case] first: LifecycleKind,
     #[case] jobs: u32,
@@ -315,6 +349,7 @@ fn partial_inspection_stops_dispatch_and_removes_known_members(
     assert_eq!(cell.jobs_checked, jobs);
     assert_eq!(cell.surviving_children, survivors);
     let detail = cell.teardown_error.as_ref().unwrap();
+    assert!(!detail.contains("other-run"));
     for diagnostic in diagnostics {
         assert!(detail.contains(diagnostic), "{detail}");
     }

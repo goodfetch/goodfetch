@@ -311,6 +311,7 @@ pub(super) fn execute_collie_w8_trial(
                 home_dir.path(),
                 Some(&browsers_root),
                 label,
+                super::shutdown::Budget::new(started, spec.timeout_ms),
                 |stdout, stdin| {
                     drive_w8_fresh_connection(
                         stdout, stdin, "collie", &run_id, &prepared, started, label,
@@ -333,6 +334,7 @@ pub(super) fn execute_collie_w8_trial(
                 deps,
                 label,
                 "dialing linked Collie engine for W8 failed",
+                super::shutdown::Budget::new(started, spec.timeout_ms),
                 |reader, writer| {
                     drive_w8_fresh_connection(
                         reader, writer, "collie", &run_id, &prepared, started, label,
@@ -386,6 +388,7 @@ pub(super) fn execute_foxhound_w8_cold(
                 home_dir.path(),
                 Some(&browsers_root),
                 label,
+                super::shutdown::Budget::new(started, spec.timeout_ms),
                 |stdout, stdin| {
                     drive_w8_fresh_connection(
                         stdout, stdin, "foxhound", &run_id, &prepared, started, label,
@@ -402,6 +405,7 @@ pub(super) fn execute_foxhound_w8_cold(
                 home_dir.path(),
                 Some(&browsers_root),
                 label,
+                super::shutdown::Budget::new(started, spec.timeout_ms),
                 |stdout, stdin| {
                     drive_w8_fresh_connection(
                         stdout, stdin, "foxhound", &run_id, &prepared, started, label,
@@ -440,6 +444,7 @@ pub(super) fn execute_foxhound_w8_cold(
                 deps,
                 label,
                 "dialing linked Foxhound engine for W8 failed",
+                super::shutdown::Budget::new(started, spec.timeout_ms),
                 |reader, writer| {
                     drive_w8_fresh_connection(
                         reader, writer, "foxhound", &run_id, &prepared, started, label,

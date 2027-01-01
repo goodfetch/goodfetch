@@ -3,16 +3,19 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::process::Command;
 
-use goodfetch_bench::adapter::{AdapterTrialSpec, WarmMessageOut};
+use goodfetch_bench::adapter::{AdapterTrialOutput, AdapterTrialSpec, WarmMessageOut};
 use goodfetch_bench::chrome::EXPECTED_CHROME_VERSION_SPEC_KEY;
 use goodfetch_engine::browser_cache::{BuildPlatform, INSTALLED_BROWSER_LINK, Platform};
 use goodfetch_protocol::settings::BROWSERS_PATH_VARIABLE;
 use goodfetch_test_support::{CHROME_FOR_TESTING_BUILD, TestEnv, lay_out_browser_entry};
 use serde_json::json;
 
-use crate::common::engine_script::{ARTICLE, crawl_for, hello, scripted_driver, warm};
+use crate::common::engine_script::{
+    ARTICLE, Exchange, RAW, cold, crawl_for, handled, hello, scripted_driver, warm,
+};
 
 const COLLIE: &str = "__competitor-collie";
+const FOXHOUND: &str = "__competitor-foxhound";
 
 fn extraction(env: &TestEnv, replace: bool) -> (Command, AdapterTrialSpec) {
     let mut greeting = hello();
@@ -62,6 +65,97 @@ fn extraction(env: &TestEnv, replace: bool) -> (Command, AdapterTrialSpec) {
     spec.extra
         .insert(EXPECTED_CHROME_VERSION_SPEC_KEY.into(), json!(version));
     (driver, spec)
+}
+
+fn assert_retained(env: &TestEnv, result: &AdapterTrialOutput, url: &str) {
+    assert!(!result.ok);
+    assert_eq!(result.pages_fetched, 1);
+    assert_eq!(result.items.len(), 1);
+    assert_eq!(result.items[0].url, url);
+    assert!(result.delivery_timing.is_some());
+    let diagnostic = result.teardown_error.as_deref().unwrap();
+    assert!(diagnostic.contains("shutdown"), "{diagnostic}");
+    assert!(result.error.as_deref().unwrap().contains(diagnostic));
+    assert!(!env.folder().join("escaped").exists());
+    let closed = fs::File::open(env.folder().join("closed")).unwrap();
+    closed.try_lock().expect("the worker still holds the file");
+    assert_eq!(
+        fs::read_to_string(env.folder().join("closed")).unwrap(),
+        "0"
+    );
+}
+
+fn raw() -> Vec<Exchange> {
+    let mut script = vec![hello()];
+    script.extend(crawl_for("compare-layer3"));
+    script
+}
+
+#[rstest::rstest]
+#[case::attached("raw", RAW, raw(), None)]
+#[case::consumer("handled", ARTICLE, vec![handled()], Some(1))]
+fn a_worker_stalled_after_delivery_keeps_the_cold_reply(
+    #[case] scenario: &str,
+    #[case] url: &str,
+    #[case] script: Vec<Exchange>,
+    #[case] callbacks: Option<u64>,
+) {
+    let env = TestEnv::new();
+    let (driver, spec) = scripted_driver(&env, scenario, url, &script, 0);
+    fs::write(env.folder().join("hold"), "12").unwrap();
+    let result = cold(&env, driver, &spec, FOXHOUND);
+    assert_retained(&env, &result, url);
+    assert_eq!(result.handler_calls, callbacks);
+    assert_eq!(
+        result.http_client.unwrap().settings.request_timeout_ms,
+        Some(41_500)
+    );
+}
+
+#[test]
+fn a_stalled_cold_browser_keeps_its_reply_with_a_short_budget() {
+    let env = TestEnv::new();
+    let (driver, mut spec) = extraction(&env, false);
+    spec.timeout_ms = 1_500;
+    fs::write(env.folder().join("hold"), "1.5").unwrap();
+    let result = cold(&env, driver, &spec, COLLIE);
+    assert_retained(&env, &result, ARTICLE);
+    assert!(result.browser_launched);
+}
+
+#[test]
+fn a_stalled_browser_retains_its_reply_and_blocks_a_queued_job() {
+    let env = TestEnv::new();
+    let (driver, spec) = extraction(&env, false);
+    fs::write(env.folder().join("hold"), "12").unwrap();
+    let (replies, status) = warm(driver, &spec, COLLIE, &["first", "next"]);
+    assert!(status.success());
+    let [
+        WarmMessageOut::Ready { .. },
+        WarmMessageOut::Done { id, result },
+        WarmMessageOut::Error {
+            id: Some(refused), ..
+        },
+    ] = replies.as_slice()
+    else {
+        panic!("expected rejection after the first job: {replies:?}");
+    };
+    assert_eq!(id, "first");
+    assert_eq!(refused, "next");
+    assert_retained(&env, result, ARTICLE);
+    assert!(result.browser_launched);
+}
+
+#[test]
+fn an_active_handled_crawl_can_outlast_the_shutdown_grace() {
+    let env = TestEnv::new();
+    let (driver, spec) = scripted_driver(&env, "handled", ARTICLE, &[handled()], 0);
+    fs::write(env.folder().join("slow"), "").unwrap();
+    let result = cold(&env, driver, &spec, FOXHOUND);
+    assert!(result.ok, "{result:?}");
+    assert_eq!(result.handler_calls, Some(1));
+    assert_eq!(result.pages_fetched, 1);
+    assert!(result.teardown_error.is_none());
 }
 
 #[test]

@@ -5,7 +5,9 @@ use std::io::Write as _;
 use std::time::{Duration, Instant};
 
 use tokio::io::AsyncWriteExt as _;
+use tokio::process::Child;
 use tokio::task::JoinSet;
+use tokio::time::timeout;
 
 use super::{
     FoxhoundWarmRunner, MicroError, PersistentAttachedFoxhound, PersistentLinkedFoxhound,
@@ -42,7 +44,7 @@ pub(super) fn annotate(output: &mut super::AdapterTrialOutput, error: Option<Mic
     }
 }
 
-pub(super) fn check_exit(
+fn check_exit(
     status: std::io::Result<std::process::ExitStatus>,
     label: &str,
 ) -> Result<(), MicroError> {
@@ -62,17 +64,151 @@ pub(super) fn check_exit(
 
 pub(super) type LinkedServer = JoinSet<Result<(), goodfetch_engine::AttachedFailure>>;
 
-pub(super) async fn join(server: &mut LinkedServer, label: &str) -> Result<(), MicroError> {
-    let detail = match server.join_next().await {
-        Some(Ok(Ok(()))) => return Ok(()),
-        Some(Ok(Err(error))) => error.to_string(),
-        Some(Err(error)) => error.to_string(),
-        None => "missing server task".to_owned(),
-    };
-    Err(MicroError::WorkerFailed {
-        brick: label.to_owned(),
-        detail: format!("linked engine failed to stop cleanly: {detail}"),
-    })
+/// All post-reply work shares the original trial deadline. At each step
+/// reserve half the remaining time for reaping and returning the evidence.
+#[derive(Clone, Copy)]
+pub(super) struct Budget {
+    pub(super) started: Instant,
+    limit: Duration,
+}
+
+impl Budget {
+    pub(super) fn new(started: Instant, timeout_ms: u64) -> Self {
+        Self {
+            started,
+            limit: Duration::from_millis(timeout_ms),
+        }
+    }
+
+    fn session_end() -> Self {
+        Self {
+            started: Instant::now(),
+            limit: GRACE * 2,
+        }
+    }
+
+    fn remaining(self) -> Duration {
+        self.limit.saturating_sub(self.started.elapsed())
+    }
+
+    fn grace(self) -> Duration {
+        GRACE.min(self.remaining() / 2)
+    }
+
+    pub(super) fn drive<F: Future>(self, runtime: tokio::runtime::Runtime, driver: F) -> F::Output {
+        let result = runtime.block_on(driver);
+        // Runtime drop otherwise waits indefinitely for blocking engine tasks.
+        runtime.shutdown_timeout(self.grace());
+        result
+    }
+
+    pub(super) async fn join(
+        self,
+        server: &mut LinkedServer,
+        label: &str,
+    ) -> Result<(), MicroError> {
+        let detail = match timeout(self.grace(), server.join_next()).await {
+            Ok(Some(Ok(Ok(())))) => return Ok(()),
+            Ok(Some(Ok(Err(error)))) => error.to_string(),
+            Ok(Some(Err(error))) => error.to_string(),
+            Ok(None) => "missing server task".to_owned(),
+            Err(_) => {
+                let _ = timeout(self.grace(), server.shutdown()).await;
+                return Err(timed_out(label));
+            }
+        };
+        Err(MicroError::WorkerFailed {
+            brick: label.to_owned(),
+            detail: format!("linked engine failed to stop cleanly: {detail}"),
+        })
+    }
+
+    pub(super) async fn terminate(self, child: &mut Child) {
+        if child.id().is_some() {
+            let _ = child.start_kill();
+            let _ = timeout(self.grace(), child.wait()).await;
+        }
+    }
+
+    pub(super) async fn wait(self, child: &mut Child, label: &str) -> Result<(), MicroError> {
+        match timeout(self.grace(), child.wait()).await {
+            Ok(status) => check_exit(status, label),
+            Err(_) => {
+                self.terminate(child).await;
+                Err(timed_out(label))
+            }
+        }
+    }
+
+    /// The cold consumer signals delivery through a file. Wake immediately
+    /// on exit. Only a complete reply starts the shorter shutdown grace.
+    async fn wait_for_output(
+        self,
+        child: &mut Child,
+        path: &std::path::Path,
+        label: &str,
+    ) -> Result<(), MicroError> {
+        loop {
+            let interval = self.remaining().min(Duration::from_millis(250));
+            if interval.is_zero() {
+                self.terminate(child).await;
+                return Err(timed_out(label));
+            }
+            if let Ok(status) = timeout(interval, child.wait()).await {
+                return check_exit(status, label);
+            }
+            if std::fs::read(path)
+                .is_ok_and(|bytes| serde_json::from_slice::<serde::de::IgnoredAny>(&bytes).is_ok())
+            {
+                return self.wait(child, label).await;
+            }
+        }
+    }
+
+    pub(super) async fn stderr(self, tasks: &mut JoinSet<Vec<u8>>) -> Vec<u8> {
+        if let Ok(Some(Ok(bytes))) = timeout(self.grace(), tasks.join_next()).await {
+            bytes
+        } else {
+            tasks.abort_all();
+            Vec::new()
+        }
+    }
+
+    pub(super) fn handled(
+        self,
+        mut command: tokio::process::Command,
+        output: &std::path::Path,
+        label: &str,
+    ) -> Result<(), MicroError> {
+        // Only pipe and process supervision run here. The consumer owns its engine.
+        self.drive(super::build_runtime(label, 1, 1)?, async {
+            let mut child =
+                command
+                    .kill_on_drop(true)
+                    .spawn()
+                    .map_err(|source| MicroError::Io {
+                        context: format!("spawning TypeScript handled program for {label}"),
+                        source,
+                    })?;
+            let mut tasks = JoinSet::new();
+            if let Some(stderr) = child.stderr.take() {
+                tasks.spawn(super::read_bounded_tail(
+                    stderr,
+                    super::MAX_ATTACHED_STDERR_BYTES,
+                ));
+            }
+            let result = self.wait_for_output(&mut child, output, label).await;
+            if let Err(error) = result {
+                let bytes = self.stderr(&mut tasks).await;
+                let tail = String::from_utf8_lossy(&bytes);
+                return Err(MicroError::WorkerFailed {
+                    brick: label.to_owned(),
+                    detail: format!("TypeScript handled program: {error}: {}", tail.trim()),
+                });
+            }
+            Ok(())
+        })
+    }
 }
 
 fn timed_out(label: &str) -> MicroError {
@@ -88,23 +224,20 @@ pub(super) trait Session {
 
 impl Session for PersistentLinkedFoxhound {
     fn close(mut self) -> Result<(), MicroError> {
-        self.runtime.block_on(async {
-            let sent = self
-                .writer
-                .shutdown()
+        let label = "warm linked Foxhound";
+        let budget = Budget::session_end();
+        budget.drive(self.runtime, async {
+            let sent = timeout(budget.grace(), self.writer.shutdown())
                 .await
-                .map_err(|source| MicroError::Io {
-                    context: "closing warm linked Foxhound input".to_owned(),
-                    source,
+                .map_err(|_| timed_out(label))
+                .and_then(|result| {
+                    result.map_err(|source| MicroError::Io {
+                        context: "closing warm linked Foxhound input".to_owned(),
+                        source,
+                    })
                 });
             drop(self.writer);
-            let label = "warm linked Foxhound";
-            if let Ok(ended) = tokio::time::timeout(GRACE, join(&mut self.server, label)).await {
-                ended.and(sent)
-            } else {
-                self.server.shutdown().await;
-                Err(timed_out(label))
-            }
+            budget.join(&mut self.server, label).await.and(sent)
         })
     }
 }
@@ -114,17 +247,10 @@ impl Session for PersistentAttachedFoxhound {
         // ChildStdin::shutdown can leave the pipe open. The engine needs EOF
         // before it can finish and the driver can acknowledge quit.
         drop(self.writer);
-        self.runtime.block_on(async {
-            let label = "warm Attached Foxhound";
-            let result = match tokio::time::timeout(GRACE, self.child.wait()).await {
-                Ok(status) => check_exit(status, label),
-                Err(_) => Err(timed_out(label)),
-            };
-            if result.is_err() && self.child.id().is_some() {
-                let _ = self.child.kill().await;
-                let _ = self.child.wait().await;
-            }
-            self.stderr_tasks.shutdown().await;
+        let budget = Budget::session_end();
+        budget.drive(self.runtime, async {
+            let result = budget.wait(&mut self.child, "warm Attached Foxhound").await;
+            self.stderr_tasks.abort_all();
             result
         })
     }
@@ -197,12 +323,30 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn a_linked_server_stalled_after_delivery_is_cancelled() {
+        let mut server = LinkedServer::new();
+        server.spawn(std::future::pending());
+        let exit = Budget::new(Instant::now(), 500)
+            .join(&mut server, "stalled")
+            .await;
+        let mut failure = None;
+        let reply = Reply { value: 17, exit };
+        assert_eq!(reply.record(&mut failure), 17);
+        let Some(MicroError::WorkerFailed { brick, detail }) = failure else {
+            panic!("expected failed shutdown");
+        };
+        assert_eq!(brick, "stalled");
+        assert!(detail.contains("shutdown"), "{detail}");
+        assert!(server.is_empty());
+    }
+
+    #[tokio::test]
     async fn a_linked_server_failure_reaches_the_driver_after_the_final_reply() {
         let mut server = LinkedServer::new();
         server.spawn(async { Err(goodfetch_engine::AttachedFailure::Panicked) });
         let reply = Reply {
             value: "article",
-            exit: join(&mut server, "linked test").await,
+            exit: Budget::session_end().join(&mut server, "linked test").await,
         };
         let mut failure = None;
         assert_eq!(reply.record(&mut failure), "article");

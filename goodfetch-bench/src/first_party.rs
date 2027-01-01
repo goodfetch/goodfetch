@@ -25,7 +25,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, Write as _};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_engine::clock::Clock;
@@ -98,13 +98,14 @@ fn run_host_sized_in_memory_engine<T, F, Fut>(
     deps: Dependencies,
     label: &str,
     dial_context: &str,
+    budget: shutdown::Budget,
     drive: F,
 ) -> Result<shutdown::Reply<T>, MicroError>
 where
     F: FnOnce(transport::ConnectionReader, transport::ConnectionWriter) -> Fut,
     Fut: std::future::Future<Output = Result<T, MicroError>>,
 {
-    build_foxhound_runtime(label)?.block_on(async move {
+    budget.drive(build_foxhound_runtime(label)?, async move {
         let (network, dialer) = transport::in_memory();
         let mut server = JoinSet::new();
         server.spawn(async move { engine.run_attached(Network::InMemory(network), deps).await });
@@ -118,7 +119,7 @@ where
         let (reader, writer) = conn.split();
         let outcome = drive(reader, writer).await;
         drop(dialer);
-        let exit = shutdown::join(&mut server, label).await;
+        let exit = budget.join(&mut server, label).await;
         outcome.map(|value| shutdown::Reply { value, exit })
     })
 }
@@ -1056,18 +1057,18 @@ struct PreparedFoxhoundTrial {
 // Keep disclosure on the job, outside the reusable engine and the transport
 // result. A failed RPC can still have applied the crawl's settings.
 struct FoxhoundTrial {
-    started: Instant,
+    budget: shutdown::Budget,
     engine_pid: u32,
     teardown_error: Option<MicroError>,
     http_client: Option<Box<HttpClientEvidence>>,
 }
 
 impl FoxhoundTrial {
-    fn start(scenario: &str) -> Self {
+    fn start(scenario: &str, timeout_ms: u64) -> Self {
         // Default handled jobs may escalate from HTTP. The auto workload is separate.
         let native_http = crate::types::is_http_scenario(scenario);
         Self {
-            started: Instant::now(),
+            budget: shutdown::Budget::new(Instant::now(), timeout_ms),
             // A Linked engine runs in the driver. Attached transports replace
             // this with the spawned engine's PID before the first RPC.
             engine_pid: std::process::id(),
@@ -1092,7 +1093,7 @@ impl FoxhoundTrial {
 
     fn finish(self, result: Result<AdapterTrialOutput, FoxhoundTrialError>) -> AdapterTrialOutput {
         let mut output =
-            foxhound_output::finish(result, self.started.elapsed().as_secs_f64() * 1000.0);
+            foxhound_output::finish(result, self.budget.started.elapsed().as_secs_f64() * 1000.0);
         output.http_client = self.http_client;
         shutdown::annotate(&mut output, self.teardown_error);
         output
@@ -1168,7 +1169,7 @@ impl FoxhoundWarmRunner {
     ///
     /// A lost transport ends the session. A failed job still returns a trial output.
     pub fn run_trial(&mut self, spec: &AdapterTrialSpec) -> Result<AdapterTrialOutput, MicroError> {
-        let mut trial = FoxhoundTrial::start(&spec.scenario);
+        let mut trial = FoxhoundTrial::start(&spec.scenario, spec.timeout_ms);
         let result = match self.execute_inner(spec, &mut trial) {
             Ok(output) => Ok(output),
             Err(WarmTrialError::Job(error)) => Err(error),
@@ -1318,7 +1319,7 @@ impl FoxhoundWarmRunner {
         spec: &AdapterTrialSpec,
         trial: &mut FoxhoundTrial,
     ) -> Result<AdapterTrialOutput, WarmTrialError> {
-        let started = trial.started;
+        let started = trial.budget.started;
         if crate::antibot_w8::is_w8_scenario(&spec.scenario) {
             return self.run_warm_w8(spec, started);
         }
@@ -1524,7 +1525,7 @@ fn build_foxhound_lifetime_evidence(
 
 /// Executes one real `goodfetch-foxhound` crawl trial against the local Proving ground.
 fn execute_foxhound_trial(spec: &AdapterTrialSpec) -> AdapterTrialOutput {
-    let mut trial = FoxhoundTrial::start(&spec.scenario);
+    let mut trial = FoxhoundTrial::start(&spec.scenario, spec.timeout_ms);
     let result = execute_foxhound_inner(spec, &mut trial);
     trial.finish(result)
 }
@@ -1590,7 +1591,7 @@ fn execute_foxhound_inner(
     spec: &AdapterTrialSpec,
     trial: &mut FoxhoundTrial,
 ) -> Result<AdapterTrialOutput, FoxhoundTrialError> {
-    let started = trial.started;
+    let started = trial.budget.started;
     if crate::antibot_w8::is_w8_scenario(&spec.scenario) {
         let pg_addr: SocketAddr = spec.proving_ground_addr.parse().map_err(|err| {
             MicroError::InvalidArgument(format!("invalid proving_ground_addr: {err}"))
@@ -1611,6 +1612,7 @@ fn execute_foxhound_inner(
             &spec.seed_url,
             settings,
             &prep.label,
+            trial.budget,
         )?;
         return Ok(verify_handled_delivery(
             reply,
@@ -2051,6 +2053,7 @@ fn run_foxhound_linked_crawl_with_mode(
         deps,
         label,
         "dialing Foxhound engine failed",
+        trial.budget,
         |reader, writer| {
             foxhound_rpc::cold(
                 reader, writer, start_url, settings, drain_mode, trial, label,
@@ -2088,7 +2091,6 @@ pub(super) fn spec_shipped_bin(
 }
 
 const MAX_ATTACHED_STDERR_BYTES: usize = 4 * 1024;
-const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn is_goodfetch_env_key(key: &OsStr) -> bool {
     let bytes = key.as_encoded_bytes();
@@ -2145,20 +2147,26 @@ fn append_attached_stderr(err: MicroError, label: &str, stderr_tail: &str) -> Mi
     }
 }
 
-pub(super) fn run_attached_engine<T, F, Fut>(
+fn run_attached_engine<T, F, Fut>(
     bin: &Path,
     home_dir: &Path,
     browsers_path: Option<&Path>,
     label: &str,
+    budget: shutdown::Budget,
     drive: F,
 ) -> Result<T, MicroError>
 where
     F: FnOnce(tokio::process::ChildStdout, tokio::process::ChildStdin) -> Fut,
     Fut: std::future::Future<Output = Result<T, MicroError>>,
 {
-    run_attached_engine_with_identity(bin, home_dir, browsers_path, label, |stdout, stdin, _| {
-        drive(stdout, stdin)
-    })
+    run_attached_engine_with_identity(
+        bin,
+        home_dir,
+        browsers_path,
+        label,
+        budget,
+        |stdout, stdin, _| drive(stdout, stdin),
+    )
     .and_then(shutdown::Reply::checked)
     .map(|run| run.value)
 }
@@ -2178,7 +2186,8 @@ fn spawn_attached_engine_child(
     label: &str,
 ) -> Result<SpawnedAttachedEngine, MicroError> {
     let mut cmd = tokio::process::Command::new(bin);
-    cmd.arg("attached-engine")
+    cmd.kill_on_drop(true)
+        .arg("attached-engine")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -2249,28 +2258,25 @@ fn run_attached_engine_with_identity<T, F, Fut>(
     home_dir: &Path,
     browsers_path: Option<&Path>,
     label: &str,
+    budget: shutdown::Budget,
     drive: F,
 ) -> Result<shutdown::Reply<AttachedEngineOutcome<T>>, MicroError>
 where
     F: FnOnce(tokio::process::ChildStdout, tokio::process::ChildStdin, u32) -> Fut,
     Fut: std::future::Future<Output = Result<T, MicroError>>,
 {
-    let runtime = build_foxhound_runtime(label)?;
-    runtime.block_on(async {
+    budget.drive(build_foxhound_runtime(label)?, async {
         let mut spawned = spawn_attached_engine_child(bin, home_dir, browsers_path, label)?;
         let outcome = drive(spawned.stdout, spawned.stdin, spawned.identity.pid).await;
-        if outcome.is_err() {
-            let _ = spawned.child.kill().await;
-        }
-        let status = spawned.child.wait().await;
-        let exit = shutdown::check_exit(status, label);
-        let stderr_bytes = if (outcome.is_err() || exit.is_err())
-            && let Ok(Some(Ok(bytes))) =
-                tokio::time::timeout(STDERR_DRAIN_TIMEOUT, spawned.stderr_tasks.join_next()).await
-        {
-            bytes
+        let exit = if outcome.is_err() {
+            budget.terminate(&mut spawned.child).await;
+            Ok(())
         } else {
-            spawned.stderr_tasks.shutdown().await;
+            budget.wait(&mut spawned.child, label).await
+        };
+        let stderr_bytes = if outcome.is_err() || exit.is_err() {
+            budget.stderr(&mut spawned.stderr_tasks).await
+        } else {
             Vec::new()
         };
         let stderr_text = String::from_utf8_lossy(&stderr_bytes);
@@ -2374,6 +2380,7 @@ fn run_foxhound_ts_handled_crawl(
     start_url: &str,
     settings: &Value,
     label: &str,
+    budget: shutdown::Budget,
 ) -> Result<HandledTrialOutput, MicroError> {
     let foxhound_bin = resolve_foxhound_engine_bin(explicit_bin, label)?;
     let script_path = resolve_handled_ts_script(label)?;
@@ -2385,7 +2392,7 @@ fn run_foxhound_ts_handled_crawl(
     })?;
     let out_path = home_dir.join("handled-output.json");
 
-    let mut cmd = std::process::Command::new(&node_bin);
+    let mut cmd = tokio::process::Command::new(&node_bin);
     cmd.arg(&script_path)
         .arg("--url")
         .arg(start_url)
@@ -2398,7 +2405,7 @@ fn run_foxhound_ts_handled_crawl(
         .arg("--out")
         .arg(&out_path)
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
 
     let inherited_goodfetch: Vec<OsString> = std::env::vars_os()
@@ -2414,30 +2421,7 @@ fn run_foxhound_ts_handled_crawl(
         isolated_browsers_path(home_dir, browsers_path),
     );
 
-    let output = cmd.output().map_err(|source| MicroError::Io {
-        context: format!(
-            "spawning TypeScript handled program `{} {}`",
-            node_bin.display(),
-            script_path.display()
-        ),
-        source,
-    })?;
-
-    let exit_error = (!output.status.success()).then(|| {
-        let start = output
-            .stderr
-            .len()
-            .saturating_sub(MAX_ATTACHED_STDERR_BYTES);
-        let tail = String::from_utf8_lossy(&output.stderr[start..]);
-        MicroError::WorkerFailed {
-            brick: label.to_owned(),
-            detail: format!(
-                "TypeScript handled program exited with {}: {}",
-                output.status,
-                tail.trim()
-            ),
-        }
-    });
+    let exit_error = budget.handled(cmd, &out_path, label).err();
     let reply = std::fs::read_to_string(&out_path)
         .map_err(|source| MicroError::Io {
             context: format!("reading handled output `{}`", out_path.display()),
@@ -2506,6 +2490,7 @@ fn run_foxhound_attached_crawl_with_mode(
         home_dir,
         browsers_path,
         label,
+        trial.budget,
         |stdout, stdin, engine_pid| {
             trial.engine_pid = engine_pid;
             foxhound_rpc::cold(stdout, stdin, start_url, settings, drain_mode, trial, label)
@@ -2628,7 +2613,7 @@ mod foxhound_rpc {
         let report_browser_time_ms = report["usage"]["browser_time"].as_u64().unwrap_or(0);
         let observed_sandbox = browser.sandbox_for_report(report);
 
-        let started = trial.started;
+        let started = trial.budget.started;
         let delivery = if let Some(mode) = drain_mode.snapshot() {
             let mut state = SnapshotDrainState::with_mode(DATASET_PAGE_MAX_LIMIT, mode, started);
             drain_snapshot_state(lines, writer, next_rpc_id, run_id, label, &mut state).await
@@ -2875,7 +2860,12 @@ fn execute_collie_inner(
     let cfg = collie_settings_for_axis(spec.guarantee_axis);
 
     if spec.scenario == "collie" {
-        return collie_actions::execute_collie_actions_trial(spec, pg_addr, cfg.ablation_row);
+        return collie_actions::execute_collie_actions_trial(
+            spec,
+            pg_addr,
+            cfg.ablation_row,
+            shutdown::Budget::new(started, spec.timeout_ms),
+        );
     }
 
     if crate::antibot_w8::is_w8_scenario(&spec.scenario) {
@@ -2945,6 +2935,7 @@ fn execute_collie_browser(
             home.path(),
             Some(&browsers_root),
             label,
+            shutdown::Budget::new(started, spec.timeout_ms),
             |stdout, stdin, engine_pid| {
                 drive_collie_jsonrpc(
                     stdout,
@@ -2967,6 +2958,7 @@ fn execute_collie_browser(
             deps,
             label,
             "dialing linked Collie engine failed",
+            shutdown::Budget::new(started, spec.timeout_ms),
             |reader, writer| {
                 drive_collie_jsonrpc(
                     reader,
@@ -3108,6 +3100,7 @@ fn execute_collie_extraction(
                 home_dir.path(),
                 Some(&browsers_root),
                 label,
+                shutdown::Budget::new(started, spec.timeout_ms),
                 |stdout, stdin, _| {
                     collie_extraction::drive(stdout, stdin, &urls, &settings, read, started, label)
                 },
@@ -3126,6 +3119,7 @@ fn execute_collie_extraction(
                 deps,
                 label,
                 "dialing linked Collie engine failed",
+                shutdown::Budget::new(started, spec.timeout_ms),
                 |reader, writer| {
                     collie_extraction::drive(reader, writer, &urls, &settings, read, started, label)
                 },
@@ -3410,7 +3404,7 @@ mod tests {
                 "http://rendered.localhost:8080/sites/5/1",
                 &json!({}),
                 FoxhoundCrawlDrainMode::RawOutcomes,
-                &mut FoxhoundTrial::start("rendered"),
+                &mut FoxhoundTrial::start("rendered", 41_500),
                 "test/foxhound-rpc",
             )
             .await
@@ -3470,7 +3464,7 @@ mod tests {
                 "http://rendered.localhost:8080/sites/5/1",
                 &json!({}),
                 FoxhoundCrawlDrainMode::RawOutcomes,
-                &mut FoxhoundTrial::start("rendered"),
+                &mut FoxhoundTrial::start("rendered", 41_500),
                 "test/foxhound-rpc-absent",
             )
             .await
@@ -3700,7 +3694,7 @@ mod tests {
             "http://rendered.localhost:8080/sites/5/1",
             &json!({}),
             FoxhoundCrawlDrainMode::RawOutcomes,
-            &mut FoxhoundTrial::start("rendered"),
+            &mut FoxhoundTrial::start("rendered", 41_500),
             "test/foxhound-linked-err",
         )
         .await;
@@ -4095,6 +4089,7 @@ mod tests {
             &home_dir,
             Some(&browsers_dir),
             "test-env-with-browsers",
+            shutdown::Budget::new(Instant::now(), 10_000),
             read_stdout_lines,
         )
         .expect("run_attached_engine with browsers_path succeeds");
@@ -4113,6 +4108,7 @@ mod tests {
             &home_dir,
             None,
             "test-env-without-browsers",
+            shutdown::Budget::new(Instant::now(), 10_000),
             read_stdout_lines,
         )
         .expect("run_attached_engine without browsers_path succeeds");
@@ -4141,6 +4137,7 @@ mod tests {
             &home_dir,
             None,
             "test-stderr-early-exit",
+            shutdown::Budget::new(Instant::now(), 10_000),
             |stdout, _stdin| async move {
                 let mut lines = BufReader::new(stdout).lines();
                 if lines
@@ -4182,6 +4179,7 @@ mod tests {
             &home_dir,
             None,
             "test-stderr-bounded",
+            shutdown::Budget::new(Instant::now(), 10_000),
             |stdout, _stdin| async move {
                 let mut lines = BufReader::new(stdout).lines();
                 let _ = lines.next_line().await;
@@ -4274,7 +4272,7 @@ mod tests {
                 "http://article.localhost:8080/sites/1002/1",
                 &json!({}),
                 FoxhoundCrawlDrainMode::Extraction(ExtractionFormat::Text),
-                &mut FoxhoundTrial::start("extraction"),
+                &mut FoxhoundTrial::start("extraction", 41_500),
                 "test-1002",
             )
             .await
@@ -4353,7 +4351,7 @@ mod tests {
                 "http://article.localhost:8080/sites/1001/1",
                 &json!({}),
                 FoxhoundCrawlDrainMode::Extraction(ExtractionFormat::Text),
-                &mut FoxhoundTrial::start("extraction"),
+                &mut FoxhoundTrial::start("extraction", 41_500),
                 "test-1001-broken",
             )
             .await
@@ -4457,7 +4455,7 @@ mod tests {
                 "http://realistic.localhost:8080/sites/1001/1",
                 &json!({}),
                 FoxhoundCrawlDrainMode::RawOutcomes,
-                &mut FoxhoundTrial::start("raw"),
+                &mut FoxhoundTrial::start("raw", 41_500),
                 "test-raw-1001",
             )
             .await
@@ -4678,7 +4676,7 @@ mod tests {
                 "http://rendered.localhost:8080/sites/5/1",
                 &json!({}),
                 FoxhoundCrawlDrainMode::RenderedMarker,
-                &mut FoxhoundTrial::start("rendered"),
+                &mut FoxhoundTrial::start("rendered", 41_500),
                 "test/rendered-marker",
             )
             .await

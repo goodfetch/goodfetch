@@ -144,6 +144,7 @@ pub(super) fn execute_collie_actions_trial(
     spec: &AdapterTrialSpec,
     pg_addr: SocketAddr,
     ablation_row: CollieRow,
+    budget: super::shutdown::Budget,
 ) -> Result<AdapterTrialOutput, MicroError> {
     let label = "compare/collie/actions";
     let browsers_root = super::resolve_verified_first_party_browsers_path(spec, label)?;
@@ -201,6 +202,7 @@ pub(super) fn execute_collie_actions_trial(
                 home_dir.path(),
                 Some(&browsers_root),
                 label,
+                budget,
                 |stdout, stdin, _| {
                     drive_collie_actions_jsonrpc(
                         stdout,
@@ -229,6 +231,7 @@ pub(super) fn execute_collie_actions_trial(
                 deps,
                 label,
                 "dialing linked Collie engine failed",
+                budget,
                 |reader, writer| {
                     drive_collie_actions_jsonrpc(
                         reader,

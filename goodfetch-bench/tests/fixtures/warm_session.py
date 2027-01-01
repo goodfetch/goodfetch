@@ -1,12 +1,54 @@
 #!/usr/bin/env python3
 """Replay one attached or handled session and record every request for the test."""
 
+import fcntl
 import json
+import signal
 import sys
+import time
 from pathlib import Path
+from types import FrameType
 
 root = Path(__file__).parent
 script, quit_code = json.loads((root / "session.json").read_text(encoding="utf-8"))
+
+
+def safety_exit(_signum: int, _frame: FrameType | None) -> None:
+    """Release a stuck fixture and expose the missed deadline to its test."""
+    (root / "escaped").touch()
+    sys.exit(0)
+
+
+def finish() -> None:
+    """Hold the close marker until the worker has been stopped."""
+    with (root / "closed").open("x", encoding="utf-8") as marker:
+        fcntl.flock(marker, fcntl.LOCK_EX)
+        marker.write(str(quit_code))
+        marker.flush()
+        if quit_code:
+            sys.stderr.write("late-failure\n")
+        hold = root / "hold"
+        if hold.exists():
+            signal.signal(signal.SIGALRM, safety_exit)
+            signal.setitimer(
+                signal.ITIMER_REAL, float(hold.read_text(encoding="utf-8"))
+            )
+            signal.pause()
+    sys.exit(quit_code)
+
+
+if "--out" in sys.argv:
+    output = Path(sys.argv[sys.argv.index("--out") + 1])
+    [(command, payload)] = script
+    if command != "read":
+        raise RuntimeError("expected a handled trial")
+    if (root / "slow").exists():
+        # Active work can legitimately take longer than the shutdown grace.
+        output.write_text('{"ok":', encoding="utf-8")
+        time.sleep(2.5)
+    output.write_text(json.dumps(payload), encoding="utf-8")
+    finish()
+
 # Opening once prevents a replacement child from replaying the warmup.
 with (root / "requests.ndjson").open("x", encoding="utf-8") as trace:
     for method, response in script:
@@ -32,7 +74,4 @@ with (root / "requests.ndjson").open("x", encoding="utf-8") as trace:
             raise RuntimeError("expected quit")
     elif ending:
         raise RuntimeError("expected EOF")
-    (root / "closed").write_text(str(quit_code), encoding="utf-8")
-    if quit_code:
-        sys.stderr.write("late-failure\n")
-    sys.exit(quit_code)
+    finish()

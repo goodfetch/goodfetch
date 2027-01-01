@@ -41,7 +41,7 @@ use tokio::sync::{broadcast, watch};
 
 use crate::lowest_minor::{self, Opener, SqliteOpener, Transaction, TransactionError};
 use crate::run_identity::RunIdentity;
-use crate::run_state::RunStateError;
+use crate::run_state::{RunStateError, sqlite_error};
 use crate::settings::{Settings, StoreConnections};
 use crate::sqlite_store::{
     self, Access, Durability, File, Folder, KeptStore, Opening, StoreFile, Wait,
@@ -145,13 +145,6 @@ const OWNED: &str = concat!(
     columns!(),
     " FROM runs WHERE owner IS NOT NULL AND presence = ?1 ORDER BY run_id"
 );
-
-fn failed(path: &Path, error: &impl std::fmt::Display) -> RunStateError {
-    RunStateError::Sqlite {
-        path: path.to_owned(),
-        message: error.to_string(),
-    }
-}
 
 /// How many written Run index rows the live feed buffers for a subscriber
 /// (such as a Group member feeding the Lead Daemon's group Run index).
@@ -668,7 +661,6 @@ impl StoreFile for IndexFile {
     /// 0098). Only a first open writes: a marker already there takes no
     /// write lock, so a read never waits behind another engine's write.
     fn open(&self) -> Result<Connection, RunStateError> {
-        let failed = |error: &dyn std::fmt::Display| failed(&self.path, &error.to_string());
         let connection = File::new(&self.path, self.vfs.as_deref())
             .open(&Opening {
                 folder: Folder::Make,
@@ -680,15 +672,14 @@ impl StoreFile for IndexFile {
                 counting: None,
                 schema: None,
             })
-            .map_err(|error| failed(&error))?;
+            .map_err(|error| sqlite_error(&self.path, &error))?;
+        let schema_error = |error| sqlite_error(&self.path, &error);
         for statement in SCHEMA {
-            sqlite_store::run_cached(&connection, statement).map_err(|error| failed(&error))?;
+            sqlite_store::run_cached(&connection, statement).map_err(schema_error)?;
         }
-        ensure_run_instance_column(&connection).map_err(|error| failed(&error))?;
-        ensure_consent_walls_columns(&connection).map_err(|error| failed(&error))?;
-        self.opener
-            .initialize(&connection)
-            .map_err(|error| failed(&error))?;
+        ensure_run_instance_column(&connection).map_err(schema_error)?;
+        ensure_consent_walls_columns(&connection).map_err(schema_error)?;
+        self.opener.initialize(&connection).map_err(schema_error)?;
         Ok(connection)
     }
 
@@ -699,7 +690,7 @@ impl StoreFile for IndexFile {
     }
 
     fn stopped(&self, stopped: &ActorStopped) -> RunStateError {
-        failed(&self.path, stopped)
+        sqlite_error(&self.path, stopped)
     }
 }
 
@@ -728,7 +719,7 @@ impl IndexFile {
         self.opener
             .transaction(connection, mode, work)
             .map_err(|error| match error {
-                TransactionError::Sqlite(error) => failed(&self.path, &error),
+                TransactionError::Sqlite(error) => sqlite_error(&self.path, &error),
                 TransactionError::Refused(refusal) => RunStateError::refused(refusal),
             })
     }
@@ -835,9 +826,9 @@ impl IndexFile {
         let busy: i64 = connection
             .prepare_cached("PRAGMA wal_checkpoint(TRUNCATE)")
             .and_then(|mut checkpoint| checkpoint.query_row([], |row| row.get(0)))
-            .map_err(|error| failed(&self.path, &error))?;
+            .map_err(|error| sqlite_error(&self.path, &error))?;
         if busy != 0 {
-            return Err(failed(
+            return Err(sqlite_error(
                 &self.path,
                 &"another engine's reader held the Run index's WAL, so it was not truncated",
             ));

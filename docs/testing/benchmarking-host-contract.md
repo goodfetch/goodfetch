@@ -162,11 +162,11 @@ pairs prevent confirmation.
 |---|---|
 | `raw`, `realistic` | Verify HTTP discovery and one materialized delivery per canonical page at the client. A client may report a declared redirect alias or omit redirect rows. The site independently verifies terminal responses, redirect sources and their multiplicities. Client status `0` means unknown and requires complete site confirmation. `realistic` uses at least seven pages. Selecting both names for the same graph schedules it once. |
 | `polite` | The site checks that each origin supplied its own policy before protected work. Matched starts each job with an empty policy cache. Warm Default may reuse policies proved in the same process for less than 24 hours. |
-| `handled` | One callback per page and the full set of 20 typed fields including absent values. Include delivery to the consumer, any storage and reread, and teardown. |
+| `handled` | Require one callback per page and the full set of 20 typed fields including absent values. Check the client's callback total, each delivered record by page and the independent site visits. The site cannot observe the client's individual callbacks. Include delivery to the consumer, any storage and reread, and teardown. |
 | `extraction` | Compare the title and complete ordered text from the known template (`title`, `article.item > p`), excluding ads. Record the extraction method and format. Keep automatic extraction, service HTML and Collie's explicit browser URL list separate from the matched HTTP crawl. This workload does not test generalization to unseen layouts. |
 | `rendered` | Verify each document, JavaScript marker, account, viewport, sandbox and isolation. Separate warm jobs with different engine or browser lifetimes. |
 | `browser` | One navigation to `/plain`, the 150 required assets, the script's effect and the delivered text. Missing independent evidence cannot earn a success. |
-| `collie` | Check the action plan, dispatch mode and independent effects. Report attempted gestures and outcomes by task. For each arm, divide total wall time and CPU across attempts by verified tasks when the measurements are complete and at least one task is verified. Estimate Guard cost per action only within Collie for paired blocks with verified tasks and identical controls apart from Guard and force settings. Different gestures and audit windows make cross-tool timings descriptive only. |
+| `collie` | Check the action plan and dispatch mode. Count individual gestures and check the effect or refusal independently for each task. Validation covers five of the 19 tasks in the comparison. For each arm, divide total wall time and CPU across attempts by verified tasks when the measurements are complete and at least one task is verified. Estimate Guard cost per action only within Collie for paired blocks with verified tasks and identical controls apart from Guard and force settings. Different gestures and audit windows make cross-tool timings descriptive only. |
 | `auto`, `w8-antibot` | Report the single-product sampling control and the individual access tasks separately. Neither supports a general throughput claim. |
 
 Service APIs, alternative engines and command or server interfaces carry
@@ -198,9 +198,11 @@ Independently select the one with the highest median steady throughput.
 The server's monotonic clock measures the 800 intervals between successful
 document responses 100 and 900. A missing eligible observation withholds
 the corresponding timing target. At 100, 1,000 and 10,000 pages, compare
-against Spider at the same size when eligible memory measurements exist.
-Sum process-tree PSS at each sample, take each trial's peak sum, then take
-the median across trials.
+the median measured by `xtask rss measure` against the fixed memory target.
+A comparable Spider result at the same size tightens the target if lower.
+For Spider, sum process-tree PSS at each sample, take each trial's peak sum,
+then take the median across trials. Without comparable Spider data only
+the fixed target applies.
 
 Compute density uses decimal GB·s. Collect the whole process tree, including
 the client and sidecars. Independent process peaks cannot establish a

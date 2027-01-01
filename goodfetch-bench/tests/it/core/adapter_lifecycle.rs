@@ -1,5 +1,6 @@
 //! Cold and warm adapter lifecycle checks with local child processes.
 
+mod cold_diagnostics;
 #[cfg(target_os = "linux")]
 mod shutdown;
 

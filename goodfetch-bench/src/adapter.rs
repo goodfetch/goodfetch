@@ -20,6 +20,7 @@
     reason = "goodfetch-bench spawns adapter processes, manages bounded pipe threads, and reads OS process metrics synchronously (STYLE.md)"
 )]
 
+mod cold_failure;
 mod teardown;
 mod warm_pipe;
 
@@ -625,13 +626,17 @@ pub fn run_cold_trial_with_pod_evidence(
             ),
         }
     } else {
-        (
-            None,
-            Some(format!(
-                "cold adapter did not write `--out` file (termination={:?})",
-                run.termination
-            )),
-        )
+        let mut diagnostic = Some(format!(
+            "cold adapter did not write `--out` file (termination={:?})",
+            run.termination
+        ));
+        if competitor.manifest.name == "stagehand"
+            && matches!(run.termination, RunTermination::Exited { code: Some(1) })
+            && let Some(detail) = cold_failure::stagehand(&out_path)
+        {
+            append_failed_reason(&mut diagnostic, &detail);
+        }
+        (None, diagnostic)
     };
 
     AdapterTrialExecution {

@@ -6,6 +6,7 @@ import { performance } from "node:perf_hooks";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { errorOfReply } from "../../../sdks/typescript/collie-client/src/errors.ts";
 import { handlerOf } from "../../../sdks/typescript/foxhound/src/crawl.ts";
 import {
   DeadlineExceededError,
@@ -279,8 +280,94 @@ void test("runWarmHandledLoop executes multiple jobs on one persistent Foxhound 
   assert.deepEqual(startedRuns, ["warm-1", "warm-2"]);
   assert.equal(outputs.length, 2);
   assert.ok(outputs.every((output) => output.ok && output.handler_calls === 1));
+  assert.ok(outputs.every((output) => output.crawl_dispatched === true));
   assert.equal(outputs[0]?.pages_fetched, 1);
   assert.equal(outputs[1]?.items?.[0]?.title, "Run warm-2");
+});
+
+function localDeadline() {
+  return new DeadlineExceededError("deadline", {
+    code: "deadline_exceeded",
+    group: "deadline_exceeded",
+    retryable: false,
+  });
+}
+
+void test("a warm job retains a confirmed start through finish failure and resets it for the next job", async () => {
+  const outputs = [];
+  const connection = {
+    async startCrawl(_crawl, { runId }) {
+      if (runId === "warm-2") throw localDeadline();
+      return {
+        async finish() {
+          throw localDeadline();
+        },
+      };
+    },
+  };
+  await runWarmHandledLoop(connection, warmHandledInputLines(), (line) => {
+    const { error, ok, crawl_dispatched } = JSON.parse(line);
+    outputs.push({ error, ok, crawl_dispatched });
+  });
+  assert.deepEqual(outputs, [
+    { error: "deadline", ok: false, crawl_dispatched: true },
+    { error: "deadline", ok: false, crawl_dispatched: false },
+  ]);
+});
+
+function coldJob() {
+  return {
+    url: "http://article.localhost/a",
+    settings: {},
+    runId: "cold",
+    datasetName: "pages",
+    mode: "read",
+  };
+}
+
+for (const [cause, failure, confirmed] of [
+  ["engine exit", new EngineExitedError("engine exited"), false],
+  ["invalid output", new EngineOutputInvalidError("no response frame"), false],
+  ["local deadline", localDeadline(), false],
+  [
+    "engine deadline reply",
+    errorOfReply({ code: -32005, message: "deadline", data: { code: "deadline_exceeded" } }, {}),
+    true,
+  ],
+]) {
+  void test(`cold handled start with ${cause} reports crawl_dispatched=${confirmed}`, async () => {
+    const trial = await runHandledCrawlOnConnection(
+      {
+        async startCrawl(_crawl, options) {
+          // The SDK announces dispatch before writing the request.
+          options.onDispatch?.();
+          throw failure;
+        },
+      },
+      coldJob(),
+    );
+    assert.equal(trial.ok, false);
+    assert.equal(trial.error, failure.message);
+    assert.equal(trial.crawl_dispatched, confirmed);
+  });
+}
+
+void test("an engine exit during cold finish preserves the confirmed start", async () => {
+  const trial = await runHandledCrawlOnConnection(
+    {
+      async startCrawl() {
+        return {
+          async finish() {
+            throw new EngineExitedError("engine exited");
+          },
+        };
+      },
+    },
+    coldJob(),
+  );
+  assert.equal(trial.ok, false);
+  assert.equal(trial.error, "engine exited");
+  assert.equal(trial.crawl_dispatched, true);
 });
 
 void test("an engine exit stops the warm reader without reporting a completed job", async () => {
@@ -302,13 +389,7 @@ void test("a deadline counts, then invalid engine output during delivery ends th
   const outputs = [];
   const connection = {
     async startCrawl(_crawl, { runId }) {
-      if (runId === "warm-1") {
-        throw new DeadlineExceededError("deadline", {
-          code: "deadline_exceeded",
-          group: "deadline_exceeded",
-          retryable: false,
-        });
-      }
+      if (runId === "warm-1") throw localDeadline();
       return {
         finish: async () => ({
           lifecycle: "finished",

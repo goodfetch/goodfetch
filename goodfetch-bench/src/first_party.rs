@@ -74,10 +74,11 @@ use crate::types::{
     RenderedIdentityEffectiveSettings, RenderedIdentityProfile, RenderedLifetimeEvidence,
     RenderedPageEvidence, SandboxCondition, SessionReuseScope,
 };
-use crate::witness::raw_visit::RawOutcomesDrainState;
+use crate::witness::raw_visit::{RawOutcomesDrainError, RawOutcomesDrainState};
 use crate::witness::rendered::{DEFAULT_RENDERED_ACCOUNT, read_process_start_identity};
 use crate::witness::snapshot::{
-    DATASET_PAGE_MAX_LIMIT, ExtractionFormat, SnapshotDrainState, SnapshotPayloadMode,
+    DATASET_PAGE_MAX_LIMIT, ExtractionFormat, SnapshotDrainError, SnapshotDrainState,
+    SnapshotPayloadMode,
 };
 
 /// Returns the host core count used to size the Foxhound first-party adapter's
@@ -1767,7 +1768,7 @@ fn build_foxhound_trial_output(
     if let Some(delivery_err) = crawl_result.delivery_error {
         return AdapterTrialOutput {
             ok: false,
-            error: Some(delivery_err),
+            error: Some(delivery_err.to_string()),
             pages_fetched: crawl_result.succeeded,
             items: crawl_result.items,
             browser_launched: crawl_result.browser_launched,
@@ -1953,7 +1954,7 @@ struct FoxhoundCrawlOutcome {
     browser_launched: bool,
     browser_processes: Vec<ProcessStartIdentity>,
     observed_sandbox: SandboxCondition,
-    delivery_error: Option<String>,
+    delivery_error: Option<DeliveryError>,
     first_result_ms: Option<f64>,
     last_consumed_ms: Option<f64>,
 }
@@ -2635,7 +2636,7 @@ where
         Ok(delivery) => delivery,
         Err(source) if lifecycle == LifecycleKind::Warm => return Err(source),
         // A single-shot trial still reports the fetch count observed before delivery failed.
-        Err(source) => (Vec::new(), Some(source.to_string()), None, None),
+        Err(source) => (Vec::new(), Some(source.into()), None, None),
     };
 
     Ok(FoxhoundCrawlOutcome {
@@ -2719,7 +2720,25 @@ where
     .await
 }
 
-type DrainResult = Result<(Vec<AdapterItem>, Option<String>, Option<f64>, Option<f64>), MicroError>;
+#[derive(Debug, thiserror::Error)]
+enum DeliveryError {
+    #[error(transparent)]
+    Snapshot(#[from] SnapshotDrainError),
+    #[error(transparent)]
+    Outcomes(#[from] RawOutcomesDrainError),
+    #[error(transparent)]
+    Rpc(#[from] MicroError),
+}
+
+type DrainResult = Result<
+    (
+        Vec<AdapterItem>,
+        Option<DeliveryError>,
+        Option<f64>,
+        Option<f64>,
+    ),
+    MicroError,
+>;
 
 #[expect(
     clippy::too_many_arguments,
@@ -2738,11 +2757,12 @@ async fn drain_rpc_pages<R, W, S, FReq, FAccept>(
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
-    FReq: FnMut(&S) -> Result<Value, String>,
+    FReq: FnMut(&S) -> Result<Value, DeliveryError>,
     FAccept: FnMut(
         &mut S,
         &Value,
-    ) -> Result<Option<(Vec<AdapterItem>, Option<f64>, Option<f64>)>, String>,
+    )
+        -> Result<Option<(Vec<AdapterItem>, Option<f64>, Option<f64>)>, DeliveryError>,
 {
     loop {
         let params = match next_params(state) {
@@ -2753,7 +2773,7 @@ where
         *next_rpc_id = next_rpc_id.saturating_add(1);
         let page_resp = rpc_call(lines, writer, rpc_id, method, &params, label).await?;
         if let Err(err) = check_rpc_ok(&page_resp, method, label) {
-            return Ok((Vec::new(), Some(err.to_string()), None, None));
+            return Ok((Vec::new(), Some(err.into()), None, None));
         }
         match accept(state, &page_resp) {
             Ok(Some((items, first, last))) => return Ok((items, None, first, last)),
@@ -2783,7 +2803,7 @@ where
         label,
         state,
         |s| {
-            let page_req = s.next_request().map_err(|e| e.to_string())?;
+            let page_req = s.next_request()?;
             let mut params = serde_json::Map::new();
             params.insert("run_id".to_owned(), json!(run_id));
             params.insert("dataset".to_owned(), json!("pages"));
@@ -2799,7 +2819,7 @@ where
         |s, reply| {
             s.accept_page(reply)
                 .map(|done| done.map(|o| (o.items, o.first_result_ms, o.last_consumed_ms)))
-                .map_err(|e| e.to_string())
+                .map_err(DeliveryError::from)
         },
     )
     .await
@@ -2836,7 +2856,7 @@ where
         |s, reply| {
             s.accept_page(reply)
                 .map(|done| done.map(|o| (o.items, o.first_result_ms, o.last_consumed_ms)))
-                .map_err(|e| e.to_string())
+                .map_err(DeliveryError::from)
         },
     )
     .await
@@ -4212,7 +4232,7 @@ mod tests {
         assert_eq!(outcome.1, Some(1002), "page 2 must pin through=1002");
         assert_eq!(outcome.0.succeeded, 1002);
         assert_eq!(outcome.0.items.len(), 1002);
-        assert_eq!(outcome.0.delivery_error, None);
+        assert!(outcome.0.delivery_error.is_none());
         assert!(outcome.0.first_result_ms.is_some());
         assert!(outcome.0.last_consumed_ms.is_some());
     }
@@ -4281,7 +4301,7 @@ mod tests {
             )
             .await
             .expect("drive returns outcome preserving fetch count");
-            let _ = srv_set.join_next().await;
+            srv_set.join_next().await.unwrap().unwrap();
             outcome
         });
 
@@ -4289,14 +4309,18 @@ mod tests {
             failed.succeeded, 1001,
             "observed fetch count must be preserved when delivery fails"
         );
-        assert!(
-            failed
-                .delivery_error
-                .as_deref()
-                .is_some_and(|e| e.contains("omitted continuation")),
-            "expected missing continuation error, got {:?}",
-            failed.delivery_error
-        );
+        assert!(matches!(
+            failed.delivery_error,
+            Some(DeliveryError::Snapshot(
+                SnapshotDrainError::MissingContinuation {
+                    last_seen: 1000,
+                    fixed_through: 1001,
+                }
+            ))
+        ));
+        assert!(failed.items.is_empty());
+        assert_eq!(failed.first_result_ms, None);
+        assert_eq!(failed.last_consumed_ms, None);
     }
 
     #[test]
@@ -4406,7 +4430,7 @@ mod tests {
                 .iter()
                 .all(|i| i.title.is_none() && i.main_text.is_none())
         );
-        assert_eq!(outcome.delivery_error, None);
+        assert!(outcome.delivery_error.is_none());
         assert!(outcome.first_result_ms.is_some());
         assert!(outcome.last_consumed_ms.is_some());
     }

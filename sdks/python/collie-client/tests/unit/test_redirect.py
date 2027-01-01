@@ -31,6 +31,8 @@ from goodfetch_collie_client.generated.handles import AsyncPage
 from goodfetch_collie_client.generated.models import PageId, RunParams
 from goodfetch_collie_client.generated.operations import OPERATION_CLASSES
 from goodfetch_collie_client.raw_call import carried_id
+from goodfetch_test_support import Finished, play_script
+from goodfetch_test_support.play_script import CORPUS
 from websockets.frames import Frame, Opcode
 from websockets.http11 import Request
 from websockets.server import ServerProtocol
@@ -38,9 +40,7 @@ from websockets.typing import Subprotocol
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine, Mapping
-
-    from goodfetch_collie_client.generated.handles import AsyncSession
-    from goodfetch_collie_client.run import AsyncRun
+    from pathlib import Path
 
 _UNLOGGED = logging.Logger("test-redirect-ws")
 _UNLOGGED.disabled = True
@@ -483,7 +483,9 @@ async def test_run_moved_preserves_timeout_clamps_handshake_and_keeps_defaults()
 
 
 @pytest.mark.anyio
-async def test_events_subscribe_stream_redirect_resync_and_guardrails() -> None:
+async def test_events_subscribe_stream_redirect_resync_and_guardrails(
+    tmp_path: Path,
+) -> None:
     """Follows single-hop StreamRedirect, carries after, closes WS, fails loops."""
     target_mode = "deliver"
     target_subscriptions: list[dict[str, object]] = []
@@ -540,50 +542,29 @@ async def test_events_subscribe_stream_redirect_resync_and_guardrails() -> None:
                 }
             )
 
-    primary = _PlayedEngine()
     target = _LoopbackWsServer(handle_target)
-
     async with anyio.create_task_group() as servers:
         await target.start(servers)
         try:
-            connection = await _open_primary(primary)
+            source = CORPUS / "sdk-python/page/session-redirect.json"
+            script = tmp_path / source.name
+            script.write_text(
+                source.read_text(encoding="utf-8").replace(
+                    "ws://127.0.0.1:7901", target.url
+                ),
+                encoding="utf-8",
+            )
+            primary = play_script(script)
+            connection = await ClientConnection.open(
+                primary.transport,
+                needs="collie",
+                error_classes=ERROR_CLASSES,
+                reached=Reached("remote", None, "ws://127.0.0.1:7900"),
+                connect_timeout=5_000,
+            )
             try:
-                # 1) session.on("page") opens Run-scoped events.subscribe, follows
-                #    StreamRedirect with after=eng-a:7, receives resync + page, closes.
-                run_holder: list[AsyncRun] = []
-
-                async def start_run() -> None:
-                    run_holder.append(await connection.start())
-
-                async with anyio.create_task_group() as start_tg:
-                    start_tg.start_soon(start_run)
-                    _, start_req = await primary.next_method("run.start")
-                    primary.reply(
-                        {
-                            "id": start_req["id"],
-                            "result": {
-                                "run_id": "run-sr-1",
-                                "lifecycle": "running",
-                                "needs": "collie",
-                                "started_as": "new",
-                            },
-                        }
-                    )
-
-                run = run_holder[0]
-                sess_holder: list[AsyncSession] = []
-
-                async def open_session() -> None:
-                    sess_holder.append(await run.new_session())
-
-                async with anyio.create_task_group() as sess_tg:
-                    sess_tg.start_soon(open_session)
-                    _, sess_req = await primary.next_method("run.new_session")
-                    primary.reply(
-                        {"id": sess_req["id"], "result": {"session_id": "sess-1"}}
-                    )
-
-                session = sess_holder[0]
+                run = await connection.start()
+                session = await run.new_session()
                 seen_pages: list[AsyncPage] = []
                 two_pages = anyio.Event()
 
@@ -593,36 +574,6 @@ async def test_events_subscribe_stream_redirect_resync_and_guardrails() -> None:
                         two_pages.set()
 
                 sub = session.on("page", on_page)
-                primary_sub = await primary.credited_subscription(credits=16)
-                assert _params_of(primary_sub) == {"run_id": "run-sr-1"}
-                primary.reply(
-                    {
-                        "method": "$/events",
-                        "params": {
-                            "id": primary_sub["id"],
-                            "events": [
-                                {
-                                    "position": 7,
-                                    "event": "session.page",
-                                    "data": {
-                                        "page_id": "page-from-a",
-                                        "session_id": "sess-1",
-                                        "url": "https://a.test",
-                                    },
-                                }
-                            ],
-                        },
-                    }
-                )
-                primary.reply(
-                    {
-                        "id": primary_sub["id"],
-                        "result": {
-                            "redirect": {"owner": "member-b", "url": target.url}
-                        },
-                    }
-                )
-
                 with anyio.fail_after(3.0):
                     await two_pages.wait()
 
@@ -650,114 +601,35 @@ async def test_events_subscribe_stream_redirect_resync_and_guardrails() -> None:
                     await target.wait_closed(1)
                 assert target.closed_connections >= 1
 
-                # 2) Global events.subscribe {} StreamRedirect fails closed (no dial).
                 accepted_before = target.accepted_connections
-
-                async def run_global_redirect() -> None:
-                    with pytest.raises(RunMovedError) as exc_info:
-                        await connection.stream_events({}, lambda _m, _p: None)
-                    assert exc_info.value.details.get("owner") == "member-b"
-
-                cursor = len(primary.written)
-                async with anyio.create_task_group() as glob_tg:
-                    glob_tg.start_soon(run_global_redirect)
-                    _, glob_req = await primary.next_method(
-                        "events.subscribe", start=cursor
-                    )
-                    primary.reply(
-                        {
-                            "id": glob_req["id"],
-                            "result": {
-                                "redirect": {"owner": "member-b", "url": target.url}
-                            },
-                        }
-                    )
-
+                with pytest.raises(RunMovedError) as global_error:
+                    await connection.stream_events({}, lambda _m, _p: None)
+                assert global_error.value.details.get("owner") == "member-b"
                 assert target.accepted_connections == accepted_before
 
-                # 3) Second consecutive StreamRedirect fails closed and closes temp WS.
                 target_mode = "second-redirect"
                 closed_before = target.closed_connections
-
-                async def run_second_redirect() -> None:
-                    with pytest.raises(RunMovedError) as exc_info:
-                        await connection.stream_events(
-                            {"run_id": "run-sr-1"},
-                            lambda _m, _p: None,
-                        )
-                    assert exc_info.value.details.get("owner") == "member-c"
-
-                cursor = len(primary.written)
-                async with anyio.create_task_group() as loop_tg:
-                    loop_tg.start_soon(run_second_redirect)
-                    _, loop_req = await primary.next_method(
-                        "events.subscribe", start=cursor
+                with pytest.raises(RunMovedError) as loop_error:
+                    await connection.stream_events(
+                        {"run_id": "run-sr-1"}, lambda _m, _p: None
                     )
-                    primary.reply(
-                        {
-                            "id": loop_req["id"],
-                            "result": {
-                                "redirect": {"owner": "member-b", "url": target.url}
-                            },
-                        }
-                    )
-
+                assert loop_error.value.details.get("owner") == "member-c"
                 with anyio.fail_after(2.0):
                     await target.wait_closed(closed_before + 1)
                 assert target.accepted_connections == accepted_before + 1
 
-                # 4) Invalid/refused StreamRedirect URL fails closed without dialing.
-                async def run_invalid_redirect_url() -> None:
-                    with pytest.raises(RunMovedError) as exc_info:
-                        await connection.stream_events(
-                            {"run_id": "run-sr-1"},
-                            lambda _m, _p: None,
-                        )
-                    assert (
-                        exc_info.value.details.get("advertise_url")
-                        == "ws://10.0.0.9:7700"
+                with pytest.raises(RunMovedError) as invalid_url:
+                    await connection.stream_events(
+                        {"run_id": "run-sr-1"}, lambda _m, _p: None
                     )
-
-                cursor = len(primary.written)
-                async with anyio.create_task_group() as inv_tg:
-                    inv_tg.start_soon(run_invalid_redirect_url)
-                    _, inv_req = await primary.next_method(
-                        "events.subscribe", start=cursor
-                    )
-                    primary.reply(
-                        {
-                            "id": inv_req["id"],
-                            "result": {
-                                "redirect": {
-                                    "owner": "member-bad",
-                                    "url": "ws://10.0.0.9:7700",
-                                }
-                            },
-                        }
-                    )
+                assert (
+                    invalid_url.value.details.get("advertise_url")
+                    == "ws://10.0.0.9:7700"
+                )
                 assert target.accepted_connections == accepted_before + 1
             finally:
-
-                async def answer_abort() -> None:
-                    _, abort = await primary.next_method("run.abort")
-                    primary.reply(
-                        {
-                            "id": abort["id"],
-                            "result": {
-                                "run_id": "run-sr-1",
-                                "lifecycle": "stopped",
-                                "verdict": "verified",
-                                "completeness": "incomplete",
-                                "started_at": "2026-01-01T00:00:00Z",
-                                "ended_at": "2026-01-01T00:00:01Z",
-                                "usage": {},
-                                "warnings": [],
-                            },
-                        }
-                    )
-
-                servers.start_soon(answer_abort)
                 await connection.close()
+                assert primary.done() == Finished()
         finally:
             await target.stop()
             servers.cancel_scope.cancel()

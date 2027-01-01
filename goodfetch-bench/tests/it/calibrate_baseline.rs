@@ -20,7 +20,7 @@ use goodfetch_bench::baseline::{
     baseline_0_layer1_families, baseline_0_required_families,
     build_baseline_0_layer3_compare_requests, detect_ci_image_digest, emit_edivisive_checkpoint,
     extract_checkpoint_metrics, extract_reproduction_command, parse_smoke_reproduction_command,
-    run_baseline_0_self_checks, run_baseline_0_with_backend,
+    render_innovation_brief, run_baseline_0_self_checks, run_baseline_0_with_backend,
 };
 #[cfg(unix)]
 use goodfetch_bench::baseline::{
@@ -260,6 +260,7 @@ impl HostBackend for MockHostBackend {
             }
         }
         Ok(WorkloadRun {
+            launch_unix_micros: None,
             termination: self.termination,
             usage: ProcessTreeUsage {
                 wall_seconds: outer_wall,
@@ -857,8 +858,8 @@ fn baseline_0_dry_run_orchestrates_layers_release_gate_archive_checkpoint_and_br
     // Self-checks & release-gate baseline_established.
     assert!(
         report.self_check.passed,
-        "baseline-0 self-check failures: {:?}",
-        report.self_check.failures
+        "baseline-0 self-check failures: {:?}, gate: {:?}",
+        report.self_check.failures, report.release_gate.blocking_reasons
     );
     assert_eq!(report.release_gate.decision, ReleaseGateDecisionKind::Pass);
     let established = report
@@ -874,6 +875,14 @@ fn baseline_0_dry_run_orchestrates_layers_release_gate_archive_checkpoint_and_br
     let archive = report.archive.as_ref().expect("archive bundle written");
     assert!(!archive.public_claims_on_main);
     assert!(archive.trials_ndjson.is_file());
+    let plan_path = archive.trials_ndjson.with_extension("claims.json");
+    let frozen: goodfetch_bench::stats::ClaimsManifest = serde_json::from_slice(
+        &std::fs::read(&plan_path).expect("frozen pre-run plan beside archived trials"),
+    )
+    .expect("canonical claims manifest");
+    assert_eq!(archive.claims_json, plan_path);
+    assert_eq!(report.claims_manifest, frozen);
+    assert_eq!(frozen, goodfetch_bench::stats::ClaimsManifest::default());
     assert!(archive.calibration_toml.is_file());
     assert!(archive.host_identity_json.is_file());
     assert!(archive.host_identity_md.is_file());
@@ -887,8 +896,30 @@ fn baseline_0_dry_run_orchestrates_layers_release_gate_archive_checkpoint_and_br
     let archived_trials_raw =
         std::fs::read_to_string(&archive.trials_ndjson).expect("read archived trials.ndjson");
     let archived_trials = parse_ndjson(&archived_trials_raw).expect("parse archived trials");
+    for row in &archived_trials {
+        assert_eq!(row.key.allocator.as_deref(), Some("mimalloc"));
+        assert_eq!(
+            row.provenance.as_ref().and_then(|p| p.execution_class),
+            Some(report.execution_class)
+        );
+        assert_eq!(
+            row.lifecycle,
+            goodfetch_bench::competitor::LifecycleKind::Cold
+        );
+        if row.family == "browser" {
+            assert_eq!(row.key.concurrency, 1);
+            assert_eq!(row.key.workload_size, Some(1));
+            assert_eq!(row.verified_results, 1);
+        }
+    }
     let archived_views =
         build_views(&archived_trials, &ComputeRateCard::default_public()).expect("build views");
+    assert!(
+        archived_views.iter().all(|v| {
+            u32::try_from(v.blocks_total).expect("fixture block count") == report.plan.layer3_blocks
+        }),
+        "the recorded plan must match the executed fixture block count"
+    );
     let extracted_metrics =
         extract_checkpoint_metrics(&archived_views).expect("extract scoped checkpoint metrics");
     // 2 products (foxhound, collie) x 4 RTT profiles = 8 distinct metric keys (zero overwrites).
@@ -970,6 +1001,122 @@ fn baseline_0_dry_run_orchestrates_layers_release_gate_archive_checkpoint_and_br
     assert!(!bad_check.all_oracle_ok);
 
     assert!(json_path.is_file());
+}
+
+#[test]
+fn baseline_0_descriptive_failures_are_local_unless_they_contaminate_the_campaign() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let report = run_baseline_0_with_backend(
+        &Baseline0Request {
+            dry_run: true,
+            lock_path: Some(dir.path().join("b0.lock")),
+            ..Baseline0Request::default()
+        },
+        &MockHostBackend::quiet_linux(true),
+    )
+    .expect("passing reference gate");
+    let candidate = crate::common::TrialBuilder::new("raw", "foxhound", "foxhound", 0).build();
+    let mut diagnostic = crate::common::TrialBuilder::new("raw", "spider", "spider", 0)
+        .settings_profile("descriptive/default")
+        .same_work_ok(false)
+        .build();
+    diagnostic.oracle_ok = false;
+    diagnostic.invalidation = InvalidationState::InvalidatedOracle {
+        reason: "diagnostic failure".into(),
+    };
+    let passes = |trials: &[_]| {
+        run_baseline_0_self_checks(
+            trials,
+            &report.release_gate,
+            ExecutionClass::StrictExclusive,
+        )
+        .passed
+    };
+    assert!(!passes(std::slice::from_ref(&diagnostic)));
+    assert!(passes(&[candidate.clone(), diagnostic.clone()]));
+    diagnostic.surviving_children = 1;
+    assert!(!passes(&[candidate.clone(), diagnostic.clone()]));
+    diagnostic.surviving_children = 0;
+    diagnostic.invalidation = InvalidationState::InvalidatedNetwork {
+        reason: "network degradation".into(),
+    };
+    assert!(!passes(&[candidate.clone(), diagnostic.clone()]));
+    diagnostic.invalidation = InvalidationState::InvalidatedHost {
+        reason: "host noise".into(),
+    };
+    assert!(!passes(&[candidate.clone(), diagnostic.clone()]));
+    diagnostic.archived = true;
+    assert!(passes(&[candidate, diagnostic]));
+}
+
+#[test]
+fn baseline_0_bottlenecks_use_only_complete_measured_cells_without_pooling() {
+    let row = |digest: &str, cpu, ram| {
+        crate::common::TrialBuilder::new("raw", "foxhound", "foxhound", 0)
+            .workload_digest(digest)
+            .window_and_wall_ms(2_000.0, 100.0)
+            .cpu_seconds(cpu)
+            .ram_gb_seconds(ram)
+            .verified(10)
+            .build()
+    };
+    let mut first = row("small", 1.0, 2.0);
+    first.client_usage = Some(first.usage.clone());
+    let second = row("large", 4.0, 8.0);
+    let mut partial = row("incomplete", 9.0, 10.0);
+    partial.usage.cpu = Metric::Missing(MissingReason::NotInstrumented {});
+    let mut diagnostic = row("controls", 20.0, 30.0);
+    diagnostic.key.settings_profile = Some("descriptive/matched".into());
+    let trials = [first, second, partial, diagnostic];
+    let views = build_views(&trials, &ComputeRateCard::default_public()).expect("views");
+    assert_eq!(views.len(), 4);
+    let brief = render_innovation_brief(&views);
+    assert_eq!(brief.ranked_bottlenecks.len(), 2);
+    let mut resources = brief
+        .ranked_bottlenecks
+        .iter()
+        .map(|r| (r.cpu_seconds, r.ram_gb_seconds, r.on_cpu_share));
+    assert_eq!(resources.next(), Some((4.0, 8.0, 2.0)));
+    assert_eq!(resources.next(), Some((2.0, 4.0, 1.0)));
+    let metrics = extract_checkpoint_metrics(&views).expect("distinct workload digests");
+    assert_eq!(metrics.len(), 3);
+    assert!(metrics.keys().all(|key| !key.contains("descriptive")));
+}
+
+#[test]
+fn baseline_0_freezes_plan_beside_standalone_json_and_rejects_output_collisions() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let backend = MockHostBackend::quiet_linux(true);
+    let json = dir.path().join("baseline.json");
+    let report = run_baseline_0_with_backend(
+        &Baseline0Request {
+            dry_run: true,
+            lock_path: Some(dir.path().join("b0.lock")),
+            json_out: Some(json.clone()),
+            ..Baseline0Request::default()
+        },
+        &backend,
+    )
+    .expect("standalone dry-run");
+    let frozen: goodfetch_bench::stats::ClaimsManifest = serde_json::from_slice(
+        &std::fs::read(json.with_extension("claims.json")).expect("standalone pre-run plan"),
+    )
+    .expect("canonical claims manifest");
+    assert_eq!(report.claims_manifest, frozen);
+
+    for file in ["trials.ndjson", "trials.claims.json"] {
+        let err = run_baseline_0_with_backend(
+            &Baseline0Request {
+                dry_run: true,
+                archive_dir: Some(dir.path().to_owned()),
+                json_out: Some(dir.path().join(file)),
+                ..Baseline0Request::default()
+            },
+            &backend,
+        )
+        .expect_err("report cannot overwrite predeclared plan or trial ledger");
+        assert!(err.to_string().contains("conflicts"));
+    }
 }
 
 #[test]
@@ -1709,6 +1856,67 @@ mod strict_plan_verification {
     }
 
     #[test]
+    fn baseline_plan_cannot_reduce_the_persisted_variance_floor() {
+        let config = calibrated_cfg(18);
+        let mut plan = plan_baseline_0_campaign(&config, &Baseline0Request::default());
+        plan.layer3_blocks = 12;
+        assert!(matches!(
+            verify_baseline_0_campaign_plan(&plan, &config, None, 100, 12),
+            Err(Baseline0PlanError::InsufficientPlanBlocks {
+                planned: 12,
+                required: 18,
+                variance_blocks: 18,
+                ..
+            })
+        ));
+    }
+
+    #[rstest::rstest]
+    #[case::alpha(|config: &mut CalibrationConfig| config.alpha = 0.1)]
+    #[case::throughput_margin(|config: &mut CalibrationConfig| config.rope_delta = 0.1)]
+    #[case::browser_margin(|config: &mut CalibrationConfig| config.chromium_control_rope_delta = 0.1)]
+    #[case::counted_work_margin(|config: &mut CalibrationConfig| config.counted_work_rope_delta = 0.1)]
+    #[case::persisted_failures(|config: &mut CalibrationConfig| config.aa_false_positives = Some(1))]
+    #[case::persisted_replicates(|config: &mut CalibrationConfig| config.aa_replicates_tested = Some(298))]
+    #[case::persisted_failure_flag(|config: &mut CalibrationConfig| config.aa_zero_false_positives_met = Some(false))]
+    fn baseline_plan_cannot_use_an_explicit_aa_result_to_waive_the_calibrated_config(
+        #[case] change: fn(&mut CalibrationConfig),
+    ) {
+        let mut config = calibrated_cfg(12);
+        change(&mut config);
+        let plan = plan_baseline_0_campaign(&config, &Baseline0Request::default());
+        let aa = quiet_aa_result();
+        assert!(verify_baseline_0_campaign_plan(&plan, &config, Some(&aa), 100, 12).is_err());
+    }
+
+    #[rstest::rstest]
+    #[case::alpha(|aa: &mut IntraBinaryAaResult| aa.alpha = 0.01)]
+    #[case::margin(|aa: &mut IntraBinaryAaResult| aa.rope_delta = 0.01)]
+    #[case::false_evaluation_flag(|aa: &mut IntraBinaryAaResult| aa.false_positive_rate_within_alpha = false)]
+    #[case::fewer_observed_blocks(|aa: &mut IntraBinaryAaResult| aa.blocks -= 1)]
+    #[case::nonfinite_observation(|aa: &mut IntraBinaryAaResult| aa.pair_log_ratios[0] = f64::NAN)]
+    #[case::unassigned_replicate(|aa: &mut IntraBinaryAaResult| aa.equivalent_replicates -= 1)]
+    #[case::invalidated(|aa: &mut IntraBinaryAaResult| aa.observed_standing = StandingVerdict::Invalidated)]
+    fn baseline_plan_cannot_substitute_aa_evidence_for_other_parameters(
+        #[case] change: fn(&mut IntraBinaryAaResult),
+    ) {
+        let config = calibrated_cfg(12);
+        let plan = plan_baseline_0_campaign(&config, &Baseline0Request::default());
+        let mut aa = quiet_aa_result();
+        change(&mut aa);
+        assert!(verify_baseline_0_campaign_plan(&plan, &config, Some(&aa), 100, 12).is_err());
+    }
+
+    #[test]
+    fn baseline_plan_rejects_an_infeasible_family_at_the_block_floor() {
+        let config = calibrated_cfg(21);
+        let plan = plan_baseline_0_campaign(&config, &Baseline0Request::default());
+        let err = verify_baseline_0_campaign_plan(&plan, &config, None, 26_215, 21)
+            .expect_err("the full campaign requires more than the supported sample");
+        assert!(err.to_string().contains("Monte Carlo"), "{err}");
+    }
+
+    #[test]
     fn baseline_plan_verifier_enforces_calibration_zero_of_299_and_block_floors() {
         let aa = quiet_aa_result();
         let derived_high_var = derive_calibration_params(
@@ -2072,142 +2280,97 @@ mod baseline_0_split_shipped_binaries {
     use goodfetch_bench::calibration::save_calibration_to_path;
     use goodfetch_bench::chrome::resolve_canonical_chrome;
     use goodfetch_bench::compare::ShippedBinaryBuildInfo;
-    use goodfetch_bench::competitor::LifecycleKind;
+    use goodfetch_bench::competitor::{
+        LifecycleKind, OsCommand, default_registry_dir, load_competitor_dir,
+    };
     use goodfetch_bench::lock::HostLockManager;
     use goodfetch_bench::release_gate::{ReleaseGateMode, evaluate_release_gate_input};
     use goodfetch_bench::session::resolve_git_head_sha;
-    use goodfetch_bench::types::SHIPPED_LINUX_MUSL_TARGET;
+    use goodfetch_bench::trial_schema::Layer3TrialRecord;
+    use goodfetch_bench::types::{
+        RenderedLifetimeEvidence, RenderedPageEvidence, SHIPPED_LINUX_MUSL_TARGET, SandboxCondition,
+    };
     use goodfetch_bench::views::audit_trials_provenance;
+    use goodfetch_bench::witness::rendered::{DEFAULT_RENDERED_ACCOUNT, DEFAULT_RENDERED_VIEWPORT};
+    use goodfetch_protocol::catalog::Product;
 
-    fn write_distinct_musl_stub(
-        dir: &Path,
-        name: &str,
-        tag: &str,
-        head: &str,
-        peak: bool,
-    ) -> PathBuf {
-        let info = ShippedBinaryBuildInfo {
-            allocator: if peak { "mimalloc" } else { "system" }.to_owned(),
-            profile: "release".to_owned(),
-            pgo_corpus_sha256: peak.then(|| "a".repeat(64)),
-            symbol_ordering: peak,
-            target_triple: SHIPPED_LINUX_MUSL_TARGET.to_owned(),
-            commit_sha: head.to_owned(),
-            tree_dirty: false,
+    const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+    fn write_split_musl_stubs(dir: &Path, head: &str, foxhound_version: &str) -> [PathBuf; 4] {
+        let digest = goodfetch_bench::pgo::load_and_verify_pgo_manifest(
+            &goodfetch_bench::pgo::default_committed_pgo_dir(),
+        )
+        .expect("committed held-out profile")
+        .profdata_sha256;
+        let write = |product: Product, axis: CompileAxis, version: &str| {
+            let peak = axis == CompileAxis::Peak;
+            let info = ShippedBinaryBuildInfo {
+                allocator: "mimalloc".to_owned(),
+                profile: "release".to_owned(),
+                pgo_corpus_sha256: peak.then(|| digest.clone()),
+                symbol_ordering: peak,
+                target_triple: SHIPPED_LINUX_MUSL_TARGET.to_owned(),
+                commit_sha: head.to_owned(),
+                tree_dirty: false,
+            };
+            let payload = serde_json::to_string(&info).expect("serialize build info");
+            let name = product.executable_name();
+            let path = dir.join(format!("{name}-{}", axis.label()));
+            let script = format!(
+                "#!/bin/sh\ncase \"$1\" in\n  --version) echo '{name} {version}' ;;\n  --build-info-json) printf '%s\\n' '{payload}' ;;\n  *) exit 1 ;;\nesac\n"
+            );
+            // Avoid inheriting a writable fd to the executable across parallel test forks.
+            let status = std::process::Command::new("/bin/sh")
+                .args(["-c", r#"printf '%s' "$2" > "$1" && chmod 0755 "$1""#, "--"])
+                .arg(&path)
+                .arg(script)
+                .status()
+                .expect("write musl stub");
+            assert!(status.success());
+            path
         };
-        let payload = serde_json::to_string(&info).expect("serialize ShippedBinaryBuildInfo");
-        let path = dir.join(name);
-        let script = format!(
-            "#!/bin/sh\n# {tag}\nif [ \"$1\" = \"--build-info-json\" ]; then\n  printf '%s\\n' '{}'\n  exit 0\nfi\nexit 1\n",
-            payload.replace('\'', "'\\''")
-        );
-        std::fs::write(&path, script).expect("write musl stub");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod musl stub");
-        path
+        [
+            write(Product::Foxhound, CompileAxis::Base, foxhound_version),
+            write(Product::Foxhound, CompileAxis::Peak, foxhound_version),
+            write(Product::Collie, CompileAxis::Base, VERSION),
+            write(Product::Collie, CompileAxis::Peak, VERSION),
+        ]
     }
 
-    fn write_core_split_registry(registry: &Path) {
-        let write_manifest = |slug: &str, display: &str, scenarios_toml: &str| {
+    fn write_core_split_registry(root: &Path) {
+        let workspace = default_workspace_root();
+        let source = default_registry_dir(&workspace);
+        let registry = default_registry_dir(root);
+        for slug in ["foxhound", "crawlee-js", "collie", "playwright"] {
+            // Replay checks the real capability and build profiles for each arm.
+            let mut manifest = load_competitor_dir(&source.join(slug), &workspace)
+                .expect("checked-in competitor")
+                .manifest;
             let dir = registry.join(slug);
             std::fs::create_dir_all(&dir).expect("mkdir competitor");
-            std::fs::write(dir.join("lock.txt"), "lock").expect("write lockfile");
+            std::fs::write(dir.join("lock.txt"), "lock").expect("write fixture lockfile");
             let stub_exec = dir.join("stub-runner.sh");
             std::fs::write(&stub_exec, "#!/bin/sh\nexit 0\n").expect("write stub-runner.sh");
             std::fs::set_permissions(&stub_exec, std::fs::Permissions::from_mode(0o755))
                 .expect("chmod stub-runner.sh");
-            let manifest = format!(
-                r#"name = "{slug}"
-display_name = "{display}"
-ecosystem = "rust"
-tier = "core"
-version = "1.0.0"
-lockfile = "{{dir}}/lock.txt"
-license = "MIT OR Apache-2.0"
-lifecycles = ["cold"]
+            "lock.txt".clone_into(&mut manifest.lockfile);
+            manifest.build_cmd = OsCommand::default();
+            manifest.run_cmd = OsCommand {
+                default: vec![
+                    "{dir}/stub-runner.sh".to_owned(),
+                    "--arm".to_owned(),
+                    slug.to_owned(),
+                ],
+                ..OsCommand::default()
+            };
+            std::fs::write(
+                dir.join("competitor.toml"),
+                toml::to_string(&manifest).expect("serialize fixture manifest"),
+            )
+            .expect("write competitor.toml");
+        }
 
-[build_cmd]
-default = []
-
-[run_cmd]
-default = ["{{dir}}/stub-runner.sh", "--arm", "{slug}"]
-
-[profiles.base_matched]
-allocator = "system"
-row_class = "main"
-pgo = "none"
-symbol_ordering = false
-
-[profiles.peak_default]
-allocator = "mimalloc"
-row_class = "main"
-pgo = "held-out"
-symbol_ordering = true
-
-[profiles.peak_matched]
-allocator = "mimalloc"
-row_class = "main"
-pgo = "held-out"
-symbol_ordering = true
-
-{scenarios_toml}
-"#
-            );
-            std::fs::write(dir.join("competitor.toml"), manifest).expect("write competitor.toml");
-        };
-
-        let http_scenarios = r#"[scenarios.raw]
-supported = true
-guarantees = ["no-browser-on-http"]
-
-[scenarios.polite]
-supported = true
-guarantees = ["respects-robots-txt", "no-browser-on-http"]
-
-[scenarios.extraction]
-supported = true
-guarantees = ["no-browser-on-http", "extracts-main-content"]
-
-[scenarios.browser]
-supported = false
-not_supported_reason = "HTTP crawler does not run single-page browser benchmark.""#;
-
-        let collie_scenarios = r#"[scenarios.extraction]
-supported = true
-guarantees = ["extracts-main-content"]
-
-[scenarios.browser]
-supported = true
-guarantees = ["executes-java-script"]
-
-[scenarios.raw]
-supported = false
-not_supported_reason = "Browser product does not run raw HTTP crawl."
-
-[scenarios.polite]
-supported = false
-not_supported_reason = "Browser product does not run polite HTTP crawl.""#;
-
-        let playwright_scenarios = r#"[scenarios.browser]
-supported = true
-guarantees = ["executes-java-script"]
-
-[scenarios.raw]
-supported = false
-not_supported_reason = "Browser tool does not run raw HTTP crawl."
-
-[scenarios.polite]
-supported = false
-not_supported_reason = "Browser tool does not run polite HTTP crawl."
-
-[scenarios.extraction]
-supported = false
-not_supported_reason = "Browser tool does not run HTTP extraction crawl.""#;
-
-        write_manifest("foxhound", "Foxhound", http_scenarios);
-        write_manifest("crawlee-js", "Crawlee JS", http_scenarios);
-        write_manifest("collie", "Collie", collie_scenarios);
-        write_manifest("playwright", "Playwright", playwright_scenarios);
+        crate::common::pin_fixture_registry(root);
     }
 
     fn http_get_body(addr: SocketAddr, host: &str, path: &str) -> (u16, String) {
@@ -2269,14 +2432,22 @@ not_supported_reason = "Browser tool does not run HTTP extraction crawl.""#;
     struct LiveBaseline0Layer3Backend {
         lock_path: PathBuf,
         dispatches: Mutex<Vec<RecordedDispatch>>,
+        chrome_version: Option<String>,
     }
 
     impl LiveBaseline0Layer3Backend {
-        fn new(lock_path: PathBuf) -> Self {
+        fn new(lock_path: PathBuf, chrome_version: Option<String>) -> Self {
             Self {
                 lock_path,
                 dispatches: Mutex::new(Vec::new()),
+                chrome_version,
             }
+        }
+
+        fn cold_browser(&self) -> RenderedLifetimeEvidence {
+            let dispatch = self.dispatches.lock().expect("dispatches").len();
+            let start = u64::try_from(dispatch).expect("fixture dispatch");
+            crate::common::fixture_browser(start, self.chrome_version.clone())
         }
     }
 
@@ -2313,11 +2484,13 @@ not_supported_reason = "Browser tool does not run HTTP extraction crawl.""#;
                 }
             }
             "polite" => {
-                let seed_host = format!("polite-1.localhost:{port}");
-                let _ = http_get_body(pg_addr, &seed_host, "/robots.txt");
+                let mut checked = BTreeSet::new();
                 for idx in 1..=spec.expected_pages {
                     let domain = (idx - 1) % 1_000 + 1;
                     let host = format!("polite-{domain}.localhost:{port}");
+                    if checked.insert(domain) {
+                        assert_eq!(http_get_body(pg_addr, &host, "/robots.txt").0, 200);
+                    }
                     let path = format!("/sites/{}/{idx}", spec.expected_pages);
                     let (status, body) = http_get_body(pg_addr, &host, &path);
                     items.push(AdapterItem {
@@ -2340,7 +2513,18 @@ not_supported_reason = "Browser tool does not run HTTP extraction crawl.""#;
                     let (status, body) = http_get_body(pg_addr, &host, &path);
                     let title = extract_between(&body, "<title", "</title>").map(strip_html_tags);
                     let main_text =
-                        extract_between(&body, "<article", "</article>").map(strip_html_tags);
+                        extract_between(&body, "<article", "</article>").map(|article| {
+                            let (start, ad) =
+                                article.split_once("<div class=\"ad-slot\">").expect("ad");
+                            let (_, end) = ad.split_once("</div>").expect("ad end");
+                            [start, end]
+                                .into_iter()
+                                .flat_map(|part| part.split("<p>").skip(1))
+                                .filter_map(|p| p.split_once("</p>"))
+                                .map(|(p, _)| strip_html_tags(p))
+                                .collect::<Vec<_>>()
+                                .join("\n\n")
+                        });
                     items.push(AdapterItem {
                         url: format!("http://{host}{path}"),
                         status,
@@ -2358,15 +2542,33 @@ not_supported_reason = "Browser tool does not run HTTP extraction crawl.""#;
                 browser_launched = true;
                 let host = format!("page-load.test:{port}");
                 let (status, body) = http_get_body(pg_addr, &host, "/plain");
+                let mut marker = None;
+                for path in body.split('"').filter(|s| s.starts_with("/assets/")) {
+                    let (code, resource) = http_get_body(pg_addr, &host, path);
+                    assert_eq!(code, 200, "{path}");
+                    if resource.contains("page-load-ready-") {
+                        marker = Some("page-load-ready-plain".to_owned());
+                    }
+                }
+                let text =
+                    strip_html_tags(extract_between(&body, "<main", "</main>").expect("main"));
                 items.push(AdapterItem {
                     url: format!("http://{host}/plain"),
                     status,
                     title: None,
-                    main_text: None,
-                    format: None,
+                    main_text: Some(format!(
+                        "{text}\n{}",
+                        marker.as_deref().expect("load script")
+                    )),
+                    format: Some("text".to_owned()),
                     fields: None,
-                    script_marker: None,
-                    rendered_page: None,
+                    script_marker: marker,
+                    rendered_page: Some(RenderedPageEvidence {
+                        account: Some(DEFAULT_RENDERED_ACCOUNT.to_owned()),
+                        viewport: Some(DEFAULT_RENDERED_VIEWPORT),
+                        sandbox: Some(SandboxCondition::Full),
+                        ..RenderedPageEvidence::default()
+                    }),
                     bytes: body.len() as u64,
                 });
             }
@@ -2453,7 +2655,7 @@ not_supported_reason = "Browser tool does not run HTTP extraction crawl.""#;
                 handler_calls: None,
                 handled_mode: None,
                 delivery_timing: None,
-                rendered_lifetime: None,
+                rendered_lifetime: browser_launched.then(|| self.cold_browser()),
                 container_pod: None,
             };
             std::fs::write(
@@ -2470,6 +2672,7 @@ not_supported_reason = "Browser tool does not run HTTP extraction crawl.""#;
             let mem_bytes: u32 = 64_000_000;
             let mem = u64::from(mem_bytes);
             Ok(WorkloadRun {
+                launch_unix_micros: None,
                 termination: RunTermination::Exited { code: Some(0) },
                 usage: ProcessTreeUsage {
                     wall_seconds: wall,
@@ -2506,9 +2709,7 @@ not_supported_reason = "Browser tool does not run HTTP extraction crawl.""#;
         let cal_path = dir.path().join("calibrated.toml");
         save_calibration_to_path(&cal_path, &cal).expect("save calibrated.toml");
 
-        let fh_base = write_distinct_musl_stub(dir.path(), "fh-base", "fh-base", &head, false);
-        let fh_peak = write_distinct_musl_stub(dir.path(), "fh-peak", "fh-peak", &head, true);
-        let co_base = write_distinct_musl_stub(dir.path(), "co-base", "co-base", &head, false);
+        let [fh_base, fh_peak, co_base, _] = write_split_musl_stubs(dir.path(), &head, VERSION);
 
         // Omitting `--collie-peak-bin` must fail closed BEFORE opening host session or launching any worker.
         let err = run_baseline_0_with_backend(
@@ -2542,39 +2743,63 @@ not_supported_reason = "Browser tool does not run HTTP extraction crawl.""#;
     }
 
     #[test]
+    fn baseline_0_rejects_a_consistent_wrong_version_before_opening_the_host_session() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend = MockHostBackend::quiet_linux(true);
+        let head = crate::common::VERSION_COMMIT;
+        let other_version = "99.0.0";
+        let [fh_base, fh_peak, co_base, co_peak] =
+            write_split_musl_stubs(dir.path(), head, other_version);
+        let cal_path = dir.path().join("calibrated.toml");
+        save_calibration_to_path(&cal_path, &crate::common::calibrated_config(12))
+            .expect("save calibrated.toml");
+        let lock_path = dir.path().join("host.lock");
+        let _held =
+            HostLockManager::acquire(&lock_path, "external-holder").expect("hold host lock");
+        let req = Baseline0Request {
+            candidate_version: other_version.to_owned(),
+            commit: Some(head.to_owned()),
+            lock_path: Some(lock_path),
+            calibration_config: Some(cal_path),
+            foxhound_base_bin: Some(fh_base),
+            foxhound_peak_bin: Some(fh_peak),
+            collie_base_bin: Some(co_base),
+            collie_peak_bin: Some(co_peak),
+            ..Baseline0Request::default()
+        };
+
+        let err = run_baseline_0_with_backend(&req, &backend)
+            .expect_err("the candidate label cannot authorize a different executable version");
+        assert!(
+            err.to_string()
+                .contains(&format!("expected `foxhound {VERSION}`")),
+            "{err}"
+        );
+        assert!(
+            backend
+                .recorded_args
+                .lock()
+                .expect("dispatch log")
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn baseline_0_strict_exclusive_layer3_runs_split_foxhound_and_collie_cells_cleanly() {
-        if resolve_canonical_chrome(None, None).is_err() {
+        let Ok(chrome) = resolve_canonical_chrome(None, None) else {
             crate::skip_or_fail_missing_tool(
                 "baseline-0 split Layer 3 strict-exclusive IT",
                 "no cached Chromium found",
             );
             return;
-        }
+        };
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let registry = dir.path().join("registry");
-        write_core_split_registry(&registry);
-
-        let ws_root = default_workspace_root();
+        let ws_root = dir.path().to_path_buf();
+        write_core_split_registry(&ws_root);
         let head = resolve_git_head_sha(&ws_root);
-        let fh_base = write_distinct_musl_stub(
-            dir.path(),
-            "goodfetch-foxhound-base",
-            "fh-base",
-            &head,
-            false,
-        );
-        let fh_peak = write_distinct_musl_stub(
-            dir.path(),
-            "goodfetch-foxhound-peak",
-            "fh-peak",
-            &head,
-            true,
-        );
-        let co_base =
-            write_distinct_musl_stub(dir.path(), "goodfetch-collie-base", "co-base", &head, false);
-        let co_peak =
-            write_distinct_musl_stub(dir.path(), "goodfetch-collie-peak", "co-peak", &head, true);
+        let [fh_base, fh_peak, co_base, co_peak] =
+            write_split_musl_stubs(dir.path(), &head, VERSION);
 
         let lock_path = dir.path().join("b0-layer3-split.lock");
         let cal = crate::common::calibrated_config(12);
@@ -2587,7 +2812,6 @@ not_supported_reason = "Browser tool does not run HTTP extraction crawl.""#;
             foxhound_peak_bin: Some(fh_peak.clone()),
             collie_base_bin: Some(co_base.clone()),
             collie_peak_bin: Some(co_peak.clone()),
-            registry_dir: Some(registry),
             workspace_root: Some(ws_root),
             lock_path: Some(lock_path.clone()),
             ..Baseline0Request::default()
@@ -2595,7 +2819,8 @@ not_supported_reason = "Browser tool does not run HTTP extraction crawl.""#;
         let mut plan = plan_baseline_0_campaign(&cal, &req);
         plan.layer3_network_profiles = vec![NetworkLatencyProfile::None];
 
-        let backend = LiveBaseline0Layer3Backend::new(lock_path.clone());
+        let backend =
+            LiveBaseline0Layer3Backend::new(lock_path.clone(), Some(chrome.version_string));
         let (trials, claims_manifest) =
             execute_baseline_0_layer3_profiles_with_backend(&req, &backend, &plan)
                 .expect("strict-exclusive split Baseline 0 Layer 3 must execute without deadlock");
@@ -2666,6 +2891,8 @@ not_supported_reason = "Browser tool does not run HTTP extraction crawl.""#;
                 rec.failed_reason
             );
             if matches!(rec.product.as_str(), "foxhound" | "collie") {
+                assert_eq!(rec.key.product_version, VERSION);
+                assert_eq!(rec.key.allocator.as_deref(), Some("mimalloc"));
                 let prov = rec.provenance.as_ref().expect("first-party provenance");
                 assert!(!prov.used_linked_fallback);
                 assert_eq!(
@@ -2683,6 +2910,28 @@ not_supported_reason = "Browser tool does not run HTTP extraction crawl.""#;
         );
 
         let manifest = claims_manifest.expect("unified ClaimsManifest must be present");
+        let measured: BTreeSet<_> = trials
+            .iter()
+            .filter(|t| t.is_active() && !t.is_descriptive())
+            .map(Layer3TrialRecord::planned_block_join_key)
+            .collect();
+        assert_eq!(
+            manifest.planned_blocks,
+            measured.into_iter().collect::<Vec<_>>()
+        );
+        assert!(trials.iter().any(Layer3TrialRecord::is_descriptive));
+        assert!(
+            manifest
+                .claims
+                .iter()
+                .all(|c| c.guarantee_axis == GuaranteeAxis::Matched)
+        );
+        assert_eq!(
+            manifest.claims.len(),
+            8,
+            "four families across both matched axes"
+        );
+        assert_eq!(manifest.planned_blocks.len(), 8 * 12);
         assert!(
             manifest
                 .claims
@@ -2720,6 +2969,13 @@ not_supported_reason = "Browser tool does not run HTTP extraction crawl.""#;
         assert!(baseline_est.products.contains(&"foxhound".to_owned()));
         assert!(baseline_est.products.contains(&"collie".to_owned()));
 
+        // Losing both arms must not silently reduce the predeclared plan.
+        let mut incomplete = gate_input;
+        incomplete.candidate_trials.retain(|t| t.key.block != 7);
+        let missing = evaluate_release_gate_input(&incomplete, ReleaseGateMode::Release);
+        assert_ne!(missing.decision, ReleaseGateDecisionKind::Pass);
+        assert!(missing.baseline_established.is_none());
+
         let self_check =
             run_baseline_0_self_checks(&trials, &decision, ExecutionClass::StrictExclusive);
         assert!(
@@ -2732,29 +2988,11 @@ not_supported_reason = "Browser tool does not run HTTP extraction crawl.""#;
     #[test]
     fn baseline_0_layer3_fails_closed_when_external_host_lock_is_already_held() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let registry = dir.path().join("registry");
-        write_core_split_registry(&registry);
-
-        let ws_root = default_workspace_root();
+        let ws_root = dir.path().to_path_buf();
+        write_core_split_registry(&ws_root);
         let head = resolve_git_head_sha(&ws_root);
-        let fh_base = write_distinct_musl_stub(
-            dir.path(),
-            "goodfetch-foxhound-base",
-            "fh-base",
-            &head,
-            false,
-        );
-        let fh_peak = write_distinct_musl_stub(
-            dir.path(),
-            "goodfetch-foxhound-peak",
-            "fh-peak",
-            &head,
-            true,
-        );
-        let co_base =
-            write_distinct_musl_stub(dir.path(), "goodfetch-collie-base", "co-base", &head, false);
-        let co_peak =
-            write_distinct_musl_stub(dir.path(), "goodfetch-collie-peak", "co-peak", &head, true);
+        let [fh_base, fh_peak, co_base, co_peak] =
+            write_split_musl_stubs(dir.path(), &head, VERSION);
 
         let lock_path = dir.path().join("b0-layer3-contended.lock");
         let _external_guard =
@@ -2770,7 +3008,6 @@ not_supported_reason = "Browser tool does not run HTTP extraction crawl.""#;
             foxhound_peak_bin: Some(fh_peak),
             collie_base_bin: Some(co_base),
             collie_peak_bin: Some(co_peak),
-            registry_dir: Some(registry),
             workspace_root: Some(ws_root),
             lock_path: Some(lock_path.clone()),
             ..Baseline0Request::default()
@@ -2778,7 +3015,7 @@ not_supported_reason = "Browser tool does not run HTTP extraction crawl.""#;
         let mut plan = plan_baseline_0_campaign(&cal, &req);
         plan.layer3_network_profiles = vec![NetworkLatencyProfile::None];
 
-        let backend = LiveBaseline0Layer3Backend::new(lock_path);
+        let backend = LiveBaseline0Layer3Backend::new(lock_path, None);
         let err = execute_baseline_0_layer3_profiles_with_backend(&req, &backend, &plan)
             .expect_err("externally held host lock must fail closed before dispatching any cell");
         assert!(

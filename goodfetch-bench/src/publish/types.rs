@@ -214,6 +214,11 @@ impl PublishVersion {
     ///
     /// Returns [`PublishError::InvalidVersion`] if the string is not an eligible `x.y.0` version.
     pub fn parse(raw: &str) -> Result<Self, PublishError> {
+        let (major, minor) = Self::release_numbers(raw)?;
+        Ok(Self(format!("{major}.{minor}.0")))
+    }
+
+    pub(super) fn release_numbers(raw: &str) -> Result<(u64, u64), PublishError> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Err(PublishError::InvalidVersion {
@@ -268,7 +273,7 @@ impl PublishVersion {
                 reason: "`0.0.0` is the unreleased development placeholder".to_owned(),
             });
         }
-        Ok(Self(format!("{major}.{minor}.0")))
+        Ok((major, minor))
     }
 
     /// Returns the canonical `x.y.0` version string.
@@ -506,25 +511,18 @@ pub fn is_first_party_arm(arm: &str) -> bool {
     crate::types::is_first_party_arm_name(arm)
 }
 
+/// A previous release shares its Product identity with the candidate. Keep
+/// the original arm for pairing, provenance and comparative rankings.
+pub(super) fn measured_product_arm(arm: &str) -> &str {
+    arm.strip_suffix("@previous").unwrap_or(arm)
+}
+
 /// Canonical Product display name per ADR 0094 and ADR 0097.
 #[must_use]
 pub fn product_display_name(product_or_arm: &str) -> Option<&'static str> {
-    match product_or_arm.trim().to_ascii_lowercase().as_str() {
-        "collie"
-        | "collie-guard-off"
-        | "collie-stealth-engine"
-        | "collie-stealth-basic"
-        | "collie-stealth-js"
-        | "collie-identified"
-        | "goodfetch-collie"
-        | "goodfetch-collie-guard-off" => Some("Goodfetch Collie"),
-        "foxhound"
-        | "foxhound-stealth-engine"
-        | "foxhound-stealth-basic"
-        | "foxhound-stealth-js"
-        | "foxhound-identified"
-        | "goodfetch-foxhound" => Some("Goodfetch Foxhound"),
-        _ => None,
+    match crate::types::ArmProductKind::from_arm(measured_product_arm(product_or_arm)) {
+        crate::types::ArmProductKind::Competitor => None,
+        product => Some(product.display_name()),
     }
 }
 

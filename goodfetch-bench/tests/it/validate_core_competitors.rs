@@ -68,6 +68,31 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
+/// Covers: story:2-20
+#[test]
+fn python_build_and_run_use_the_same_isolated_project_interpreter() {
+    use goodfetch_bench::competitor::{Ecosystem, TargetOs};
+    let root = workspace_root();
+    let mut environments = BTreeSet::new();
+    for comp in discover_competitors(&root.join("goodfetch-bench/competitors"), &root).unwrap() {
+        if comp.manifest.ecosystem != Ecosystem::Python {
+            continue;
+        }
+        let expected = comp.dir.join(".venv");
+        for command in [&comp.manifest.build_cmd, &comp.manifest.run_cmd] {
+            let env = command.resolve_env(TargetOs::current(), &comp.dir, &root);
+            assert_eq!(
+                env.get("UV_PROJECT_ENVIRONMENT").map(Path::new),
+                Some(expected.as_path()),
+                "{} must not inherit another project's environment",
+                comp.manifest.name,
+            );
+        }
+        assert!(environments.insert(expected));
+    }
+    assert_eq!(environments.len(), 7);
+}
+
 #[test]
 fn all_eight_core_competitors_discover_and_validate_manifests() {
     let root = workspace_root();
@@ -530,6 +555,9 @@ fn core_competitor_passes_live_validate_against_proving_ground(
         "expected {expected_checks} (supported scenarios x lifecycles) checks for `{competitor}`"
     );
     for sc in &report.scenarios {
+        let repeated = sc.lifecycle == goodfetch_bench::competitor::LifecycleKind::Warm
+            && sc.scenario != "w8-antibot";
+        assert_eq!(sc.jobs_checked, if repeated { 2 } else { 1 }, "{sc:#?}");
         assert!(
             sc.same_work_ok,
             "{competitor}/{}/{:?} same_work failed: {:?}",
@@ -568,6 +596,7 @@ from urllib.parse import urljoin, urlparse
 HREF_RE = re.compile(r'<a\s[^>]*href=["\']([^"\']+)["\']', re.IGNORECASE)
 TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
 ARTICLE_RE = re.compile(r"<article[^>]*>(.*?)</article>", re.IGNORECASE | re.DOTALL)
+AD_RE = re.compile(r'<div[^>]*class="[^"]*\bad-slot\b[^"]*"[^>]*>.*?</div>', re.S)
 TAG_RE = re.compile(r"<[^>]+>")
 
 
@@ -610,7 +639,7 @@ def extract_title(body: str) -> str:
 
 def extract_article_body(body: str) -> str:
     m = ARTICLE_RE.search(body)
-    fragment = m.group(1) if m else body
+    fragment = AD_RE.sub("", m.group(1)) if m else body
     return clean_text(TAG_RE.sub(" ", fragment))
 
 
@@ -663,7 +692,7 @@ def extract_handled_fields(body: str) -> dict[str, str | None]:
         fields["footer"] = clean_text(TAG_RE.sub(" ", m_footer.group(1)))
     m_art = ARTICLE_RE.search(body)
     if m_art:
-        art_no_ad = re.sub(r'<div[^>]*class="[^"]*\bad-slot\b[^"]*"[^>]*>.*?</div>', "", m_art.group(1), flags=re.S)
+        art_no_ad = AD_RE.sub("", m_art.group(1))
         paras = re.findall(r"<p[^>]*>(.*?)</p>", art_no_ad, re.S)
         for idx, p_html in enumerate(paras[:8], start=1):
             fields[f"paragraph_{idx}"] = clean_text(TAG_RE.sub(" ", p_html))
@@ -714,6 +743,9 @@ def main() -> int:
     out_path = args[args.index("--out") + 1]
     spec = json.loads(Path(spec_path).read_text(encoding="utf-8"))
     mode = os.environ["GF_TEST_ADAPTER_MODE"]
+    if mode == "raw-clean":
+        assert "dns_server" not in spec["extra"]
+        assert spec["extra"]["fixture_dns_verified"] is True
     pg_addr = str(spec["proving_ground_addr"])
     seed_url = str(spec["seed_url"])
     target_pages = max(1, int(spec.get("expected_pages", 1)))
@@ -766,6 +798,8 @@ def main() -> int:
         "browser_launched": browser_launched,
         "elapsed_ms": 1.0,
     }
+    if mode.startswith("handled-"):
+        out["handler_calls"] = sum("fields" in item for item in items)
     Path(out_path).write_text(json.dumps(out), encoding="utf-8")
     return 0
 
@@ -780,6 +814,19 @@ fn run_synthetic_validate(
     mode: &str,
     smoke_pages: u64,
 ) -> Option<goodfetch_bench::validate::ValidateReport> {
+    let (_tmp, req) = synthetic_target(scenario, guarantees, mode, smoke_pages)?;
+    Some(
+        validate_competitor(&req)
+            .unwrap_or_else(|err| panic!("validate infrastructure error for `{mode}`: {err}")),
+    )
+}
+
+fn synthetic_target(
+    scenario: &str,
+    guarantees: &[&str],
+    mode: &str,
+    smoke_pages: u64,
+) -> Option<(tempfile::TempDir, ValidateRequest)> {
     let python_bin = if cfg!(windows) { "python" } else { "python3" };
     if resolve_executable_on_path(python_bin).is_none() {
         crate::skip_or_fail_missing_tool(
@@ -841,10 +888,52 @@ guarantees = [{guarantees_toml}]
     req.workspace_root = Some(workspace_root());
     req.smoke_pages = smoke_pages;
     req.scenario_filter = Some(scenario.to_owned());
-    Some(
-        validate_competitor(&req)
-            .unwrap_or_else(|err| panic!("validate infrastructure error for `{mode}`: {err}")),
-    )
+    Some((tmp, req))
+}
+
+#[test]
+fn validation_exercises_and_identifies_every_peak_allocator() {
+    let Some((tmp, mut req)) = synthetic_target("raw", &["no-browser-on-http"], "raw-clean", 5)
+    else {
+        return;
+    };
+    let path = tmp.path().join("competitor.toml");
+    let mut manifest = std::fs::read_to_string(&path).unwrap();
+    manifest.push_str(
+        r#"
+[[build_variants]]
+allocator = "system"
+compile_axis = "base"
+row_class = "main"
+
+[[build_variants]]
+allocator = "jemalloc"
+compile_axis = "peak"
+row_class = "main"
+
+[[build_variants]]
+allocator = "mimalloc"
+compile_axis = "peak"
+row_class = "main"
+
+[primary_allocator_by_workload]
+raw = "mimalloc"
+"#,
+    );
+    std::fs::write(path, manifest).unwrap();
+    req.compile_axis = goodfetch_bench::competitor::CompileAxis::Peak;
+    let report = validate_competitor(&req).unwrap();
+    assert!(report.passed, "{report:#?}");
+    let json = serde_json::to_value(report).unwrap();
+    let cells = json["scenarios"].as_array().unwrap();
+    assert_eq!(cells.len(), 2);
+    assert_eq!(cells[0]["allocator"], "jemalloc");
+    assert_eq!(cells[0]["primary_allocator"], false);
+    assert_eq!(cells[1]["allocator"], "mimalloc");
+    assert_eq!(cells[1]["primary_allocator"], true);
+    for cell in cells {
+        assert_eq!(cell["jobs"][0]["traffic"]["case_requests"], 5);
+    }
 }
 
 #[test]
@@ -892,12 +981,41 @@ fn validate_extraction_rejects_title_only_and_accepts_full_proving_ground_body()
 }
 
 #[test]
+fn validate_thousand_page_raw_crawl_preserves_server_milestones_and_redirects() {
+    let Some(report) = run_synthetic_validate("raw", &["no-browser-on-http"], "raw-clean", 1_000)
+    else {
+        return;
+    };
+
+    assert!(report.passed, "{:?}", report.scenarios);
+    let job = &report.scenarios[0].jobs[0];
+    assert_eq!(job.adapter_reported_pages, Some(1_000));
+    assert_eq!(job.adapter_items, Some(1_000));
+    assert_eq!(job.observed_pages, 1_000);
+    let traffic = job.traffic.as_ref().unwrap();
+    assert_eq!(traffic.case_requests, 1_100);
+    assert!(traffic.first_request_unix_micros.is_some());
+    assert!(traffic.steady_span_micros.is_some());
+}
+
+#[test]
 fn validate_raw_rejects_robots_txt_when_respect_robots_is_false() {
     let Some(raw_ok) = run_synthetic_validate("raw", &["no-browser-on-http"], "raw-clean", 5)
     else {
         return;
     };
     assert!(raw_ok.passed, "clean raw must pass: {:?}", raw_ok.scenarios);
+    let report = serde_json::to_value(&raw_ok).unwrap();
+    assert_eq!(report["settings"]["requested_concurrency"], 4);
+    assert_eq!(report["settings"]["requested_pages"], 5);
+    assert_eq!(report["settings"]["compile_axis"], "base");
+    assert_eq!(report["settings"]["guarantee_axis"], "matched");
+    let job = &report["scenarios"][0]["jobs"][0];
+    assert_eq!(job["expected_pages"], 5);
+    assert_eq!(job["concurrency"], 4);
+    assert_eq!(job["fixture_dns_verified"], true);
+    assert_eq!(job["traffic"]["total_requests"], 5);
+    assert_eq!(job["traffic"]["peak_inflight"], 1);
     let raw_robots =
         run_synthetic_validate("raw", &["no-browser-on-http"], "raw-with-robots", 5).expect("py");
     assert!(!raw_robots.passed);

@@ -76,10 +76,14 @@ extraction = "mimalloc"
 auto = "mimalloc"
 
 [scenarios.raw]
+# Native Website discovery records each completed response inline so
+# a delayed subscriber cannot lose a burst of pages.
 supported = true
 guarantees = ["no-browser-on-http"]
 
 [scenarios.polite]
+# Spider Page::new_page and Page::links, scheduled by the adapter with
+# a per-origin robots policy and a bounded queue that waits for space.
 supported = true
 guarantees = ["respects-robots-txt", "no-browser-on-http"]
 
@@ -88,6 +92,8 @@ supported = true
 guarantees = ["no-browser-on-http"]
 
 [scenarios.handled]
+# Use the bounded Spider Page scheduler on both axes to preserve pending
+# links on article leaves. Fetch each origin's policy only when requested.
 supported = true
 guarantees = ["no-browser-on-http"]
 

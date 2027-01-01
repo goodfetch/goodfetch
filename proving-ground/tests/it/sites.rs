@@ -111,7 +111,18 @@ fn a_polite_crawl_of_the_multi_domain_site_reaches_each_page_on_its_own_domain()
             } else {
                 href
             };
-            if link.ends_with("/private") {
+            if link.contains("/restricted-") {
+                let domain = origin
+                    .split_once("polite-")
+                    .expect("polite origin")
+                    .1
+                    .split_once('.')
+                    .expect("domain number")
+                    .0;
+                assert!(
+                    link.ends_with(&format!("/restricted-{domain}-only")),
+                    "{link}"
+                );
                 held_back.insert(link);
             } else if seen.insert(link.clone()) {
                 queue.push(link);
@@ -140,7 +151,11 @@ fn a_polite_crawl_of_the_multi_domain_site_reaches_each_page_on_its_own_domain()
                 .collect(),
             1000,
             1000,
-            BTreeSet::from(["User-agent: *\nDisallow: /sites/*/private\n".to_owned()]),
+            (1..=1_000)
+                .map(|domain| {
+                    format!("User-agent: *\nDisallow: /sites/*/restricted-{domain}-only\n")
+                })
+                .collect(),
             200
         )
     );

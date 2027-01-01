@@ -125,8 +125,16 @@
       "concurrency": 4,
       "family": "raw",
       "guarantee_axis": "matched",
+      "lifecycle": "warm",
       "network_profile": "none",
-      "site_pages": 10
+      "site_pages": 10,
+      "spider_allocator": "jemalloc"
+    },
+    "first_request_ms": {
+      "data": {
+        "reason": "no_samples_collected"
+      },
+      "status": "missing"
     },
     "foxhound_pages_per_sec": {
       "data": 120.0,
@@ -135,6 +143,12 @@
     "foxhound_peak_memory_bytes": {
       "data": 31457280,
       "status": "measured"
+    },
+    "spider_median_peak_sum_pss_bytes": {
+      "data": {
+        "reason": "no_samples_collected"
+      },
+      "status": "missing"
     },
     "spider_pages_per_sec": {
       "data": 100.0,
@@ -148,12 +162,24 @@
       {
         "concurrency": 4,
         "site_pages": 10,
+        "spider_median_peak_sum_pss_bytes": {
+          "data": {
+            "reason": "no_samples_collected"
+          },
+          "status": "missing"
+        },
         "spider_peak_memory_bytes": {
           "data": 26214400,
           "status": "measured"
         }
       }
-    ]
+    ],
+    "steady_pages_per_sec": {
+      "data": {
+        "reason": "no_samples_collected"
+      },
+      "status": "missing"
+    }
   },
   "total_trial_records": 2,
   "unsupported_rivals": [
@@ -162,6 +188,7 @@
       "display_name": "Fixture",
       "family": "raw",
       "guarantee_axis": "matched",
+      "lifecycle": "warm",
       "reason": "Unsupported workload",
       "rival": "fixture"
     }
@@ -234,6 +261,7 @@
       "workload_size": 10
     },
     {
+      "allocator": "jemalloc",
       "arm": "spider",
       "blocks_completed": 1,
       "blocks_total": 1,

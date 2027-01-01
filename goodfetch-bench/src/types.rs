@@ -19,8 +19,9 @@ mod rendered;
 
 pub use provenance::{
     ComparisonVersionTrack, DefaultPacingOverride, DocumentCacheState, ExcludedRecoveryTool,
-    ExecutableCacheEvidence, ProvenanceAudit, ProvenanceViolation, ProvenanceViolationKind,
-    RecoveryCapability, SHIPPED_LINUX_MUSL_TARGET, TrialProvenance, UnavoidableCleanStopWork,
+    ExecutableCacheEvidence, JobInputs, ProvenanceAudit, ProvenanceViolation,
+    ProvenanceViolationKind, RecoveryCapability, SHIPPED_LINUX_MUSL_TARGET, ShippedBinaryBuildInfo,
+    ShippedProductBuild, SiteTraffic, TrialProvenance, TrialWorkload, UnavoidableCleanStopWork,
 };
 pub use rendered::{
     BrowserCacheVerifyMode, BrowserLifetimeScope, BrowserOpeningMetrics, LendingIsolationEvidence,
@@ -1078,6 +1079,10 @@ pub enum RunTermination {
 /// Observable result of running one workload through [`crate::HostBackend`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WorkloadRun {
+    /// Host UTC timestamp immediately before spawning the root process, in
+    /// microseconds since the Unix epoch. Absent without a usable host clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_unix_micros: Option<u64>,
     /// How the workload ended.
     pub termination: RunTermination,
     /// Externally collected resource usage across the entire process tree.
@@ -1200,27 +1205,57 @@ impl WitnessEligibility {
     }
 }
 
-/// Returns `true` when `arm` names a first-party Goodfetch Product arm
-/// (excluding `@previous` baseline arms).
-#[must_use]
-pub fn is_first_party_arm_name(arm: &str) -> bool {
-    matches!(
-        arm.trim().to_ascii_lowercase().as_str(),
-        "foxhound"
-            | "foxhound-stealth-engine"
-            | "foxhound-stealth-basic"
-            | "foxhound-stealth-js"
-            | "foxhound-identified"
-            | "collie"
+/// Typed Product/competitor classification for an arm (ADR 0094).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArmProductKind {
+    /// First-party Goodfetch Collie Product.
+    Collie,
+    /// First-party Goodfetch Foxhound Product.
+    Foxhound,
+    /// External compared competitor.
+    Competitor,
+}
+
+impl ArmProductKind {
+    /// Classifies an arm identifier into its canonical [`ArmProductKind`].
+    #[must_use]
+    pub fn from_arm(arm: &str) -> Self {
+        match arm.trim().to_ascii_lowercase().as_str() {
+            "collie"
             | "collie-guard-off"
             | "collie-stealth-engine"
             | "collie-stealth-basic"
             | "collie-stealth-js"
             | "collie-identified"
-            | "goodfetch-foxhound"
             | "goodfetch-collie"
-            | "goodfetch-collie-guard-off"
-    )
+            | "goodfetch-collie-guard-off" => Self::Collie,
+            "foxhound"
+            | "foxhound-stealth-engine"
+            | "foxhound-stealth-basic"
+            | "foxhound-stealth-js"
+            | "foxhound-identified"
+            | "goodfetch-foxhound" => Self::Foxhound,
+            _ => Self::Competitor,
+        }
+    }
+
+    /// Human-readable Product display name or `"competitor"`.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Collie => "Goodfetch Collie",
+            Self::Foxhound => "Goodfetch Foxhound",
+            Self::Competitor => "competitor",
+        }
+    }
+}
+
+/// Returns `true` when `arm` names a first-party Goodfetch Product arm
+/// (excluding `@previous` baseline arms).
+#[must_use]
+pub fn is_first_party_arm_name(arm: &str) -> bool {
+    ArmProductKind::from_arm(arm) != ArmProductKind::Competitor
 }
 
 /// Returns `true` when `family` names a descriptive Proving ground site-ledger

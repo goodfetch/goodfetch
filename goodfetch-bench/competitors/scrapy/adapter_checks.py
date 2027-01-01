@@ -39,13 +39,28 @@ class _FixtureHandler(http.server.BaseHTTPRequestHandler):
     """Serve a deterministic linked site with `/robots.txt` and `/private`."""
 
     requests_log: ClassVar[list[str]] = []
+    rules: ClassVar[bytes] = b"User-agent: *\nDisallow: /sites/*/private\n"
 
     def do_GET(self) -> None:
         """Serve linked pages, `/robots.txt`, and disallowed `/private`."""
         self.requests_log.append(self.path)
+        if self.path.startswith("/render/"):
+            self._send(
+                200,
+                "text/html",
+                b"""<!doctype html><ul class="pages"></ul>
+<script>
+const pages = document.querySelector('ul.pages');
+pages.dataset.renderedMarker = localStorage.getItem('trial') || 'fresh';
+pages.dataset.renderedContext = localStorage.getItem('trial') || 'root';
+pages.dataset.renderedViewport = innerWidth + 'x' + innerHeight;
+localStorage.setItem('trial', 'shared');
+if (location.pathname == '/render/1') pages.innerHTML = '<a href="/render/2">two</a>';
+</script>""",
+            )
+            return
         if self.path == "/robots.txt":
-            body = b"User-agent: *\nDisallow: /sites/*/private\n"
-            self._send(200, "text/plain", body)
+            self._send(200, "text/plain", self.rules)
             return
         if self.path == "/sites/5/private":
             self._send(200, "text/html", b"<html><body>Private</body></html>")
@@ -88,9 +103,12 @@ class ScrapyAdapterTests(unittest.TestCase):
     def test_warm_mode_runs_in_process_across_multiple_trials_without_tempdirs(
         self,
     ) -> None:
-        """Run two sequential warm trials under read-only TMPDIR to forbid subprocs."""
-        _FixtureHandler.requests_log.clear()
-        server = _ReuseThreadingServer(("127.0.0.1", 0), _FixtureHandler)
+        """Check changing rules over three warm trials with a read-only TMPDIR."""
+
+        class WarmSite(_FixtureHandler):
+            requests_log: ClassVar[list[str]] = []
+
+        server = _ReuseThreadingServer(("127.0.0.1", 0), WarmSite)
         port = server.server_address[1]
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -101,6 +119,8 @@ class ScrapyAdapterTests(unittest.TestCase):
                 ro_path.chmod(0o500)
                 env = dict(os.environ)
                 env["TMPDIR"] = ro_tmp
+                # A host proxy must not change the route to this local site.
+                env.update(http_proxy="http://127.0.0.1:1", NO_PROXY="", no_proxy="")
                 with subprocess.Popen(
                     [sys.executable, str(adapter_path), "--warm"],
                     stdin=subprocess.PIPE,
@@ -122,6 +142,7 @@ class ScrapyAdapterTests(unittest.TestCase):
                         spec1 = {
                             "scenario": "raw",
                             "seed_url": f"http://127.0.0.1:{port}/sites/5/1",
+                            "proving_ground_addr": f"127.0.0.1:{port}",
                             "expected_pages": 5,
                             "concurrency": 4,
                             "respect_robots": False,
@@ -139,10 +160,11 @@ class ScrapyAdapterTests(unittest.TestCase):
                         self.assertEqual(done1["result"]["pages_fetched"], 5)
 
                         # Trial 2: polite crawl in the same persistent warm process
-                        _FixtureHandler.requests_log.clear()
+                        WarmSite.requests_log.clear()
                         spec2 = {
                             "scenario": "raw",
                             "seed_url": f"http://127.0.0.1:{port}/sites/5/1",
+                            "proving_ground_addr": f"127.0.0.1:{port}",
                             "expected_pages": 5,
                             "concurrency": 4,
                             "respect_robots": True,
@@ -158,11 +180,22 @@ class ScrapyAdapterTests(unittest.TestCase):
                         self.assertEqual(done2["id"], "t2")
                         self.assertTrue(done2["result"]["ok"], done2)
                         self.assertEqual(done2["result"]["pages_fetched"], 5)
-                        self.assertIn("/robots.txt", _FixtureHandler.requests_log)
-                        self.assertNotIn(
-                            "/sites/5/private",
-                            _FixtureHandler.requests_log,
+                        self.assertEqual(WarmSite.requests_log.count("/robots.txt"), 1)
+                        self.assertNotIn("/sites/5/private", WarmSite.requests_log)
+
+                        # The same origin changes its policy between warm jobs.
+                        WarmSite.requests_log.clear()
+                        WarmSite.rules = b"User-agent: *\nDisallow: /sites/*/5\n"
+                        proc.stdin.write(
+                            json.dumps({"type": "run", "id": "t3", "spec": spec2})
+                            + "\n"
                         )
+                        proc.stdin.flush()
+                        done3 = json.loads(proc.stdout.readline())
+                        self.assertTrue(done3["result"]["ok"], done3)
+                        self.assertEqual(WarmSite.requests_log.count("/robots.txt"), 1)
+                        self.assertIn("/sites/5/private", WarmSite.requests_log)
+                        self.assertNotIn("/sites/5/5", WarmSite.requests_log)
 
                         proc.stdin.write(json.dumps({"type": "quit"}) + "\n")
                         proc.stdin.flush()
@@ -204,6 +237,7 @@ class ScrapyAdapterTests(unittest.TestCase):
                     "concurrency": 4,
                     "respect_robots": False,
                     "render_js": True,
+                    "timeout_ms": 3250,
                     "proving_ground_addr": "127.0.0.1:41234",
                 },
                 chrome_info=info,
@@ -216,6 +250,13 @@ class ScrapyAdapterTests(unittest.TestCase):
                 settings_rendered["PLAYWRIGHT_BROWSER_TYPE"],
                 "chromium",
             )
+            self.assertEqual(len(settings_rendered["DOWNLOAD_HANDLERS"]), 1)
+            self.assertEqual(settings_rendered["PLAYWRIGHT_MAX_CONTEXTS"], 1)
+            self.assertEqual(settings_rendered["PLAYWRIGHT_MAX_PAGES_PER_CONTEXT"], 4)
+            self.assertEqual(
+                settings_rendered["PLAYWRIGHT_DEFAULT_NAVIGATION_TIMEOUT"], 3250
+            )
+            self.assertEqual(settings_rendered["DOWNLOAD_TIMEOUT"], 3.25)
             self.assertIn(
                 "--host-resolver-rules=MAP *.test 127.0.0.1,MAP *.localhost 127.0.0.1",
                 settings_rendered["PLAYWRIGHT_LAUNCH_OPTIONS"]["args"],
@@ -231,7 +272,7 @@ class ScrapyAdapterTests(unittest.TestCase):
                 chrome_info=None,
             )
             self.assertNotIn("PLAYWRIGHT_LAUNCH_OPTIONS", settings_http)
-            self.assertNotIn("DOWNLOAD_HANDLERS", settings_http)
+            self.assertEqual(list(settings_http["DOWNLOAD_HANDLERS"]), ["http"])
 
             with self.assertRaisesRegex(RuntimeError, "CHROME_BIN version mismatch"):
                 adapter.resolve_canonical_chrome(
@@ -250,6 +291,84 @@ class ScrapyAdapterTests(unittest.TestCase):
                 "injected CHROME_BIN does not exist",
             ):
                 adapter.resolve_canonical_chrome({}, env={"CHROME_BIN": missing})
+
+    @unittest.skipUnless(os.environ.get("CHROME_BIN"), "requires canonical Chrome")
+    def test_rendered_jobs_share_one_context_only_within_the_trial(self) -> None:
+        """Check storage, viewport and actual Chrome identities on two warm jobs."""
+        with _ReuseThreadingServer(("127.0.0.1", 0), _FixtureHandler) as server:
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                address = f"127.0.0.1:{server.server_port}"
+                viewport = {"width": 923, "height": 711}
+                spec = {
+                    "scenario": "rendered",
+                    "seed_url": f"http://{address}/render/1",
+                    "proving_ground_addr": address,
+                    "render_js": True,
+                    "expected_pages": 2,
+                    "concurrency": 2,
+                    "extra": {
+                        "require_sandbox": False,
+                        "viewport": viewport,
+                    },
+                }
+                jobs = [{"type": "run", "id": str(i), "spec": spec} for i in range(2)]
+                jobs.append({"type": "quit"})
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(Path(__file__).with_name("adapter.py")),
+                        "--warm",
+                    ],
+                    input="".join(json.dumps(job) + "\n" for job in jobs),
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    check=True,
+                )
+            finally:
+                server.shutdown()
+                thread.join()
+        messages = [json.loads(line) for line in proc.stdout.splitlines()]
+        self.assertEqual(
+            [msg["type"] for msg in messages],
+            ["ready", "done", "done"],
+            proc.stderr[-1000:],
+        )
+        processes = []
+        engine_ids = []
+        drivers = []
+        engines = []
+        for job in messages[1:]:
+            result = job["result"]
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(
+                [i["script_marker"] for i in result["items"]], ["fresh", "shared"]
+            )
+            self.assertEqual(
+                [i["rendered_page"]["public_context_marker"] for i in result["items"]],
+                ["root", "shared"],
+            )
+            for item in result["items"]:
+                self.assertEqual(item["rendered_page"]["viewport"], viewport)
+                self.assertEqual(item["rendered_page"]["account"], "public")
+            life = result["rendered_lifetime"]
+            engine_ids.append(life["engine_instance_id"])
+            drivers.append(life["driver_process"])
+            self.assertEqual(life["browser_lifetime"], "fresh_per_job")
+            self.assertEqual(life["session_reuse"], "shared_within_job")
+            if sys.platform.startswith("linux"):
+                self.assertEqual(life["sandbox"]["state"], "disabled")
+                self.assertEqual(len(life["browser_processes"]), 1)
+                self.assertIn("start_time_ticks", life["browser_processes"][0])
+                processes.append(life["browser_processes"][0])
+                engines.append(life["engine_process"])
+        self.assertEqual(drivers[0], drivers[1])
+        self.assertNotEqual(engine_ids[0], engine_ids[1])
+        if processes:
+            self.assertNotEqual(processes[0], processes[1])
+            self.assertNotEqual(engines[0], engines[1])
 
     def test_extract_handled_fields_scrapy_reads_all_twenty_fields(self) -> None:
         """Verify Scrapy extracts all 20 handled fields from article HTML."""

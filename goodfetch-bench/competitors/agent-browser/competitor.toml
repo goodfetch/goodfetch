@@ -47,6 +47,7 @@ notes = "agent-browser 0.45.0 headless Chromium CLI tuned for matched guarantees
 
 [scenarios.rendered]
 supported = true
+max_concurrency = 1
 guarantees = ["executes-java-script"]
 
 [scenarios.browser]

@@ -190,6 +190,33 @@ fn foxhound_rendered_scenario_passes_live_validate_against_proving_ground(
     );
     for scenario in &report.scenarios {
         assert_eq!(scenario.scenario, "rendered");
+        let expected = if scenario.lifecycle == LifecycleKind::Warm {
+            2
+        } else {
+            1
+        };
+        assert_eq!(scenario.jobs_checked, expected);
+        let json = serde_json::to_value(scenario).unwrap();
+        let jobs = json["jobs"]
+            .as_array()
+            .expect("each probe has its own evidence");
+        assert_eq!(jobs.len(), expected as usize);
+        for job in jobs {
+            let evidence = &job["rendered_lifetime"];
+            assert!(
+                evidence["driver_process"]["pid"]
+                    .as_u64()
+                    .is_some_and(|pid| pid != 0)
+            );
+            assert!(evidence["browser_lifetime"].is_string());
+            assert_eq!(evidence["sandbox"]["state"], "full");
+        }
+        assert!(jobs.iter().all(|job| {
+            job["expected_pages"] == 5
+                && job["traffic"]["total_requests"]
+                    .as_u64()
+                    .is_some_and(|count| count >= 5)
+        }));
         assert!(scenario.same_work_ok);
         assert!(scenario.oracle_ok);
         assert!(scenario.guarantees_ok);
@@ -381,6 +408,189 @@ fn stage_isolated_chrome_cache(env: &TestEnv) -> Option<PathBuf> {
         }
         Err(err) => panic!("failed to stage isolated pinned browser cache: {err}"),
     }
+}
+
+#[cfg(target_os = "linux")]
+#[rstest]
+#[case::collie("collie", "browser", "page-load.test", "/plain", 1)]
+#[case::foxhound("foxhound", "rendered", "rendered.localhost", "/sites/5/1", 5)]
+fn live_warm_first_party_browser_lifetimes(
+    #[case] arm: &str,
+    #[case] scenario: &str,
+    #[case] host: &str,
+    #[case] path: &str,
+    #[case] expected_pages: u64,
+) {
+    use goodfetch_bench::types::SandboxCondition;
+    use goodfetch_bench::witness::rendered::{
+        expected_lifetime_condition, verify_lifecycle_sequence,
+    };
+    use std::process::Stdio;
+
+    let env = TestEnv::new();
+    let Some(cache) = stage_isolated_chrome_cache(&env) else {
+        return;
+    };
+    let pg = ProvingGroundHandle::start(4144, None).expect("start proving ground");
+    let mut spec = AdapterTrialSpec {
+        scenario: scenario.to_owned(),
+        seed_url: pg.url(host, path),
+        proving_ground_addr: pg.address().to_string(),
+        expected_pages,
+        concurrency: if scenario == "rendered" { 3 } else { 1 },
+        compile_axis: CompileAxis::Base,
+        guarantee_axis: GuaranteeAxis::Matched,
+        profile_name: "base-matched".to_owned(),
+        respect_robots: false,
+        render_js: true,
+        extract_main_content: false,
+        timeout_ms: 30_000,
+        extra: BTreeMap::from([("require_sandbox".to_owned(), json!(false))]),
+    };
+    let mut cmd = std::process::Command::new(bench_bin());
+    apply_staged_chrome_env_and_spec(&mut cmd, &mut spec, &cache);
+    let mut child = cmd
+        .arg(format!("__competitor-{arm}"))
+        .arg("--warm")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("warm worker");
+    let mut stdin = child.stdin.take().unwrap();
+    for id in ["one", "two"] {
+        writeln!(stdin, "{}", json!({"type":"run", "id":id, "spec":spec})).unwrap();
+    }
+    writeln!(stdin, "{}", json!({"type":"quit"})).unwrap();
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let stdout = std::str::from_utf8(&output.stdout).unwrap();
+    let mut previous_context = None;
+    let jobs = stdout
+        .lines()
+        .skip(1)
+        .map(|line| {
+            let done = serde_json::from_str::<serde_json::Value>(line).unwrap();
+            let result =
+                serde_json::from_value::<AdapterTrialOutput>(done["result"].clone()).unwrap();
+            assert!(result.ok, "{arm}: {:?}", result.error);
+            assert!(result.browser_launched);
+            assert_eq!(result.pages_fetched, expected_pages);
+            assert!(result.delivery_timing.unwrap().first_result_ms.is_some());
+            assert!(result.items.iter().all(|item| item.script_marker.is_some()));
+            for item in &result.items {
+                let page = item.rendered_page.as_ref().expect("observed page identity");
+                assert_eq!(page.account.as_deref(), Some("public"));
+                assert_eq!(
+                    page.viewport,
+                    Some(goodfetch_bench::witness::rendered::DEFAULT_RENDERED_VIEWPORT)
+                );
+                assert_eq!(page.sandbox, Some(SandboxCondition::Disabled));
+                if scenario == "browser" {
+                    assert_eq!(item.script_marker.as_deref(), Some("page-load-ready-plain"));
+                    assert!(
+                        item.main_text
+                            .as_ref()
+                            .unwrap()
+                            .contains("page-load-ready-plain")
+                    );
+                    assert_eq!(item.url, spec.seed_url);
+                    assert_eq!(item.status, 200);
+                }
+            }
+            let lifetime = result.rendered_lifetime.expect("measured browser lifetime");
+            if scenario == "rendered" {
+                assert_eq!(
+                    lifetime.session_reuse,
+                    goodfetch_bench::types::SessionReuseScope::SharedWithinJob
+                );
+                let context = result.items[0]
+                    .rendered_page
+                    .as_ref()
+                    .unwrap()
+                    .public_context_marker
+                    .as_deref()
+                    .expect("public storage proof");
+                assert!(context.starts_with("public-"), "{context}");
+                assert!(result.items.iter().all(|item| {
+                    item.rendered_page
+                        .as_ref()
+                        .unwrap()
+                        .public_context_marker
+                        .as_deref()
+                        == Some(context)
+                }));
+                assert_ne!(previous_context.as_deref(), Some(context));
+                previous_context = Some(context.to_owned());
+            }
+            assert_eq!(lifetime.sandbox, SandboxCondition::Disabled);
+            assert!(lifetime.chrome_version.is_some());
+            lifetime
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(jobs.len(), 2);
+    let warm = LifecycleKind::Warm;
+    let verdict = verify_lifecycle_sequence(
+        warm,
+        &[&jobs[0], &jobs[1]],
+        expected_lifetime_condition(arm, warm),
+    );
+    assert!(verdict.ok, "{:?}", verdict.violations);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn live_collie_matched_text_excludes_the_nested_ad() {
+    let env = TestEnv::new();
+    let Some(cache) = stage_isolated_chrome_cache(&env) else {
+        return;
+    };
+    let pg = ProvingGroundHandle::start(4144, None).expect("start proving ground");
+    let mut spec = AdapterTrialSpec {
+        scenario: "extraction".to_owned(),
+        seed_url: pg.url("article.localhost", "/sites/3/1"),
+        proving_ground_addr: pg.address().to_string(),
+        expected_pages: 3,
+        concurrency: 1,
+        compile_axis: CompileAxis::Base,
+        guarantee_axis: GuaranteeAxis::Matched,
+        profile_name: "base-matched".to_owned(),
+        respect_robots: false,
+        render_js: true,
+        extract_main_content: true,
+        timeout_ms: 30_000,
+        extra: BTreeMap::from([("require_sandbox".to_owned(), json!(false))]),
+    };
+    let mut cmd = std::process::Command::new(bench_bin());
+    apply_staged_chrome_env_and_spec(&mut cmd, &mut spec, &cache);
+    let spec_file = env.folder().join("spec.json");
+    let out = env.folder().join("out.json");
+    std::fs::write(&spec_file, serde_json::to_vec(&spec).unwrap()).unwrap();
+    let status = cmd
+        .args(["__competitor-collie", "--spec"])
+        .arg(spec_file)
+        .arg("--out")
+        .arg(&out)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let result: AdapterTrialOutput = serde_json::from_slice(&std::fs::read(out).unwrap()).unwrap();
+    assert!(result.ok, "{:?}", result.error);
+    let answers = pg
+        .get_json::<goodfetch_test_support::ArticleAnswers>(&format!(
+            "{}/3",
+            ROUTES.article_answers
+        ))
+        .unwrap();
+    let report = goodfetch_bench::witness::snapshot::verify_article_delivery(
+        &result.items,
+        &answers,
+        3,
+        Some(goodfetch_bench::witness::snapshot::ExtractionFormat::Text),
+        &spec.seed_url,
+    );
+    assert!(report.ok, "{:?}", report.failure_reason);
+    assert!(result.delivery_timing.unwrap().first_result_ms.is_some());
 }
 
 #[test]

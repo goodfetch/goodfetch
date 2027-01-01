@@ -660,14 +660,11 @@ where
     .await;
     *next_id += 1;
 
-    match run_result {
-        Ok(outcome) => {
-            let finished = finish_reply?;
-            check_rpc_ok(&finished, "run.finish", label)?;
-            Ok(outcome)
-        }
-        Err(err) => Err(err),
-    }
+    // A task error cannot mask a broken transport during cleanup.
+    let finished = finish_reply?;
+    let outcome = run_result?;
+    check_rpc_ok(&finished, "run.finish", label)?;
+    Ok(outcome)
 }
 
 #[expect(
@@ -1141,6 +1138,40 @@ mod tests {
             prepared.settings.pointer("/browser/access_mode"),
             Some(&json!("identified"))
         );
+    }
+
+    #[tokio::test]
+    async fn a_failed_page_cannot_hide_a_lost_session_during_finish() {
+        let spec = sample_w8_spec(GuaranteeAxis::Default);
+        let prepared = prepare_first_party_w8_plan(
+            "foxhound",
+            &spec,
+            spec.proving_ground_addr.parse().expect("address"),
+            CollieRow::Default,
+        )
+        .expect("prepare");
+        let replies = br#"{"jsonrpc":"2.0","id":1,"result":{}}
+{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"page refused"}}
+"#;
+        let mut lines = BufReader::new(&replies[..]).lines();
+        let mut next_id = 1;
+
+        let failure = drive_w8_on_session(
+            &mut lines,
+            &mut tokio::io::sink(),
+            &mut next_id,
+            "finish-eof",
+            &prepared,
+            Instant::now(),
+            "test/finish-eof",
+        )
+        .await
+        .expect_err("no finish reply");
+
+        assert!(matches!(
+            failure,
+            MicroError::Io { source, .. } if source.kind() == std::io::ErrorKind::UnexpectedEof
+        ));
     }
 
     #[test]

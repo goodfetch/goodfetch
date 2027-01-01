@@ -2,6 +2,8 @@
 //! strictly held-out PGO enforcement, `A1`-`A8` fixes, and validated first-party
 //! Foxhound and Collie competitive adapters (spec #4144, ticket #4174).
 
+mod targets;
+
 use std::collections::BTreeMap;
 
 use goodfetch_bench::ablation::{
@@ -15,7 +17,9 @@ use goodfetch_bench::compare::collie::{
     build_collie_scenario_report, collie_actionability_tasks, collie_scenario_rows,
     load_collie_ablation_readings, verify_collie_same_work,
 };
-use goodfetch_bench::compare::{compute_marginal_callgrind, selected_axis_pairs};
+use goodfetch_bench::compare::{
+    ShippedBinaryBuildInfo, compute_marginal_callgrind, selected_axis_pairs, verify_shipped_binary,
+};
 use goodfetch_bench::competitor::{
     CompileAxis, DeclaredGuarantee, GuaranteeAxis, LifecycleKind, PgoPolicy, ProfileMapping,
     RowClass, default_registry_dir, default_workspace_root, load_competitor_dir,
@@ -293,6 +297,49 @@ fn foxhound_rendered_settings_match_m1_2183_contract_on_both_axes() {
     assert!(default_axis.settings_json.get("session").is_none());
 }
 
+#[rstest::rstest]
+#[case::collie("collie")]
+#[case::foxhound("foxhound")]
+fn first_party_profiles_disclose_the_shipped_allocator(#[case] product: &str) {
+    let workspace = default_workspace_root();
+    let dir = default_registry_dir(&workspace).join(product);
+    let competitor = load_competitor_dir(&dir, &workspace).expect("Product manifest");
+    let profiles = competitor.manifest.profiles;
+    let allocators = [
+        profiles.base_default.as_ref().expect("Base x Default"),
+        &profiles.base_matched,
+        profiles.peak_default.as_ref().expect("Peak x Default"),
+        &profiles.peak_matched,
+    ]
+    .map(|profile| {
+        (
+            profile.allocator.as_str(),
+            profile.env["GOODFETCH_BENCH_ALLOCATOR"].as_str(),
+        )
+    });
+    assert_eq!(allocators, [("mimalloc", "mimalloc"); 4]);
+}
+
+/// Covers: story:2-20
+#[test]
+fn the_handled_driver_uses_the_reviewed_script_from_the_selected_registry() {
+    let workspace = default_workspace_root();
+    let dir = default_registry_dir(&workspace).join("foxhound");
+    let comp = load_competitor_dir(&dir, &workspace).unwrap();
+    let environment = comp.manifest.run_cmd.resolve_env(
+        goodfetch_bench::competitor::TargetOs::current(),
+        &dir,
+        &workspace,
+    );
+    let script = environment
+        .get("GOODFETCH_BENCH_HANDLED_SCRIPT")
+        .expect("an inherited override must not select another program");
+    assert_eq!(
+        std::fs::canonicalize(script).unwrap(),
+        dir.join("handled.ts").canonicalize().unwrap()
+    );
+}
+
 #[test]
 fn first_party_foxhound_and_collie_adapters_pass_validate_against_proving_ground() {
     let ws = default_workspace_root();
@@ -393,7 +440,8 @@ fn collie_scenario_lists_guard_off_rows_for_collie_and_playwright() {
         .find(|r| r.competitor == "playwright" && r.guard_mode == CollieGuardMode::GuardOff)
         .expect("Playwright Guard-off (`force: true`) row must be listed");
     assert_eq!(pw_off.arm, PLAYWRIGHT_GUARD_OFF_ARM);
-    assert!(pw_off.force_every_action);
+    // Playwright exposes force on click and fill, never on a key press.
+    assert!(!pw_off.force_every_action);
 
     let tasks = collie_actionability_tasks();
     assert_eq!(tasks.len(), 19);
@@ -524,6 +572,14 @@ fn synthetic_collie_trial_with_axes(
     provenance_unguarded: Option<u64>,
     cdp_commands: Option<u64>,
 ) -> Layer3TrialRecord {
+    let plan = goodfetch_bench::collie_actions::collie_smoke_actionability_tasks();
+    let attempts = |task: &str| {
+        plan.iter()
+            .find(|p| p.task == task)
+            .expect("canonical smoke task")
+            .steps
+            .len() as u64
+    };
     let mut results = Vec::new();
     for &task in verified_tasks {
         let is_refusal = matches!(
@@ -538,8 +594,8 @@ fn synthetic_collie_trial_with_axes(
             tool_succeeded: !is_refusal,
             oracle_outcome: "verified".to_owned(),
             verified: true,
-            actions_attempted: 10,
-            actions_succeeded: if is_refusal { 0 } else { 10 },
+            actions_attempted: attempts(task),
+            actions_succeeded: if is_refusal { 0 } else { attempts(task) },
             tool_error_code: is_refusal.then(|| "target_not_unique".to_owned()),
             oracle_observation_valid: true,
             oracle_observation_error: None,
@@ -557,8 +613,8 @@ fn synthetic_collie_trial_with_axes(
             tool_succeeded: true,
             oracle_outcome: "false_success".to_owned(),
             verified: false,
-            actions_attempted: 10,
-            actions_succeeded: 10,
+            actions_attempted: attempts(task),
+            actions_succeeded: attempts(task),
             tool_error_code: None,
             oracle_observation_valid: true,
             oracle_observation_error: None,
@@ -572,13 +628,13 @@ fn synthetic_collie_trial_with_axes(
     }
     let pages_ran = (verified_tasks.len() + missed_tasks.len()) as u64;
     let pages_right = verified_tasks.len() as u64;
-    let actions = pages_ran * 10;
+    let actions = results.iter().map(|p| p.actions_attempted).sum();
 
     let summary = CollieActionSummary {
         guard_mode,
         force: guard_mode.force(),
         actions_attempted: actions,
-        actions_succeeded: actions,
+        actions_succeeded: results.iter().map(|p| p.actions_succeeded).sum(),
         actionability_pages_ran: pages_ran,
         actionability_pages_right: pages_right,
         actionability_results: results,
@@ -586,16 +642,8 @@ fn synthetic_collie_trial_with_axes(
         provenance_forced_missing_unguarded: 0,
         cdp_commands,
     };
-    let planned_tasks: Vec<goodfetch_bench::collie_actions::PlannedActionTask> = verified_tasks
-        .iter()
-        .chain(missed_tasks.iter())
-        .map(|&task| goodfetch_bench::collie_actions::PlannedActionTask {
-            task: task.to_owned(),
-            expectation: goodfetch_bench::collie_actions::canonical_actionability_expectation(task)
-                .unwrap_or(goodfetch_bench::collie_actions::ActionTaskExpectation::ExpectedSuccess),
-            requires_navigation_commitment: false,
-        })
-        .collect();
+    let planned_tasks =
+        goodfetch_bench::witness::action::ActionTrialInput::planned_tasks_from_plan(&plan);
     let action_witness = goodfetch_bench::witness::action::evaluate_action_trial(
         &goodfetch_bench::witness::action::ActionTrialInput {
             arm: arm.to_owned(),
@@ -616,9 +664,9 @@ fn synthetic_collie_trial_with_axes(
             run_id: "run-2440".to_owned(),
             host_id: "ccx53-quiet".to_owned(),
             workload_digest: "collie-2440-workload".to_owned(),
-            workload_size: None,
+            workload_size: Some(plan.len() as u64),
             allocator: None,
-            settings_profile: None,
+            settings_profile: Some(format!("descriptive/{}", guarantee_axis.label())),
             compile_axis,
             guarantee_axis,
             concurrency: 1,
@@ -673,7 +721,35 @@ fn synthetic_collie_trial_with_axes(
         witness_eligibility: goodfetch_bench::types::WitnessEligibility::Eligible,
         rendered_lifetime: None,
         action_witness: Some(action_witness),
-        provenance: None,
+        provenance: Some(goodfetch_bench::types::TrialProvenance {
+            descriptive_reason: Some("Gesture controls differ".into()),
+            workload: Some(goodfetch_bench::types::TrialWorkload {
+                launch_unix_micros: None,
+                verified_warmups: 0,
+                adapter_reported_success: Some(true),
+                adapter_reported_browser_launch: Some(true),
+                inputs: goodfetch_bench::types::JobInputs {
+                    requested_pages: 5,
+                    requested_concurrency: 1,
+                    seed: 1,
+                    warmup_iterations: 0,
+                    target: "localhost".to_owned(),
+                    timeout_ms: 10_000,
+                    respect_robots: false,
+                    render_js: true,
+                    extract_main_content: false,
+                    controls: BTreeMap::from([
+                        ("guard_mode".to_owned(), json!(guard_mode.label())),
+                        ("force".to_owned(), json!(guard_mode.force())),
+                        ("action_timeout_ms".to_owned(), json!(1_000)),
+                        ("plan".to_owned(), json!(plan)),
+                    ]),
+                },
+                service_options: BTreeMap::new(),
+                traffic: None,
+            }),
+            ..Default::default()
+        }),
         antibot_w8: None,
     }
 }
@@ -743,7 +819,7 @@ fn synthetic_five_arm_records() -> Vec<Layer3TrialRecord> {
             0.05,
             &guard_off_verified,
             &guard_off_missed,
-            Some(50),
+            Some(7),
             Some(100),
         ),
         synthetic_collie_trial(
@@ -786,6 +862,17 @@ fn synthetic_five_arm_records() -> Vec<Layer3TrialRecord> {
 }
 
 #[test]
+fn incomplete_actions_and_incompatible_gestures_cannot_set_timing_targets() {
+    let records = synthetic_five_arm_records();
+    let report = build_collie_scenario_report(&records, None).expect("action report");
+    let cell = report.primary_cell().expect("one matched cell");
+    assert!(cell.guard_gap.is_none());
+    assert!(cell.guard_on_target.gap_ms_per_action.is_none());
+    assert!(cell.guard_off_target.target_tool.is_none());
+    assert!(cell.rows.iter().all(|row| !row.can_win));
+}
+
+#[test]
 fn collie_report_prints_both_rows_guard_gap_probe_counts_price_table_and_non_blocking_targets() {
     let records = synthetic_five_arm_records();
     let page_load = PageLoadControlReadings {
@@ -806,10 +893,7 @@ fn collie_report_prints_both_rows_guard_gap_probe_counts_price_table_and_non_blo
     assert_eq!(cell.rows.len(), 5);
     assert!(report.neither_target_blocks);
 
-    let gap = cell.guard_gap.as_ref().expect("guard gap computed");
-    assert!((gap.delta_wall_ms_per_action - 6.0).abs() < 1e-6);
-    assert!((gap.delta_cpu_ms_per_action - 2.0).abs() < 1e-6);
-    assert!((gap.delta_cdp_commands_per_action.expect("cdp") - 3.0).abs() < 1e-6);
+    assert!(cell.guard_gap.is_none());
 
     let pw_off = cell
         .rows
@@ -818,27 +902,19 @@ fn collie_report_prints_both_rows_guard_gap_probe_counts_price_table_and_non_blo
         .expect("playwright-guard-off row");
     assert_eq!(pw_off.actionability_pages_right, 3);
     assert_eq!(pw_off.actionability_pages_ran, 5);
+    assert!(!pw_off.force_every_action);
     assert!(matches!(
         &pw_off.placement,
-        CollieRowPlacement::GuardOff { missed_pages }
-            if missed_pages == &vec!["actionability/2".to_owned(), "actionability/8".to_owned()]
+        CollieRowPlacement::NotPlaced { .. }
     ));
-
+    assert_eq!(pw_off.missed_pages, ["actionability/2", "actionability/8"]);
     assert_eq!(cell.guard_on_target.collie_row, COLLIE_GUARD_ON_ARM);
-    assert_eq!(
-        cell.guard_on_target.target_tool.as_deref(),
-        Some(PLAYWRIGHT_GUARD_ON_ARM)
-    );
-    assert!(!cell.guard_on_target.blocks);
-    assert!((cell.guard_on_target.gap_ms_per_action.expect("gap") - (-2.0)).abs() < 1e-6);
-
     assert_eq!(cell.guard_off_target.collie_row, COLLIE_GUARD_OFF_ARM);
-    assert_eq!(
-        cell.guard_off_target.target_tool.as_deref(),
-        Some("puppeteer-stagehand")
-    );
-    assert!(!cell.guard_off_target.blocks);
-    assert!((cell.guard_off_target.gap_ms_per_action.expect("gap") - 0.5).abs() < 1e-6);
+    for target in [&cell.guard_on_target, &cell.guard_off_target] {
+        assert!(!target.blocks);
+        assert!(target.target_tool.is_none());
+        assert!(target.gap_ms_per_action.is_none());
+    }
 
     let controls: Vec<&str> = report
         .price_table
@@ -846,7 +922,7 @@ fn collie_report_prints_both_rows_guard_gap_probe_counts_price_table_and_non_blo
         .map(|r| r.control.as_str())
         .collect();
     assert_eq!(controls, vec!["Guard", "Interception", "Egress relay"]);
-    assert_eq!(report.price_table[0].delta_wall_ms, Some(6.0));
+    assert!(report.price_table[0].delta_wall_ms.is_none());
     assert_eq!(report.price_table[1].delta_wall_ms, Some(14.5));
     assert_eq!(report.price_table[2].delta_wall_ms, Some(22.0));
 
@@ -857,15 +933,16 @@ fn collie_report_prints_both_rows_guard_gap_probe_counts_price_table_and_non_blo
         "`collie-guard-off`",
         "`playwright`",
         "`playwright-guard-off`",
-        "+6.000 ms/action",
+        "Guard gap unavailable",
         "5/5",
         "3/5",
         "### Collie Price Table",
         "| Guard |",
         "| Interception |",
         "| Egress relay |",
-        "read against `playwright`",
-        "read against `puppeteer-stagehand`",
+        "Descriptive",
+        "actionability/25",
+        "50 of 84",
         "neither target blocks",
     ] {
         assert!(md.contains(needle), "Markdown missing `{needle}`:\n{md}");
@@ -887,16 +964,19 @@ fn synthetic_cell_trial(
         "actionability/9",
         "actionability/20",
     ];
-    let off_ok = ["actionability/1", "actionability/9", "actionability/20"];
-    let off_miss = ["actionability/2", "actionability/8"];
-    let (verified, missed): (&[&str], &[&str]) = if mode == CollieGuardMode::GuardOn {
-        (&all_five, &[])
-    } else {
-        (&off_ok, &off_miss)
-    };
     synthetic_collie_trial_with_axes(
-        axes.0, axes.1, arm, product, mode, 0, wall_cpu.0, wall_cpu.1, verified, missed,
-        prov_cdp.0, prov_cdp.1,
+        axes.0,
+        axes.1,
+        arm,
+        product,
+        mode,
+        0,
+        wall_cpu.0,
+        wall_cpu.1,
+        &all_five,
+        &[],
+        prov_cdp.0,
+        prov_cdp.1,
     )
 }
 
@@ -921,7 +1001,7 @@ fn synthetic_multi_axis_collie_records() -> Vec<Layer3TrialRecord> {
             "collie",
             off,
             (250.0, 0.10),
-            (Some(50), Some(150)),
+            (Some(6), Some(150)),
         ),
         synthetic_cell_trial(
             bm,
@@ -945,7 +1025,7 @@ fn synthetic_multi_axis_collie_records() -> Vec<Layer3TrialRecord> {
             "collie",
             off,
             (1200.0, 0.55),
-            (Some(50), Some(850)),
+            (Some(6), Some(850)),
         ),
         synthetic_cell_trial(
             pd,
@@ -969,7 +1049,7 @@ fn synthetic_multi_axis_collie_records() -> Vec<Layer3TrialRecord> {
             "collie",
             off,
             (150.0, 0.05),
-            (Some(50), Some(100)),
+            (Some(6), Some(100)),
         ),
         synthetic_cell_trial(
             pm,
@@ -991,6 +1071,139 @@ fn synthetic_multi_axis_collie_records() -> Vec<Layer3TrialRecord> {
 }
 
 #[test]
+fn incomplete_action_counters_and_partial_memory_cannot_become_guard_prices() {
+    let mut records: Vec<_> = synthetic_multi_axis_collie_records()
+        .into_iter()
+        .take(2)
+        .collect();
+    records[0].usage.cpu = Metric::partial(
+        CpuUsage {
+            user_seconds: 0.1,
+            system_seconds: 0.0,
+        },
+        "one process",
+    );
+    records[0].usage.memory_sample.sum_pss_bytes = Metric::partial(320, "one process");
+    let report = build_collie_scenario_report(&records, None).expect("action report");
+    let cell = report.primary_cell().expect("Guard trials");
+    let row = &cell.rows[0];
+    assert!(row.cpu_ms_per_action.is_none());
+    assert!(report.price_table[0].delta_cpu_ms.is_none());
+    assert!(report.price_table[0].delta_wall_ms.is_some());
+    let data = serde_json::to_value(row).expect("serialized row");
+    assert!(data.get("peak_memory_bytes").is_none());
+    assert!(data.get("peak_sum_pss_bytes").is_none());
+    assert!(data.get("cpu_ms_per_verified_task").is_none());
+}
+
+#[test]
+fn task_cost_charges_every_attempt_and_includes_only_verified_work_in_the_divisor() {
+    let mut successful = synthetic_five_arm_records().remove(0);
+    successful.usage.memory_sample.sum_pss_bytes = Metric::Measured(100);
+    successful.client_usage = Some(successful.usage.clone());
+    let mut failed = successful.clone();
+    failed.key.block += 1;
+    failed.window_ms = 250.0;
+    failed.wall_ms = 250.0;
+    failed.usage.wall_seconds = 0.250;
+    failed.timed_out = true;
+    failed.collie_actions = None;
+    failed.action_witness = None;
+    let report = build_collie_scenario_report(&[successful, failed], None).expect("action report");
+    let row = &report.primary_cell().expect("cell").rows[0];
+    let data = serde_json::to_value(row).expect("serialized row");
+    assert_eq!(data["wall_ms_per_verified_task"], json!(150.0));
+    assert_eq!(data["cpu_ms_per_verified_task"], json!(120.0));
+    assert!(data.get("peak_sum_pss_bytes").is_none());
+    assert!(row.wall_ms_per_action.is_none());
+    assert!(row.cpu_ms_per_action.is_none());
+    assert!(row.cdp_commands_per_action.is_none());
+    assert!(row.provenance_unguarded_actions.is_none());
+    assert_eq!(row.actionability_pages_right, 0);
+    assert_eq!(row.action_totals.invalid_observation, 5);
+}
+
+#[test]
+fn guard_price_requires_observed_matching_controls_and_complete_work() {
+    let assert_unpriced = |change: fn(&mut Vec<Layer3TrialRecord>)| {
+        let mut records: Vec<_> = synthetic_multi_axis_collie_records()
+            .into_iter()
+            .take(2)
+            .collect();
+        change(&mut records);
+        let report = build_collie_scenario_report(&records, None).expect("action report");
+        let cell = report.primary_cell().expect("Guard trials");
+        assert!(cell.guard_gap.is_none());
+        assert!(report.price_table[0].delta_wall_ms.is_none());
+        assert!(report.price_table[0].delta_cpu_ms.is_none());
+    };
+    assert_unpriced(|r| r[0].key.block += 1);
+    assert_unpriced(|r| r.push(r[0].clone()));
+    assert_unpriced(|r| r[1].key.commit.push_str("-other"));
+    assert_unpriced(|r| r[0].key.allocator = Some("system".to_owned()));
+    assert_unpriced(|r| r[1].action_witness = None);
+    assert_unpriced(|r| r[1].timed_out = true);
+    assert_unpriced(|r| r[1].collie_actions = None);
+    assert_unpriced(|r| r[1].collie_actions.as_mut().expect("actions").force = false);
+    assert_unpriced(|r| {
+        r[0].collie_actions
+            .as_mut()
+            .expect("actions")
+            .actions_attempted -= 1;
+    });
+    assert_unpriced(|r| {
+        let controls = &mut r[0]
+            .provenance
+            .as_mut()
+            .expect("provenance")
+            .workload
+            .as_mut()
+            .expect("workload")
+            .inputs
+            .controls;
+        controls.insert("action_timeout_ms".to_owned(), json!(5_000));
+    });
+    assert_unpriced(|r| {
+        for rec in r {
+            let controls = &mut rec
+                .provenance
+                .as_mut()
+                .expect("provenance")
+                .workload
+                .as_mut()
+                .expect("workload")
+                .inputs
+                .controls;
+            controls.get_mut("plan").expect("plan")[0]["task"] = json!("actionability/25");
+        }
+    });
+}
+
+#[test]
+fn a_missing_task_is_not_counted_as_verified_across_attempts() {
+    let mut trial = synthetic_five_arm_records().remove(0);
+    let mut second = trial.clone();
+    second.key.block = 1;
+    second
+        .collie_actions
+        .as_mut()
+        .expect("summary")
+        .actionability_results
+        .pop();
+    trial.key.attempt_id.push_str("first");
+    let report = build_collie_scenario_report(&[trial, second], None).expect("action report");
+    let row = &report.primary_cell().expect("cell").rows[0];
+    assert_eq!(row.actionability_pages_right, 4);
+    assert_eq!(row.missed_pages, ["actionability/20"]);
+    assert_eq!(row.action_totals.invalid_observation, 1);
+    assert!(!row.same_work_ok);
+    assert!(matches!(
+        row.placement,
+        CollieRowPlacement::NotPlaced { .. }
+    ));
+}
+
+#[test]
 fn collie_report_stratifies_by_axis_cell_without_pooling_default_and_matched() {
     let records = synthetic_multi_axis_collie_records();
     let report = build_collie_scenario_report(&records, None).expect("stratified report");
@@ -1009,7 +1222,7 @@ fn collie_report_stratifies_by_axis_cell_without_pooling_default_and_matched() {
         .cell(CompileAxis::Base, GuaranteeAxis::Matched)
         .expect("Base x Matched cell");
 
-    // Provenance unguarded actions MUST be per-cell (50 each), never 3x-summed to 150!
+    // Provenance unguarded actions MUST be per-cell (six each), never 3x-summed to 18!
     for cell in [base_matched, peak_default, peak_matched] {
         let off = cell
             .rows
@@ -1018,7 +1231,7 @@ fn collie_report_stratifies_by_axis_cell_without_pooling_default_and_matched() {
             .expect("collie-guard-off row");
         assert_eq!(
             off.provenance_unguarded_actions,
-            Some(50),
+            Some(6),
             "cell {:?}x{:?} must not pool provenance counts across axes",
             cell.compile_axis,
             cell.guarantee_axis
@@ -1026,26 +1239,26 @@ fn collie_report_stratifies_by_axis_cell_without_pooling_default_and_matched() {
         // Every cell's Guard gap must be strictly positive (unconfounded).
         let gap = cell.guard_gap.as_ref().expect("cell guard gap");
         assert!(gap.delta_wall_ms_per_action > 0.0);
-        assert!(gap.delta_cpu_ms_per_action > 0.0);
+        assert!(gap.delta_cpu_ms_per_action.is_some_and(|cpu| cpu > 0.0));
         assert!(gap.delta_cdp_commands_per_action.expect("cdp") > 0.0);
     }
 
-    // Peak x Matched gap: (400 - 150) / 50 = +5.0 ms/action wall, (150 - 50) / 50 = +2.0 ms/action CPU,
-    // (250 - 100) / 50 = +3.0 cmds/action CDP.
+    // Peak x Matched gap: (400 - 150) / 8 = +31.25 ms/action wall, (150 - 50) / 8 = +12.5 ms/action CPU,
+    // (250 - 100) / 8 = +18.75 cmds/action CDP.
     let matched_gap = peak_matched.guard_gap.as_ref().expect("matched gap");
-    assert!((matched_gap.delta_wall_ms_per_action - 5.0).abs() < 1e-6);
-    assert!((matched_gap.delta_cpu_ms_per_action - 2.0).abs() < 1e-6);
-    assert!((matched_gap.delta_cdp_commands_per_action.expect("cdp") - 3.0).abs() < 1e-6);
+    assert!((matched_gap.delta_wall_ms_per_action - 31.25).abs() < 1e-6);
+    assert!((matched_gap.delta_cpu_ms_per_action.expect("cpu") - 12.5).abs() < 1e-6);
+    assert!((matched_gap.delta_cdp_commands_per_action.expect("cdp") - 18.75).abs() < 1e-6);
 
-    // Peak x Default gap: (1500 - 1200) / 50 = +6.0 ms/action wall, (700 - 550) / 50 = +3.0 ms/action CPU.
+    // Peak x Default gap: (1500 - 1200) / 8 = +37.5 ms/action wall, (700 - 550) / 8 = +18.75 ms/action CPU.
     let default_gap = peak_default.guard_gap.as_ref().expect("default gap");
-    assert!((default_gap.delta_wall_ms_per_action - 6.0).abs() < 1e-6);
-    assert!((default_gap.delta_cpu_ms_per_action - 3.0).abs() < 1e-6);
+    assert!((default_gap.delta_wall_ms_per_action - 37.5).abs() < 1e-6);
+    assert!((default_gap.delta_cpu_ms_per_action.expect("cpu") - 18.75).abs() < 1e-6);
     assert_eq!(peak_default.guard_on_target.target_tool, None);
 
-    // Price table Guard row draws strictly from Peak x Matched (+5.0 ms/action), never Peak x Default!
+    // Price table Guard row draws strictly from Peak x Matched (+31.25 ms/action), never Peak x Default!
     assert_eq!(report.price_table[0].control, "Guard");
-    assert_eq!(report.price_table[0].delta_wall_ms, Some(5.0));
+    assert_eq!(report.price_table[0].delta_wall_ms, Some(31.25));
     assert!(report.price_table[0].source.contains("peak x matched"));
 
     let md = report.format_markdown();
@@ -1163,7 +1376,7 @@ fn write_stub_build_info_binary(
         let path = dir.join(name);
         let escaped = json.replace('\'', "'\\''");
         let script = format!(
-            "#!/bin/sh\nif [ \"$1\" = \"--build-info-json\" ]; then\n  printf '%s\\n' '{escaped}'\n  exit 0\nfi\nexit 1\n"
+            "#!/bin/sh\ncase \"$1\" in\n  --version) echo 'goodfetch-foxhound 0.0.0' ;;\n  --build-info-json) printf '%s\\n' '{escaped}' ;;\n  *) exit 1 ;;\nesac\n"
         );
         std::fs::write(&path, script).expect("write unix stub binary");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
@@ -1174,7 +1387,7 @@ fn write_stub_build_info_binary(
     {
         let path = dir.join(format!("{name}.cmd"));
         let script = format!(
-            "@echo off\r\nif \"%~1\"==\"--build-info-json\" (\r\n  echo {json}\r\n  exit /b 0\r\n)\r\nexit /b 1\r\n"
+            "@echo off\r\nif \"%~1\"==\"--version\" (\r\n  echo goodfetch-foxhound 0.0.0\r\n  exit /b 0\r\n)\r\nif \"%~1\"==\"--build-info-json\" (\r\n  echo {json}\r\n  exit /b 0\r\n)\r\nexit /b 1\r\n"
         );
         std::fs::write(&path, script).expect("write windows stub binary");
         path
@@ -1184,55 +1397,82 @@ fn write_stub_build_info_binary(
 fn write_stub_build_info(
     dir: &std::path::Path,
     name: &str,
-    info: &goodfetch_bench::compare::ShippedBinaryBuildInfo,
+    info: &ShippedBinaryBuildInfo,
 ) -> std::path::PathBuf {
     let json = serde_json::to_string(info).expect("serialize ShippedBinaryBuildInfo");
     write_stub_build_info_binary(dir, name, &json)
 }
 
+fn shipped_build_info(head: &str, axis: CompileAxis) -> ShippedBinaryBuildInfo {
+    let peak = axis == CompileAxis::Peak;
+    ShippedBinaryBuildInfo {
+        allocator: "mimalloc".to_owned(),
+        profile: "release".to_owned(),
+        pgo_corpus_sha256: peak.then(|| {
+            goodfetch_bench::pgo::load_and_verify_pgo_manifest(
+                &goodfetch_bench::pgo::default_committed_pgo_dir(),
+            )
+            .expect("committed held-out profile")
+            .profdata_sha256
+        }),
+        symbol_ordering: peak,
+        target_triple: "x86_64-unknown-linux-musl".to_owned(),
+        commit_sha: head.to_owned(),
+        tree_dirty: false,
+    }
+}
+
+#[rstest::rstest]
+#[case::base_allocator(CompileAxis::Base, |info: &mut ShippedBinaryBuildInfo| info.allocator = "system".to_owned())]
+#[case::custom_profile(CompileAxis::Base, |info: &mut ShippedBinaryBuildInfo| info.profile = "experimental".to_owned())]
+#[case::ci_build(CompileAxis::Peak, |info: &mut ShippedBinaryBuildInfo| info.profile = "ci".to_owned())]
+#[case::unrelated_pgo(CompileAxis::Peak, |info: &mut ShippedBinaryBuildInfo| info.pgo_corpus_sha256 = Some("a".repeat(64)))]
+#[case::unordered_peak(CompileAxis::Peak, |info: &mut ShippedBinaryBuildInfo| info.symbol_ordering = false)]
+fn publishable_shipped_binary_requires_the_release_build_for_its_axis(
+    #[case] axis: CompileAxis,
+    #[case] change: fn(&mut ShippedBinaryBuildInfo),
+) {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let head = "1111111111111111111111111111111111111111";
+    let mut info = shipped_build_info(head, axis);
+    change(&mut info);
+    let path = write_stub_build_info(tmp.path(), "renamed", &info);
+
+    let result = verify_shipped_binary(&path, axis, head, true);
+
+    assert!(
+        matches!(
+            result,
+            Err(goodfetch_bench::schema::MicroError::InvalidArgument(_))
+        ),
+        "{result:?}"
+    );
+}
+
 #[test]
 fn compare_verifies_base_and_peak_shipped_binaries_and_fails_closed_on_dirty_or_mismatch() {
-    use goodfetch_bench::compare::{
-        ShippedBinaryBuildInfo, verify_requested_shipped_binaries, verify_shipped_binary,
-    };
+    use goodfetch_bench::compare::verify_requested_shipped_binaries;
     use goodfetch_bench::session::resolve_git_head_sha;
 
     let tmp = tempfile::TempDir::new().expect("tempdir");
     let head = resolve_git_head_sha(&default_workspace_root());
     assert_ne!(head, "unknown", "workspace must have a real git HEAD");
 
-    let base_info = ShippedBinaryBuildInfo {
-        allocator: "mimalloc".to_owned(),
-        profile: "release".to_owned(),
-        pgo_corpus_sha256: None,
-        symbol_ordering: false,
-        target_triple: "x86_64-unknown-linux-musl".to_owned(),
-        commit_sha: head.clone(),
-        tree_dirty: false,
-    };
-    let peak_info = ShippedBinaryBuildInfo {
-        pgo_corpus_sha256: Some("a".repeat(64)),
-        symbol_ordering: true,
-        ..base_info.clone()
-    };
+    let base_info = shipped_build_info(&head, CompileAxis::Base);
+    let peak_info = shipped_build_info(&head, CompileAxis::Peak);
     let base_bin = write_stub_build_info(tmp.path(), "stub-base", &base_info);
     let peak_bin = write_stub_build_info(tmp.path(), "stub-peak", &peak_info);
 
     let verified = verify_requested_shipped_binaries(Some(&base_bin), Some(&peak_bin), &head, true)
         .expect("clean matching Base and Peak stubs must pass publishable verification");
-    assert_eq!(
-        verified.base.expect("base").build_info.pgo_corpus_sha256,
-        None
-    );
-    assert_eq!(
-        verified
-            .peak
-            .expect("peak")
-            .build_info
-            .pgo_corpus_sha256
-            .as_deref(),
-        Some("a".repeat(64).as_str())
-    );
+    let base = verified.base.expect("base");
+    let peak = verified.peak.expect("peak");
+    assert_eq!(base.build_info, base_info);
+    assert_eq!(peak.build_info, peak_info);
+    assert_eq!(base.product, goodfetch_protocol::catalog::Product::Foxhound);
+    assert_eq!(base.version.as_str(), "0.0.0");
+    assert_eq!(peak.product, base.product);
+    assert_eq!(peak.version, base.version);
 
     let dirty_bin = write_stub_build_info(
         tmp.path(),
@@ -1276,19 +1516,10 @@ fn compare_verifies_base_and_peak_shipped_binaries_and_fails_closed_on_dirty_or_
             .contains("pgo_corpus_sha256")
     );
 
-    assert_compare_cli_shipped_binary_gates(
-        tmp.path(),
-        &head,
-        &base_bin,
-        &peak_bin,
-        &dirty_bin,
-        &stale_bin,
-    );
+    assert_compare_cli_shipped_binary_gates(&base_bin, &peak_bin, &dirty_bin, &stale_bin);
 }
 
 fn assert_compare_cli_shipped_binary_gates(
-    dir: &std::path::Path,
-    head: &str,
     base_bin: &std::path::Path,
     peak_bin: &std::path::Path,
     dirty_bin: &std::path::Path,
@@ -1328,7 +1559,19 @@ fn assert_compare_cli_shipped_binary_gates(
             "expected `{expected}` on stderr, got: {stderr}"
         );
     }
+}
 
+#[test]
+fn dev_compare_records_the_shipped_product_on_both_axes() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let dir = tmp.path();
+    let head = "1111111111111111111111111111111111111111";
+    let base_info = shipped_build_info(head, CompileAxis::Base);
+    let peak_info = shipped_build_info(head, CompileAxis::Peak);
+    let base_bin = write_stub_build_info(dir, "stub-base", &base_info);
+    let peak_bin = write_stub_build_info(dir, "stub-peak", &peak_info);
+    let base_s = base_bin.to_str().expect("utf-8");
+    let peak_s = peak_bin.to_str().expect("utf-8");
     let registry_dir = write_stub_compare_competitor(dir);
     let report_path = dir.join("compare-dev.json");
     let lock_path = dir.join("compare-dev.lock");
@@ -1337,7 +1580,7 @@ fn assert_compare_cli_shipped_binary_gates(
         "--registry",
         registry_dir.to_str().expect("utf-8"),
         "--competitor",
-        "stub-comp",
+        "foxhound",
         "--scenario",
         "raw",
         "--blocks",
@@ -1368,65 +1611,34 @@ fn assert_compare_cli_shipped_binary_gates(
     let recorded = report
         .shipped_binaries()
         .expect("decode recorded shipped_binaries");
-    assert_eq!(recorded.base.expect("base").build_info.commit_sha, head);
-    assert_eq!(
-        recorded
-            .peak
-            .expect("peak")
-            .build_info
-            .pgo_corpus_sha256
-            .as_deref(),
-        Some("a".repeat(64).as_str())
-    );
+    assert!(!report.publishable);
+    let base = recorded.base.expect("base");
+    let peak = recorded.peak.expect("peak");
+    assert_eq!(base.product.as_str(), "foxhound");
+    assert_eq!(base.version.as_str(), "0.0.0");
+    assert_eq!(base.build_info, base_info);
+    assert_eq!(peak.product, base.product);
+    assert_eq!(peak.version, base.version);
+    assert_eq!(peak.build_info, peak_info);
 }
 
 fn write_stub_compare_competitor(dir: &std::path::Path) -> std::path::PathBuf {
+    let workspace = default_workspace_root();
+    let mut manifest = load_competitor_dir(
+        &default_registry_dir(&workspace).join("foxhound"),
+        &workspace,
+    )
+    .expect("Foxhound manifest")
+    .manifest;
     let registry = dir.join("registry");
-    let comp_dir = registry.join("stub-comp");
-    std::fs::create_dir_all(&comp_dir).expect("mkdir stub-comp");
-    let adapter = write_stub_cold_adapter(&comp_dir);
-    let manifest = format!(
-        r#"name = "stub-comp"
-display_name = "Stub Comp"
-ecosystem = "rust"
-tier = "core"
-version = "0.1.0"
-lockfile = "{{workspace}}/Cargo.lock"
-license = "MIT"
-homepage = "https://example.invalid"
-lifecycles = ["cold"]
-
-[build_cmd]
-default = []
-
-[run_cmd]
-default = ["{}"]
-
-[profiles.base_matched]
-allocator = "system"
-row_class = "main"
-pgo = "none"
-symbol_ordering = false
-
-[profiles.peak_default]
-allocator = "mimalloc"
-row_class = "main"
-pgo = "none"
-symbol_ordering = false
-
-[profiles.peak_matched]
-allocator = "mimalloc"
-row_class = "main"
-pgo = "none"
-symbol_ordering = false
-
-[scenarios.raw]
-supported = true
-guarantees = ["no-browser-on-http"]
-"#,
-        adapter.display().to_string().replace('\\', "\\\\")
-    );
-    std::fs::write(comp_dir.join("competitor.toml"), manifest).expect("write competitor.toml");
+    let comp_dir = registry.join(&manifest.name);
+    std::fs::create_dir_all(&comp_dir).expect("Foxhound registry");
+    manifest.run_cmd.default = vec![write_stub_cold_adapter(&comp_dir).display().to_string()];
+    std::fs::write(
+        comp_dir.join("competitor.toml"),
+        toml::to_string(&manifest).expect("serialize Foxhound manifest"),
+    )
+    .expect("write competitor.toml");
     registry
 }
 
@@ -1616,7 +1828,15 @@ impl goodfetch_bench::HostBackend for ExtractionCompareMockBackend {
                 let main_text = if self.mode == "title-only" {
                     title.clone()
                 } else {
-                    goodfetch_bench::extraction::naive_main_selector_text(&html)
+                    // This fixture represents a site-specific article recipe.
+                    // The generic <main> baseline deliberately retains the ad.
+                    let (before, ad) = html
+                        .split_once(r#"<div class="ad-slot">"#)
+                        .expect("nested ad");
+                    let (_, after) = ad.split_once("</div>").expect("ad end");
+                    goodfetch_bench::extraction::naive_main_selector_text(&format!(
+                        "{before}{after}"
+                    ))
                 };
                 let bytes = main_text.len() as u64;
                 items.push(goodfetch_bench::adapter::AdapterItem {
@@ -1654,6 +1874,7 @@ impl goodfetch_bench::HostBackend for ExtractionCompareMockBackend {
         .expect("write adapter output");
 
         Ok(goodfetch_bench::types::WorkloadRun {
+            launch_unix_micros: None,
             termination: goodfetch_bench::types::RunTermination::Exited { code: Some(0) },
             usage: ProcessTreeUsage {
                 wall_seconds: 0.01,
@@ -1879,7 +2100,7 @@ fn compare_default_scenarios_align_with_baseline_0_requirements() {
     };
 
     assert_eq!(DEFAULT_COMPARE_SCENARIOS, BASELINE_0_LAYER3_SCENARIOS);
-    let defaults = resolve_compare_scenarios(&[]);
+    let defaults = resolve_compare_scenarios(&[], 10);
     for (product, families) in baseline_0_required_families() {
         for family in families {
             assert!(
@@ -1972,7 +2193,10 @@ fn write_chrome_echo_competitor(comp_dir: &std::path::Path, log_file: &std::path
         r#"#!/usr/bin/env python3
 import http.client, json, os, sys, urllib.parse
 LOG_PATH = {log_path:?}
+job = 0
 def run_trial(spec, mode):
+    global job
+    job += 1
     with open(LOG_PATH, "a", encoding="utf-8") as fh:
         fh.write(json.dumps({{
             "mode": mode,
@@ -2004,11 +2228,27 @@ def run_trial(spec, mode):
                 "viewport": {{"width": 1280, "height": 720}},
                 "sandbox": {{"state": "full"}},
                 "session_id": "echo-session-1",
+                "browser_context_id": "echo-context-1",
+                "public_context_marker": f"public-echo{{job}}",
                 "script_marker": f"rendered:{{n}}:{{idx}}:S-{{idx:07d}}",
             }},
             "bytes": len(body),
         }})
-    return {{"ok": True, "error": None, "pages_fetched": len(items), "items": items, "browser_launched": True, "elapsed_ms": 1.0}}
+    # Echo adapter fixture with one persistent driver and a fresh browser per job.
+    driver = {{"pid": os.getpid(), "start_time_ticks": 1, "boot_id": "fixture"}}
+    lifetime = {{
+        "driver_process": driver, "engine_process": driver, "engine_instance_id": "echo",
+        "browser_processes": [{{"pid": 100 + job, "start_time_ticks": job, "boot_id": "fixture"}}],
+        "browser_instance_ids": [f"echo-{{job}}"], "browser_lifetime": "fresh_per_job",
+        "session_reuse": "shared_within_job", "sandbox": {{"state": "full"}},
+        "requested_page_cache": "unchanged", "applied_page_cache": "unchanged",
+        "requested_browser_cache_verify": "changed", "applied_browser_cache_verify": "changed",
+        "opening_metrics": json.loads(r'{metrics}'),
+        "lending_isolation": json.loads(r'{isolation}'),
+        "chrome_version": os.environ.get("{EXPECTED_CHROME_VERSION_ENV}"),
+    }}
+    return {{"ok": True, "error": None, "pages_fetched": len(items), "items": items,
+             "browser_launched": True, "rendered_lifetime": lifetime, "elapsed_ms": 1.0}}
 if "--warm" in sys.argv:
     print(json.dumps({{"type": "ready", "protocol": 1}}), flush=True)
     for line in sys.stdin:
@@ -2023,6 +2263,12 @@ else:
     json.dump(run_trial(spec, "cold"), open(sys.argv[sys.argv.index("--out") + 1], "w", encoding="utf-8"))
 "#,
         log_path = log_file.to_string_lossy().as_ref(),
+        metrics = serde_json::to_string(&goodfetch_bench::types::BrowserOpeningMetrics::default())
+            .unwrap(),
+        isolation = serde_json::to_string(
+            &goodfetch_bench::types::LendingIsolationEvidence::all_preserved()
+        )
+        .unwrap(),
     );
     std::fs::write(&adapter_py, py_code).expect("write adapter.py");
     std::fs::set_permissions(&adapter_py, std::fs::Permissions::from_mode(0o755))
@@ -2189,8 +2435,8 @@ fn canonical_chrome_bin_injected_into_external_adapter_and_mismatched_first_part
         .collect();
     assert_eq!(
         log_lines.len(),
-        2,
-        "expected cold + warm log entries: {log_lines:?}"
+        3,
+        "expected one cold and two warm jobs: {log_lines:?}"
     );
     let modes: std::collections::BTreeSet<&str> = log_lines
         .iter()
@@ -2217,10 +2463,14 @@ fn canonical_chrome_bin_injected_into_external_adapter_and_mismatched_first_part
 fn write_stub_shipped_foxhound_bin(
     path: &std::path::Path,
     log_path: &std::path::Path,
-    build_info: &serde_json::Value,
+    axis: CompileAxis,
 ) {
     use std::os::unix::fs::PermissionsExt as _;
 
+    let build_info = ShippedBinaryBuildInfo {
+        target_triple: "x86_64-unknown-linux-gnu".to_owned(),
+        ..shipped_build_info("1111111111111111111111111111111111111111", axis)
+    };
     let script = format!(
         r#"#!/usr/bin/env python3
 import http.client, json, sys, urllib.parse
@@ -2228,6 +2478,9 @@ BUILD_INFO = {build_info_str:?}
 LOG_PATH = {log_path:?}
 if len(sys.argv) >= 2 and sys.argv[1] == "--build-info-json":
     print(BUILD_INFO); sys.exit(0)
+if len(sys.argv) >= 2 and sys.argv[1] == "--version":
+    print("goodfetch-foxhound 0.0.0")
+    sys.exit(0)
 if len(sys.argv) >= 2 and sys.argv[1] == "attached-engine":
     with open(LOG_PATH, "a", encoding="utf-8") as fh: fh.write("attached-engine\n")
     fetched = 0
@@ -2275,29 +2528,12 @@ if len(sys.argv) >= 2 and sys.argv[1] == "attached-engine":
     sys.exit(0)
 sys.exit(2)
 "#,
-        build_info_str = build_info.to_string(),
+        build_info_str = serde_json::to_string(&build_info).expect("serialize build info"),
         log_path = log_path.to_string_lossy().as_ref(),
     );
     std::fs::write(path, script).expect("write stub shipped bin");
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
         .expect("chmod stub shipped bin");
-}
-
-#[cfg(unix)]
-fn stub_shipped_build_info(
-    allocator: &str,
-    pgo_sha: Option<&str>,
-    symbol_ordering: bool,
-) -> serde_json::Value {
-    json!({
-        "allocator": allocator,
-        "profile": "release",
-        "pgo_corpus_sha256": pgo_sha,
-        "symbol_ordering": symbol_ordering,
-        "target_triple": "x86_64-unknown-linux-gnu",
-        "commit_sha": "1111111111111111111111111111111111111111",
-        "tree_dirty": false,
-    })
 }
 
 #[cfg(unix)]
@@ -2312,20 +2548,8 @@ fn compare_base_bin_and_peak_bin_execute_verified_shipped_binaries_over_attached
     let base_bin = tmp.path().join("stub-foxhound-base");
     let peak_bin = tmp.path().join("stub-foxhound-peak");
 
-    write_stub_shipped_foxhound_bin(
-        &base_bin,
-        &base_log,
-        &stub_shipped_build_info("system", None, false),
-    );
-    write_stub_shipped_foxhound_bin(
-        &peak_bin,
-        &peak_log,
-        &stub_shipped_build_info(
-            "mimalloc",
-            Some("sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
-            true,
-        ),
-    );
+    write_stub_shipped_foxhound_bin(&base_bin, &base_log, CompileAxis::Base);
+    write_stub_shipped_foxhound_bin(&peak_bin, &peak_log, CompileAxis::Peak);
 
     let ndjson_path = tmp.path().join("trials.ndjson");
     let report_path = tmp.path().join("report.json");

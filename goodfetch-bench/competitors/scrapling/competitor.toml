@@ -10,37 +10,41 @@ lifecycles = ["cold", "warm"]
 
 [build_cmd]
 default = ["uv", "sync", "--locked", "--project", "{dir}"]
+env = { UV_PROJECT_ENVIRONMENT = "{dir}/.venv" }
 
 [run_cmd]
 default = ["uv", "run", "--project", "{dir}", "--no-sync", "python", "{dir}/adapter.py"]
+env = { UV_PROJECT_ENVIRONMENT = "{dir}/.venv" }
 
+# FetcherSession cannot disable libcurl's stale-connection replay independently
+# of keep-alive. The Proving ground request witness rejects duplicate attempts.
 [profiles.base_default]
 allocator = "system"
 row_class = "main"
 pgo = "none"
 symbol_ordering = false
-notes = "Scrapling 0.5.3 AsyncFetcher + Adaptor HTTP crawl and extraction with native defaults."
+notes = "Scrapling 0.5.3 FetcherSession with default headers, bounded discovery and no crawler retries. Per-origin pools serve ten workers per session. libcurl may replay a dropped keep-alive request."
 
 [profiles.base_matched]
 allocator = "system"
 row_class = "main"
 pgo = "none"
 symbol_ordering = false
-notes = "Scrapling 0.5.3 AsyncFetcher + Adaptor HTTP crawl and extraction with matched concurrency and robots policy."
+notes = "Scrapling 0.5.3 FetcherSession with matched headers, bounded discovery and no crawler retries. Per-origin pools serve ten workers per session. libcurl may replay a dropped keep-alive request."
 
 [profiles.peak_default]
 allocator = "system"
 row_class = "main"
 pgo = "none"
 symbol_ordering = false
-notes = "Scrapling 0.5.3 AsyncFetcher + Adaptor with native defaults."
+notes = "Scrapling 0.5.3 FetcherSession with default headers, bounded discovery and no crawler retries. Per-origin pools serve ten workers per session. libcurl may replay a dropped keep-alive request."
 
 [profiles.peak_matched]
 allocator = "system"
 row_class = "main"
 pgo = "none"
 symbol_ordering = false
-notes = "Scrapling 0.5.3 AsyncFetcher + Adaptor tuned for matched guarantees."
+notes = "Scrapling 0.5.3 FetcherSession with matched headers, bounded discovery and no crawler retries. Per-origin pools serve ten workers per session. libcurl may replay a dropped keep-alive request."
 
 [scenarios.raw]
 supported = true

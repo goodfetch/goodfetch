@@ -10,9 +10,11 @@ lifecycles = ["cold", "warm"]
 
 [build_cmd]
 default = ["uv", "sync", "--locked", "--project", "{dir}"]
+env = { UV_PROJECT_ENVIRONMENT = "{dir}/.venv" }
 
 [run_cmd]
 default = ["uv", "run", "--project", "{dir}", "--no-sync", "python", "{dir}/adapter.py"]
+env = { UV_PROJECT_ENVIRONMENT = "{dir}/.venv" }
 
 [profiles.base_default]
 allocator = "system"

@@ -4,8 +4,8 @@ Spec #4667, ticket #4744, ADR 0018, ADR 0025.
 
 Explicitly distinct from standalone zero-DB Rust `firecrawl-local` (#4672):
 runs Firecrawl's full self-hosted multi-service API stack inside an isolated
-5-container rootless pod (`firecrawl` API+workers + `redis` + `nuq-postgres` +
-`playwright-service` + `rabbitmq`), drives it strictly over loopback HTTP
+rootless pod (`firecrawl` API and workers, `redis`, `nuq-postgres` and `rabbitmq`,
+plus `playwright-service` for rendering), drives it strictly over loopback HTTP
 (`POST /v2/scrape`) using Python stdlib only (`lockfile = "stdlib"`), sums full
 pod/cgroup `sum(PSS)` + monotonic CPU across primary and EVERY sidecar
 container, and tears down the entire pod cleanly leaving zero surviving containers.
@@ -14,20 +14,23 @@ container, and tears down the entire pod cleanly leaving zero surviving containe
 from __future__ import annotations
 
 import http.client
-import json
 import os
+import random
 import socket
 import subprocess
 import sys
 import time
-import urllib.parse
-from collections import deque
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scaffolds" / "python"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scaffolds" / "http"))
 
+import container_pod
 import runtime as rt
+import service_crawl
+from service_browser import ServiceBrowser
 
 FIRECRAWL_DIGEST = (
     "sha256:16fe513de78a4a42158ac2163ce8530db6015d0b60dcdb1852e9ff39a7a2cb68"
@@ -42,47 +45,6 @@ REDIS_IMAGE = f"docker.io/library/redis@{REDIS_DIGEST}"
 PG_IMAGE = f"ghcr.io/firecrawl/nuq-postgres@{PG_DIGEST}"
 PW_IMAGE = f"ghcr.io/firecrawl/playwright-service@{PW_DIGEST}"
 RMQ_IMAGE = f"docker.io/library/rabbitmq@{RMQ_DIGEST}"
-
-container_pod = rt.load_container_pod(__file__)
-
-
-def _scrape_via_firecrawl(
-    port: int,
-    url: str,
-    formats: list[str],
-    timeout_ms: int,
-    *,
-    render_js: bool,
-) -> dict[str, Any]:
-    payload: dict[str, Any] = {
-        "url": url,
-        "formats": formats,
-        "onlyMainContent": "markdown" in formats,
-        "timeout": min(timeout_ms, 25_000),
-    }
-    if render_js:
-        payload["waitFor"] = 350
-    body = json.dumps(payload).encode("utf-8")
-    conn = http.client.HTTPConnection(
-        "127.0.0.1", port, timeout=max(10.0, timeout_ms / 1000.0)
-    )
-    try:
-        conn.request(
-            "POST",
-            "/v2/scrape",
-            body=body,
-            headers={
-                "Content-Type": "application/json",
-                "Content-Length": str(len(body)),
-            },
-        )
-        resp = conn.getresponse()
-        raw = resp.read().decode("utf-8", errors="replace")
-        if resp.status >= 400:
-            raise RuntimeError(f"firecrawl /v2/scrape HTTP {resp.status}: {raw[:240]}")
-        return json.loads(raw)
-    finally:
-        conn.close()
 
 
 def _container_tail_logs(runtime: str, container_name: str, tail: int = 25) -> str:
@@ -235,57 +197,45 @@ def _wait_postgres_nuq_ready(
     )
 
 
-def _pick_distinct_ports(
-    count: int, reserved: set[int], max_attempts: int = 256
+def _pick_listener_ports(
+    count: int, width: int, reserved: set[int], max_attempts: int = 256
 ) -> list[int]:
-    """Allocate `count` distinct ephemeral loopback ports spaced apart cleanly."""
+    """Choose distinct service listeners outside the host's outbound TCP range.
+
+    NuQ opens the worker, prefetch and reconciler metrics listeners only after
+    the database and queue start. A bind-to-zero probe releases a port that
+    outbound connections can immediately reclaim, including the middle of
+    this three-port block.
+    """
+    if sys.platform == "linux":
+        config = Path("/proc/sys/net/ipv4/ip_local_port_range")
+        low, high = map(int, config.read_text(encoding="ascii").split())
+    else:
+        low, high = 49_152, 65_535
     ports: list[int] = []
-    attempts = 0
-    while len(ports) < count:
-        if attempts >= max_attempts:
-            raise RuntimeError(
-                f"unable to allocate {count} distinct free loopback ports "
-                f"after {max_attempts} attempts (allocated {len(ports)})"
-            )
-        attempts += 1
-        p = container_pod.pick_free_port()
-        if p >= 58_000:
-            continue
-        if any((p + offset) in reserved for offset in range(-4, 5)):
-            continue
-        for offset in range(-4, 5):
-            reserved.add(p + offset)
-        ports.append(p)
-    return ports
-
-
-def _pick_contiguous_port_block(
-    width: int, reserved: set[int], max_attempts: int = 256
-) -> int:
-    """Allocate `width` simultaneously free contiguous loopback TCP ports."""
     for _ in range(max_attempts):
-        base = container_pod.pick_free_port()
-        if base >= 58_000 or (base + width) >= 65_000:
+        base = random.randrange(1024, 58_000)
+        end = base + width - 1
+        if end >= 58_000 or (base <= high and end >= low):
             continue
-        if any((base + offset) in reserved for offset in range(-4, width + 4)):
+        if not reserved.isdisjoint(range(base - 4, end + 5)):
             continue
-        sockets: list[socket.socket] = []
         try:
-            for offset in range(width):
-                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                sock.bind(("127.0.0.1", base + offset))
-                sockets.append(sock)
+            with ExitStack() as stack:
+                for port in range(base, end + 1):
+                    sock = stack.enter_context(
+                        socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    )
+                    sock.bind(("0.0.0.0", port))
         except OSError:
             continue
-        finally:
-            for sock in sockets:
-                sock.close()
-        for offset in range(-4, width + 4):
-            reserved.add(base + offset)
-        return base
+        ports.append(base)
+        reserved.update(range(base - 4, end + 5))
+        if len(ports) == count:
+            return ports
     raise RuntimeError(
-        f"unable to allocate {width} contiguous free loopback ports "
-        f"after {max_attempts} attempts"
+        f"unable to allocate {count} groups of {width} free listener ports "
+        f"after {max_attempts} attempts (allocated {len(ports)})"
     )
 
 
@@ -293,33 +243,55 @@ class _FirecrawlFullPodSession:
     """Manages one 5-container rootless pod for full self-hosted Firecrawl."""
 
     def __init__(self, pg_host: str, pg_port: int) -> None:
+        self.scenario = os.environ.get("GOODFETCH_BENCH_SCENARIO")
+        if self.scenario not in {"raw", "polite", "extraction", "rendered"}:
+            raise ValueError("Firecrawl requires GOODFETCH_BENCH_SCENARIO")
+        self.render_js = self.scenario == "rendered"
         self.runtime = container_pod.detect_runtime()
-        self.proxy = container_pod.LocalForwardProxy(pg_host, pg_port)
-        reserved_ports: set[int] = {self.proxy.port, pg_port}
-        (
-            self.redis_port,
-            self.db_port,
-            self.rmq_port,
-            self.rmq_dist_port,
-            self.rmq_epmd_port,
-            self.rmq_mgmt_port,
-            self.rmq_prom_port,
-            self.pw_port,
-            self.api_port,
-            self.worker_port,
-            self.extract_worker_port,
-        ) = _pick_distinct_ports(11, reserved_ports)
-        # harness.js binds NUQ_WORKER_START_PORT (+0 worker, +1 prefetch,
-        # +2 reconciler).
-        self.nuq_worker_start_port = _pick_contiguous_port_block(3, reserved_ports)
+        self.proxy: container_pod.LocalForwardProxy | container_pod.LocalReverseProxy
+        self.reverse: container_pod.LocalReverseProxy | None
+        if self.render_js:
+            self.proxy = container_pod.LocalForwardProxy(pg_host, pg_port)
+            self.reverse = None
+            self.proxy_server = self.proxy.url
+            proxy_endpoint = self.proxy.url
+        else:
+            self.proxy = container_pod.LocalReverseProxy(
+                pg_host, pg_port, bind_ip="127.0.0.1"
+            )
+            self.reverse = self.proxy
+            self.proxy_server = ""
+            proxy_endpoint = self.proxy.origin
+        reserved_ports = {self.proxy.port, pg_port}
+        try:
+            (
+                self.redis_port,
+                self.db_port,
+                self.rmq_port,
+                self.rmq_dist_port,
+                self.rmq_epmd_port,
+                self.rmq_mgmt_port,
+                self.rmq_prom_port,
+                self.pw_port,
+                self.api_port,
+                self.worker_port,
+                self.extract_worker_port,
+            ) = _pick_listener_ports(11, 1, reserved_ports)
+            # harness.js binds NUQ_WORKER_START_PORT (+0 worker, +1 prefetch,
+            # +2 reconciler).
+            (self.nuq_worker_start_port,) = _pick_listener_ports(1, 3, reserved_ports)
+        except (OSError, ValueError, RuntimeError):
+            self.proxy.close()
+            raise
         self.pod_name = (
             f"gf-firecrawl-{os.getpid()}-{int(time.time() * 1000) % 1000000}"
         )
         self.effective_options = {
             "ALLOW_LOCAL_WEBHOOKS": "true",
             "NUQ_WORKER_COUNT": "1",
+            "scrape_engine": "playwright" if self.render_js else "fetch",
             "PORT": str(self.api_port),
-            "PROXY_SERVER": self.proxy.url,
+            "service_proxy": proxy_endpoint,
             "USE_DB_AUTHENTICATION": "false",
         }
         self.services = [
@@ -360,7 +332,7 @@ class _FirecrawlFullPodSession:
                 "effective_options": {
                     "ALLOW_LOCAL_WEBHOOKS": "true",
                     "PORT": str(self.pw_port),
-                    "PROXY_SERVER": self.proxy.url,
+                    "PROXY_SERVER": self.proxy_server,
                 },
             },
             {
@@ -373,13 +345,16 @@ class _FirecrawlFullPodSession:
                 "effective_options": {"RABBITMQ_NODE_PORT": str(self.rmq_port)},
             },
         ]
+        if not self.render_js:
+            self.services = [
+                s for s in self.services if s["name"] != "playwright-service"
+            ]
         self.tracker: Any = None
-        self.open_elapsed_ms: float = 0.0
+        self.browser = ServiceBrowser("playwright-service") if self.render_js else None
         self._closed = False
         self._start()
 
     def _start(self) -> None:
-        t0 = time.perf_counter()
         container_pod.create_pod(self.runtime, self.pod_name, network="host")
         try:
             rmq_container = f"{self.pod_name}-rabbitmq"
@@ -445,20 +420,21 @@ class _FirecrawlFullPodSession:
                 ],
                 extra_args=["--rm=false"],
             )
-            pw_container = f"{self.pod_name}-playwright-service"
-            container_pod.start_container(
-                self.runtime,
-                pod_name=self.pod_name,
-                name=pw_container,
-                image=PW_IMAGE,
-                env={
-                    "PORT": str(self.pw_port),
-                    "ALLOW_LOCAL_WEBHOOKS": "true",
-                    "BLOCK_MEDIA": "false",
-                    "PROXY_SERVER": self.proxy.url,
-                },
-                extra_args=["--rm=false"],
-            )
+            if self.render_js:
+                pw_container = f"{self.pod_name}-playwright-service"
+                container_pod.start_container(
+                    self.runtime,
+                    pod_name=self.pod_name,
+                    name=pw_container,
+                    image=PW_IMAGE,
+                    env={
+                        "PORT": str(self.pw_port),
+                        "ALLOW_LOCAL_WEBHOOKS": "true",
+                        "BLOCK_MEDIA": "false",
+                        "PROXY_SERVER": self.proxy_server,
+                    },
+                    extra_args=["--rm=false"],
+                )
 
             _wait_tcp_or_crash(
                 self.runtime,
@@ -467,9 +443,14 @@ class _FirecrawlFullPodSession:
                 self.redis_port,
                 timeout_s=30.0,
             )
-            _wait_tcp_or_crash(
-                self.runtime, pw_container, "127.0.0.1", self.pw_port, timeout_s=45.0
-            )
+            if self.render_js:
+                _wait_tcp_or_crash(
+                    self.runtime,
+                    pw_container,
+                    "127.0.0.1",
+                    self.pw_port,
+                    timeout_s=45.0,
+                )
             _wait_postgres_nuq_ready(
                 self.runtime, pg_container, self.db_port, timeout_s=60.0
             )
@@ -498,8 +479,10 @@ class _FirecrawlFullPodSession:
                     "NUQ_RABBITMQ_URL": f"amqp://127.0.0.1:{self.rmq_port}",
                     "PLAYWRIGHT_MICROSERVICE_URL": (
                         f"http://127.0.0.1:{self.pw_port}/scrape"
+                        if self.render_js
+                        else ""
                     ),
-                    "PROXY_SERVER": self.proxy.url,
+                    "PROXY_SERVER": self.proxy_server,
                     "USE_DB_AUTHENTICATION": "false",
                     "ALLOW_LOCAL_WEBHOOKS": "true",
                     "BULL_AUTH_KEY": "goodfetch-local-bench",
@@ -514,10 +497,7 @@ class _FirecrawlFullPodSession:
                 path="/health/readiness",
                 timeout_s=60.0,
             )
-            # Allow NUQ workers inside the firecrawl harness container to attach.
-            time.sleep(1.0)
             _ensure_container_running(self.runtime, firecrawl_container)
-            self.open_elapsed_ms = (time.perf_counter() - t0) * 1000.0
             self.tracker = container_pod.PodTelemetryTracker(
                 self.runtime,
                 self.pod_name,
@@ -538,202 +518,29 @@ class _FirecrawlFullPodSession:
             raise
 
     def close(self) -> int:
-        """Tear down the 5-container pod and local forward proxy cleanly."""
+        """Tear down the selected deployment and its local proxy."""
         if self._closed:
             return 0
         self._closed = True
+        if self.tracker is not None:
+            self.tracker.stop_sampling()
         survivors = container_pod.teardown_pod(self.runtime, self.pod_name)
         self.proxy.close()
         return survivors
-
-
-def _execute_trial(
-    pod: _FirecrawlFullPodSession,
-    spec: dict[str, Any],
-    *,
-    warm_engine_instance_id: str | None,
-    teardown_on_finish: bool,
-) -> dict[str, Any]:
-    started = time.perf_counter()
-    target_pages = max(1, int(spec.get("expected_pages") or 1))
-    timeout_ms = max(10_000, int(spec.get("timeout_ms") or 60_000))
-    seed_url = str(spec["seed_url"])
-    seed_parsed = urllib.parse.urlparse(seed_url)
-    seed_origin = f"{seed_parsed.scheme}://{seed_parsed.netloc}"
-    pg_host, pg_port = rt.parse_host_port(str(spec.get("proving_ground_addr") or ""))
-    pod.proxy.set_target(pg_host, pg_port)
-
-    scenario = str(spec.get("scenario") or "")
-    respect_robots = bool(spec.get("respect_robots", False))
-    extract_main = bool(spec.get("extract_main_content", False))
-    render_js = scenario == "rendered" or bool(spec.get("execute_js", False))
-    viewport = rt.requested_viewport(spec)
-    extra = spec.get("extra") or {}
-    account = str(extra.get("account") or "public")
-    sandbox = rt.sandbox_from_require(extra.get("require_sandbox") is not False)
-    browser_instance_id = rt.next_instance_id("firecrawl-playwright")
-    engine_instance_id = warm_engine_instance_id or rt.next_instance_id(
-        "firecrawl-cold"
-    )
-
-    formats = (
-        ["markdown", "rawHtml", "html", "links"]
-        if extract_main
-        else ["rawHtml", "html", "links"]
-    )
-
-    queue: deque[str] = deque([seed_url])
-    visited: set[str] = set()
-    robots_cache: dict[str, list[str]] = {}
-    items: list[dict[str, Any]] = []
-    first_result_ms: float | None = None
-    last_consumed_ms: float | None = None
-
-    while queue and len(items) < target_pages:
-        url = queue.popleft()
-        if url in visited:
-            continue
-        visited.add(url)
-        parsed = urllib.parse.urlparse(url)
-
-        if respect_robots and parsed.netloc not in robots_cache:
-            robots_url = f"{parsed.scheme}://{parsed.netloc}/robots.txt"
-            try:
-                rob = _scrape_via_firecrawl(
-                    pod.api_port,
-                    robots_url,
-                    ["rawHtml"],
-                    timeout_ms,
-                    render_js=False,
-                )
-                rob_data = rob.get("data") or {}
-                rob_body = str(
-                    rob_data.get("rawHtml") or rob_data.get("markdown") or ""
-                )
-                robots_cache[parsed.netloc] = rt.parse_disallow_rules(
-                    rob_body,
-                    user_agents=("*", "firecrawl", "firecrawlagent"),
-                )
-            except (OSError, RuntimeError, ValueError):
-                robots_cache[parsed.netloc] = []
-        if respect_robots and rt.is_disallowed(
-            parsed.path or "/", robots_cache[parsed.netloc]
-        ):
-            continue
-
-        resp = _scrape_via_firecrawl(
-            pod.api_port,
-            url,
-            formats,
-            timeout_ms,
-            render_js=render_js,
-        )
-        pod.tracker.sample()
-        data = resp.get("data") or {}
-        meta = data.get("metadata") or {}
-        status = int(meta.get("statusCode") or (200 if resp.get("success") else 500))
-        raw_html = str(data.get("rawHtml") or data.get("html") or "")
-        rendered_html = str(data.get("html") or raw_html)
-        markdown = str(data.get("markdown") or "")
-        title = str(meta.get("title") or "").strip()
-        if not title and raw_html:
-            m = rt.TITLE_RE.search(raw_html)
-            if m:
-                title = m.group(1).strip()
-
-        if status == 200:
-            now_ms = (time.perf_counter() - started) * 1000.0
-            if first_result_ms is None:
-                first_result_ms = now_ms
-            last_consumed_ms = now_ms
-
-            item: dict[str, Any] = {
-                "url": url,
-                "status": status,
-                "bytes": len(raw_html.encode("utf-8"))
-                if raw_html
-                else len(markdown.encode("utf-8")),
-            }
-            if title:
-                item["title"] = title
-            if extract_main:
-                item["main_text"] = markdown.strip()
-                item["format"] = "text"
-            if render_js:
-                marker_match = rt.RENDERED_MARKER_RE.search(
-                    raw_html
-                ) or rt.RENDERED_MARKER_RE.search(rendered_html)
-                item["script_marker"] = marker_match.group(1) if marker_match else None
-                item["rendered_page"] = {
-                    "account": account,
-                    "viewport": {
-                        "width": viewport["width"],
-                        "height": viewport["height"],
-                    },
-                    "sandbox": sandbox,
-                }
-            items.append(item)
-
-            candidate_links = [
-                lnk for lnk in (data.get("links") or []) if isinstance(lnk, str)
-            ]
-            candidate_links.extend(rt.HREF_RE.findall(raw_html))
-            candidate_links.extend(rt.HREF_RE.findall(rendered_html))
-            for raw_href in candidate_links:
-                clean = rt.normalize_in_scope_url(
-                    url,
-                    raw_href,
-                    seed_origin=seed_origin,
-                    seed_port=seed_parsed.port,
-                    allow_localhost_subdomains=respect_robots,
-                )
-                if clean is not None and clean not in visited:
-                    queue.append(clean)
-
-    pod_evidence = pod.tracker.snapshot_evidence(surviving_containers=0)
-    if teardown_on_finish:
-        survivors = pod.close()
-        pod_evidence["surviving_containers"] = survivors
-
-    close_completed_ms = (time.perf_counter() - started) * 1000.0
-    ok = len(items) >= target_pages
-    result: dict[str, Any] = {
-        "ok": ok,
-        "error": None if ok else f"firecrawl fetched {len(items)}/{target_pages} pages",
-        "pages_fetched": len(items),
-        "items": items,
-        "browser_launched": render_js,
-        "elapsed_ms": close_completed_ms,
-        "container_pod": pod_evidence,
-    }
-    if render_js:
-        result["delivery_timing"] = rt.build_delivery_timing(
-            len(items), first_result_ms, last_consumed_ms, close_completed_ms
-        )
-        result["rendered_lifetime"] = rt.build_rendered_lifetime(
-            spec=spec,
-            engine_instance_id=engine_instance_id,
-            browser_instance_id=browser_instance_id,
-            sandbox=sandbox,
-            browser_lifetime=(
-                "reused_across_jobs" if warm_engine_instance_id else "fresh_per_job"
-            ),
-            open_elapsed_ms=pod.open_elapsed_ms,
-        )
-    return result
 
 
 def main() -> int:
     """Run full self-hosted Firecrawl adapter (`--warm` or `--spec`/`--out`)."""
     return rt.run_pod_adapter_cli(
         _FirecrawlFullPodSession,
-        lambda pod, spec, warm_id, teardown: _execute_trial(
+        lambda pod, spec, _warm_id, teardown: service_crawl.execute_trial(
             pod,
             spec,
-            warm_engine_instance_id=warm_id,
-            teardown_on_finish=teardown,
+            teardown,
+            service="firecrawl",
+            reverse=pod.reverse,
+            browser=pod.browser,
         ),
-        warm_prefix="firecrawl-warm",
     )
 
 

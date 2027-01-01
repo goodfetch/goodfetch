@@ -577,6 +577,20 @@ impl Observations {
         matches!(self.recorder, Recorder::Benchmark(_))
     }
 
+    /// Capture admission before reading the body. Recording only at completion
+    /// can credit a late robots.txt response to a request already in flight.
+    pub(crate) fn begin_benchmark_request(
+        &self,
+        authority: &str,
+        method: &str,
+        target: &str,
+    ) -> Option<impl Drop + '_> {
+        match &self.recorder {
+            Recorder::Benchmark(counters) => counters.begin(authority, method, target),
+            Recorder::Full { .. } => None,
+        }
+    }
+
     /// Records one completed HTTP request into the lock-free benchmark
     /// counters when running in [`ObservationMode::BenchmarkCounters`].
     pub(crate) fn record_benchmark_request(

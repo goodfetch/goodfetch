@@ -11,7 +11,7 @@
 //!   crawl that waits between requests to one domain can still keep many
 //!   domains busy. Every link is an absolute URL on the page's host and the
 //!   port the request named. Each host's `/robots.txt` disallows
-//!   `/sites/*/private`, which every page links on its own host, so a crawl
+//!   `/sites/*/restricted-<d>-only`, which each page links on its host, so a crawl
 //!   that does not obey it fetches that page, which is no page of the site.
 //!   A page asked for on another domain's host is `404`.
 //! - The script-rendered site, for the headless browser scenario, on
@@ -45,9 +45,10 @@ const DOMAINS: u64 = 1000;
 /// The script-rendered site's host.
 const RENDERED_HOST: &str = "rendered.localhost";
 
-/// The multi-domain site's robots.txt: every path allowed but the private
-/// page each page links.
-const ROBOTS: &str = "User-agent: *\nDisallow: /sites/*/private\n";
+/// A policy from the first host must not work by accident on the second.
+fn restricted_path(domain: u64) -> String {
+    format!("/restricted-{domain}-only")
+}
 
 /// The script that adds a script-rendered page's links to its children,
 /// from the first and last its list names, under the site's size its URL
@@ -69,6 +70,21 @@ const item = document.querySelector("article.item");
 if (list && item) {
   list.dataset.renderedMarker = "rendered:" + size + ":" + page + ":" + item.dataset.id;
   list.dataset.renderedViewport = window.innerWidth + "x" + window.innerHeight;
+  // The benchmark seed runs before its links are discovered. A new job
+  // must start empty, and each descendant must see the seed's own value.
+  const key = "goodfetch-rendered-fixture";
+  try {
+    const stored = localStorage.getItem(key);
+    if (page === "1" && stored === null) {
+      const marker = "public-" + Math.random().toString(36).slice(2);
+      localStorage.setItem(key, marker);
+      list.dataset.renderedContext = localStorage.getItem(key) || "unavailable";
+    } else {
+      list.dataset.renderedContext = page === "1" ? "reused" : stored || "isolated";
+    }
+  } catch {
+    list.dataset.renderedContext = "unavailable";
+  }
 }
 "#;
 
@@ -151,9 +167,15 @@ pub(super) fn respond(visit: &Visit<'_>) -> Page {
         return Page::not_found();
     };
     if request.path == "/robots.txt" {
-        return Page::text("text/plain; charset=utf-8", ROBOTS.to_owned());
+        return Page::text(
+            "text/plain; charset=utf-8",
+            format!(
+                "User-agent: *\nDisallow: /sites/*{}\n",
+                restricted_path(domain)
+            ),
+        );
     }
-    if let Some(size) = rest.and_then(|rest| rest.strip_suffix("/private")) {
+    if let Some(size) = rest.and_then(|rest| rest.strip_suffix(&restricted_path(domain))) {
         return if site_place(&format!("{size}/1")).is_some() {
             Page::ok(document("Private", "<main>\n<h1>Private</h1>\n</main>\n"))
         } else {
@@ -166,7 +188,7 @@ pub(super) fn respond(visit: &Visit<'_>) -> Page {
                 .authority
                 .rsplit_once(':')
                 .map_or("80", |(_, port)| port);
-            let private = format!("/sites/{size}/private");
+            let private = format!("/sites/{size}{}", restricted_path(domain));
             let host = |page| polite_host(domain_of(page));
             Page::ok(tree_page(
                 visit.seed,
@@ -199,5 +221,8 @@ mod tests {
         assert!(leaf_html.contains("data-first=\"42\" data-last=\"5\""));
         assert!(leaf_html.contains("list.dataset.renderedMarker = \"rendered:\""));
         assert!(leaf_html.contains("list.dataset.renderedViewport = window.innerWidth"));
+        assert!(!leaf_html.contains("data-rendered-context="));
+        assert!(leaf_html.contains("list.dataset.renderedContext"));
+        assert!(leaf_html.contains("localStorage.getItem("));
     }
 }

@@ -8,29 +8,41 @@ and canonical `CHROME_BIN` version parity for browser-backed mode).
 
 from __future__ import annotations
 
-import asyncio
 import sys
 import time
 from collections.abc import Mapping
 from datetime import timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, override
 from urllib.parse import urlparse
 
-from crawlee import ConcurrencySettings, service_locator
+from crawlee import ConcurrencySettings, HttpHeaders, service_locator
 from crawlee.configuration import Configuration
 from crawlee.crawlers import HttpCrawler
+from crawlee.errors import ContextPipelineInterruptedError
 from crawlee.events import LocalEventManager
+from crawlee.http_clients import ImpitHttpClient
 from crawlee.storage_clients import MemoryStorageClient
 from lxml import etree
 from lxml import html as lxml_html
 
 if TYPE_CHECKING:
-    from crawlee.crawlers import HttpCrawlingContext, PlaywrightCrawlingContext
+    from crawlee import Request
+    from crawlee.crawlers import (
+        BasicCrawlingContext,
+        ParsedHttpCrawlingContext,
+        PlaywrightCrawlingContext,
+    )
+    from crawlee.http_clients import HttpCrawlingResult
+    from crawlee.proxy_configuration import ProxyInfo
+    from crawlee.sessions import Session
+    from crawlee.statistics import Statistics
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scaffolds" / "python"))
 
 import runtime as rt
+from http_route import HttpRoute
+from robots import OriginRobots
 
 ChromeBinaryInfo = rt.ChromeBinaryInfo
 
@@ -51,44 +63,19 @@ def resolve_canonical_chrome(
     )
 
 
-async def _fetch_robots(seed_url: str) -> list[str]:
-    """Fetch and parse `/robots.txt` `Disallow:` rules for the seed origin."""
-    parsed = urlparse(seed_url)
-    robots_url = f"{parsed.scheme}://{parsed.netloc}/robots.txt"
-    try:
-        import urllib.request
-
-        def _read_robots() -> str:
-            with urllib.request.urlopen(robots_url, timeout=5) as resp:
-                return resp.read().decode("utf-8", errors="replace")
-
-        text = await asyncio.to_thread(_read_robots)
-    except OSError:
-        return []
-    else:
-        return rt.parse_disallow_rules(text)
-
-
-def _extract_links_lxml(body: bytes) -> list[str]:
-    """Extract `<a href=...>` values using native `lxml.html`."""
-    if not body or not body.strip():
-        return []
+def parse_page(
+    body: bytes,
+    *,
+    handled: bool,
+) -> tuple[list[str], dict[str, str | None] | None]:
+    """Build one lxml document for both link discovery and field extraction."""
     try:
         doc = lxml_html.fromstring(body)
     except (etree.ParserError, etree.XMLSyntaxError, ValueError):
-        return []
-    return [str(href) for href in doc.xpath("//a[@href]/@href")]
-
-
-def extract_handled_fields_lxml(body: bytes) -> dict[str, str | None]:
-    """Extract all 20 handled fields from an `article.localhost` page via `lxml`."""
-    if not body or not body.strip():
-        return rt.empty_handled_fields()
-    try:
-        doc = lxml_html.fromstring(body)
-    except (etree.ParserError, etree.XMLSyntaxError, ValueError):
-        return rt.empty_handled_fields()
-    return rt.extract_handled_fields_from_lxml(doc)
+        return [], rt.empty_handled_fields() if handled else None
+    links = [str(href) for href in doc.xpath("//a[@href]/@href")]
+    fields = rt.extract_handled_fields_from_lxml(doc) if handled else None
+    return links, fields
 
 
 async def _run_browser_trial(spec: dict[str, Any], started: float) -> dict[str, Any]:
@@ -244,21 +231,73 @@ async def run_trial(spec: dict[str, Any]) -> dict[str, Any]:
     concurrency = max(1, int(spec.get("concurrency", 4)))
     respect_robots = bool(spec.get("respect_robots", False))
 
-    robots_cache: dict[str, list[str]] = {}
     parsed_seed = urlparse(seed_url)
     seed_origin = f"{parsed_seed.scheme}://{parsed_seed.netloc}"
     seed_port = parsed_seed.port
+    timeout = timedelta(milliseconds=max(1, int(spec.get("timeout_ms", 30000))))
+    route = HttpRoute(str(spec["proving_ground_addr"]))
+    origins: dict[str, ImpitHttpClient] = {}
 
-    async def _robots_for(url: str) -> list[str]:
-        if not respect_robots:
-            return []
-        origin = urlparse(url).netloc
-        if origin not in robots_cache:
-            robots_cache[origin] = await _fetch_robots(url)
-        return robots_cache[origin]
+    def origin_client(host: str) -> ImpitHttpClient:
+        # Impit keys connections by the numeric transport URL, so keep
+        # distinct pools even when all logical origins share one peer.
+        if host not in origins:
+            origins[host] = ImpitHttpClient(persist_cookies_per_session=False)
+        return origins[host]
 
-    if respect_robots:
-        await _robots_for(seed_url)
+    class TrialClient(ImpitHttpClient):
+        @override
+        async def crawl(
+            self,
+            request: Request,
+            *,
+            session: Session | None = None,
+            proxy_info: ProxyInfo | None = None,
+            statistics: Statistics | None = None,
+            timeout: timedelta | None = None,
+        ) -> HttpCrawlingResult:
+            # Keep Crawlee's queue and unique keys on logical URLs. Only
+            # the request sent to Impit needs the numeric peer address.
+            wire, host = route.connect(request.url)
+            outbound = request.model_copy(
+                update={
+                    "url": wire,
+                    "headers": HttpHeaders({**request.headers, "host": host}),
+                },
+            )
+            result = await origin_client(host).crawl(
+                request=outbound,
+                session=session,
+                proxy_info=proxy_info,
+                statistics=statistics,
+                timeout=timeout,
+            )
+            request.loaded_url = route.delivered(
+                request.url, outbound.loaded_url or wire
+            )
+            return result
+
+        @override
+        async def cleanup(self) -> None:
+            for origin in origins.values():
+                await origin.cleanup()
+            origins.clear()
+            await super().cleanup()
+
+    client = TrialClient(persist_cookies_per_session=False)
+
+    async def fetch_rules(url: str) -> tuple[int, str]:
+        wire, host = route.connect(url)
+        response = await origin_client(host).send_request(
+            wire, headers={"Host": host}, timeout=timeout
+        )
+        body = await response.read()
+        return int(response.status_code), body.decode("utf-8", errors="replace")
+
+    robots = OriginRobots(fetch_rules) if respect_robots else None
+    failure: str | None = None
+    attempts = 0
+    handler_calls = 0
 
     items: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -274,9 +313,16 @@ async def run_trial(spec: dict[str, Any]) -> dict[str, Any]:
         storage_client=storage_client,
         event_manager=event_manager,
         configure_logging=False,
-        max_requests_per_crawl=max(target * 2, target + 8),
+        http_client=client,
+        use_session_pool=False,
+        retry_on_blocked=False,
+        ignore_http_error_status_codes=[s for s in range(400, 500) if s != 429],
         max_request_retries=0,
-        request_handler_timeout=timedelta(seconds=30),
+        # Crawlee 1.11.4 forwards this to AbstractHttpCrawler even though
+        # HttpCrawler advertises only BasicCrawlerOptions. Omitting it
+        # would give the rules hook and page request a one-minute budget.
+        navigation_timeout=timeout,
+        request_handler_timeout=timeout,
         concurrency_settings=ConcurrencySettings(
             min_concurrency=concurrency,
             max_concurrency=concurrency,
@@ -284,41 +330,49 @@ async def run_trial(spec: dict[str, Any]) -> dict[str, Any]:
         ),
     )
 
+    @crawler.pre_navigation_hook
+    async def before_page(context: BasicCrawlingContext) -> None:
+        nonlocal attempts
+        url = context.request.url
+        if robots is not None and not await robots.allows(url):
+            raise ContextPipelineInterruptedError
+        if attempts >= target:
+            raise ContextPipelineInterruptedError
+        attempts += 1
+
+    @crawler.failed_request_handler
+    async def record_failure(context: BasicCrawlingContext, error: Exception) -> None:
+        nonlocal failure
+        failure = failure or f"{context.request.url}: {error}"
+
     @crawler.router.default_handler
-    async def handle_page(context: HttpCrawlingContext) -> None:
-        nonlocal first_result_ms, last_consumed_ms
+    async def handle_page(context: ParsedHttpCrawlingContext[bytes]) -> None:
+        nonlocal first_result_ms, last_consumed_ms, handler_calls
+        if scenario == "handled":
+            handler_calls += 1
         url = context.request.loaded_url or context.request.url
-        if len(items) >= target:
+        if len(items) >= target or url in seen:
             return
         status = int(context.http_response.status_code)
-        body = await context.http_response.read()
-        if status == 200 or status >= 400:
-            seen.add(context.request.url)
-            seen.add(url)
-            now_ms = (time.perf_counter() - started) * 1000.0
-            if first_result_ms is None:
-                first_result_ms = now_ms
-            last_consumed_ms = now_ms
-            if scenario == "handled" and status == 200:
-                fields = extract_handled_fields_lxml(body)
-                items.append(
-                    {
-                        "url": url,
-                        "status": status,
-                        "title": fields.get("title"),
-                        "format": "fields",
-                        "fields": fields,
-                        "bytes": len(body),
-                    },
-                )
-            else:
-                items.append({"url": url, "status": status, "bytes": len(body)})
+        body = context.parsed_content
+        seen.update((context.request.url, url))
+        item: dict[str, Any] = {"url": url, "status": status, "bytes": len(body)}
+        links: list[str] = []
+        if status == 200:
+            links, fields = parse_page(body, handled=scenario == "handled")
+            if fields is not None:
+                item.update(title=fields.get("title"), format="fields", fields=fields)
+        items.append(item)
+        now_ms = (time.perf_counter() - started) * 1000.0
+        if first_result_ms is None:
+            first_result_ms = now_ms
+        last_consumed_ms = now_ms
 
         if len(items) >= target:
             return
 
         next_urls: list[str] = []
-        for href in _extract_links_lxml(body):
+        for href in links:
             resolved = rt.normalize_in_scope_url(
                 url,
                 href,
@@ -327,9 +381,6 @@ async def run_trial(spec: dict[str, Any]) -> dict[str, Any]:
                 allow_localhost_subdomains=(scenario == "polite"),
             )
             if resolved is None:
-                continue
-            rules = await _robots_for(resolved)
-            if rules and rt.is_disallowed(urlparse(resolved).path, rules):
                 continue
             if resolved not in seen:
                 next_urls.append(resolved)
@@ -340,10 +391,13 @@ async def run_trial(spec: dict[str, Any]) -> dict[str, Any]:
 
     close_completed_ms = (time.perf_counter() - started) * 1000.0
     fetched = len(items)
-    ok = fetched >= target
+    ok = fetched == target and failure is None
     return {
         "ok": ok,
-        "error": None if ok else f"Crawlee-py fetched {fetched}/{target} pages",
+        "error": None
+        if ok
+        else failure or f"Crawlee-py fetched {fetched}/{target} pages",
+        **({"handler_calls": handler_calls} if scenario == "handled" else {}),
         "pages_fetched": fetched,
         "items": items,
         "browser_launched": False,

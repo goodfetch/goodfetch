@@ -72,7 +72,10 @@ void test("resolveCanonicalChrome validates existence, version parity, and fallb
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gf-node-rt-chrome-"));
   try {
     const fakeBin = path.join(tmp, "chrome");
-    fs.writeFileSync(fakeBin, "#!/bin/sh\necho 'Google Chrome for Testing 159.0.8154.6'\n");
+    fs.writeFileSync(
+      fakeBin,
+      "#!/bin/sh\nprintf x >> \"$0.probes\"\necho 'Google Chrome for Testing 159.0.8154.6'\n",
+    );
     fs.chmodSync(fakeBin, 0o755);
 
     const infoFull = resolveCanonicalChrome(
@@ -136,6 +139,9 @@ void test("resolveCanonicalChrome validates existence, version parity, and fallb
     );
 
     assert.throws(() => resolveCanonicalChrome({}, { env: {} }), /CHROME_BIN must be set/);
+    if (process.platform !== "win32") {
+      assert.equal(fs.readFileSync(fakeBin + ".probes", "utf8"), "x");
+    }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -269,6 +275,27 @@ function buildSyntheticPe64Bomb(entriesPerLevel) {
   return buf;
 }
 
+void test("warm Chrome version checks notice a replacement with the same path, size and mtime", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gf-node-chrome-replace-"));
+  try {
+    const executable = path.join(tmp, "chrome.exe");
+    const replacement = path.join(tmp, "next.exe");
+    const options = { env: { CHROME_BIN: executable } };
+    const spec = { extra: { expected_chrome_version: "159.0.8154.6" } };
+    fs.writeFileSync(executable, buildSyntheticPe64(159, 0, 8154, 6));
+    fs.writeFileSync(replacement, buildSyntheticPe64(160, 0, 8154, 6));
+    for (const file of [executable, replacement]) {
+      fs.utimesSync(file, 1700000000, 1700000000);
+    }
+    assert.equal(resolveCanonicalChrome(spec, options).numericVersion, "159.0.8154.6");
+    fs.renameSync(replacement, executable);
+    assert.throws(() => resolveCanonicalChrome(spec, options), /CHROME_BIN version mismatch/);
+    assert.equal(resolveCanonicalChrome({}, options).numericVersion, "160.0.8154.6");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 void test("resolveCanonicalChrome reads PE VS_VERSIONINFO without spawning or creating sibling files", () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gf-node-rt-pe-"));
   try {
@@ -357,6 +384,10 @@ void test("timing, viewport, lifetime, W8, and link helpers produce canonical sh
   assert.equal(parsePageCacheMode("bogus"), "unchanged");
   assert.deepEqual(sandboxFromLaunchArgs(["--no-sandbox"]), { state: "disabled" });
   assert.deepEqual(sandboxFromLaunchArgs([]), { state: "full" });
+  assert.deepEqual(sandboxFromLaunchArgs(null), { state: "unknown" });
+  assert.deepEqual(sandboxFromLaunchArgs(["--disable-seccomp-filter-sandbox"]), {
+    state: "reduced",
+  });
   assert.equal(extractHostIp("127.0.0.1:41234"), "127.0.0.1");
   assert.deepEqual(buildChromeHostResolverArgs("127.0.0.1", { requireSandbox: false }), [
     "--host-resolver-rules=MAP *.test 127.0.0.1,MAP *.localhost 127.0.0.1",
@@ -387,6 +418,16 @@ void test("timing, viewport, lifetime, W8, and link helpers produce canonical sh
     data: 12.5,
   });
   assert.equal(lifetime.chrome_version, "Chrome 159.0.0.0");
+  const external = buildRenderedLifetime({
+    spec: { scenario: "rendered" },
+    engineInstanceId: "external",
+    engineProcess: null,
+    browserProcess: { pid: 42, start_time_ticks: 123 },
+  });
+  assert.equal(external.engine_process, undefined);
+  assert.equal(external.sandbox.state, "unknown");
+  assert.equal(external.session_reuse, "shared_within_job");
+  assert.deepEqual(external.browser_processes, [{ pid: 42, start_time_ticks: 123 }]);
 
   const output = buildRenderedTrialOutput({
     label: "Demo",
@@ -519,12 +560,7 @@ void test("runBoundedCrawl respects concurrency, deduplication, and origin scopi
       maxInFlight = Math.max(maxInFlight, inFlight);
       await new Promise((resolve) => setTimeout(resolve, 20));
       inFlight -= 1;
-      return {
-        status: 200,
-        title: url,
-        bytes: url.length,
-        hrefs: graph.get(url) ?? [],
-      };
+      return { item: { url, status: 200, bytes: 0 }, hrefs: graph.get(url) ?? [] };
     },
   });
 
@@ -694,23 +730,93 @@ await runAdapterCli({
   }
 });
 
+void test("loaded browser results preserve visible text and fail closed on missing page evidence", async () => {
+  const url = "http://site.test/plain";
+  const sandbox = { state: "unknown" };
+  const options = { scenario: "browser", sandbox };
+  const data = {
+    url,
+    readyState: "complete",
+    status: 0,
+    bytes: 156,
+    width: 800,
+    height: 600,
+    mainText: "Café\n\npage-load-ready-plain",
+    scriptMarker: "page-load-ready-plain",
+    hrefs: [],
+  };
+  for (const invalid of [
+    {},
+    { ...data, readyState: "interactive" },
+    { ...data, mainText: null },
+    { ...data, scriptMarker: null },
+    { ...data, width: 0 },
+    { ...data, url: "" },
+    { ...data, url: "file://local/plain" },
+    { ...data, bytes: -1 },
+    { ...data, status: 404 },
+  ]) {
+    assert.throws(() => buildInspectedVisit(invalid, options), /page evidence/);
+  }
+  assert.throws(
+    () => buildInspectedVisit(data, { scenario: "rendered", sandbox }),
+    /page evidence/,
+  );
+  assert.throws(() => buildInspectedVisit(data, { ...options, status: 502 }), /page evidence/);
+  const crawl = (seedUrl) =>
+    runBoundedCrawl({
+      seedUrl,
+      target: 1,
+      concurrency: 1,
+      started: performance.now(),
+      openPage: () => ({ page: null, close: async () => {} }),
+      visitPage: () => buildInspectedVisit(data, options),
+    });
+  await assert.rejects(crawl("http://site.test/redirect"), /document URL/);
+  const result = await crawl(url);
+  assert.deepEqual(result.items, [
+    {
+      url,
+      status: 0,
+      main_text: data.mainText,
+      format: "text",
+      script_marker: data.scriptMarker,
+      bytes: 156,
+      rendered_page: { account: "public", viewport: { width: 800, height: 600 }, sandbox },
+    },
+  ]);
+  assert.equal(result.firstResultMs, result.lastConsumedMs);
+});
+
 void test("shared MCP tool calls, execToolFile, inspected visit, Collie plan, and W8 plan helpers", async () => {
   assert.equal(isMainModule(RUNTIME_URL), false);
 
   const visit = buildInspectedVisit(
-    { title: "Home", scriptMarker: "v1", width: 800, height: 600, htmlLength: 123, hrefs: ["/a"] },
-    { account: "public", viewport: { width: 1280, height: 720 }, sandbox: { state: "full" } },
+    {
+      url: "http://site.test/page",
+      readyState: "complete",
+      status: 200,
+      scriptMarker: "v1",
+      publicContextMarker: "fixture-origin",
+      width: 800,
+      height: 600,
+      hrefs: ["/a"],
+    },
+    { scenario: "rendered", sandbox: { state: "full" } },
   );
   assert.deepEqual(visit, {
-    status: 200,
-    title: "Home",
-    scriptMarker: "v1",
-    renderedPage: {
-      account: "public",
-      viewport: { width: 800, height: 600 },
-      sandbox: { state: "full" },
+    item: {
+      status: 200,
+      url: "http://site.test/page",
+      script_marker: "v1",
+      rendered_page: {
+        account: "public",
+        public_context_marker: "fixture-origin",
+        viewport: { width: 800, height: 600 },
+        sandbox: { state: "full" },
+      },
+      bytes: 0,
     },
-    bytes: 123,
     hrefs: ["/a"],
   });
 
@@ -838,9 +944,17 @@ for await (const line of rl) {
   const { port } = server.address();
   try {
     const fakePage = {
-      goto: async () => {},
+      goto: async (url) => ({ status: () => 200, url: () => url }),
       evaluate: async () => {},
     };
+    await assert.rejects(
+      runColliePlan({
+        taskUrls: new Map([["actionability/1", "http://127.0.0.1/t1"]]),
+        plan: [{ task: "actionability/1", steps: [] }],
+        page: { ...fakePage, goto: async () => ({ status: () => 404 }) },
+      }),
+      /404/,
+    );
     const out = await runColliePlan({
       pgAddr: `127.0.0.1:${port}`,
       taskUrls: new Map([

@@ -210,31 +210,37 @@ const fn is_email_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-')
 }
 
+const TRACE_PREFIX: &str = "trace-redacted-";
+const CALLGRIND_PREFIX: &str = "callgrind-";
+
 pub(super) fn stage_release_assets(
     run_dir: &Path,
-    staging_dir: &Path,
+    output_dir: &Path,
     trials: &[Layer3TrialRecord],
     arm_holds: &BTreeMap<String, HoldStatus>,
     release_tag: &str,
     publish_date: IsoDate,
 ) -> Result<ReleaseAssetManifest, PublishError> {
-    std::fs::create_dir_all(staging_dir).map_err(|source| PublishError::Io {
-        path: staging_dir.to_path_buf(),
+    std::fs::create_dir_all(output_dir).map_err(|source| PublishError::Io {
+        path: output_dir.to_path_buf(),
         source,
     })?;
-
-    let held_arms: Vec<&str> = arm_holds
-        .iter()
-        .filter(|(_, hold)| hold.is_held())
-        .map(|(arm, _)| arm.as_str())
-        .collect();
-
+    // Prepare the complete edition before touching any existing release assets.
+    let staging = tempfile::tempdir_in(output_dir).map_err(|source| PublishError::Io {
+        path: output_dir.to_path_buf(),
+        source,
+    })?;
+    let staging_dir = staging.path();
+    let partial = arm_holds
+        .values()
+        .any(|hold| hold.is_held())
+        .then_some(arm_holds);
     let mut assets = Vec::new();
 
     // 1. Raw trials archive: withhold held competitors' trials and scrub any secrets/paths.
     let published_trials: Vec<Layer3TrialRecord> = trials
         .iter()
-        .filter(|t| !arm_holds.get(&t.key.arm).is_some_and(|h| h.is_held()))
+        .filter(|t| arm_holds.get(&t.key.arm) == Some(&HoldStatus::Published))
         .cloned()
         .collect();
     let trials_ndjson =
@@ -254,28 +260,36 @@ pub(super) fn stage_release_assets(
         redacted: true,
     });
 
-    // 2. Redacted traces under run_dir/traces/ (withholding any trace named for a held arm).
+    // 2. A partial edition can include only traces attributable to a disclosed arm.
     stage_redacted_dir_assets(
         &run_dir.join("traces"),
         staging_dir,
-        "trace-redacted-",
+        TRACE_PREFIX,
         ReleaseAssetKind::RedactedTrace,
-        &held_arms,
+        partial,
         release_tag,
         &mut assets,
     )?;
 
-    // 3. Callgrind outputs under run_dir/callgrind/ (withholding any file named for a held arm).
+    // 3. Callgrind output follows the same disclosure policy as traces.
     stage_redacted_dir_assets(
         &run_dir.join("callgrind"),
         staging_dir,
-        "callgrind-",
+        CALLGRIND_PREFIX,
         ReleaseAssetKind::Callgrind,
-        &held_arms,
+        partial,
         release_tag,
         &mut assets,
     )?;
 
+    if partial.is_some() {
+        reject_stale_traces(output_dir, staging_dir)?;
+    }
+    for asset in &assets {
+        let path = output_dir.join(&asset.name);
+        std::fs::rename(staging_dir.join(&asset.name), &path)
+            .map_err(|source| PublishError::Io { path, source })?;
+    }
     Ok(ReleaseAssetManifest {
         schema_version: RELEASE_ASSETS_SCHEMA_VERSION.to_owned(),
         release_tag: release_tag.to_owned(),
@@ -284,12 +298,28 @@ pub(super) fn stage_release_assets(
     })
 }
 
+fn reject_stale_traces(output_dir: &Path, staging_dir: &Path) -> Result<(), PublishError> {
+    for path in sorted_files_in_dir(output_dir)? {
+        if let Some(name) = path.file_name().and_then(|name| name.to_str())
+            && (name.starts_with(TRACE_PREFIX) || name.starts_with(CALLGRIND_PREFIX))
+            && !staging_dir.join(name).is_file()
+        {
+            return Err(PublishError::NotPublishable {
+                reason: format!(
+                    "stale asset `{name}` in a partial edition. Choose a clean --assets-out directory"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 fn stage_redacted_dir_assets(
     source_dir: &Path,
     staging_dir: &Path,
     asset_prefix: &str,
     kind: ReleaseAssetKind,
-    held_arms: &[&str],
+    partial: Option<&BTreeMap<String, HoldStatus>>,
     release_tag: &str,
     assets: &mut Vec<ReleaseAssetEntry>,
 ) -> Result<(), PublishError> {
@@ -300,13 +330,18 @@ fn stage_redacted_dir_assets(
         let Some(file_name) = source_path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if file_mentions_held_arm(file_name, held_arms) {
+        if source_path.is_symlink()
+            || partial.is_some_and(|arms| !has_public_owner(file_name, arms))
+        {
             continue;
         }
         let raw = std::fs::read_to_string(&source_path).map_err(|source| PublishError::Io {
             path: source_path.clone(),
             source,
         })?;
+        if partial.is_some_and(|arms| mentions_held_arm(&raw, arms)) {
+            continue;
+        }
         let redacted = redact_trace_content(&raw);
         let asset_name = format!("{asset_prefix}{file_name}");
         let out_path = staging_dir.join(&asset_name);
@@ -323,14 +358,27 @@ fn stage_redacted_dir_assets(
     Ok(())
 }
 
-fn file_mentions_held_arm(file_name: &str, held_arms: &[&str]) -> bool {
-    let lower = file_name.to_ascii_lowercase();
-    held_arms.iter().any(|arm| {
-        let arm_lower = arm.to_ascii_lowercase();
-        lower.starts_with(&arm_lower)
-            || lower.contains(&format!("-{arm_lower}"))
-            || lower.contains(&format!("_{arm_lower}"))
-    })
+// Only `<arm>.<ext>` and `<arm>-raw.<ext>` identify one owner. Exact matching
+// keeps e.g. Firecrawl and Firecrawl Local independent during review.
+fn has_public_owner(file_name: &str, arms: &BTreeMap<String, HoldStatus>) -> bool {
+    if mentions_held_arm(file_name, arms) {
+        return false;
+    }
+    let Some(stem) = Path::new(file_name).file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    arms.get(stem)
+        .or_else(|| arms.get(stem.strip_suffix("-raw")?))
+        == Some(&HoldStatus::Published)
+}
+
+fn mentions_held_arm(raw: &str, arms: &BTreeMap<String, HoldStatus>) -> bool {
+    raw.split(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '-' | '@'))
+        .filter(|token| !token.is_empty())
+        .any(|token| {
+            arms.iter()
+                .any(|(name, status)| status.is_held() && name.eq_ignore_ascii_case(token))
+        })
 }
 
 fn sorted_files_in_dir(dir: &Path) -> Result<Vec<PathBuf>, PublishError> {
@@ -351,4 +399,85 @@ fn sorted_files_in_dir(dir: &Path) -> Result<Vec<PathBuf>, PublishError> {
     }
     paths.sort();
     Ok(paths)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    /// Covers: story:2-24, story:2-64
+    #[rstest::rstest]
+    #[case::local_cleared("firecrawl-local", "firecrawl")]
+    #[case::hosted_cleared("firecrawl", "firecrawl-local")]
+    fn release_assets_follow_only_the_disclosed_arm(#[case] public: &str, #[case] held: &str) {
+        let run = tempfile::tempdir().unwrap();
+        let output = tempfile::tempdir().unwrap();
+        let date = IsoDate::parse("2026-12-01").unwrap();
+        let mut holds = BTreeMap::from([
+            (public.to_owned(), HoldStatus::Published),
+            (
+                held.to_owned(),
+                HoldStatus::HeldUntil {
+                    until: date.add_days(1),
+                },
+            ),
+        ]);
+        let mut expected = BTreeSet::from(["trials-raw.ndjson".to_owned()]);
+        let mut after_review = expected.clone();
+        for (dir, prefix) in [("traces", "trace-redacted-"), ("callgrind", "callgrind-")] {
+            let source = run.path().join(dir);
+            std::fs::create_dir(&source).unwrap();
+            let public_file = format!("{public}-raw.out");
+            expected.insert(format!("{prefix}{public_file}"));
+            for (file, contents) in [
+                (public_file, format!("arm={public}\n")),
+                (format!("{held}.out"), "held".to_owned()),
+                (format!("trace.{held}.log"), "held".to_owned()),
+                (format!("{public}+{held}.out"), "mixed".to_owned()),
+                (format!("{public}.{held}"), "mixed".to_owned()),
+                (
+                    format!("{public}.json"),
+                    format!(r#"{{"arm":"{}"}}"#, held.to_ascii_uppercase()),
+                ),
+                ("combined.log".to_owned(), "unattributed".to_owned()),
+            ] {
+                std::fs::write(source.join(&file), contents).unwrap();
+                after_review.insert(format!("{prefix}{file}"));
+            }
+        }
+
+        for (day, names) in [(date, expected), (date.add_days(1), after_review)] {
+            let manifest = stage_release_assets(run.path(), output.path(), &[], &holds, "v1", day)
+                .expect("stage eligible raw assets");
+            let listed: BTreeSet<_> = manifest
+                .assets
+                .into_iter()
+                .map(|asset| asset.name)
+                .collect();
+            let staged: BTreeSet<_> = std::fs::read_dir(output.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            assert_eq!(listed, names);
+            assert_eq!(staged, names);
+            holds.insert(held.to_owned(), HoldStatus::Published);
+        }
+    }
+
+    /// Covers: story:2-24
+    #[test]
+    fn stale_assets_cannot_enter_a_later_held_edition() {
+        let run = tempfile::tempdir().unwrap();
+        let output = tempfile::tempdir().unwrap();
+        let date = IsoDate::parse("2026-12-01").unwrap();
+        let holds = BTreeMap::from([("spider".to_owned(), HoldStatus::HeldNotAnnounced)]);
+        let prior = output.path().join("trace-redacted-spider.log");
+        std::fs::write(&prior, "older edition").unwrap();
+        let result = stage_release_assets(run.path(), output.path(), &[], &holds, "v1", date);
+        assert!(matches!(result, Err(PublishError::NotPublishable { .. })));
+        assert_eq!(std::fs::read_to_string(prior).unwrap(), "older edition");
+        assert!(!output.path().join("trials-raw.ndjson").exists());
+    }
 }

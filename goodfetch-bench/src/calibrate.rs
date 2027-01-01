@@ -43,8 +43,8 @@ use crate::session::{
     ActiveHostSession, HostSessionParams, native_backend, open_host_session, write_pretty_json,
 };
 use crate::stats::{
-    CorrectionMode, EXACT_SIGN_FLIP_MAX_BLOCKS, MIN_EXPLORATORY_BLOCKS, PairedStatsConfig,
-    PrimaryMetric, StandingVerdict, compare_paired_blocks, exact_sign_flip_p,
+    CorrectionMode, MIN_EXPLORATORY_BLOCKS, PairedStatsConfig, PrimaryMetric, StandingVerdict,
+    check_inference_resolution, compare_paired_blocks, exact_inversion_target, exact_sign_flip_p,
 };
 use crate::trial_schema::{
     InvalidationState, LAYER3_TRIAL_SCHEMA_VERSION, Layer3TrialRecord, PairingKey,
@@ -141,11 +141,7 @@ pub fn verify_strict_calibration_plan(
     planned_claims: usize,
 ) -> Result<u32, CalibrationPlanError> {
     verify_aa_zero_of_299(aa)?;
-    config
-        .validate()
-        .map_err(|err| CalibrationPlanError::InvalidConfig {
-            detail: err.to_string(),
-        })?;
+    verify_calibration_parameters(aa, derived_params, config)?;
     let claims_floor =
         u32::try_from(confirmatory_block_floor(planned_claims, config.alpha)).unwrap_or(u32::MAX);
     let variance_blocks = derived_params.blocks;
@@ -160,7 +156,47 @@ pub fn verify_strict_calibration_plan(
             variance_blocks,
         });
     }
+    check_inference_resolution(config.blocks as usize, planned_claims, config.alpha)
+        .map_err(|detail| CalibrationPlanError::InvalidConfig { detail })?;
     Ok(required)
+}
+
+fn verify_calibration_parameters(
+    aa: &IntraBinaryAaResult,
+    derived: &DerivedCalibrationParams,
+    config: &CalibrationConfig,
+) -> Result<(), CalibrationPlanError> {
+    config
+        .validate()
+        .and_then(|()| config.require_confirmatory_parameters())
+        .map_err(|err| CalibrationPlanError::InvalidConfig {
+            detail: err.to_string(),
+        })?;
+    verify_aa_parameters(aa, config, derived.margin_class)?;
+    if derived.rope_delta.to_bits() != config.rope_delta_for(derived.margin_class).to_bits()
+        || derived.margin_convention != MarginConvention::current()
+    {
+        return Err(CalibrationPlanError::InvalidConfig {
+            detail: "block sizing must use the confirmatory plan's fixed margin".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_aa_parameters(
+    aa: &IntraBinaryAaResult,
+    config: &CalibrationConfig,
+    class: RopeMarginClass,
+) -> Result<(), CalibrationPlanError> {
+    if aa.alpha.to_bits() != config.alpha.to_bits()
+        || aa.rope_delta.to_bits() != config.rope_delta_for(class).to_bits()
+        || aa.margin_convention != MarginConvention::current()
+    {
+        return Err(CalibrationPlanError::InvalidConfig {
+            detail: "A/A test must use the confirmatory plan's fixed margin and alpha".to_owned(),
+        });
+    }
+    Ok(())
 }
 
 /// Validates the strict `0/299` A/A evaluation requirement shared by `#4178` and `#4179`.
@@ -168,7 +204,8 @@ pub fn verify_strict_calibration_plan(
 /// # Errors
 ///
 /// Returns [`CalibrationPlanError`] if fewer than `299` evaluations ran, any false positive
-/// occurred, or any host-invalidated block was retained.
+/// occurred, any host-invalidated block was retained or the counts and
+/// recorded observations cannot support the claimed result.
 pub fn verify_aa_zero_of_299(aa: &IntraBinaryAaResult) -> Result<(), CalibrationPlanError> {
     if aa.replicates_tested < AA_CALIBRATION_REPLICATES {
         return Err(CalibrationPlanError::InsufficientReplicates {
@@ -193,6 +230,27 @@ pub fn verify_aa_zero_of_299(aa: &IntraBinaryAaResult) -> Result<(), Calibration
     if aa.invalidated_host_blocks > 0 {
         return Err(CalibrationPlanError::InvalidatedHostBlocks {
             count: aa.invalidated_host_blocks,
+        });
+    }
+    let blocks = aa.pair_log_ratios.len();
+    check_inference_resolution(blocks, 1, aa.alpha)
+        .map_err(|detail| CalibrationPlanError::InvalidConfig { detail })?;
+    if !matches!(
+        aa.observed_standing,
+        StandingVerdict::Equivalent | StandingVerdict::Inconclusive
+    ) || !aa.false_positive_rate_within_alpha
+        || aa.empirical_false_positive_rate != 0.0
+        || aa
+            .equivalent_replicates
+            .checked_add(aa.inconclusive_replicates)
+            != Some(aa.replicates_tested)
+        || blocks != aa.blocks as usize
+        || blocks < confirmatory_block_floor(1, aa.alpha).max(MIN_EXPLORATORY_BLOCKS)
+        || aa.pair_log_ratios.iter().any(|ratio| !ratio.is_finite())
+    {
+        return Err(CalibrationPlanError::InvalidConfig {
+            detail: "A/A observations and replicate counts do not support the recorded pass"
+                .to_owned(),
         });
     }
     Ok(())
@@ -466,6 +524,8 @@ pub fn run_calibrate_aa_with_backend(
             req.blocks, req.alpha
         )));
     }
+    check_inference_resolution(req.blocks as usize, 1, req.alpha)
+        .map_err(MicroError::InvalidArgument)?;
     match resolve_target(&req.probe_brick) {
         Ok(list) if list.len() == 1 => {}
         Ok(_) => {
@@ -772,12 +832,14 @@ pub fn evaluate_intra_binary_aa_with_metric(
     let mut rng = ChaCha20Rng::from_seed(seed_bytes);
 
     let stats_cfg = aa_stats_config(metric, rope_delta, alpha);
-    let observed_standing = evaluate_aa_standing_series_with_metric(
+    let observed = evaluate_aa_standing_series_with_metric(
         "calibrate-aa-observed",
         pair_log_ratios,
         metric,
         &stats_cfg,
     );
+    let mut resolved = observed.is_some();
+    let observed_standing = observed.unwrap_or(StandingVerdict::Inconclusive);
 
     let confirmatory_floor = confirmatory_block_floor(1, alpha);
     let has_confirmatory_floor = pair_log_ratios.len() >= confirmatory_floor;
@@ -813,7 +875,7 @@ pub fn evaluate_intra_binary_aa_with_metric(
         let verdict = exact_eval
             .as_mut()
             .and_then(|eval| eval.evaluate_realized(&realized))
-            .unwrap_or_else(|| {
+            .or_else(|| {
                 evaluate_aa_standing_series_with_metric(
                     &format!("calibrate-aa-rep-{rep}"),
                     &flipped,
@@ -821,7 +883,8 @@ pub fn evaluate_intra_binary_aa_with_metric(
                     &stats_cfg,
                 )
             });
-        match verdict {
+        resolved &= verdict.is_some();
+        match verdict.unwrap_or(StandingVerdict::Inconclusive) {
             StandingVerdict::Ahead | StandingVerdict::Behind => false_positives += 1,
             StandingVerdict::Equivalent => equivalent_replicates += 1,
             StandingVerdict::Inconclusive
@@ -831,10 +894,11 @@ pub fn evaluate_intra_binary_aa_with_metric(
     }
 
     let empirical_false_positive_rate = false_positives as f64 / replicates as f64;
-    let observed_ok = !matches!(
-        observed_standing,
-        StandingVerdict::Ahead | StandingVerdict::Behind
-    );
+    let observed_ok = resolved
+        && !matches!(
+            observed_standing,
+            StandingVerdict::Ahead | StandingVerdict::Behind
+        );
 
     IntraBinaryAaResult {
         blocks: u32::try_from(pair_log_ratios.len()).unwrap_or(u32::MAX),
@@ -887,6 +951,7 @@ pub fn evaluate_standing_from_log_ratios(
         metric,
         &stats_cfg,
     )
+    .unwrap_or(StandingVerdict::Inconclusive)
 }
 
 /// Safety margin around exact ROPE thresholds for single-step subset-sum bound
@@ -903,13 +968,10 @@ enum BoundCmp {
 
 /// Exact fast-path verdict evaluator for clean single-cell A/A sign-flip replicates.
 ///
-/// Rather than running four 56-step binary searches per replicate inside
-/// [`compare_paired_blocks`] to reconstruct full CI endpoints, checks exact
-/// monotonicity of the shifted subset-sum count directly at the literal ROPE
-/// boundaries (`favorable_log_low`, `favorable_log_high`) and evaluates `ci95`
-/// only when `exact_sign_flip_p < alpha`. Any boundary-adjacent replicate within
-/// `±EXACT_BOUND_FALLBACK_EPS` returns `None` so the caller falls back to
-/// [`evaluate_aa_standing_series_with_metric`].
+/// Check the exact shifted subset counts at the literal ROPE boundaries.
+/// Evaluate direction only when `exact_sign_flip_p < alpha`. Monte Carlo
+/// samples and boundaries within `±EXACT_BOUND_FALLBACK_EPS` use the full
+/// [`evaluate_aa_standing_series_with_metric`] evaluator.
 struct ExactAaReplicateEvaluator {
     bounds: LiteralMarginBounds,
     alpha: f64,
@@ -942,12 +1004,6 @@ impl AaRateCardRates {
 }
 
 impl ExactAaReplicateEvaluator {
-    #[expect(
-        clippy::cast_precision_loss,
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "exact permutation counts (<= 2^20) fit cleanly in f64 and u64"
-    )]
     fn new(
         pair_log_ratios: &[f64],
         metric: PrimaryMetric,
@@ -979,34 +1035,18 @@ impl ExactAaReplicateEvaluator {
             LiteralMarginBounds::from_relative_margin(rope_delta, metric.higher_is_better());
         let below_floor = n < MIN_EXPLORATORY_BLOCKS || n < confirmatory_floor;
 
-        let exact_targets = if n <= EXACT_SIGN_FLIP_MAX_BLOCKS {
-            let total = 1u64 << n;
-            let reject_max_90 = (0.05 * total as f64 + 1e-12).floor() as u64;
-            let reject_max_95 = (0.025 * total as f64 + 1e-12).floor() as u64;
-            if reject_max_90 >= 1 && reject_max_95 >= 1 {
-                Some((reject_max_90 + 1, reject_max_95 + 1))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        // Both exact (n >= 6) and Monte Carlo (n > 20, R >= 9_999) test-inversion
-        // CIs are guaranteed Some and contained within [min(diffs), max(diffs)].
-        let has_both_cis = exact_targets.is_some() || n > EXACT_SIGN_FLIP_MAX_BLOCKS;
+        let exact_targets =
+            exact_inversion_target(n, alpha).zip(exact_inversion_target(n, alpha / 2.0));
+        if !below_floor && exact_targets.is_none() {
+            return None;
+        }
         let all_within_rope = !below_floor
-            && has_both_cis
             && pos_lr.iter().chain(neg_lr.iter()).all(|&v| {
                 v >= bounds.favorable_log_low + EXACT_BOUND_FALLBACK_EPS
                     && v <= bounds.favorable_log_high - EXACT_BOUND_FALLBACK_EPS
             });
 
-        if !below_floor && !all_within_rope && exact_targets.is_none() {
-            return None;
-        }
-
-        let (left_cap, right_cap) = if !below_floor && !all_within_rope && exact_targets.is_some() {
+        let (left_cap, right_cap) = if !below_floor && !all_within_rope {
             let mid = n / 2;
             (1usize << mid, 1usize << (n - mid))
         } else {
@@ -1035,20 +1075,20 @@ impl ExactAaReplicateEvaluator {
         if self.all_within_rope {
             return Some(StandingVerdict::Equivalent);
         }
-        let (target_90, target_95) = self.exact_targets?;
+        let (tost_target, direction_target) = self.exact_targets?;
 
         let low_bound = self.bounds.favorable_log_low;
         let high_bound = self.bounds.favorable_log_high;
 
         // 1. TOST equivalence: tost_lo >= low_bound && tost_hi <= high_bound.
-        let tost_lo_ge_low = match self.compare_lower_bound(diffs, target_90, low_bound) {
+        let tost_lo_ge_low = match self.compare_lower_bound(diffs, tost_target, low_bound) {
             BoundCmp::StrictlyGreater => true,
             BoundCmp::StrictlyLess => false,
             BoundCmp::Ambiguous => return None,
         };
         if tost_lo_ge_low {
             self.fill_negated(diffs);
-            match self.compare_lower_bound_neg(target_90, -high_bound) {
+            match self.compare_lower_bound_neg(tost_target, -high_bound) {
                 BoundCmp::StrictlyGreater => return Some(StandingVerdict::Equivalent),
                 BoundCmp::StrictlyLess => {}
                 BoundCmp::Ambiguous => return None,
@@ -1062,7 +1102,7 @@ impl ExactAaReplicateEvaluator {
         }
 
         // 3. Ahead: ci_lo > high_bound && raw_p < alpha.
-        match self.compare_lower_bound(diffs, target_95, high_bound) {
+        match self.compare_lower_bound(diffs, direction_target, high_bound) {
             BoundCmp::StrictlyGreater => return Some(StandingVerdict::Ahead),
             BoundCmp::StrictlyLess => {}
             BoundCmp::Ambiguous => return None,
@@ -1070,7 +1110,7 @@ impl ExactAaReplicateEvaluator {
 
         // 4. Behind: ci_hi < low_bound (<=> lower_bound(-diffs) > -low_bound) && raw_p < alpha.
         self.fill_negated(diffs);
-        match self.compare_lower_bound_neg(target_95, -low_bound) {
+        match self.compare_lower_bound_neg(direction_target, -low_bound) {
             BoundCmp::StrictlyGreater => Some(StandingVerdict::Behind),
             BoundCmp::StrictlyLess => Some(StandingVerdict::Inconclusive),
             BoundCmp::Ambiguous => None,
@@ -1278,9 +1318,9 @@ fn evaluate_aa_standing_series_with_metric(
     pair_log_ratios: &[f64],
     metric: PrimaryMetric,
     stats_cfg: &PairedStatsConfig,
-) -> StandingVerdict {
+) -> Option<StandingVerdict> {
     if pair_log_ratios.is_empty() {
-        return StandingVerdict::Inconclusive;
+        return None;
     }
     let mut records = Vec::with_capacity(pair_log_ratios.len() * 2);
     for (idx, &lr) in pair_log_ratios.iter().enumerate() {
@@ -1312,7 +1352,8 @@ fn evaluate_aa_standing_series_with_metric(
     compare_paired_blocks(&records, stats_cfg)
         .into_iter()
         .next()
-        .map_or(StandingVerdict::Inconclusive, |comp| comp.verdict)
+        .filter(|comp| comp.publishable)
+        .map(|comp| comp.verdict)
 }
 
 fn aa_trial_record(campaign: &str, block: u32, arm: &str, window_ms: f64) -> Layer3TrialRecord {
@@ -1338,7 +1379,7 @@ fn aa_trial_record(campaign: &str, block: u32, arm: &str, window_ms: f64) -> Lay
             attempt_id: format!("{campaign}-b{block}-{arm}"),
         },
         family: "calibrate-aa".to_owned(),
-        product: "goodfetch-bench".to_owned(),
+        product: arm.to_owned(),
         lifecycle: LifecycleKind::Warm,
         network_profile: crate::types::NetworkLatencyProfile::None,
         window_ms,
@@ -1399,6 +1440,11 @@ pub fn run_calibration_self_checks(
     execution_class: ExecutionClass,
 ) -> CalibrationSelfCheck {
     let mut failures = Vec::new();
+    if execution_class == ExecutionClass::StrictExclusive
+        && let Err(error) = verify_calibration_parameters(aa, derived_params, derived)
+    {
+        failures.push(error.to_string());
+    }
 
     let false_positive_rate_ok = aa.replicates_tested >= AA_CALIBRATION_REPLICATES
         && aa.false_positives == 0
@@ -1802,6 +1848,76 @@ mod tests {
     use super::*;
 
     #[test]
+    fn aa_replicates_use_the_requested_significance_level_at_the_literal_margin() {
+        // The three subsets containing only the two nonzero shifts exceed
+        // ln(1.05) when both signs are positive. A 1% TOST tail permits two
+        // extreme events out of 256. At seed 4178, 72 of 299 draws preserve
+        // both signs. The other draws fall inside both literal margins.
+        let pairs = [0.05, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let aa = evaluate_intra_binary_aa(&pairs, 0.05, 0.01, 4178, 0);
+        assert_eq!(aa.observed_standing, StandingVerdict::Inconclusive);
+        assert_eq!(aa.inconclusive_replicates, 72);
+        assert_eq!(aa.equivalent_replicates, 227);
+        assert_eq!(aa.false_positives, 0);
+    }
+
+    #[test]
+    fn aa_cannot_pass_by_counting_non_invertible_monte_carlo_samples_as_quiet() {
+        let aa = evaluate_intra_binary_aa(&[0.0; 28], 0.05, 1e-8, 4178, 0);
+        assert_eq!(aa.observed_standing, StandingVerdict::Inconclusive);
+        assert_eq!(aa.equivalent_replicates, 0);
+        assert!(!aa.zero_false_positives_target_met);
+        assert!(!aa.false_positive_rate_within_alpha);
+    }
+
+    #[test]
+    fn strict_plan_checks_the_monte_carlo_budget_for_the_full_family() {
+        let aa = evaluate_intra_binary_aa(&[0.0; 12], 0.05, 0.05, 4178, 0);
+        let derived = derive_calibration_params(
+            0.0,
+            Some(0.0),
+            0.0,
+            0.05,
+            26_215,
+            RopeMarginClass::ThroughputMemoryCost,
+        );
+        let mut config = load_builtin_calibration();
+        config.blocks = 21;
+        assert_eq!(derived.confirmatory_block_floor, 21);
+        assert!(matches!(
+            verify_strict_calibration_plan(&aa, &derived, &config, 26_215),
+            Err(CalibrationPlanError::InvalidConfig { detail }) if detail.contains("Monte Carlo")
+        ));
+    }
+
+    #[test]
+    fn strict_plan_checks_the_actual_parameters_used_by_the_statistical_test() {
+        let mut cfg = load_builtin_calibration();
+        cfg.blocks = MIN_CONFIRMATORY_CALIBRATION_BLOCKS;
+        let derived = derive_calibration_params(
+            0.0,
+            Some(0.0),
+            0.0,
+            0.05,
+            1,
+            RopeMarginClass::ThroughputMemoryCost,
+        );
+        let mut observed = evaluate_intra_binary_aa(&[0.0; 12], 0.05, 0.05, 4178, 0);
+        assert!(verify_strict_calibration_plan(&observed, &derived, &cfg, 1).is_ok());
+        observed.alpha = 0.01;
+        assert!(matches!(
+            verify_strict_calibration_plan(&observed, &derived, &cfg, 1),
+            Err(CalibrationPlanError::InvalidConfig { .. })
+        ));
+        observed.alpha = 0.05;
+        observed.rope_delta = 0.10;
+        assert!(matches!(
+            verify_strict_calibration_plan(&observed, &derived, &cfg, 1),
+            Err(CalibrationPlanError::InvalidConfig { .. })
+        ));
+    }
+
+    #[test]
     fn six_percent_regression_under_elevated_variance_is_never_equivalent() {
         // Elevated simulated host noise (`sigma_exec = 0.08`, where legacy `2 * sigma_total`
         // would have widened ROPE to ~0.16 and falsely classified a 6% regression as `equivalent`).
@@ -2075,7 +2191,8 @@ mod tests {
                     &flipped,
                     metric,
                     &stats_cfg,
-                );
+                )
+                .unwrap_or(StandingVerdict::Inconclusive);
                 let actual = exact_eval.evaluate_realized(&realized).unwrap_or(expected);
                 assert_eq!(
                     actual, expected,

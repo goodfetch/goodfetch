@@ -1,13 +1,11 @@
 // Layer 3 Crawlee JS (`@crawlee/cheerio 3.18.2`) competitor adapter speaking
 // symmetric `cold` (`--spec <in> --out <out>`) and `warm` (`--warm` NDJSON)
 // protocols (spec #4144, ticket #4175).
+import { Agent } from "node:http";
+import { isIP } from "node:net";
 import { CheerioCrawler, Configuration, log } from "@crawlee/cheerio";
-import {
-  buildDeliveryTiming,
-  isDisallowed,
-  parseDisallowRules,
-  runAdapterCli,
-} from "../../scaffolds/node/runtime.mjs";
+import { gotScraping, RobotsTxtFile } from "@crawlee/utils";
+import { buildDeliveryTiming, runAdapterCli } from "../../scaffolds/node/runtime.mjs";
 
 log.setLevel(log.LEVELS.OFF);
 
@@ -56,6 +54,7 @@ function extractHandledFields($) {
 async function runTrial(spec) {
   const started = performance.now();
   const isHandled = spec.scenario === "handled";
+  const isExtraction = spec.scenario === "extraction" || spec.extract_main_content;
   const targetPages = Math.max(1, Number(spec.expected_pages || 1));
   const concurrency = Math.max(1, Number(spec.concurrency || 4));
   const respectRobots = Boolean(spec.respect_robots);
@@ -64,90 +63,121 @@ async function runTrial(spec) {
   const seen = new Set();
   let firstResultMs = null;
   let lastConsumedMs = null;
+  let handlerCalls = 0;
 
-  async function allowedByRobots(rawUrl) {
-    if (!respectRobots) return true;
-    const parsed = new URL(rawUrl);
-    if (!robotsCache.has(parsed.host)) {
-      const resp = await fetch(`${parsed.protocol}//${parsed.host}/robots.txt`);
-      const text = resp.ok ? await resp.text() : "";
-      robotsCache.set(parsed.host, resp.ok ? parseDisallowRules(text) : []);
+  const seed = new URL(spec.seed_url);
+  const peer = new URL(`http://${spec.proving_ground_addr}`);
+  const address = peer.hostname.replace(/^\[|\]$/g, "");
+  const family = isIP(address);
+  if (!family || peer.port !== seed.port) throw new Error("Invalid Proving ground address");
+  function dnsLookup(_hostname, options, callback) {
+    if (options.all) callback(null, [{ address, family }]);
+    else callback(null, address, family);
+  }
+  const timeoutMs = Math.max(1, Number(spec.timeout_ms || 30000));
+  // The warm driver survives a trial. Its HTTP connections must not.
+  const http = new Agent({ keepAlive: true });
+  let failure = null;
+  let attempts = 0;
+
+  async function loadRules(origin) {
+    const url = `${origin}/robots.txt`;
+    const response = await gotScraping({
+      url,
+      agent: { http },
+      dnsLookup,
+      retry: { limit: 0 },
+      throwHttpErrors: false,
+      timeout: { request: timeoutMs },
+    });
+    const { statusCode } = response;
+    if (statusCode === 429 || statusCode >= 500) {
+      throw new Error(`${url} returned HTTP ${statusCode}`);
     }
-    return !isDisallowed(parsed.pathname, robotsCache.get(parsed.host));
+    return RobotsTxtFile.from(url, statusCode < 400 ? response.body : "");
+  }
+
+  class TrialCrawler extends CheerioCrawler {
+    // Crawlee calls this hook in the bounded worker before navigation.
+    // Share the in-flight read as well as the parsed per-origin policy.
+    async getRobotsTxtFileForUrl(url) {
+      if (!respectRobots) return undefined;
+      const { origin } = new URL(url);
+      if (!robotsCache.has(origin)) robotsCache.set(origin, loadRules(origin));
+      return robotsCache.get(origin);
+    }
   }
 
   const config = new Configuration({ persistStorage: false });
-  const crawler = new CheerioCrawler(
+  const crawler = new TrialCrawler(
     {
       minConcurrency: concurrency,
       maxConcurrency: concurrency,
       autoscaledPoolOptions: { desiredConcurrency: concurrency },
-      maxRequestsPerCrawl: targetPages * 3,
+      respectRobotsTxtFile: respectRobots,
+      navigationTimeoutSecs: timeoutMs / 1000,
+      requestHandlerTimeoutSecs: timeoutMs / 1000,
+      additionalHttpErrorStatusCodes: [429],
+      preNavigationHooks: [
+        async (_context, options) => {
+          options.agent = { http };
+          options.dnsLookup = dnsLookup;
+          options.retry = { limit: 0 };
+          // A queue limit would count blocked URLs against the page budget.
+          if (++attempts > targetPages) throw new Error("Page request budget exceeded");
+        },
+      ],
       useSessionPool: false,
       retryOnBlocked: false,
       maxRequestRetries: 0,
+      async failedRequestHandler({ request }, error) {
+        failure ??= `${request.url}: ${error.message}`;
+      },
       async requestHandler({ request, $, body, enqueueLinks, response }) {
+        if (isHandled) handlerCalls++;
         const status = response?.statusCode ?? 200;
         const url = request.loadedUrl ?? request.url;
-        if ((status === 200 || status >= 400) && items.length < targetPages) {
+        if (
+          (status === 200 || (status >= 400 && status < 500 && status !== 429)) &&
+          !seen.has(url)
+        ) {
           seen.add(request.url);
           seen.add(url);
+          const fields = isHandled && status === 200 ? extractHandledFields($) : undefined;
+          const item = {
+            url,
+            status,
+            bytes: Buffer.byteLength(body ?? ""),
+          };
+          if (fields) {
+            item.format = "fields";
+            item.fields = fields;
+            item.title = fields.title;
+          } else if (isExtraction && status === 200) {
+            item.format = "text";
+            item.title = collapseWhitespace($("title").first().text());
+            item.main_text = $("article.item > p")
+              .toArray()
+              .map((el) => collapseWhitespace($(el).text()))
+              .filter(Boolean)
+              .join("\n\n");
+          }
+          items.push(item);
           const nowMs = performance.now() - started;
           if (firstResultMs === null) firstResultMs = nowMs;
           lastConsumedMs = nowMs;
-          const fields = isHandled && status === 200 ? extractHandledFields($) : undefined;
-          const title = isHandled
-            ? typeof fields?.title === "string"
-              ? fields.title
-              : undefined
-            : spec.extract_main_content
-              ? $("title").first().text().replace(/\s+/g, " ").trim() || undefined
-              : undefined;
-          const mainText = spec.extract_main_content
-            ? $("article, main").first().text().replace(/\s+/g, " ").trim()
-            : undefined;
-          items.push({
-            url,
-            status,
-            title,
-            main_text: mainText,
-            ...(isHandled
-              ? { format: "fields", fields }
-              : spec.extract_main_content
-                ? { format: "text" }
-                : {}),
-            bytes: Buffer.byteLength(body ?? ""),
-          });
         }
-        if (items.length < targetPages) {
-          if (respectRobots) {
-            const candidateHosts = new Set();
-            $("a[href]").each((_, el) => {
-              const href = $(el).attr("href");
-              if (!href) return;
-              try {
-                const resolved = new URL(href, url);
-                if (resolved.protocol === "http:" || resolved.protocol === "https:") {
-                  candidateHosts.add(`${resolved.protocol}//${resolved.host}`);
-                }
-              } catch {
-                // ignore malformed hrefs
-              }
-            });
-            for (const origin of candidateHosts) {
-              await allowedByRobots(`${origin}/`);
-            }
-          }
-          const strategy = spec.scenario === "polite" ? "all" : "same-hostname";
+        if (status === 200 && items.length < targetPages) {
           await enqueueLinks({
-            strategy,
+            strategy: spec.scenario === "polite" ? "all" : "same-hostname",
+            // At enqueue time Crawlee would apply the referring page's
+            // policy to every link. Its worker checks each destination.
+            respectRobotsTxtFile: false,
             transformRequestFunction: (req) => {
               if (seen.has(req.url)) return false;
-              if (respectRobots) {
-                const parsed = new URL(req.url);
-                const rules = robotsCache.get(parsed.host) ?? [];
-                if (isDisallowed(parsed.pathname, rules)) return false;
-              }
+              const next = new URL(req.url);
+              if (next.protocol !== seed.protocol || next.port !== seed.port) return false;
+              if (spec.scenario === "polite" && !next.hostname.endsWith(".localhost")) return false;
               return req;
             },
           });
@@ -157,18 +187,26 @@ async function runTrial(spec) {
     config,
   );
 
-  if (await allowedByRobots(spec.seed_url)) {
+  try {
     await crawler.run([spec.seed_url]);
+  } catch (error) {
+    failure ??= String(error);
+  } finally {
+    try {
+      await crawler.teardown();
+    } finally {
+      http.destroy();
+    }
   }
-  await crawler.teardown();
 
   const closeCompletedMs = performance.now() - started;
-  const ok = items.length >= targetPages;
+  const ok = !failure && items.length === targetPages;
   return {
     ok,
-    error: ok ? null : `Crawlee JS fetched ${items.length}/${targetPages} pages`,
+    error: ok ? null : (failure ?? `Crawlee JS fetched ${items.length}/${targetPages} pages`),
     pages_fetched: items.length,
     items,
+    ...(isHandled ? { handler_calls: handlerCalls } : {}),
     browser_launched: false,
     elapsed_ms: closeCompletedMs,
     delivery_timing: buildDeliveryTiming({

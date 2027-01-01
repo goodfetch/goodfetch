@@ -20,28 +20,28 @@ allocator = "v8"
 row_class = "main"
 pgo = "none"
 symbol_ordering = false
-notes = "Unmodified pinned full self-hosted Firecrawl multi-service container pod (apps/api + Redis + nuq-postgres + playwright-service + RabbitMQ, AGPL-3.0) with full pod sum(PSS) and monotonic CPU accounting; explicitly distinct from standalone zero-DB Rust firecrawl-local."
+notes = "Self-hosted API, Redis, nuq-postgres and RabbitMQ. Rendering also starts playwright-service. One HTTP client handles per-origin robots rules and extracts article paragraphs from rawHtml."
 
 [profiles.base_matched]
 allocator = "v8"
 row_class = "main"
 pgo = "none"
 symbol_ordering = false
-notes = "Unmodified pinned full self-hosted Firecrawl multi-service container pod (AGPL-3.0) with matched HTTP/robots/rendered guarantees and full 5-container pod telemetry."
+notes = "Self-hosted HTTP workers run without a browser. Rendered work uses the Playwright service and reports observed viewport and sandbox settings."
 
 [profiles.peak_default]
 allocator = "v8"
 row_class = "main"
 pgo = "none"
 symbol_ordering = false
-notes = "Unmodified pinned full self-hosted Firecrawl multi-service container pod with default worker configuration."
+notes = "Self-hosted API, Redis, nuq-postgres and RabbitMQ with one NUQ worker. Only rendered jobs start playwright-service."
 
 [profiles.peak_matched]
 allocator = "v8"
 row_class = "main"
 pgo = "none"
 symbol_ordering = false
-notes = "Unmodified pinned full self-hosted Firecrawl multi-service container pod tuned for matched guarantees."
+notes = "Self-hosted API, Redis, nuq-postgres and RabbitMQ with one NUQ worker. HTTP jobs use fetch. Only rendered jobs start playwright-service."
 
 [container]
 deployment_shape = "self-hosted-multi-service-pod"
@@ -104,7 +104,9 @@ role = "sidecar"
 image = "ghcr.io/firecrawl/playwright-service@sha256:227ce3d8059173925a5a0697c63a1e947662cca934a609151651f578774edd5d"
 image_digest = "sha256:227ce3d8059173925a5a0697c63a1e947662cca934a609151651f578774edd5d"
 executable = "node"
-required = true
+# Required and charged only by the rendered deployment. The HTTP service
+# must not have a browser engine available.
+required = false
 
 [container.services.effective_options]
 ALLOW_LOCAL_WEBHOOKS = "true"
@@ -123,18 +125,22 @@ RABBITMQ_NODE_IP_ADDRESS = "127.0.0.1"
 
 [scenarios.raw]
 supported = true
+max_concurrency = 1
 guarantees = ["no-browser-on-http"]
 
 [scenarios.polite]
 supported = true
+max_concurrency = 1
 guarantees = ["respects-robots-txt", "no-browser-on-http"]
 
 [scenarios.extraction]
 supported = true
+max_concurrency = 1
 guarantees = ["no-browser-on-http", "extracts-main-content"]
 
 [scenarios.rendered]
 supported = true
+max_concurrency = 1
 guarantees = ["executes-java-script"]
 
 [scenarios.browser]

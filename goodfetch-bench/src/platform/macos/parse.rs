@@ -6,9 +6,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::platform::accumulate_ram_gb_seconds;
+use crate::platform::memory::SampledMemory;
 use crate::types::{
-    CoreIsolationMode, CpuUsage, HostCapabilities, HostError, MemorySample, Metric, MissingReason,
+    CoreIsolationMode, CpuUsage, HostCapabilities, HostError, Metric, MissingReason,
     OptionalCapabilities, OptionalCapabilityState, PageCacheMode, ProcessTreeUsage, ThermalState,
 };
 
@@ -92,9 +92,7 @@ pub fn aggregate_tree_rusage(
 #[derive(Clone, Debug, Default)]
 pub struct MacOsTreeAccumulator {
     per_pid: BTreeMap<u32, MacOsRusageSample>,
-    peak_footprint_bytes: u64,
-    ram_gb_seconds: f64,
-    memory_samples: u64,
+    memory: SampledMemory,
     max_processes: u32,
 }
 
@@ -120,12 +118,9 @@ impl MacOsTreeAccumulator {
             .max_processes
             .max(u32::try_from(live_pids.len()).unwrap_or(u32::MAX));
 
-        let (_, simultaneous_fp) = aggregate_tree_rusage(&self.per_pid, live_pids);
-        if simultaneous_fp > 0 {
-            self.peak_footprint_bytes = self.peak_footprint_bytes.max(simultaneous_fp);
-            self.ram_gb_seconds += accumulate_ram_gb_seconds(simultaneous_fp, dt);
-            self.memory_samples = self.memory_samples.saturating_add(1);
-        }
+        // CPU counters are cumulative, footprint is a snapshot of this tick.
+        self.memory
+            .record(super::current_footprint(live_pids, samples), dt);
     }
 
     /// Finalizes tagged [`ProcessTreeUsage`] using peak simultaneous
@@ -138,36 +133,12 @@ impl MacOsTreeAccumulator {
         } else {
             Metric::Measured(cpu_raw)
         };
-        let phys_footprint_bytes = if self.memory_samples > 0 {
-            Metric::Measured(self.peak_footprint_bytes)
-        } else {
-            Metric::Missing(MissingReason::NoSamplesCollected {})
-        };
-        let peak_memory_bytes = phys_footprint_bytes.clone();
-        let ram_gb_seconds = if self.memory_samples > 0 {
-            Metric::Measured(self.ram_gb_seconds)
-        } else {
-            Metric::Missing(MissingReason::NoSamplesCollected {})
-        };
-        ProcessTreeUsage {
-            cpu,
-            peak_memory_bytes,
-            ram_gb_seconds,
-            memory_samples: self.memory_samples,
-            memory_sample: MemorySample {
-                sum_pss_bytes: Metric::Unsupported,
-                sum_uss_bytes: Metric::Unsupported,
-                rss_anon_bytes: Metric::Unsupported,
-                cgroup_working_set_bytes: Metric::Unsupported,
-                cgroup_peak_bytes: Metric::Unsupported,
-                phys_footprint_bytes,
-                private_working_set_bytes: Metric::Unsupported,
-                max_rss_bytes: Metric::NotApplicable,
-                idle_memory_bytes: Metric::NotApplicable,
-            },
-            processes_observed: self.max_processes.max(1),
-            wall_seconds,
-        }
+        super::macos_usage(cpu, &self.memory, self.max_processes, wall_seconds)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn include_until_exit(&mut self, wall_seconds: f64) {
+        self.memory.include_until_exit(wall_seconds);
     }
 }
 

@@ -1276,6 +1276,7 @@ mod tests {
             )
             .expect("worker output written");
             Ok(WorkloadRun {
+                launch_unix_micros: None,
                 termination: RunTermination::Exited { code: Some(0) },
                 usage: ProcessTreeUsage {
                     cpu: Metric::Measured(CpuUsage {

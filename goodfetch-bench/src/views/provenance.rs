@@ -62,6 +62,10 @@ pub fn is_spider_http_workload(family: &str) -> bool {
 type CacheStatePair = (Option<PageCacheMode>, Option<DocumentCacheState>);
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct SpiderGuaranteeScope<'a> {
+    campaign: &'a str,
+    version: &'a str,
+    commit: &'a str,
+    network_profile: crate::types::NetworkLatencyProfile,
     family: &'a str,
     guarantee_axis: GuaranteeAxis,
     lifecycle: LifecycleKind,
@@ -156,6 +160,10 @@ impl<'a> AuditAccumulator<'a> {
             let entry = self
                 .spider_http_allocators
                 .entry(SpiderGuaranteeScope {
+                    campaign: &rec.key.campaign,
+                    version: &rec.key.product_version,
+                    commit: &rec.key.commit,
+                    network_profile: rec.network_profile,
                     family: rec.family.as_str(),
                     guarantee_axis: rec.key.guarantee_axis,
                     lifecycle: rec.lifecycle,
@@ -192,6 +200,17 @@ impl<'a> AuditAccumulator<'a> {
             return;
         };
 
+        if execution_class.publishable() && prov.execution_class != Some(execution_class) {
+            self.push_violation(
+                ProvenanceViolationKind::ExecutionClass,
+                rec.key.arm.clone(),
+                rec.family.clone(),
+                format!(
+                    "arm `{}` does not prove strict-exclusive acquisition",
+                    rec.key.arm
+                ),
+            );
+        }
         self.check_binary_identity(rec, base_arm, first_party, prov);
         self.check_executable_cache(rec, prov);
         let join_key = rec.planned_block_join_key();
@@ -418,6 +437,9 @@ impl<'a> AuditAccumulator<'a> {
         prov: &TrialProvenance,
         join_key: &PlannedBlockJoinKey,
     ) {
+        if rec.failed_before_browser_launch() {
+            return;
+        }
         let observed_sb = prov
             .observed_browser_sandbox
             .clone()
@@ -517,7 +539,8 @@ impl<'a> AuditAccumulator<'a> {
             } else if let Some(cpu) = rec
                 .usage
                 .cpu
-                .copied_value()
+                .measured_value()
+                .copied()
                 .map(crate::types::CpuUsage::total_seconds)
                 && cs.extra_cpu_seconds.is_finite()
                 && cs.extra_cpu_seconds > 0.0
@@ -719,7 +742,7 @@ pub fn audit_trials_provenance(
 ) -> ProvenanceAudit {
     let active: Vec<&Layer3TrialRecord> = trials
         .iter()
-        .filter(|r| r.is_active() && !r.is_descriptive_site_ledger())
+        .filter(|r| r.is_active() && !r.is_descriptive())
         .collect();
 
     let mut acc = AuditAccumulator::new();
@@ -728,7 +751,8 @@ pub fn audit_trials_provenance(
     }
     acc.finalize_cross_arm_checks();
 
-    let claim_eligible = execution_class.publishable() && acc.violations.is_empty();
+    let claim_eligible =
+        !active.is_empty() && execution_class.publishable() && acc.violations.is_empty();
     let publishable = execution_class.publishable() && claim_eligible;
     let preserved_exploratory_trials = if execution_class == ExecutionClass::DevIsolated {
         active.len()

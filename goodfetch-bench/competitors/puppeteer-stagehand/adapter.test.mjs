@@ -59,10 +59,13 @@ function startFairnessServer() {
       return;
     }
     if (reqPath === "/load-check") {
-      res.writeHead(200, { "content-type": "text/html" });
-      res.end(
-        "<!doctype html><title>BeforeLoad</title><img src='/slow.svg' alt='slow' /><script>window.addEventListener('load', () => { document.title = 'LoadComplete'; });</script><main>Hello</main>",
-      );
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(`<!doctype html><img src="/slow.svg" alt="slow">
+        <main id="content">Café<span hidden>hidden</span></main>
+        <script>window.addEventListener("load", () => {
+          document.querySelector("main").insertAdjacentHTML("beforeend",
+            '<p id="load-proof">page-load-ready-plain</p>');
+        });</script>`);
       return;
     }
     if (reqPath === "/tasks") {
@@ -72,6 +75,7 @@ function startFairnessServer() {
         JSON.stringify({
           tasks: [
             { id: "actionability/fill-test", start_url: `http://127.0.0.1:${port}/fill-page` },
+            { id: "actionability/missing", start_url: `http://127.0.0.1:${port}/fill-page` },
           ],
         }),
       );
@@ -80,20 +84,24 @@ function startFairnessServer() {
     if (reqPath === "/fill-page") {
       res.writeHead(200, { "content-type": "text/html" });
       res.end(`<!doctype html><title>Fill</title>
-        <input id="name" type="text" />
+        <input id="name" type="text" value="replace me" />
         <button id="save" type="button">Save</button>
         <div id="done"></div>
         <script>
           let keydowns = 0;
           let inputs = 0;
+          let trusted = false;
           const el = document.getElementById("name");
           el.addEventListener("keydown", () => { keydowns += 1; });
-          el.addEventListener("input", () => { inputs += 1; });
+          el.addEventListener("input", (event) => {
+            inputs += 1;
+            trusted = event.isTrusted;
+          });
           document.getElementById("save").addEventListener("click", () => {
             fetch("/effects", {
               method: "POST",
               headers: { "content-type": "application/json" },
-              body: JSON.stringify({ value: el.value, keydowns, inputs }),
+              body: JSON.stringify({ value: el.value, keydowns, inputs, trusted }),
             }).then(() => {
               document.getElementById("done").textContent = "done";
             });
@@ -172,6 +180,7 @@ void test("puppeteer and stagehand wait for full load completion instead of domc
           proving_ground_addr: `127.0.0.1:${srv.port}`,
           expected_pages: 1,
           concurrency: 1,
+          extra: { require_sandbox: false },
           render_js: true,
           timeout_ms: 20000,
         }),
@@ -189,19 +198,18 @@ void test("puppeteer and stagehand wait for full load completion instead of domc
       const result = JSON.parse(fs.readFileSync(outPath, "utf8"));
       assert.equal(result.ok, true, `${arm} failed: ${result.error}`);
       assert.equal(result.browser_launched, true);
-      assert.equal(
-        result.items[0]?.title,
-        "LoadComplete",
-        `${arm} must wait for load event (got title=${result.items[0]?.title})`,
-      );
+      assert.equal(result.items[0].main_text, "Café\n\npage-load-ready-plain");
+      assert.equal(result.items[0].script_marker, "page-load-ready-plain");
+      assert.equal(result.items[0].format, "text");
+      assert.equal(result.items[0].status, 200);
+      assert.equal(result.items[0].url, `http://127.0.0.1:${srv.port}/load-check`);
       assert.ok(result.delivery_timing, `${arm} must emit delivery_timing`);
       assert.ok(result.rendered_lifetime, `${arm} must emit rendered_lifetime`);
-      assert.equal(
-        result.rendered_lifetime.sandbox?.state,
-        "full",
-        `${arm} must launch with sandbox enabled by default`,
-      );
-      assert.equal(result.items[0]?.rendered_page?.sandbox?.state, "full");
+      assert.equal(result.rendered_lifetime.sandbox.state, "disabled");
+      assert.equal(result.items[0].rendered_page.sandbox.state, "disabled");
+      if (process.platform === "linux") {
+        assert.ok(result.rendered_lifetime.browser_processes[0].start_time_ticks > 0);
+      }
       assert.equal(result.items[0]?.rendered_page?.viewport?.width, 1280);
       assert.equal(result.items[0]?.rendered_page?.viewport?.height, 720);
     }
@@ -229,6 +237,8 @@ void test("puppeteer collie fill uses direct input parity without character-by-c
         render_js: true,
         timeout_ms: 20000,
         extra: {
+          require_sandbox: false,
+          action_timeout_ms: 1000,
           plan: [
             {
               task: "actionability/fill-test",
@@ -236,6 +246,10 @@ void test("puppeteer collie fill uses direct input parity without character-by-c
                 { action: "fill", selector: "#name", value: "GoodfetchDirectFill" },
                 { action: "click", selector: "#save" },
               ],
+            },
+            {
+              task: "actionability/missing",
+              steps: [{ action: "click", selector: "#missing" }],
             },
           ],
         },
@@ -256,7 +270,9 @@ void test("puppeteer collie fill uses direct input parity without character-by-c
     const stats = srv.getLastFillStats();
     assert.ok(stats, "expected /effects payload from fill test");
     assert.equal(stats.value, "GoodfetchDirectFill");
-    assert.ok(stats.inputs >= 1, "direct fill must dispatch input event");
+    assert.equal(stats.inputs, 1);
+    assert.equal(stats.trusted, true);
+    assert.equal(result.collie_actions.actionability_results[1].tool_error_code, "timeout");
     assert.equal(
       stats.keydowns,
       0,

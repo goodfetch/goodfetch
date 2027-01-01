@@ -7,12 +7,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::mpsc::{self, RecvTimeoutError};
+
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use super::LinuxTrialMemory;
 use super::parse::{
     CgroupCpuStat, ProcPidCpuTicks, format_allowed_cpus, parse_cgroup_v2_path, parse_cpu_stat,
-    parse_proc_pid_stat_cpu_ticks, parse_psi_some_metrics, parse_smaps_rollup,
+    parse_proc_pid_stat_cpu_ticks, parse_psi_some_metrics,
 };
 use super::proc_metrics::{
     accounting_ticks_per_second, is_zombie, parse_linux_proc_stat_start_time,
@@ -21,14 +22,14 @@ use super::psi::{
     BASELINE_ADVANCE_MIN_INTERVAL, MidBlockPsiStateLock, record_sut_scope_completion,
     refresh_sliding_psi_snapshot,
 };
-use super::{
-    ConmonContainerTracker, LinuxSmapsAggregate, collect_proc_children_in_root,
-    compute_cgroup_working_set_bytes, parse_cgroup_memory_stat_inactive_file,
+use super::{ConmonContainerTracker, collect_proc_children_in_root};
+use crate::competitor::LifecycleKind;
+use crate::platform::timing::{ColdClock, Finish};
+use crate::platform::unix::{
+    is_pid_alive, isolate_process_group, send_sigkill, wait_for_exit, workload_pid,
 };
-use crate::platform::accumulate_ram_gb_seconds;
-use crate::platform::unix::{is_pid_alive, isolate_process_group, send_sigkill, workload_pid};
 use crate::types::{
-    CommandSpec, CpuUsage, HostError, MemorySample, Metric, MissingReason, OptionalCapabilityState,
+    CommandSpec, CpuUsage, HostError, Metric, MissingReason, OptionalCapabilityState,
     ProcessTreeUsage, RunTermination, WorkloadRun,
 };
 
@@ -38,17 +39,7 @@ struct SampleAccumulator {
     saw_cgroup_cpu: bool,
     per_pid_cpu: BTreeMap<u32, ProcPidCpuTicks>,
     root_pid: u32,
-    has_cgroup: bool,
-    peak_memory_bytes: Option<u64>,
-    cgroup_peak_bytes: Option<u64>,
-    cgroup_working_set_bytes: Option<u64>,
-    ram_gb_seconds: f64,
-    memory_samples: u64,
-    peak_pss_bytes: Option<u64>,
-    peak_uss_bytes: Option<u64>,
-    peak_anon_bytes: Option<u64>,
-    smaps_denied: bool,
-    smaps_partial_reason: Option<String>,
+    memory: LinuxTrialMemory,
     max_processes: u32,
     max_cgroup_cpu_psi_total: u64,
     max_cgroup_io_psi_total: u64,
@@ -67,65 +58,8 @@ impl SampleAccumulator {
             Metric::Missing(MissingReason::ProcessExitedBeforeSample {})
         };
 
-        let wrap_smaps = |val: Option<u64>| match (val, &self.smaps_partial_reason) {
-            (Some(v), Some(reason)) => Metric::Partial {
-                value: v,
-                reason: reason.clone(),
-            },
-            (Some(v), None) => Metric::Measured(v),
-            (None, _) if self.smaps_denied => Metric::Denied,
-            (None, _) => Metric::Missing(MissingReason::ProcessExitedBeforeSample {}),
-        };
-
-        let cgroup_metric = |val: Option<u64>| {
-            if self.has_cgroup {
-                val.map_or(
-                    Metric::Missing(MissingReason::ProcessExitedBeforeSample {}),
-                    Metric::Measured,
-                )
-            } else {
-                Metric::Unsupported
-            }
-        };
-
-        let memory_sample = MemorySample {
-            sum_pss_bytes: wrap_smaps(self.peak_pss_bytes),
-            sum_uss_bytes: wrap_smaps(self.peak_uss_bytes),
-            rss_anon_bytes: wrap_smaps(self.peak_anon_bytes),
-            cgroup_working_set_bytes: cgroup_metric(self.cgroup_working_set_bytes),
-            cgroup_peak_bytes: cgroup_metric(self.cgroup_peak_bytes),
-            phys_footprint_bytes: Metric::Unsupported,
-            private_working_set_bytes: Metric::Unsupported,
-            max_rss_bytes: Metric::NotApplicable,
-            idle_memory_bytes: Metric::NotApplicable,
-        };
-
-        let peak_memory_bytes = self.peak_memory_bytes.map_or(
-            if self.smaps_denied && !self.has_cgroup {
-                Metric::Denied
-            } else {
-                Metric::Missing(MissingReason::NoSamplesCollected {})
-            },
-            Metric::Measured,
-        );
-
-        let ram_gb_seconds = if self.memory_samples > 0 {
-            Metric::Measured(self.ram_gb_seconds)
-        } else if self.smaps_denied && !self.has_cgroup {
-            Metric::Denied
-        } else {
-            Metric::Missing(MissingReason::NoSamplesCollected {})
-        };
-
-        ProcessTreeUsage {
-            cpu,
-            peak_memory_bytes,
-            ram_gb_seconds,
-            memory_samples: self.memory_samples,
-            memory_sample,
-            processes_observed: self.max_processes.max(1),
-            wall_seconds,
-        }
+        self.memory
+            .into_usage(LifecycleKind::Cold, cpu, self.max_processes, wall_seconds)
     }
 }
 
@@ -533,36 +467,6 @@ fn poll_child_exited_unreaped(root_pid: u32) -> Result<ChildExitPoll, std::io::E
     }
 }
 
-#[expect(
-    unsafe_code,
-    reason = "blocking process-exit wait without reaping requires libc::waitid(P_PID, WEXITED | WNOWAIT) (STYLE.md)"
-)]
-fn wait_for_child_blocking(root_pid: u32) -> Result<Instant, std::io::Error> {
-    let id = libc::id_t::from(root_pid);
-    loop {
-        // SAFETY: zeroed `siginfo_t` is valid for `waitid` output.
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        // SAFETY: `WNOWAIT` blocks until `root_pid` exits without reaping it so
-        // the parent reads final cgroup/proc counters before calling `child.wait()`.
-        let rc = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                id,
-                &raw mut info,
-                libc::WEXITED | libc::WNOWAIT,
-            )
-        };
-        if rc == 0 {
-            return Ok(Instant::now());
-        }
-        let err = std::io::Error::last_os_error();
-        if err.kind() == std::io::ErrorKind::Interrupted {
-            continue;
-        }
-        return Err(err);
-    }
-}
-
 struct ContainedLaunch {
     child: Child,
     cgroup_dir: Option<PathBuf>,
@@ -622,9 +526,9 @@ pub(super) fn run_in_rootless_cgroup(
         .map_or(0, |d| d.as_nanos());
     let leaf_name = format!("goodfetch-bench-{}-{stamp}", std::process::id());
     let unit_name = format!("{leaf_name}.scope");
-    let launch = launch_contained_child(spec, &leaf_name, &unit_name)?;
-
-    let started = Instant::now();
+    let (clock, launch) = ColdClock::launch(spec.timeout, spec.sample_interval, || {
+        launch_contained_child(spec, &leaf_name, &unit_name)
+    })?;
     let root_pid = launch.child.id();
     let mut guard = ScopeGuard {
         child: launch.child,
@@ -637,94 +541,57 @@ pub(super) fn run_in_rootless_cgroup(
         root_state: RootChildState::Running,
     };
 
-    let deadline = started + spec.timeout;
-    let sample_interval = spec
-        .sample_interval
-        .clamp(Duration::from_millis(5), Duration::from_millis(250));
-    let mut last_tick = started;
-    let mut last_psi_refresh = started;
+    let mut last_psi_refresh = Duration::ZERO;
     let mut acc = SampleAccumulator {
         root_pid,
-        has_cgroup: guard.cgroup_dir.is_some(),
         ..SampleAccumulator::default()
     };
-
-    // Decouple wall-clock exit detection (blocking `waitid(WNOWAIT)` on a
-    // dedicated waiter thread) from the periodic memory-sampler loop so
-    // sub-25ms workloads are never quantized to `sample_interval` (#4697).
-    let (wait_tx, wait_rx) = mpsc::sync_channel::<Result<Instant, std::io::Error>>(1);
-    let mut wait_result: Option<Result<Instant, std::io::Error>> = None;
-    let mut timed_out = false;
-
-    std::thread::scope(|scope| {
-        scope.spawn(move || {
-            let _ = wait_tx.send(wait_for_child_blocking(root_pid));
-        });
-
-        loop {
-            guard.refresh_scope_cgroup();
-            let now = Instant::now();
-            let dt = now.saturating_duration_since(last_tick).as_secs_f64();
-            last_tick = now;
-            sample_linux_tree(&mut guard, dt, &mut acc);
-            if now.saturating_duration_since(last_psi_refresh) >= BASELINE_ADVANCE_MIN_INTERVAL {
-                last_psi_refresh = now;
-                acc.conmon_containers.flush_exited(|dir, cpu, io| {
-                    record_sut_scope_completion(
-                        psi_state,
-                        Some(dir),
-                        guard.use_systemd_scope,
-                        cpu,
-                        io,
-                    );
-                });
-                refresh_sliding_psi_snapshot(psi_state);
-            }
-
-            let now = Instant::now();
-            if now >= deadline {
-                timed_out = true;
-                guard.send_kill_signals();
-                break;
-            }
-            let sleep_for = sample_interval.min(deadline.saturating_duration_since(now));
-            match wait_rx.recv_timeout(sleep_for) {
-                Ok(res) => {
-                    wait_result = Some(res);
-                    break;
+    let launch_unix_micros = clock.launch_unix_micros;
+    let finish = clock
+        .observe(
+            &mut guard,
+            move || wait_for_exit(root_pid),
+            |guard, elapsed, dt| {
+                guard.refresh_scope_cgroup();
+                sample_linux_tree(guard, dt, &mut acc);
+                if elapsed.saturating_sub(last_psi_refresh) >= BASELINE_ADVANCE_MIN_INTERVAL {
+                    last_psi_refresh = elapsed;
+                    acc.conmon_containers.flush_exited(|dir, cpu, io| {
+                        record_sut_scope_completion(
+                            psi_state,
+                            Some(dir),
+                            guard.use_systemd_scope,
+                            cpu,
+                            io,
+                        );
+                    });
+                    refresh_sliding_psi_snapshot(psi_state);
                 }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => break,
-            }
-        }
-    });
-
-    finalize_linux_run(
-        &mut guard,
-        &mut acc,
-        started,
-        timed_out,
-        wait_result,
-        psi_state,
-    )
+            },
+            ScopeGuard::send_kill_signals,
+        )
+        .map_err(|source| HostError::Io {
+            context: "waiting for workload exit status via waitid".to_owned(),
+            source,
+        })?;
+    finalize_linux_run(&mut guard, &mut acc, finish, launch_unix_micros, psi_state)
 }
 
 fn finalize_linux_run(
     guard: &mut ScopeGuard,
     acc: &mut SampleAccumulator,
-    started: Instant,
-    timed_out: bool,
-    wait_result: Option<Result<Instant, std::io::Error>>,
+    finish: Finish,
+    launch_unix_micros: Option<u64>,
     psi_state: &MidBlockPsiStateLock,
 ) -> Result<WorkloadRun, HostError> {
     // Retry scope discovery right before reaping (`waitid(WNOWAIT)` keeps
     // `/proc/<root_pid>/cgroup` readable even for fast `<25ms` runs).
     guard.refresh_scope_cgroup();
 
-    if timed_out {
+    if let Finish::TimedOut(elapsed) = finish {
         let surviving_children = guard.terminate_tree();
         read_final_cgroup_counters(guard, acc);
-        let wall_seconds = started.elapsed().as_secs_f64();
+        let wall_seconds = elapsed.as_secs_f64();
         record_sut_scope_completion(
             psi_state,
             guard.cgroup_dir.as_deref(),
@@ -736,28 +603,14 @@ fn finalize_linux_run(
             record_sut_scope_completion(psi_state, Some(dir), guard.use_systemd_scope, cpu, io);
         });
         return Ok(WorkloadRun {
+            launch_unix_micros,
             termination: RunTermination::TimedOut,
             usage: std::mem::take(acc).into_usage(wall_seconds),
             surviving_children,
         });
     }
 
-    let finished_at = match wait_result {
-        Some(Ok(ts)) => {
-            guard.mark_exited_unreaped();
-            ts
-        }
-        Some(Err(source)) => {
-            return Err(HostError::Io {
-                context: "waiting for workload exit status via waitid".to_owned(),
-                source,
-            });
-        }
-        None => {
-            guard.wait_until_root_exited_unreaped(Instant::now() + SETTLE_TIMEOUT);
-            Instant::now()
-        }
-    };
+    guard.mark_exited_unreaped();
 
     let root_pid = acc.root_pid;
     if let Ok(raw) = std::fs::read_to_string(format!("/proc/{root_pid}/stat"))
@@ -784,7 +637,8 @@ fn finalize_linux_run(
         source,
     })?;
     read_final_cgroup_counters(guard, acc);
-    let wall_seconds = finished_at.saturating_duration_since(started).as_secs_f64();
+    let wall_seconds = finish.elapsed().as_secs_f64();
+    acc.memory.include_until_exit(wall_seconds);
     record_sut_scope_completion(
         psi_state,
         guard.cgroup_dir.as_deref(),
@@ -796,6 +650,7 @@ fn finalize_linux_run(
         record_sut_scope_completion(psi_state, Some(dir), guard.use_systemd_scope, cpu, io);
     });
     Ok(WorkloadRun {
+        launch_unix_micros,
         termination: RunTermination::Exited {
             code: status.code(),
         },
@@ -806,7 +661,6 @@ fn finalize_linux_run(
 
 fn read_final_cgroup_counters(guard: &ScopeGuard, acc: &mut SampleAccumulator) {
     if let Some(cg) = &guard.cgroup_dir {
-        acc.has_cgroup = true;
         if let Ok(raw) = std::fs::read_to_string(cg.join("cpu.stat")) {
             let parsed = parse_cpu_stat(&raw);
             acc.saw_cgroup_cpu = true;
@@ -814,12 +668,7 @@ fn read_final_cgroup_counters(guard: &ScopeGuard, acc: &mut SampleAccumulator) {
                 acc.cpu_stat = parsed;
             }
         }
-        if let Ok(raw) = std::fs::read_to_string(cg.join("memory.peak"))
-            && let Ok(peak) = raw.trim().parse::<u64>()
-        {
-            acc.cgroup_peak_bytes = Some(acc.cgroup_peak_bytes.map_or(peak, |p| p.max(peak)));
-            acc.peak_memory_bytes = Some(acc.peak_memory_bytes.map_or(peak, |p| p.max(peak)));
-        }
+        acc.memory.sample_cgroup_peak(cg);
         if let Ok(raw) = std::fs::read_to_string(cg.join("cpu.pressure"))
             && let Some(m) = parse_psi_some_metrics(&raw)
         {
@@ -836,18 +685,6 @@ fn read_final_cgroup_counters(guard: &ScopeGuard, acc: &mut SampleAccumulator) {
 
 fn sample_linux_tree(guard: &mut ScopeGuard, dt: f64, acc: &mut SampleAccumulator) {
     let pids: Vec<u32> = if let Some(cg) = &guard.cgroup_dir {
-        acc.has_cgroup = true;
-        if let Ok(raw) = std::fs::read_to_string(cg.join("memory.current"))
-            && let Ok(current) = raw.trim().parse::<u64>()
-        {
-            acc.cgroup_working_set_bytes = Some(
-                acc.cgroup_working_set_bytes
-                    .map_or(current, |prev| prev.max(current)),
-            );
-            acc.peak_memory_bytes = Some(acc.peak_memory_bytes.map_or(current, |p| p.max(current)));
-            acc.ram_gb_seconds += accumulate_ram_gb_seconds(current, dt);
-            acc.memory_samples = acc.memory_samples.saturating_add(1);
-        }
         let cg_pids = read_cgroup_pids(cg);
         acc.conmon_containers.track_pids(cg, &cg_pids);
         read_final_cgroup_counters(guard, acc);
@@ -882,51 +719,7 @@ fn sample_linux_tree(guard: &mut ScopeGuard, dt: f64, acc: &mut SampleAccumulato
         }
     }
 
-    let mut total_pss = 0u64;
-    let mut unique_set_total = 0u64;
-    let mut total_anon = 0u64;
-    let mut saw_any = false;
-    let mut denied_in_sample = 0usize;
-    for pid in &pids {
-        match std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")) {
-            Ok(raw) => {
-                let sample = parse_smaps_rollup(&raw);
-                if let Some(pss) = sample.sum_pss_bytes.copied_value() {
-                    total_pss = total_pss.saturating_add(pss);
-                    saw_any = true;
-                }
-                if let Some(uss) = sample.sum_uss_bytes.copied_value() {
-                    unique_set_total = unique_set_total.saturating_add(uss);
-                }
-                if let Some(anon) = sample.rss_anon_bytes.copied_value() {
-                    total_anon = total_anon.saturating_add(anon);
-                }
-            }
-            Err(err) => {
-                if err.kind() == std::io::ErrorKind::PermissionDenied {
-                    acc.smaps_denied = true;
-                    denied_in_sample += 1;
-                }
-            }
-        }
-    }
-    if saw_any {
-        if guard.cgroup_dir.is_none() {
-            acc.peak_memory_bytes = Some(
-                acc.peak_memory_bytes
-                    .map_or(total_pss, |p| p.max(total_pss)),
-            );
-            acc.ram_gb_seconds += accumulate_ram_gb_seconds(total_pss, dt);
-            acc.memory_samples = acc.memory_samples.saturating_add(1);
-        }
-        if total_pss >= acc.peak_pss_bytes.unwrap_or(0) {
-            acc.peak_pss_bytes = Some(total_pss);
-            acc.peak_uss_bytes = Some(unique_set_total);
-            acc.peak_anon_bytes = Some(total_anon);
-            acc.smaps_partial_reason = (denied_in_sample > 0)
-                .then(|| format!("{denied_in_sample} child process(es) denied smaps_rollup read"));
-        }
-    }
+    acc.memory.sample(guard.cgroup_dir.as_deref(), &pids, dt);
 }
 
 /// Attempts to create a persistent rootless leaf cgroup v2 directory under
@@ -1069,58 +862,11 @@ pub(crate) fn read_cgroup_cpu_stat(cg: &Path) -> Option<CgroupCpuStat> {
         .map(|raw| parse_cpu_stat(&raw))
 }
 
-pub(crate) fn read_cgroup_working_set_bytes(cg: &Path) -> Option<u64> {
-    let current = std::fs::read_to_string(cg.join("memory.current"))
-        .ok()?
-        .trim()
-        .parse::<u64>()
-        .ok()?;
-    let inactive_file = std::fs::read_to_string(cg.join("memory.stat"))
-        .ok()
-        .and_then(|raw| parse_cgroup_memory_stat_inactive_file(&raw));
-    Some(compute_cgroup_working_set_bytes(current, inactive_file))
-}
-
-pub(crate) fn read_cgroup_memory_peak_bytes(cg: &Path) -> Option<u64> {
-    std::fs::read_to_string(cg.join("memory.peak"))
-        .ok()?
-        .trim()
-        .parse::<u64>()
-        .ok()
-}
-
 pub(crate) fn kill_cgroup_unit(cg: &Path) {
     let _ = std::fs::write(cg.join("cgroup.kill"), b"1");
     for pid in read_cgroup_pids(cg) {
         send_sigkill(pid);
     }
-}
-
-pub(crate) fn sample_pids_smaps(pids: &[u32]) -> LinuxSmapsAggregate {
-    let mut agg = LinuxSmapsAggregate::default();
-    for &pid in pids {
-        match std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")) {
-            Ok(raw) => {
-                let sample = parse_smaps_rollup(&raw);
-                if let Some(pss) = sample.sum_pss_bytes.copied_value() {
-                    agg.total_pss_bytes = agg.total_pss_bytes.saturating_add(pss);
-                    agg.saw_any = true;
-                }
-                if let Some(uss) = sample.sum_uss_bytes.copied_value() {
-                    agg.total_uss_bytes = agg.total_uss_bytes.saturating_add(uss);
-                }
-                if let Some(anon) = sample.rss_anon_bytes.copied_value() {
-                    agg.total_anon_bytes = agg.total_anon_bytes.saturating_add(anon);
-                }
-            }
-            Err(err) => {
-                if err.kind() == std::io::ErrorKind::PermissionDenied {
-                    agg.denied_count += 1;
-                }
-            }
-        }
-    }
-    agg
 }
 
 pub(crate) fn sample_pids_cpu_ticks(pids: &[u32]) -> BTreeMap<u32, ProcPidCpuTicks> {
@@ -1706,7 +1452,7 @@ mod tests {
         let clean_child = spawn_in_process_group(&clean_spec).expect("spawn clean-exit parent");
         let clean_root_pid = clean_child.id();
         let clean_orphan_pid = wait_for_pid_file(&clean_pid_file);
-        let _ = wait_for_child_blocking(clean_root_pid).expect("waitid(WNOWAIT) for clean exit");
+        wait_for_exit(clean_root_pid).expect("waitid(WNOWAIT) for clean exit");
 
         let mut clean_guard = ScopeGuard {
             child: clean_child,

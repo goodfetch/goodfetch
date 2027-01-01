@@ -83,6 +83,43 @@ class _ReuseThreadingServer(socketserver.ThreadingMixIn, http.server.HTTPServer)
 class CrawleePyAdapterTests(unittest.TestCase):
     """Verify crawlee-py fairness: in-memory storage, HTTP parity, Chrome parity."""
 
+    def test_http_transport_receives_logical_host_and_navigation_budget(self) -> None:
+        """A stalled page must time out after the rules hook without a retry."""
+        requests: list[tuple[str, str]] = []
+        release = threading.Event()
+
+        class StalledPage(_FixtureHandler):
+            def do_GET(self) -> None:
+                """Withhold only the page until the client abandons it."""
+                requests.append((self.path, self.headers["Host"]))
+                # If the timeout is missing, the watchdog serves a valid page
+                # so the test fails instead of blocking the runner.
+                if self.path == "/robots.txt" or not release.wait(timeout=10):
+                    super().do_GET()
+
+        with _ReuseThreadingServer(("127.0.0.1", 0), StalledPage) as server:
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            peer = f"127.0.0.1:{server.server_port}"
+            host = f"polite-1.localhost:{server.server_port}"
+            spec = {
+                "scenario": "polite",
+                "seed_url": f"http://{host}/sites/5/1",
+                "proving_ground_addr": peer,
+                "respect_robots": True,
+                "expected_pages": 1,
+                "timeout_ms": 1000,
+            }
+            try:
+                result = asyncio.run(adapter.run_trial(spec))
+            finally:
+                release.set()
+                server.shutdown()
+                thread.join()
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(result["pages_fetched"], 0)
+        self.assertEqual(requests, [("/robots.txt", host), ("/sites/5/1", host)])
+
     def test_http_trials_create_no_temp_dirs_and_isolate_warm_runs(self) -> None:
         """Run two consecutive HTTP trials with read-only tempdir to forbid churn."""
         _FixtureHandler.requests_log.clear()
@@ -100,6 +137,7 @@ class CrawleePyAdapterTests(unittest.TestCase):
                     spec1 = {
                         "scenario": "raw",
                         "seed_url": f"http://127.0.0.1:{port}/sites/5/1",
+                        "proving_ground_addr": f"127.0.0.1:{port}",
                         "expected_pages": 5,
                         "concurrency": 4,
                         "respect_robots": False,
@@ -114,6 +152,7 @@ class CrawleePyAdapterTests(unittest.TestCase):
                     spec2 = {
                         "scenario": "raw",
                         "seed_url": f"http://127.0.0.1:{port}/sites/5/1",
+                        "proving_ground_addr": f"127.0.0.1:{port}",
                         "expected_pages": 5,
                         "concurrency": 4,
                         "respect_robots": True,
@@ -215,7 +254,8 @@ class CrawleePyAdapterTests(unittest.TestCase):
 <footer><p>Tidewater Supply imprint and terms</p></footer>
 </body>
 </html>"""
-        fields = adapter.extract_handled_fields_lxml(html)
+        links, fields = adapter.parse_page(html, handled=True)
+        self.assertEqual(links, ["/sites/5/1", "/sites/5/2", "/sites/5/3"])
         self.assertEqual(len(fields), 20)
         self.assertEqual(fields["title"], "Oak Bench & Co.")
         self.assertEqual(fields["name"], "Oak Bench")

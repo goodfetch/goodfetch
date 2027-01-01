@@ -157,13 +157,22 @@ impl CompileAxis {
 )]
 #[serde(rename_all = "kebab-case")]
 pub enum GuaranteeAxis {
-    /// Out-of-the-box product defaults (linked to Layer 2 ablation).
+    /// Product defaults under scenario constraints, reported descriptively.
     Default,
-    /// Feature-matched configuration across competing tools.
+    /// Aligned task settings, compared only with compatible peers.
     Matched,
 }
 
 impl GuaranteeAxis {
+    /// Fetch-tier constraint shared by the Foxhound driver and trial disclosure.
+    pub(crate) fn foxhound_fetch_tier(self, scenario: &str) -> &'static str {
+        match (scenario, self) {
+            ("auto", _) | ("handled", Self::Default) => "auto",
+            ("rendered" | "w8-antibot" | "w8", _) => "browser",
+            _ => "http",
+        }
+    }
+
     /// Foxhound keeps site preferences on by default. Matched crawls only
     /// check robots.txt for the polite workload (ADR 0025).
     pub(crate) fn foxhound_respects_robots_txt(self, scenario: &str) -> bool {
@@ -626,6 +635,25 @@ pub struct LoadedCompetitor {
     pub workspace_root: PathBuf,
 }
 
+impl LoadedCompetitor {
+    /// Supply the workload before any service is launched, including during
+    /// validation. A warm HTTP container must never inherit a rendering engine
+    /// started for a different scenario.
+    pub(crate) fn scenario_profile(
+        &self,
+        profile: &ProfileMapping,
+        scenario: &str,
+    ) -> ProfileMapping {
+        let mut effective = profile.clone();
+        if self.manifest.container.is_some() {
+            effective
+                .env
+                .insert("GOODFETCH_BENCH_SCENARIO".to_owned(), scenario.to_owned());
+        }
+        effective
+    }
+}
+
 /// Typed errors for loading and validating `competitor.toml` manifests.
 #[derive(Debug, Error)]
 #[non_exhaustive]
@@ -750,6 +778,11 @@ pub fn validate_manifest(
     for (scenario, cap) in &manifest.scenarios {
         if cap.supported {
             supported_count += 1;
+            if cap.max_concurrency == Some(0) {
+                violations.push(format!(
+                    "scenarios.{scenario}: max_concurrency must be positive"
+                ));
+            }
             if cap.not_supported_reason.is_some() {
                 violations.push(format!(
                     "scenarios.{scenario}: `not_supported_reason` must be omitted when supported = true"
@@ -1393,6 +1426,23 @@ mod tests {
         assert_eq!(
             m.run_cmd.resolve_argv(TargetOs::Windows, dir, ws),
             vec!["python", "/tmp/comp/adapter.py"]
+        );
+    }
+
+    #[test]
+    fn supported_scenario_needs_a_positive_concurrency_ceiling() {
+        let mut manifest = sample_manifest();
+        manifest
+            .scenarios
+            .get_mut("raw")
+            .expect("raw")
+            .max_concurrency = Some(0);
+        let violations =
+            validate_manifest(&manifest, Path::new("."), Path::new(".")).expect_err("zero");
+        assert!(
+            violations
+                .iter()
+                .any(|message| message.contains("max_concurrency"))
         );
     }
 

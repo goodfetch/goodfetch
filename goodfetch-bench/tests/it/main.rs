@@ -24,6 +24,8 @@ mod publish_results;
 mod validate_core_competitors;
 mod validate_scaffolds;
 mod views_stats_release_gate;
+#[cfg(unix)]
+mod warm_interruption;
 #[cfg(target_os = "windows")]
 mod windows_host_backend;
 

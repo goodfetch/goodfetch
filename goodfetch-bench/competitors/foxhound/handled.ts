@@ -19,6 +19,8 @@ import { parseArgs } from "node:util";
 
 import {
   Crawl,
+  EngineExitedError,
+  EngineOutputInvalidError,
   Foxhound,
   seed,
   type CrawlRunReport,
@@ -194,6 +196,7 @@ export async function drainHandledSnapshot(
   }) => Promise<unknown>,
   startedMs: number,
   pageLimit: number = DATASET_PAGE_MAX_LIMIT,
+  statusByUrl?: ReadonlyMap<string, number>,
 ): Promise<DrainedHandledSnapshot> {
   const limit = Math.max(1, Math.min(DATASET_PAGE_MAX_LIMIT, pageLimit));
   let after: number | undefined;
@@ -242,25 +245,23 @@ export async function drainHandledSnapshot(
           `dataset.page record number ${rec.number} did not advance past ${lastSeenNumber}`,
         );
       }
-      if (firstResultMs === null) {
-        firstResultMs = performance.now() - startedMs;
-      }
       lastSeenNumber = rec.number;
       pageLastNumber = rec.number;
-      const serializedFields = JSON.stringify(rec.value);
       const title = typeof rec.value["title"] === "string" ? rec.value["title"] : undefined;
       items.push({
         url: rec.url,
-        status: 200,
+        status: statusByUrl?.get(rec.url) ?? 0,
         ...(title === undefined ? {} : { title }),
         format: "fields",
         fields: rec.value,
-        bytes: Buffer.byteLength(serializedFields, "utf8"),
+        // Reading the HTTP body solely for metrology would add an extra SDK call.
+        bytes: 0,
       });
+      firstResultMs ??= performance.now() - startedMs;
     }
 
     if (pageLastNumber !== undefined) {
-      lastConsumedMs = performance.now() - startedMs;
+      lastConsumedMs = items.length === 1 ? firstResultMs : performance.now() - startedMs;
     }
 
     if (page.next !== null) {
@@ -421,21 +422,39 @@ function parseWarmJobLine(line: string): HandledJobArgs | "quit" {
 
 type HandledOutcome = { readonly report: CrawlRunReport } | { readonly error: string };
 
+function handledFailure(error: unknown, lifecycle: CliMode["kind"]): string {
+  if (
+    lifecycle === "warm" &&
+    (error instanceof EngineExitedError || error instanceof EngineOutputInvalidError)
+  ) {
+    throw error;
+  }
+  return error instanceof Error ? error.message : String(error);
+}
+
 export async function runHandledCrawlOnConnection(
   foxhound: HandledConnectionLike,
   args: HandledJobArgs,
+  startedMs: number = performance.now(),
+  lifecycle: CliMode["kind"] = "cold",
 ): Promise<HandledTrialOutput> {
-  const startedMs = performance.now();
   const crawl = new Crawl();
   const page = crawl.label("page");
   const pages = crawl.dataset<Readonly<Record<string, unknown>>>(args.datasetName);
 
   let handlerCalls = 0;
+  let observedBrowser = false;
+  const statusByUrl = new Map<string, number>();
   crawl.handle(page, async (context) => {
+    handlerCalls += 1;
+    // An automatic escalation can run the handler on both HTTP and a browser
+    // even when the final usage report records zero browser time.
+    const tier = context.tier();
+    observedBrowser ||= tier === "browser" || tier === "light_browser" || tier === "browser_fetch";
+    statusByUrl.set(context.response.url(), context.response.status());
     const { values: read } = await context.page.read(HANDLED_FIELDS);
     await context.push(pages, read);
     await context.enqueueLinks(context.page.locator("ul.pages a, nav > a"), page);
-    handlerCalls += 1;
   });
 
   let outcome: HandledOutcome;
@@ -447,12 +466,15 @@ export async function runHandledCrawlOnConnection(
     });
     outcome = { report: await run.finish() };
   } catch (err: unknown) {
-    outcome = { error: err instanceof Error ? err.message : String(err) };
+    outcome = { error: handledFailure(err, lifecycle) };
   }
   return finishHandledTrial({
     outcome,
+    lifecycle,
     startedMs,
     handlerCalls,
+    observedBrowser,
+    statusByUrl,
     mode: args.mode,
     fetchPage: ({ after, through, limit }) =>
       foxhound.call("dataset.page", {
@@ -468,49 +490,72 @@ export async function runHandledCrawlOnConnection(
 /** Preserve usage on failed trials and drain only complete crawls with request counts. */
 async function finishHandledTrial({
   outcome,
+  lifecycle,
   startedMs,
   handlerCalls,
+  observedBrowser,
+  statusByUrl,
   mode,
   fetchPage,
 }: {
   readonly outcome: HandledOutcome;
+  readonly lifecycle: CliMode["kind"];
   readonly startedMs: number;
   readonly handlerCalls: number;
+  readonly observedBrowser: boolean;
+  readonly statusByUrl: ReadonlyMap<string, number>;
   readonly mode: HandledJobArgs["mode"];
   readonly fetchPage: Parameters<typeof drainHandledSnapshot>[0];
 }): Promise<HandledTrialOutput> {
   let drained: DrainedHandledSnapshot | undefined;
   let pagesSucceeded = 0;
-  let browserLaunched = false;
+  let browserLaunched = observedBrowser;
   let failureMessage: string | null = null;
   if ("error" in outcome) {
     failureMessage = outcome.error;
   } else {
     const { report } = outcome;
     try {
-      browserLaunched = report.usage.browserTime > 0;
+      browserLaunched ||= report.usage.browserTime > 0;
       pagesSucceeded = report.requests?.succeeded ?? 0;
       if (report.lifecycle !== "finished" || report.completeness !== "complete") {
         failureMessage = `Foxhound handled crawl did not finish complete: lifecycle=${report.lifecycle}, completeness=${report.completeness}`;
       } else if (report.requests === undefined || report.requests === null) {
         failureMessage = "Foxhound handled crawl finished without request counts";
       } else {
-        drained = await drainHandledSnapshot(fetchPage, startedMs);
+        drained = await drainHandledSnapshot(
+          fetchPage,
+          startedMs,
+          DATASET_PAGE_MAX_LIMIT,
+          statusByUrl,
+        );
       }
     } catch (err: unknown) {
-      failureMessage = err instanceof Error ? err.message : String(err);
+      failureMessage = handledFailure(err, lifecycle);
     }
   }
 
-  const closeCompletedMs = performance.now() - startedMs;
   const items = drained?.items ?? [];
   const firstResultMs = drained?.firstResultMs ?? null;
   const lastConsumedMs = drained?.lastConsumedMs ?? null;
   const steadyRatePerSec = computeSteadyRatePerSec(items.length, firstResultMs, lastConsumedMs);
-  const ok = failureMessage === null && items.length > 0 && handlerCalls >= items.length;
+  if (failureMessage === null) {
+    const failed = items.find((item) => item.status !== 200);
+    if (failed !== undefined) {
+      failureMessage = `Foxhound handled response for ${failed.url} has status ${failed.status}`;
+    } else if (
+      items.length === 0 ||
+      handlerCalls !== items.length ||
+      pagesSucceeded !== items.length ||
+      statusByUrl.size !== items.length
+    ) {
+      failureMessage = `Foxhound handled delivered ${items.length} records for ${pagesSucceeded} pages, ${handlerCalls} callbacks and ${statusByUrl.size} distinct responses`;
+    }
+  }
 
+  const closeCompletedMs = performance.now() - startedMs;
   return {
-    ok,
+    ok: failureMessage === null,
     error: failureMessage,
     pages_fetched: pagesSucceeded,
     items,
@@ -532,7 +577,7 @@ async function runHandledCrawl(args: HandledArgs): Promise<HandledTrialOutput> {
   const foxhound = await Foxhound.connect();
   let output: HandledTrialOutput;
   try {
-    output = await runHandledCrawlOnConnection(foxhound, args);
+    output = await runHandledCrawlOnConnection(foxhound, args, startedMs);
   } finally {
     await foxhound.close();
   }
@@ -553,6 +598,7 @@ export async function runWarmHandledLoop(
   writeLine: (line: string) => void,
 ): Promise<void> {
   for await (const rawLine of lines) {
+    const startedMs = performance.now();
     const trimmed = rawLine.trim();
     if (trimmed.length === 0) {
       continue;
@@ -561,7 +607,7 @@ export async function runWarmHandledLoop(
     if (parsed === "quit") {
       break;
     }
-    const result = await runHandledCrawlOnConnection(foxhound, parsed);
+    const result = await runHandledCrawlOnConnection(foxhound, parsed, startedMs, "warm");
     writeLine(JSON.stringify(result));
   }
 }

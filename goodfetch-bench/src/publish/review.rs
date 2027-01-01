@@ -5,11 +5,11 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use super::types::{IsoDate, PublishError, is_first_party_arm};
+use super::types::{IsoDate, PublishError, is_first_party_arm, measured_product_arm};
 use super::{REVIEW_WINDOW_DAYS, REVIEW_WINDOWS_REL_PATH};
 use crate::competitor::competitor_dir_candidates;
 
-/// Maintainer review hold-back status for one competitor configuration (ADR 0025).
+/// Repository or competitor review status (ADR 0025).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum HoldStatus {
@@ -20,7 +20,7 @@ pub enum HoldStatus {
         /// Date (`YYYY-MM-DD`) when the 14-day review window closes.
         until: IsoDate,
     },
-    /// No announcement entry exists for this competitor configuration digest.
+    /// The repository has no public date or the configuration has no announcement.
     HeldNotAnnounced,
 }
 
@@ -98,8 +98,44 @@ impl ReviewWindowsRegistry {
         })
     }
 
-    /// Evaluates the 14-day maintainer review hold-back status for `competitor`
-    /// with `config_digest` on `publish_date`.
+    /// No figure can be staged before the initial review, even with a date override.
+    pub(super) fn require_initial_review(
+        &self,
+        publish_date: IsoDate,
+        today: IsoDate,
+    ) -> Result<(), PublishError> {
+        if publish_date > today {
+            return Err(PublishError::NotPublishable {
+                reason: format!(
+                    "publication date {publish_date} is in the future (today UTC is {today})"
+                ),
+            });
+        }
+        match self.window_status(None, publish_date) {
+            HoldStatus::Published => Ok(()),
+            HoldStatus::HeldNotAnnounced => Err(PublishError::NotPublishable {
+                reason: format!("missing `repository_public_date` in {REVIEW_WINDOWS_REL_PATH}"),
+            }),
+            HoldStatus::HeldUntil { until } => Err(PublishError::NotPublishable {
+                reason: format!("initial maintainer review holds the entire report until {until}"),
+            }),
+        }
+    }
+
+    fn window_status(&self, renewal: Option<IsoDate>, publish_date: IsoDate) -> HoldStatus {
+        let Some(public_date) = self.repository_public_date else {
+            return HoldStatus::HeldNotAnnounced;
+        };
+        let start = renewal.map_or(public_date, |date| date.max(public_date));
+        let until = start.add_days(REVIEW_WINDOW_DAYS);
+        if publish_date < until {
+            HoldStatus::HeldUntil { until }
+        } else {
+            HoldStatus::Published
+        }
+    }
+
+    /// Applies the initial review to every arm and any later review to its configuration.
     #[must_use]
     pub fn evaluate(
         &self,
@@ -107,8 +143,8 @@ impl ReviewWindowsRegistry {
         config_digest: &str,
         publish_date: IsoDate,
     ) -> HoldStatus {
-        if is_first_party_arm(competitor) {
-            return HoldStatus::Published;
+        if is_first_party_arm(measured_product_arm(competitor)) {
+            return self.window_status(None, publish_date);
         }
         let candidates = competitor_dir_candidates(competitor);
         let Some(entry) = self
@@ -124,35 +160,15 @@ impl ReviewWindowsRegistry {
         else {
             return HoldStatus::HeldNotAnnounced;
         };
-        if entry.maintainer_corrected {
-            let mut wait_until: Option<IsoDate> = None;
-            if let Some(public_date) = self.repository_public_date {
-                let initial_end = public_date.add_days(REVIEW_WINDOW_DAYS);
-                wait_until = Some(wait_until.map_or(initial_end, |cur| cur.max(initial_end)));
-            }
-            if let Some(inherited_start) = entry.inherited_window_start {
-                let inherited_end = inherited_start.add_days(REVIEW_WINDOW_DAYS);
-                wait_until = Some(wait_until.map_or(inherited_end, |cur| cur.max(inherited_end)));
-            }
-            return match wait_until {
-                Some(until) if publish_date < until => HoldStatus::HeldUntil { until },
-                _ => HoldStatus::Published,
-            };
-        }
         let Some(announced_date) = entry.announced_date else {
             return HoldStatus::HeldNotAnnounced;
         };
-        let window_start = match self.repository_public_date {
-            Some(public_date) if public_date > announced_date => public_date,
-            _ => announced_date,
-        };
-        let release_date = window_start.add_days(REVIEW_WINDOW_DAYS);
-        if publish_date < release_date {
-            HoldStatus::HeldUntil {
-                until: release_date,
+        if entry.maintainer_corrected {
+            if announced_date > publish_date {
+                return HoldStatus::HeldNotAnnounced;
             }
-        } else {
-            HoldStatus::Published
+            return self.window_status(entry.inherited_window_start, publish_date);
         }
+        self.window_status(Some(announced_date), publish_date)
     }
 }

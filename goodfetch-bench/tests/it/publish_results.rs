@@ -2,6 +2,7 @@
 //! publication (ADRs 0025, 0032, 0072, 0075, 0094, 0097; tickets #2452, #179).
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::Path;
 
 use goodfetch_bench::calibration::{
@@ -18,6 +19,10 @@ use goodfetch_bench::publish::{
     REVIEW_WINDOWS_REL_PATH, ReleaseAssetManifest, SystemGitInspector,
     compute_config_digest_from_parts, publish_run_with_git, redact_trace_content, sha256_prefixed,
 };
+use goodfetch_bench::release_gate::{
+    ReleaseGateDecisionKind, ReleaseGateInput, ReleaseGateMode, evaluate_release_gate_input,
+    evaluate_release_gate_path,
+};
 use goodfetch_bench::stats::{
     ClaimsManifest, PairedStatsConfig, PreRegisteredClaim, PrimaryMetric, StandingVerdict,
     compare_campaign_arms, wilson_ci95,
@@ -30,10 +35,15 @@ use goodfetch_bench::types::ExecutionClass;
 use goodfetch_bench::views::{ComputeRateCard, build_views};
 
 use crate::common::{
-    FakeGitInspector, HARNESS_FIX_COMMIT, INTER_VERSION_COMMIT, PRODUCT_CHANGE_COMMIT,
-    TrialBuilder, VERSION_COMMIT, crawlee_manifest, manifest_from_fixture_standings,
-    playwright_manifest, sample_host, spider_manifest,
+    FakeGitInspector, FixtureSelection, HARNESS_FIX_COMMIT, INTER_VERSION_COMMIT,
+    PRODUCT_CHANGE_COMMIT, TrialBuilder, VERSION_COMMIT, crawlee_manifest,
+    manifest_from_fixture_standings, playwright_manifest, sample_host, spider_manifest,
 };
+
+mod coverage;
+mod history;
+mod memory;
+mod previous;
 
 #[expect(
     clippy::too_many_arguments,
@@ -53,7 +63,7 @@ fn make_trial(
         .campaign("release-0.2.0")
         .commit(commit)
         .product_version(product_version)
-        .host_id("hetzner-ccx53")
+        .host_id(&sample_host("Hetzner CCX53", ExecutionClass::StrictExclusive).host_hard_hash)
         .workload_digest(&format!("workload-{family}"))
         .task("site-1000")
         .window_and_wall_ms(window_ms, window_ms)
@@ -90,7 +100,7 @@ fn build_synthetic_run(
             same_work_ok,
         );
         fox_base.key.compile_axis = CompileAxis::Base;
-        fox_base.key.allocator = Some("system".to_owned());
+        fox_base.key.allocator = Some("mimalloc".to_owned());
         fox_base.key.attempt_id = format!("{}-base", fox_base.key.attempt_id);
         fox_base.provenance = Some(crate::common::valid_trial_provenance(
             "foxhound",
@@ -171,7 +181,7 @@ fn build_synthetic_run(
             "0.2.0",
             b,
             1200.0 + f64::from(b),
-            1000,
+            10,
             true,
         );
         let polite_crw = make_trial(
@@ -181,30 +191,28 @@ fn build_synthetic_run(
             "3.18.2",
             b,
             500.0 + f64::from(b),
-            1000,
+            10,
             true,
         );
         planned_blocks.push(polite_fox.planned_block_join_key());
         trials.extend([polite_fox, polite_crw]);
 
-        // Collie inconclusive vs crawlee-js on `browser` (alternating blocks).
+        // Collie inconclusive vs Playwright on `browser` (alternating blocks).
         let collie_ms = if b % 2 == 0 { 400.0 } else { 1400.0 };
         let rival_ms = if b % 2 == 0 { 1400.0 } else { 400.0 };
-        let br_col = make_trial(
-            commit, "browser", "collie", "0.2.0", b, collie_ms, 100, true,
-        );
-        let br_crw = make_trial(
+        let br_col = make_trial(commit, "browser", "collie", "0.2.0", b, collie_ms, 1, true);
+        let playwright = make_trial(
             commit,
             "browser",
-            "crawlee-js",
-            "3.18.2",
+            "playwright",
+            "1.64.1",
             b,
             rival_ms,
-            100,
+            1,
             true,
         );
         planned_blocks.push(br_col.planned_block_join_key());
-        trials.extend([br_col, br_crw]);
+        trials.extend([br_col, playwright]);
     }
 
     let mk_claim = |cand: &str,
@@ -224,21 +232,21 @@ fn build_synthetic_run(
         workload_size: None,
         workload_digest: Some(format!("workload-{fam}")),
         lifecycle: Some(LifecycleKind::Warm),
-        host_hard_hash: Some("hetzner-ccx53".to_owned()),
+        host_hard_hash: Some(host.host_hard_hash.clone()),
         settings_profile: None,
         candidate_allocator: c_alloc.map(str::to_owned),
         rival_allocator: r_alloc.map(str::to_owned),
         candidate_build: None,
         rival_build: None,
     };
-    let manifest = ClaimsManifest {
+    let mut manifest = ClaimsManifest {
         claims: vec![
             mk_claim(
                 "foxhound",
                 "spider",
                 "raw",
                 CompileAxis::Base,
-                Some("system"),
+                Some("mimalloc"),
                 Some("system"),
             ),
             mk_claim(
@@ -267,7 +275,7 @@ fn build_synthetic_run(
             ),
             mk_claim(
                 "collie",
-                "crawlee-js",
+                "playwright",
                 "browser",
                 CompileAxis::Peak,
                 None,
@@ -276,6 +284,7 @@ fn build_synthetic_run(
         ],
         planned_blocks,
     };
+    crate::common::plan_fixture_workloads(&mut trials, &mut manifest);
     let rate_card = ComputeRateCard::default_public();
     let views = build_views(&trials, &rate_card).expect("build views");
     let standings = goodfetch_bench::stats::compare_campaign_claims(
@@ -297,7 +306,7 @@ fn build_synthetic_run(
         rate_card,
         views,
         standings,
-        claims_manifest: Some(manifest.clone()),
+        claims_manifest: Some(manifest),
         unsupported_rivals: Vec::new(),
         defaults_settlement: None,
         marginal_callgrind: Vec::new(),
@@ -305,57 +314,79 @@ fn build_synthetic_run(
         collie_scenario: None,
         site_ledger: None,
         total_trial_records: trials.len(),
-        warmup_iterations_configured: 0,
-        warmup_iterations_discarded: 0,
+        warmup_iterations_configured: 1,
+        warmup_iterations_discarded: crate::common::fixture_warmups(&trials),
     };
 
-    std::fs::create_dir_all(run_dir).expect("mkdir run_dir");
-    std::fs::write(
-        run_dir.join("report.json"),
-        serde_json::to_string_pretty(&report).expect("serialize report"),
-    )
-    .expect("write report.json");
-    std::fs::write(
-        run_dir.join("claims-manifest.json"),
-        serde_json::to_string_pretty(&manifest).expect("serialize claims-manifest"),
-    )
-    .expect("write claims-manifest.json");
-    std::fs::write(
-        run_dir.join("trials.ndjson"),
-        serialize_ndjson(&trials).expect("serialize trials"),
-    )
-    .expect("write trials.ndjson");
-    let cal = crate::common::calibrated_config(12);
-    save_calibration_to_path(&run_dir.join("calibration.toml"), &cal)
-        .expect("write calibrated calibration.toml");
-
+    write_campaign(run_dir, &report, &trials);
     (report, trials)
 }
+
+fn write_campaign(run: &Path, report: &CompetitiveReport, trials: &[Layer3TrialRecord]) {
+    let git = standard_competitors(FakeGitInspector::default(), &report.commit);
+    write_campaign_with_selection(run, report, trials, &git.selection(&report.commit, trials));
+}
+
+fn write_campaign_with_selection(
+    run: &Path,
+    report: &CompetitiveReport,
+    trials: &[Layer3TrialRecord],
+    selection: &FixtureSelection,
+) {
+    std::fs::create_dir_all(run).expect("mkdir run");
+    selection.write(run);
+    let empty_plan = ClaimsManifest::default();
+    let plan = report.claims_manifest.as_ref().unwrap_or(&empty_plan);
+    std::fs::write(
+        run.join("trials.claims.json"),
+        serde_json::to_vec_pretty(plan).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(run.join("trials.ndjson"), serialize_ndjson(trials).unwrap()).unwrap();
+    std::fs::write(
+        run.join("report.json"),
+        serde_json::to_vec_pretty(report).unwrap(),
+    )
+    .unwrap();
+    let cal = crate::common::calibrated_config(12);
+    save_calibration_to_path(&run.join("calibration.toml"), &cal).expect("write calibration");
+}
+
+const PUBLIC_WITHOUT_ANNOUNCEMENTS: &str = r#"repository_public_date = "2026-11-01""#;
 
 fn setup_repo_competitors(
     repo_root: &Path,
     git: FakeGitInspector,
     commit: &str,
 ) -> FakeGitInspector {
+    write_review_windows(repo_root, PUBLIC_WITHOUT_ANNOUNCEMENTS);
+    let git = standard_competitors(git, commit);
+    for ((revision, path), contents) in &git.files {
+        if revision == commit {
+            let file = repo_root.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, contents).unwrap();
+        }
+    }
+    git
+}
+
+fn standard_competitors(git: FakeGitInspector, commit: &str) -> FakeGitInspector {
     let spider_toml = spider_manifest("2.53.9");
     let spider_lock = "[[package]]\nname = \"spider\"\nversion = \"2.53.9\"\n";
     let crawlee_toml = crawlee_manifest("3.18.2");
     let crawlee_lock = "packages:\n  '@crawlee/cheerio@3.18.2':\n    version: 3.18.2\n";
-
-    let spider_dir = repo_root.join("goodfetch-bench/competitors/spider");
-    std::fs::create_dir_all(&spider_dir).expect("mkdir spider");
-    std::fs::write(spider_dir.join("competitor.toml"), &spider_toml).expect("write spider toml");
-    std::fs::write(spider_dir.join("Cargo.lock"), spider_lock).expect("write spider lock");
-    std::fs::write(spider_dir.join("adapter.rs"), "fn main() {}\n").expect("write spider src");
-
-    let crawlee_dir = repo_root.join("goodfetch-bench/competitors/crawlee-js");
-    std::fs::create_dir_all(&crawlee_dir).expect("mkdir crawlee");
-    std::fs::write(crawlee_dir.join("competitor.toml"), &crawlee_toml).expect("write crawlee toml");
-    std::fs::write(crawlee_dir.join("pnpm-lock.yaml"), crawlee_lock).expect("write crawlee lock");
-    std::fs::write(crawlee_dir.join("adapter.mjs"), "console.log('ok');\n")
-        .expect("write crawlee src");
+    let playwright = playwright_manifest("1.64.1");
+    let playwright_lock = "packages:\n  'playwright@1.64.1':\n    version: 1.64.1\n";
 
     git.with_competitor(commit, "spider", &spider_toml, "Cargo.lock", spider_lock)
+        .with_competitor(
+            commit,
+            "playwright",
+            &playwright,
+            "pnpm-lock.yaml",
+            playwright_lock,
+        )
         .with_file(
             commit,
             "goodfetch-bench/competitors/spider/adapter.rs",
@@ -379,6 +410,130 @@ fn write_review_windows(repo_root: &Path, toml_text: &str) {
     let path = repo_root.join(REVIEW_WINDOWS_REL_PATH);
     std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir bench");
     std::fs::write(path, toml_text).expect("write review-windows.toml");
+}
+
+/// Covers: story:2-20, story:2-22
+#[rstest::rstest]
+#[case::campaign("campaign")]
+#[case::host("host")]
+#[case::seed("seed")]
+#[case::warmup("warmup")]
+#[case::missing_dispatches("warmup evidence")]
+fn publication_binds_machine_campaign_and_seed_to_measured_work(#[case] mismatch: &str) {
+    let tmp = tempfile::tempdir().unwrap();
+    let run = tmp.path().join("run");
+    let root = tmp.path().join("repo");
+    let git = setup_repo_competitors(&root, FakeGitInspector::standard(), VERSION_COMMIT);
+    let (mut report, trials) = build_synthetic_run(
+        &run,
+        VERSION_COMMIT,
+        12,
+        sample_host("Hetzner CCX53", ExecutionClass::StrictExclusive),
+        true,
+    );
+    let mut req = PublishRequest::new(run.clone(), root.clone());
+    req.version = Some("0.2.0".to_owned());
+    match mismatch {
+        "host" => {
+            report.host.hard.cpu_model = "Other machine".to_owned();
+            report.host.host_hard_hash = report.host.hard.host_hard_hash();
+        }
+        "campaign" => report.campaign.push_str("-unrelated"),
+        "warmup" => report.warmup_iterations_configured += 1,
+        "warmup evidence" => report.warmup_iterations_discarded = 0,
+        _ => req.proving_ground_seed = Some(91),
+    }
+    write_campaign(&run, &report, &trials);
+    let Err(error) = publish_run_with_git(&req, &git) else {
+        panic!("unrelated provenance accepted for {mismatch}");
+    };
+    assert!(
+        matches!(error, PublishError::InvalidRunData { .. }),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains(mismatch), "{error}");
+    assert!(!root.join("bench/results").exists());
+}
+
+/// Covers: story:2-20, story:2-22
+#[rstest::rstest]
+#[case::inflated_results("raw", "count")]
+#[case::missing_requests("raw", "traffic")]
+#[case::missing_policies("polite", "policies")]
+#[case::repeated_policy("polite", "repeated")]
+#[case::short_browser_load("browser", "short")]
+#[case::reused_driver("browser", "reuse")]
+#[case::wrong_version("browser", "version")]
+#[case::missing_browser("browser", "lifetime")]
+fn verified_adapter_results_must_match_size_and_independent_evidence(
+    #[case] family: &str,
+    #[case] mismatch: &str,
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    let run = tmp.path().join("run");
+    let root = tmp.path().join("repo");
+    let git = setup_repo_competitors(&root, FakeGitInspector::standard(), VERSION_COMMIT);
+    let (report, mut trials) = build_synthetic_run(
+        &run,
+        VERSION_COMMIT,
+        12,
+        sample_host("Hetzner CCX53", ExecutionClass::StrictExclusive),
+        true,
+    );
+    let mut req = PublishRequest::new(run.clone(), root);
+    req.version = Some("0.2.0".to_owned());
+    let row = trials.iter_mut().find(|row| row.family == family).unwrap();
+    let work = row.provenance.as_mut().unwrap().workload.as_mut().unwrap();
+    match mismatch {
+        "count" => row.verified_results += 1,
+        "lifetime" => row.rendered_lifetime = None,
+        "version" => {
+            row.rendered_lifetime.as_mut().unwrap().chrome_version = Some("1.2.3.4".into());
+        }
+        "reuse" => {
+            let first = row.rendered_lifetime.clone();
+            trials
+                .iter_mut()
+                .find(|r| r.family == "browser" && r.key.arm == "collie" && r.key.block == 1)
+                .unwrap()
+                .rendered_lifetime = first;
+        }
+        "policies" => work.traffic.as_mut().unwrap().robots_by_host.clear(),
+        "repeated" => {
+            let t = work.traffic.as_mut().unwrap();
+            *t.robots_by_host.get_mut("polite-1.localhost").unwrap() += 1;
+            *t.requests_by_host.get_mut("polite-1.localhost").unwrap() += 1;
+            t.total_requests += 1;
+        }
+        "short" => {
+            let t = work.traffic.as_mut().unwrap();
+            // An icon replaced an asset, so the total still looks right.
+            t.case_requests -= 1;
+        }
+        _ => work.traffic = None,
+    }
+    write_campaign(&run, &report, &trials);
+    let Err(error) = publish_run_with_git(&req, &git) else {
+        panic!("inconsistent {mismatch} accepted");
+    };
+    assert!(
+        matches!(error, PublishError::InvalidClaimsEvidence { .. }),
+        "{error:?}"
+    );
+    let detail = match mismatch {
+        "policies" | "repeated" | "short" => "traffic",
+        "reuse" => "lifetime",
+        _ => mismatch,
+    };
+    assert!(error.to_string().contains(detail), "{error}");
+    let gate =
+        evaluate_release_gate_input(&release_input(&report, &trials), ReleaseGateMode::Release);
+    assert!(
+        gate.blocking_reasons
+            .iter()
+            .any(|r| r.kind == "invalid_claims_manifest")
+    );
+    assert_eq!(gate.standings, []);
 }
 
 #[test]
@@ -424,6 +579,14 @@ fn version_accepts_minor_major_preview_and_refuses_patch_and_nightly() {
         req.version = Some(good.to_owned());
         req.publish_date = Some(IsoDate::parse("2026-12-20").expect("date"));
         let outcome = publish_run_with_git(&req, &git).expect("minor/major/preview accepted");
+        assert_eq!(outcome.summary.proving_ground_seed, 4172);
+        assert_eq!(
+            outcome
+                .reproducibility_bundle
+                .exact_commands
+                .proving_ground_seed,
+            4172
+        );
         assert_eq!(
             outcome.result_dir,
             repo_root.join("bench/results").join(good)
@@ -647,6 +810,13 @@ fn refuses_mismatched_competitor_lockfile_versions() {
     let git = FakeGitInspector::standard()
         .with_competitor(
             VERSION_COMMIT,
+            "playwright",
+            &playwright_manifest("1.64.1"),
+            "pnpm-lock.yaml",
+            "packages:\n  'playwright@1.64.1':\n    version: 1.64.1\n",
+        )
+        .with_competitor(
+            VERSION_COMMIT,
             "spider",
             &spider_manifest("2.53.9"),
             "Cargo.lock",
@@ -676,6 +846,78 @@ fn refuses_mismatched_competitor_lockfile_versions() {
         "expected LockfileVersionMismatch for spider, got {err:?}"
     );
     assert!(!repo_root.join("bench/results").exists());
+}
+
+/// Covers: story:2-24
+#[rstest::rstest]
+#[case::private("", "2026-12-15", "repository_public_date")]
+#[case::before_publication(r#"repository_public_date = "2026-12-16""#, "2026-12-15", "2026-12-30")]
+#[case::day_thirteen(r#"repository_public_date = "2026-12-02""#, "2026-12-15", "2026-12-16")]
+#[case::postdated(r#"repository_public_date = "9999-12-01""#, "9999-12-15", "future")]
+fn initial_review_blocks_the_entire_report(
+    #[case] registry: &str,
+    #[case] publish_date: &str,
+    #[case] reason: &str,
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    let run = tmp.path().join("run");
+    let root = tmp.path().join("repo");
+    let git = setup_repo_competitors(&root, FakeGitInspector::standard(), VERSION_COMMIT);
+    build_synthetic_run(
+        &run,
+        VERSION_COMMIT,
+        5,
+        sample_host("Hetzner CCX53", ExecutionClass::StrictExclusive),
+        true,
+    );
+    write_review_windows(&root, registry);
+
+    let mut req = PublishRequest::new(run, root.clone());
+    req.version = Some("0.2.0".to_owned());
+    req.publish_date = Some(IsoDate::parse(publish_date).unwrap());
+    let result = publish_run_with_git(&req, &git);
+    assert!(!root.join("bench/results").exists());
+    assert!(!root.join("target/bench-release-assets").exists());
+    assert!(!root.join(BENCHMARKS_DOC_REL_PATH).exists());
+    assert!(
+        matches!(result, Err(PublishError::NotPublishable { reason: message }) if message.contains(reason))
+    );
+}
+
+/// Covers: story:2-24
+#[test]
+fn initial_review_applies_to_both_products_and_early_announcements() {
+    let mut registry: goodfetch_bench::publish::ReviewWindowsRegistry = toml::from_str(
+        r#"[[competitor]]
+name = "spider"
+config_digest = "v1"
+announced_date = "2026-11-01""#,
+    )
+    .unwrap();
+    let opening = IsoDate::parse("2026-12-20").unwrap();
+    let until = IsoDate::parse("2027-01-03").unwrap();
+    let arms = [
+        "collie",
+        "foxhound",
+        "collie@previous",
+        "foxhound@previous",
+        "spider",
+    ];
+    for arm in arms {
+        assert_eq!(
+            registry.evaluate(arm, "v1", until),
+            HoldStatus::HeldNotAnnounced
+        );
+    }
+    registry.repository_public_date = Some(opening);
+    for arm in arms {
+        assert_eq!(
+            registry.evaluate(arm, "v1", until.add_days(-1)),
+            HoldStatus::HeldUntil { until }
+        );
+        assert_eq!(registry.evaluate(arm, "v1", until), HoldStatus::Published);
+    }
+    assert!(registry.evaluate("spider@previous", "v1", until).is_held());
 }
 
 /// Covers: story:2-24
@@ -710,11 +952,11 @@ fn hold_back_window_unannounced_under_14_days_version_bump_maintainer_corrected_
     write_review_windows(
         &repo_root,
         &format!(
-            r#"repository_public_date = "2026-12-01"
+            r#"repository_public_date = "2026-11-26"
 [[competitor]]
 name = "spider"
 config_digest = "{digest_v1}"
-announced_date = "2026-11-25"
+announced_date = "2026-12-01"
 announcement_url = "https://github.com/spider-rs/spider/issues/1"
 maintainer_corrected = false
 "#
@@ -753,6 +995,15 @@ maintainer_corrected = false
         .expect("crawlee");
     assert_eq!(crawlee_row.hold_status, HoldStatus::HeldNotAnnounced);
     assert!(crawlee_row.views.is_none());
+    let held = early
+        .summary
+        .claims
+        .iter()
+        .find(|c| c.comparator == "crawlee-js")
+        .unwrap();
+    let claim = serde_json::to_value(held).unwrap();
+    assert!(claim.get("inference").is_none());
+    assert!(claim.get("verdict").is_none());
 
     // Re-running on 2026-12-15 fills spider from the same run; maintainer_corrected skips re-hold.
     let crawlee_digest = compute_config_digest_from_parts(
@@ -763,11 +1014,11 @@ maintainer_corrected = false
     write_review_windows(
         &repo_root,
         &format!(
-            r#"repository_public_date = "2026-12-01"
+            r#"repository_public_date = "2026-11-26"
 [[competitor]]
 name = "spider"
 config_digest = "{digest_v1}"
-announced_date = "2026-11-25"
+announced_date = "2026-12-01"
 maintainer_corrected = false
 
 [[competitor]]
@@ -793,6 +1044,1544 @@ maintainer_corrected = true
     }
 }
 
+/// Covers: story:2-24
+#[test]
+fn correction_cannot_publish_a_pending_review_without_an_announcement() {
+    let mut registry: goodfetch_bench::publish::ReviewWindowsRegistry = toml::from_str(
+        r#"repository_public_date = "2026-01-01"
+[[competitor]]
+name = "spider"
+config_digest = "pending"
+maintainer_corrected = true"#,
+    )
+    .expect("registry");
+    let date = IsoDate::parse("2026-12-01").expect("date");
+    assert_eq!(
+        registry.evaluate("spider", "pending", date),
+        HoldStatus::HeldNotAnnounced
+    );
+    registry.competitors[0].announced_date = Some(IsoDate::parse("2026-12-05").unwrap());
+    assert!(registry.evaluate("spider", "pending", date).is_held());
+    registry.competitors[0].inherited_window_start = Some(IsoDate::parse("2026-10-01").unwrap());
+    assert!(registry.evaluate("spider", "pending", date).is_held());
+    registry.competitors[0].announced_date = None;
+    assert!(registry.evaluate("spider", "pending", date).is_held());
+}
+
+/// Covers: story:2-20, story:2-22
+#[test]
+fn publication_binds_every_manifest_copy_to_the_original_planned_blocks() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let run = tmp.path().join("run");
+    let root = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).expect("repo");
+    let git = setup_repo_competitors(&root, FakeGitInspector::standard(), VERSION_COMMIT);
+    let (mut report, _) = build_synthetic_run(
+        &run,
+        VERSION_COMMIT,
+        12,
+        sample_host("Hetzner CCX53", ExecutionClass::StrictExclusive),
+        true,
+    );
+    let mut req = PublishRequest::new(run.clone(), root.clone());
+    req.version = Some("0.2.0".to_owned());
+    let original = report.claims_manifest.clone().expect("plan");
+    let mut changed = original.clone();
+    changed.claims[0].id = Some("post-hoc".to_owned());
+    let assert_invalid = |req: &PublishRequest| {
+        assert!(matches!(
+            publish_run_with_git(req, &git),
+            Err(PublishError::InvalidClaimsEvidence { .. })
+        ));
+        assert!(!root.join("bench/results").exists());
+    };
+    req.claims_manifest = Some(changed.clone());
+    assert_invalid(&req);
+    req.claims_manifest = Some(original.clone());
+    let chosen = run.join("chosen.json");
+    std::fs::write(&chosen, serde_json::to_vec(&changed).unwrap()).unwrap();
+    req.claims_manifest_path = Some(chosen.clone());
+    assert_invalid(&req);
+    std::fs::write(&chosen, serde_json::to_vec(&original).unwrap()).unwrap();
+    std::fs::write(
+        run.join("trials.claims.json"),
+        serde_json::to_vec(&changed).unwrap(),
+    )
+    .unwrap();
+    assert_invalid(&req);
+    report.claims_manifest = None;
+    std::fs::write(
+        run.join("report.json"),
+        serde_json::to_vec(&report).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        publish_run_with_git(&req, &git),
+        Err(PublishError::MissingClaimsManifest { .. })
+    ));
+
+    let mut no_blocks = original;
+    no_blocks.planned_blocks.clear();
+    report.claims_manifest = Some(no_blocks.clone());
+    std::fs::write(
+        run.join("report.json"),
+        serde_json::to_vec(&report).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        run.join("trials.claims.json"),
+        serde_json::to_vec(&no_blocks).unwrap(),
+    )
+    .unwrap();
+    req.claims_manifest = None;
+    req.claims_manifest_path = None;
+    assert_invalid(&req);
+}
+
+fn release_input(report: &CompetitiveReport, trials: &[Layer3TrialRecord]) -> ReleaseGateInput {
+    serde_json::from_value(serde_json::json!({
+        "candidate_version": "0.2.0",
+        "candidate_trials": trials,
+        "required_families":{"collie":["browser"],"foxhound":["polite","raw"]},
+        "calibration": crate::common::calibrated_config(12),
+        "claims_manifest": report.claims_manifest,
+    }))
+    .expect("release gate input")
+}
+
+/// Covers: story:2-20, story:2-22
+#[rstest::rstest]
+#[case::unprimed("warmup")]
+#[case::reverse("candidate")]
+fn complete_plans_still_require_a_primed_session_and_first_party_candidate(#[case] reason: &str) {
+    let tmp = tempfile::tempdir().unwrap();
+    let run = tmp.path().join("run");
+    let root = tmp.path().join("repo");
+    let git = setup_repo_competitors(&root, FakeGitInspector::standard(), VERSION_COMMIT);
+    let (mut report, mut trials) = build_synthetic_run(
+        &run,
+        VERSION_COMMIT,
+        12,
+        sample_host("Hetzner CCX53", ExecutionClass::StrictExclusive),
+        true,
+    );
+    let plan = report.claims_manifest.as_mut().unwrap();
+    if reason == "warmup" {
+        report.warmup_iterations_configured = 0;
+        report.warmup_iterations_discarded = 0;
+        let mut replacements = BTreeMap::new();
+        for row in trials
+            .iter_mut()
+            .filter(|row| row.lifecycle == LifecycleKind::Warm)
+        {
+            let inputs = &mut row
+                .provenance
+                .as_mut()
+                .unwrap()
+                .workload
+                .as_mut()
+                .unwrap()
+                .inputs;
+            inputs.warmup_iterations = 0;
+            let digest = inputs.comparison_digest(
+                &row.family,
+                row.key.workload_size.unwrap(),
+                row.key.concurrency,
+                row.network_profile,
+                row.lifecycle,
+                row.key.guarantee_axis,
+            );
+            replacements.insert(
+                std::mem::replace(&mut row.key.workload_digest, digest.clone()),
+                digest,
+            );
+        }
+        for block in &mut plan.planned_blocks {
+            if let Some(new) = replacements.get(&block.workload_digest) {
+                block.workload_digest.clone_from(new);
+            }
+        }
+        for claim in &mut plan.claims {
+            if let Some(old) = &mut claim.workload_digest
+                && let Some(new) = replacements.get(old)
+            {
+                old.clone_from(new);
+            }
+        }
+    } else {
+        let claim = plan
+            .claims
+            .iter_mut()
+            .find(|c| c.family == "polite")
+            .unwrap();
+        std::mem::swap(&mut claim.candidate_arm, &mut claim.rival_arm);
+        std::mem::swap(&mut claim.candidate_allocator, &mut claim.rival_allocator);
+        std::mem::swap(&mut claim.candidate_build, &mut claim.rival_build);
+    }
+    write_campaign(&run, &report, &trials);
+    let mut req = PublishRequest::new(run, root);
+    req.version = Some("0.2.0".to_owned());
+    let Err(err) = publish_run_with_git(&req, &git) else {
+        panic!("ineligible claim published");
+    };
+    assert!(
+        matches!(&err, PublishError::InvalidClaimsEvidence { reason: message } if message.contains(reason)),
+        "{err}"
+    );
+    let gate =
+        evaluate_release_gate_input(&release_input(&report, &trials), ReleaseGateMode::Release);
+    assert!(
+        gate.blocking_reasons
+            .iter()
+            .any(|r| r.kind == "invalid_claims_manifest" && r.message.contains(reason))
+    );
+    assert_eq!(gate.standings, []);
+}
+
+/// Covers: story:2-20, story:2-22
+#[rstest::rstest]
+#[case::crawlee_js("crawlee-js", "v8", "unsupported scenario browser")]
+#[case::lightpanda("lightpanda", "zig-gpa", "service API")]
+#[case::playwright_cli("playwright-cli", "v8", "external command")]
+#[case::playwright_mcp("playwright-mcp", "v8", "external command")]
+#[case::chrome_devtools_mcp("chrome-devtools-mcp", "v8", "external command")]
+#[case::agent_browser("agent-browser", "v8", "external command")]
+#[case::browser_use("browser-use", "system", "external command")]
+#[case::patchright("patchright", "system", "modified browser automation stack")]
+#[case::camoufox("camoufox", "system", "different browser engine")]
+#[case::playwright_previous("playwright@previous", "v8", "invalid previous baseline")]
+#[case::playwright("playwright", "v8", "different browser lifetimes")]
+#[case::puppeteer_stagehand("puppeteer-stagehand", "v8", "noncanonical comparison arm")]
+#[case::playwright_guard_off("playwright-guard-off", "v8", "noncanonical comparison arm")]
+#[case::stock_headful_chrome("stock-headful-chrome", "v8", "noncanonical comparison arm")]
+#[case::stagehand_guard_off("stagehand-guard-off", "v8", "noncanonical comparison arm")]
+fn replanning_cannot_make_an_unsupported_or_diagnostic_comparator_eligible(
+    #[case] arm: &str,
+    #[case] allocator: &str,
+    #[case] reason: &str,
+) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let run = tmp.path().join("run");
+    let root = tmp.path().join("repo");
+    let git = setup_repo_competitors(&root, FakeGitInspector::standard(), VERSION_COMMIT);
+    let (mut report, mut trials) = build_synthetic_run(
+        &run,
+        VERSION_COMMIT,
+        12,
+        sample_host("Hetzner CCX53", ExecutionClass::StrictExclusive),
+        true,
+    );
+    let mut req = PublishRequest::new(run.clone(), root);
+    req.version = Some("0.2.0".to_owned());
+    let plan = report.claims_manifest.as_mut().unwrap();
+    let claim = plan
+        .claims
+        .iter_mut()
+        .find(|c| c.family == "browser")
+        .unwrap();
+    claim.rival_arm = arm.to_owned();
+    claim.rival_allocator = Some(allocator.to_owned());
+    let lifecycle = if arm == "playwright" {
+        LifecycleKind::Warm
+    } else {
+        LifecycleKind::Cold
+    };
+    claim.lifecycle = Some(lifecycle);
+    for row in trials.iter_mut().filter(|r| r.family == "browser") {
+        if row.key.arm == "playwright" {
+            row.key.arm = arm.to_owned();
+            row.key.allocator = Some(allocator.to_owned());
+            row.product = arm.strip_suffix("@previous").unwrap_or(arm).to_owned();
+        }
+        row.lifecycle = lifecycle;
+        let work = row.provenance.as_mut().unwrap().workload.as_mut().unwrap();
+        work.inputs.warmup_iterations = u32::from(lifecycle == LifecycleKind::Warm);
+        row.key.workload_digest = work.inputs.comparison_digest(
+            &row.family,
+            1,
+            1,
+            row.network_profile,
+            lifecycle,
+            row.key.guarantee_axis,
+        );
+        claim.workload_digest = Some(row.key.workload_digest.clone());
+    }
+    for block in plan
+        .planned_blocks
+        .iter_mut()
+        .filter(|b| b.family.as_deref() == Some("browser"))
+    {
+        block.lifecycle = lifecycle;
+        block.workload_digest = claim.workload_digest.clone().unwrap();
+    }
+    write_campaign(&run, &report, &trials);
+    let result = publish_run_with_git(&req, &git);
+    let err = result.expect_err("replay must fail");
+    assert!(
+        matches!(&err, PublishError::InvalidClaimsEvidence { reason: message } if message.contains(reason)),
+        "{arm}: {err}"
+    );
+    let gate =
+        evaluate_release_gate_input(&release_input(&report, &trials), ReleaseGateMode::Release);
+    assert!(
+        gate.blocking_reasons
+            .iter()
+            .any(|r| r.kind == "invalid_claims_manifest" && r.message.contains(reason)),
+        "{arm}"
+    );
+    assert_eq!(gate.standings, []);
+}
+
+/// Covers: story:2-20, story:2-22
+#[test]
+fn replanning_cannot_turn_off_the_required_robots_check_or_relabel_the_adapter_job() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let run = tmp.path().join("run");
+    let root = tmp.path().join("repo");
+    let git = setup_repo_competitors(&root, FakeGitInspector::standard(), VERSION_COMMIT);
+    let mut req = PublishRequest::new(run.clone(), root);
+    req.version = Some("0.2.0".to_owned());
+    let (report, trials) = build_synthetic_run(
+        &run,
+        VERSION_COMMIT,
+        12,
+        sample_host("Hetzner CCX53", ExecutionClass::StrictExclusive),
+        true,
+    );
+    for (family, strip_controls) in [
+        ("polite", false),
+        ("custom", false),
+        ("custom", true),
+        ("synthetic", true),
+        ("parse-extract", true),
+        ("f-extract", true),
+        ("finite-delivery", true),
+        ("fixed-pace", true),
+        ("scale", true),
+        ("recovery", true),
+        ("component:shared", true),
+        ("ablation:adblock", true),
+    ] {
+        let mut trials = trials.clone();
+        let mut report = report.clone();
+        let plan = report.claims_manifest.as_mut().unwrap();
+        let claim = plan
+            .claims
+            .iter_mut()
+            .find(|c| c.family == "polite")
+            .unwrap();
+        claim.family = family.to_owned();
+        for row in trials.iter_mut().filter(|r| r.family == "polite") {
+            row.family = family.to_owned();
+            let work = row.provenance.as_mut().unwrap().workload.as_mut().unwrap();
+            work.inputs.respect_robots = false;
+            row.key.workload_digest = work.inputs.comparison_digest(
+                &row.family,
+                row.key.workload_size.unwrap(),
+                row.key.concurrency,
+                row.network_profile,
+                row.lifecycle,
+                row.key.guarantee_axis,
+            );
+            claim.workload_digest = Some(row.key.workload_digest.clone());
+            if strip_controls {
+                row.provenance.as_mut().unwrap().workload = None;
+            }
+        }
+        for block in plan
+            .planned_blocks
+            .iter_mut()
+            .filter(|b| b.family.as_deref() == Some("polite"))
+        {
+            block.family = Some(family.to_owned());
+            block.workload_digest = claim.workload_digest.clone().unwrap();
+        }
+        write_campaign(&run, &report, &trials);
+        let err = publish_run_with_git(&req, &git).expect_err("unverified task must not publish");
+        assert!(
+            matches!(&err, PublishError::InvalidClaimsEvidence { reason }
+                if family == "polite" || reason.contains("unregistered adapter scenario")),
+            "{family} with controls stripped={strip_controls}: {err}"
+        );
+        let mut input = release_input(&report, &trials);
+        input.required_families.insert(
+            "foxhound".to_owned(),
+            vec![family.to_owned(), "raw".to_owned()],
+        );
+        let gate = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+        assert!(
+            gate.blocking_reasons
+                .iter()
+                .any(|r| r.kind == "invalid_claims_manifest"),
+            "{family} with controls stripped={strip_controls}"
+        );
+        assert_eq!(gate.standings, []);
+    }
+}
+
+/// Covers: story:2-20, story:2-22
+#[rstest::rstest]
+#[case::known_template(Some("title, article.item > p"), "text", true)]
+#[case::missing(None, "text", false)]
+#[case::automatic(Some("automatic"), "text", false)]
+#[case::markdown(Some("title, article.item > p"), "markdown", false)]
+fn extraction_replay_requires_the_same_known_template_and_format(
+    #[case] method: Option<&str>,
+    #[case] format: &str,
+    #[case] valid: bool,
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    let run = tmp.path().join("run");
+    let (mut report, mut trials) = build_synthetic_run(
+        &run,
+        VERSION_COMMIT,
+        12,
+        sample_host("Hetzner CCX53", ExecutionClass::StrictExclusive),
+        true,
+    );
+    let plan = report.claims_manifest.as_mut().unwrap();
+    let claim = plan
+        .claims
+        .iter_mut()
+        .find(|c| c.family == "polite")
+        .unwrap();
+    "extraction".clone_into(&mut claim.family);
+    for row in trials.iter_mut().filter(|r| r.family == "polite") {
+        row.family.clone_from(&claim.family);
+        assert!(crate::common::capture_fixture_workload(row));
+        let work = row.provenance.as_mut().unwrap().workload.as_mut().unwrap();
+        work.inputs.controls.insert("format".into(), format.into());
+        work.inputs.controls.remove("extraction_method");
+        if let Some(method) = method {
+            work.inputs
+                .controls
+                .insert("extraction_method".into(), method.into());
+        }
+        row.key.workload_digest = work.inputs.comparison_digest(
+            &row.family,
+            row.key.workload_size.unwrap(),
+            row.key.concurrency,
+            row.network_profile,
+            row.lifecycle,
+            row.key.guarantee_axis,
+        );
+        claim.workload_digest = Some(row.key.workload_digest.clone());
+    }
+    for block in plan
+        .planned_blocks
+        .iter_mut()
+        .filter(|b| b.family.as_deref() == Some("polite"))
+    {
+        block.family = Some(claim.family.clone());
+        block.workload_digest = claim.workload_digest.clone().unwrap();
+    }
+    let mut input = release_input(&report, &trials);
+    input.required_families.insert(
+        "foxhound".to_owned(),
+        vec!["extraction".into(), "raw".into()],
+    );
+    let gate = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+    if valid {
+        assert!(
+            gate.standings.iter().any(|s| s.family == "extraction"),
+            "{:?}",
+            gate.blocking_reasons
+        );
+    } else {
+        assert!(
+            gate.blocking_reasons
+                .iter()
+                .any(|r| r.kind == "invalid_claims_manifest" && r.message.contains("extraction")),
+            "{:?}",
+            gate.blocking_reasons
+        );
+        assert_eq!(gate.standings, []);
+    }
+}
+
+/// Covers: story:2-20, story:2-22
+#[rstest::rstest]
+#[case::common_ceiling(200, true)]
+#[case::quietly_lowered(199, false)]
+#[case::beyond_candidate_ceiling(201, false)]
+fn replay_requires_the_planned_common_worker_limit(#[case] limit: u32, #[case] valid: bool) {
+    let tmp = tempfile::tempdir().unwrap();
+    let run = tmp.path().join("run");
+    let root = tmp.path().join("repo");
+    let git = setup_repo_competitors(&root, FakeGitInspector::standard(), VERSION_COMMIT);
+    let mut req = PublishRequest::new(run.clone(), root);
+    req.version = Some("0.2.0".to_owned());
+    let (mut report, mut trials) = build_synthetic_run(
+        &run,
+        VERSION_COMMIT,
+        12,
+        sample_host("Hetzner CCX53", ExecutionClass::StrictExclusive),
+        true,
+    );
+    let plan = report.claims_manifest.as_mut().unwrap();
+    let claim = plan
+        .claims
+        .iter_mut()
+        .find(|c| c.family == "polite")
+        .unwrap();
+    claim.concurrency = limit;
+    // The request is higher than Foxhound's 200-worker ceiling. Even when
+    // both arms, every digest and the plan agree, the runner must use 200.
+    for row in trials.iter_mut().filter(|r| r.family == "polite") {
+        row.key.concurrency = limit;
+        let work = row.provenance.as_mut().unwrap().workload.as_mut().unwrap();
+        work.inputs.requested_concurrency = 256;
+        row.key.workload_digest = work.inputs.comparison_digest(
+            &row.family,
+            row.key.workload_size.unwrap(),
+            limit,
+            row.network_profile,
+            row.lifecycle,
+            row.key.guarantee_axis,
+        );
+        claim.workload_digest = Some(row.key.workload_digest.clone());
+    }
+    for block in plan
+        .planned_blocks
+        .iter_mut()
+        .filter(|b| b.family.as_deref() == Some("polite"))
+    {
+        block.concurrency = limit;
+        block.workload_digest = claim.workload_digest.clone().unwrap();
+    }
+    write_campaign(&run, &report, &trials);
+    let published = publish_run_with_git(&req, &git);
+    let gate =
+        evaluate_release_gate_input(&release_input(&report, &trials), ReleaseGateMode::Release);
+    if valid {
+        published.unwrap();
+        assert!(
+            gate.standings.iter().any(|s| s.family == "polite"),
+            "{:?}",
+            gate.blocking_reasons
+        );
+    } else {
+        assert!(matches!(
+            published,
+            Err(PublishError::InvalidClaimsEvidence { .. })
+        ));
+        assert!(
+            gate.blocking_reasons
+                .iter()
+                .any(|r| r.kind == "invalid_claims_manifest")
+        );
+        assert_eq!(gate.standings, []);
+    }
+}
+
+/// Covers: story:2-20, story:2-22
+#[rstest::rstest]
+#[case::absent("absent")]
+#[case::missing_hash("missing_hash")]
+#[case::different_binary("different_binary")]
+#[case::zero_digest("zero_digest")]
+#[case::malformed_digest("malformed_digest")]
+#[case::other_product("product")]
+#[case::other_version("version")]
+#[case::wrong_commit("commit")]
+#[case::debug("profile")]
+#[case::dirty("dirty")]
+#[case::allocator("allocator")]
+#[case::unordered("ordering")]
+#[case::foreign_training("training")]
+#[case::linked_fallback("linked")]
+fn replay_verifies_every_shipped_build_before_ranking(#[case] change: &str) {
+    let tmp = tempfile::tempdir().unwrap();
+    let run = tmp.path().join("run");
+    let root = tmp.path().join("repo");
+    let git = setup_repo_competitors(&root, FakeGitInspector::standard(), VERSION_COMMIT);
+    let (report, mut trials) = build_synthetic_run(
+        &run,
+        VERSION_COMMIT,
+        12,
+        sample_host("Hetzner CCX53", ExecutionClass::StrictExclusive),
+        true,
+    );
+    let mut req = PublishRequest::new(run.clone(), root);
+    req.version = Some("0.2.0".to_owned());
+    let row = trials
+        .iter_mut()
+        .find(|t| t.key.arm == "foxhound" && t.key.compile_axis == CompileAxis::Peak)
+        .unwrap();
+    let proof = row.provenance.as_mut().unwrap();
+    match change {
+        "absent" => proof.shipped_build = None,
+        "linked" => proof.used_linked_fallback = true,
+        "malformed_digest" => proof.binary_sha256 = Some("sha256:missing".into()),
+        "zero_digest" => proof.binary_sha256 = Some(format!("sha256:{}", "0".repeat(64))),
+        "missing_hash" => proof.binary_sha256 = None,
+        "different_binary" => proof.binary_sha256 = Some(format!("sha256:{}", "a".repeat(64))),
+        _ => {
+            let shipped = proof.shipped_build.as_mut().unwrap();
+            let build = &mut shipped.build_info;
+            match change {
+                "product" => shipped.product = goodfetch_protocol::catalog::Product::Collie,
+                "version" => {
+                    shipped.version =
+                        goodfetch_protocol::connection::ProductVersion::parse("9.0.0").unwrap()
+                }
+                "commit" => "a0012345".clone_into(&mut build.commit_sha),
+                "profile" => "debug".clone_into(&mut build.profile),
+                "dirty" => build.tree_dirty = true,
+                "allocator" => "system".clone_into(&mut build.allocator),
+                "ordering" => build.symbol_ordering = false,
+                "training" => build.pgo_corpus_sha256 = Some("3".repeat(64)),
+                _ => unreachable!(),
+            }
+        }
+    }
+    write_campaign(&run, &report, &trials);
+    let published = publish_run_with_git(&req, &git);
+    assert!(matches!(
+        published,
+        Err(PublishError::InvalidClaimsEvidence { .. })
+    ));
+    let gate =
+        evaluate_release_gate_input(&release_input(&report, &trials), ReleaseGateMode::Release);
+    assert!(
+        gate.blocking_reasons
+            .iter()
+            .any(|r| r.kind == "invalid_claims_manifest"),
+        "{:?}",
+        gate.blocking_reasons
+    );
+    assert_eq!(gate.standings, []);
+}
+
+/// Covers: story:2-20, story:2-22
+#[rstest::rstest]
+#[case::accurate(None)]
+#[case::wrong_file(Some("file"))]
+#[case::malformed(Some("malformed"))]
+fn published_binary_disclosures_agree_with_the_raw_trials(#[case] change: Option<&str>) {
+    use goodfetch_bench::compare::{
+        SHIPPED_BASE_BUILD_INFO_NOTE, ShippedBinariesMetadata, VerifiedShippedBinary,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let run = tmp.path().join("run");
+    let root = tmp.path().join("repo");
+    let git = setup_repo_competitors(&root, FakeGitInspector::standard(), VERSION_COMMIT);
+    let (mut report, mut trials) = build_synthetic_run(
+        &run,
+        VERSION_COMMIT,
+        12,
+        sample_host("Hetzner CCX53", ExecutionClass::StrictExclusive),
+        true,
+    );
+    let mut req = PublishRequest::new(run.clone(), root);
+    req.version = Some("0.2.0".to_owned());
+    // The host card belongs to one Product campaign. Collie is a separate run.
+    trials.retain(|row| row.family != "browser");
+    let plan = report.claims_manifest.as_mut().unwrap();
+    plan.claims.retain(|claim| claim.family != "browser");
+    plan.planned_blocks
+        .retain(|block| block.family.as_deref() != Some("browser"));
+    report.total_trial_records = trials.len();
+    report.warmup_iterations_discarded = crate::common::fixture_warmups(&trials);
+    let for_axis = |axis| {
+        let row = trials
+            .iter()
+            .find(|r| r.key.arm == "foxhound" && r.key.compile_axis == axis)
+            .unwrap();
+        let proof = row.provenance.as_ref().unwrap();
+        let build = proof.shipped_build.as_ref().unwrap();
+        VerifiedShippedBinary {
+            axis,
+            product: build.product,
+            version: build.version.clone(),
+            build_info: build.build_info.clone(),
+            sha256: proof.binary_sha256.clone().unwrap(),
+            path: proof.binary_path.as_ref().unwrap().into(),
+        }
+    };
+    let mut binaries = ShippedBinariesMetadata {
+        base: Some(for_axis(CompileAxis::Base)),
+        peak: Some(for_axis(CompileAxis::Peak)),
+    };
+    if change == Some("file") {
+        binaries.base.as_mut().unwrap().sha256 = format!("sha256:{}", "a".repeat(64));
+    }
+    binaries.record_into_host(&mut report.host).unwrap();
+    if change == Some("malformed") {
+        report
+            .host
+            .soft
+            .transient_notes
+            .insert(SHIPPED_BASE_BUILD_INFO_NOTE.into(), "invalid".into());
+    }
+    write_campaign(&run, &report, &trials);
+    let result = publish_run_with_git(&req, &git);
+    if change.is_some() {
+        assert!(matches!(result, Err(PublishError::InvalidRunData { .. })));
+    } else {
+        result.unwrap();
+    }
+}
+
+/// Covers: story:2-20, story:2-22
+#[test]
+fn tampering_with_control_inputs_or_discarding_workload_evidence_blocks_replay() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let run = tmp.path().join("run");
+    let root = tmp.path().join("repo");
+    let git = setup_repo_competitors(&root, FakeGitInspector::standard(), VERSION_COMMIT);
+    let (report, trials) = build_synthetic_run(
+        &run,
+        VERSION_COMMIT,
+        12,
+        sample_host("Hetzner CCX53", ExecutionClass::StrictExclusive),
+        true,
+    );
+    let mut req = PublishRequest::new(run.clone(), root);
+    req.version = Some("0.2.0".to_owned());
+    for change in [
+        "missing",
+        "request-size",
+        "request-concurrency",
+        "target",
+        "timeout",
+        "robots",
+        "controls",
+        "adapter-failure",
+        "no-output",
+        "browser-on-http",
+        "no-browser-assertion",
+        "unverified-warmup",
+        "guarantees",
+    ] {
+        let mut trials = trials.clone();
+        let row = trials
+            .iter_mut()
+            .find(|row| row.family == "polite")
+            .unwrap();
+        let provenance = row.provenance.as_mut().unwrap();
+        match change {
+            "missing" => provenance.workload = None,
+            "unverified-warmup" => provenance.workload.as_mut().unwrap().verified_warmups = 0,
+            "browser-on-http" | "no-browser-assertion" => {
+                provenance
+                    .workload
+                    .as_mut()
+                    .unwrap()
+                    .adapter_reported_browser_launch =
+                    (change == "browser-on-http").then_some(true);
+            }
+            "adapter-failure" => {
+                provenance
+                    .workload
+                    .as_mut()
+                    .unwrap()
+                    .adapter_reported_success = Some(false);
+            }
+            "no-output" => {
+                provenance
+                    .workload
+                    .as_mut()
+                    .unwrap()
+                    .adapter_reported_success = None;
+            }
+            "request-size" => provenance.workload.as_mut().unwrap().inputs.requested_pages += 1,
+            "request-concurrency" => {
+                provenance
+                    .workload
+                    .as_mut()
+                    .unwrap()
+                    .inputs
+                    .requested_concurrency += 1;
+            }
+            "target" => provenance
+                .workload
+                .as_mut()
+                .unwrap()
+                .inputs
+                .target
+                .push_str("/changed"),
+            "timeout" => provenance.workload.as_mut().unwrap().inputs.timeout_ms += 1,
+            "robots" => provenance.workload.as_mut().unwrap().inputs.respect_robots = false,
+            "controls" => {
+                provenance
+                    .workload
+                    .as_mut()
+                    .unwrap()
+                    .inputs
+                    .controls
+                    .insert("format".to_owned(), "html".into());
+            }
+            _ => provenance.required_guarantees.clear(),
+        }
+        std::fs::write(
+            run.join("trials.ndjson"),
+            serialize_ndjson(&trials).unwrap(),
+        )
+        .unwrap();
+        let published = publish_run_with_git(&req, &git);
+        assert!(
+            matches!(published, Err(PublishError::InvalidClaimsEvidence { .. })),
+            "{change}"
+        );
+        let gate =
+            evaluate_release_gate_input(&release_input(&report, &trials), ReleaseGateMode::Release);
+        assert!(
+            gate.blocking_reasons
+                .iter()
+                .any(|r| r.kind == "invalid_claims_manifest"),
+            "{change}"
+        );
+        assert_eq!(gate.standings, []);
+    }
+}
+
+/// Covers: story:2-20, story:2-22
+#[test]
+fn publication_cannot_replace_the_prerun_plan_by_rewriting_report_and_trials() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let run = tmp.path().join("run");
+    let root = tmp.path().join("repo");
+    let git = setup_repo_competitors(&root, FakeGitInspector::standard(), VERSION_COMMIT);
+    let (mut report, mut trials) = build_synthetic_run(
+        &run,
+        VERSION_COMMIT,
+        13,
+        sample_host("Hetzner CCX53", ExecutionClass::StrictExclusive),
+        true,
+    );
+    // Drop a complete paired block. The remaining twelve still pass calibration.
+    trials.retain(|row| row.key.block != 12);
+    report.total_trial_records = trials.len();
+    let manifest = report.claims_manifest.as_mut().expect("plan");
+    manifest.planned_blocks.retain(|b| b.block != 12);
+    let mut req = PublishRequest::new(run.clone(), root);
+    req.version = Some("0.2.0".to_owned());
+    req.claims_manifest = Some(manifest.clone());
+    std::fs::write(
+        run.join("report.json"),
+        serde_json::to_vec(&report).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        run.join("trials.ndjson"),
+        serialize_ndjson(&trials).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        publish_run_with_git(&req, &git),
+        Err(PublishError::InvalidClaimsEvidence { .. })
+    ));
+    std::fs::remove_file(run.join("trials.claims.json")).unwrap();
+    assert!(matches!(
+        publish_run_with_git(&req, &git),
+        Err(PublishError::MissingClaimsManifest { .. })
+    ));
+}
+
+/// Covers: story:2-20, story:2-22
+#[test]
+fn publication_uses_the_larger_of_calibration_and_campaign_power_floors() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let run = tmp.path().join("run");
+    let root = tmp.path().join("repo");
+    let git = setup_repo_competitors(&root, FakeGitInspector::standard(), VERSION_COMMIT);
+    let (mut report, mut trials) = build_synthetic_run(
+        &run,
+        VERSION_COMMIT,
+        12,
+        sample_host("Hetzner CCX53", ExecutionClass::StrictExclusive),
+        true,
+    );
+    // At alpha 0.05, 103 hypotheses require 13 paired blocks even when
+    // host calibration required only 12. Each scope has a real trial pair.
+    let manifest = report.claims_manifest.as_mut().unwrap();
+    let polite = manifest
+        .claims
+        .iter()
+        .find(|c| c.family == "polite")
+        .unwrap()
+        .clone();
+    let sample: Vec<_> = trials
+        .iter()
+        .filter(|r| r.family == "polite")
+        .cloned()
+        .collect();
+    for concurrency in 17..115 {
+        manifest.claims.push(PreRegisteredClaim {
+            concurrency,
+            ..polite.clone()
+        });
+        for mut row in sample.clone() {
+            row.key.concurrency = concurrency;
+            write!(row.key.attempt_id, "-c{concurrency}").unwrap();
+            if row.key.arm == polite.candidate_arm {
+                manifest.planned_blocks.push(row.planned_block_join_key());
+            }
+            trials.push(row);
+        }
+    }
+    crate::common::plan_fixture_workloads(&mut trials, manifest);
+    assert_eq!(manifest.claims.len(), 103);
+    report.total_trial_records = trials.len();
+    write_campaign(&run, &report, &trials);
+    let mut req = PublishRequest::new(run, root);
+    req.version = Some("0.2.0".to_owned());
+    assert!(matches!(
+        publish_run_with_git(&req, &git),
+        Err(PublishError::InsufficientTrials {
+            required_blocks: 13,
+            found_blocks: 12,
+            ..
+        })
+    ));
+    let input = release_input(&report, &trials);
+    let gate = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+    assert_eq!(gate.decision, ReleaseGateDecisionKind::InsufficientData);
+    assert_eq!(gate.standings.len(), 103);
+    assert_eq!(gate.behind_competitors, []);
+}
+
+/// Covers: story:2-20, story:2-22
+#[test]
+fn release_cannot_accept_a_precomputed_competitor_win_without_raw_trials() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let file = tmp.path().join("gate-input.json");
+    let payload = serde_json::json!({
+        "candidate_rows": [{"product":"foxhound", "family":"raw", "verified":100}],
+        "behind_competitors": [{
+            "product":"foxhound", "family":"raw", "competitor":"spider",
+            "metric":"throughput_verified_per_sec", "gap":"0.5x",
+            "measured_cause":"", "next_cut":"pending owner review"
+        }]
+    });
+    std::fs::write(&file, payload.to_string()).unwrap();
+    let gate = evaluate_release_gate_path(&file, ReleaseGateMode::Release);
+    assert_eq!(gate.behind_competitors, []);
+    assert!(
+        gate.blocking_reasons
+            .iter()
+            .any(|r| r.kind == "unverified_competitor_claims")
+    );
+}
+
+/// Covers: story:2-20, story:2-22
+#[test]
+fn release_requires_planned_blocks_and_consistent_manifest_sources() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (report, trials) = build_synthetic_run(
+        tmp.path(),
+        VERSION_COMMIT,
+        12,
+        sample_host("Hetzner CCX53", ExecutionClass::StrictExclusive),
+        true,
+    );
+    let mut input = release_input(&report, &trials);
+    let mode = ReleaseGateMode::Release;
+    let complete = evaluate_release_gate_input(&input, mode);
+    assert_eq!(
+        complete.decision,
+        ReleaseGateDecisionKind::Pass,
+        "{:?}",
+        complete.blocking_reasons
+    );
+    input
+        .claims_manifest
+        .as_mut()
+        .unwrap()
+        .planned_blocks
+        .clear();
+    let unplanned = evaluate_release_gate_input(&input, mode);
+    assert!(
+        unplanned
+            .blocking_reasons
+            .iter()
+            .any(|r| r.kind == "invalid_claims_manifest")
+    );
+    assert_eq!(unplanned.standings, []);
+    input.claims_manifest = report.claims_manifest;
+    input.claims_manifest.as_mut().unwrap().claims[0].id = Some("post-hoc".to_owned());
+    input.claims_manifest_path = Some("trials.claims.json".into());
+    let file = tmp.path().join("gate-input.json");
+    std::fs::write(&file, serde_json::to_vec(&input).unwrap()).unwrap();
+    let conflict = evaluate_release_gate_path(&file, mode);
+    assert!(
+        conflict
+            .blocking_reasons
+            .iter()
+            .any(|r| r.kind == "invalid_claims_manifest")
+    );
+    assert_eq!(conflict.standings, []);
+    let unresolved = evaluate_release_gate_input(&input, mode);
+    assert_eq!(unresolved.standings, []);
+    assert!(
+        unresolved
+            .blocking_reasons
+            .iter()
+            .any(|r| r.kind == "invalid_claims_manifest")
+    );
+    // Neither an inline manifest nor a second file may override the plan
+    // already written beside the selected candidate trials.
+    input.candidate_trials.clear();
+    input.candidate_trials_path = Some("trials.ndjson".into());
+    input.claims_manifest_path = Some("replacement.json".into());
+    let replacement = input.claims_manifest.as_ref().unwrap();
+    std::fs::write(
+        tmp.path().join("replacement.json"),
+        serde_json::to_vec(replacement).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(&file, serde_json::to_vec(&input).unwrap()).unwrap();
+    let substituted = evaluate_release_gate_path(&file, mode);
+    assert_eq!(substituted.standings, []);
+    assert!(
+        substituted
+            .blocking_reasons
+            .iter()
+            .any(|r| r.kind == "invalid_claims_manifest")
+    );
+    std::fs::remove_file(tmp.path().join("trials.claims.json")).unwrap();
+    let missing = evaluate_release_gate_path(&file, mode);
+    assert!(
+        missing
+            .blocking_reasons
+            .iter()
+            .any(|r| r.kind == "missing_claims_manifest")
+    );
+}
+
+/// Covers: story:2-20, story:2-22
+#[test]
+fn release_cannot_replace_the_calibrated_margin_or_ignore_a_second_calibration() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (report, trials) = build_synthetic_run(
+        tmp.path(),
+        VERSION_COMMIT,
+        12,
+        sample_host("Hetzner CCX53", ExecutionClass::StrictExclusive),
+        true,
+    );
+    let mode = ReleaseGateMode::Release;
+    let mut input = release_input(&report, &trials);
+    input.rope_delta = 0.5;
+    let wider = evaluate_release_gate_input(&input, mode);
+    assert!(
+        wider
+            .blocking_reasons
+            .iter()
+            .any(|r| r.kind == "invalid_calibration_config")
+    );
+    assert!(wider.standings.is_empty() && wider.behind_competitors.is_empty());
+
+    input.rope_delta = input.calibration.as_ref().unwrap().rope_delta;
+    input.calibration_path = Some("calibration.toml".into());
+    let file = tmp.path().join("gate-input.json");
+    std::fs::write(&file, serde_json::to_vec(&input).unwrap()).unwrap();
+    assert_eq!(
+        evaluate_release_gate_path(&file, mode).decision,
+        ReleaseGateDecisionKind::Pass
+    );
+    save_calibration_to_path(
+        &tmp.path().join("calibration.toml"),
+        &crate::common::calibrated_config(15),
+    )
+    .unwrap();
+    let conflict = evaluate_release_gate_path(&file, mode);
+    assert!(
+        conflict
+            .blocking_reasons
+            .iter()
+            .any(|r| r.kind == "invalid_calibration_config")
+    );
+    assert!(conflict.standings.is_empty() && conflict.behind_competitors.is_empty());
+
+    input.calibration_path = None;
+    input.calibration.as_mut().unwrap().alpha = 0.1;
+    let uncalibrated = evaluate_release_gate_input(&input, mode);
+    assert_ne!(uncalibrated.decision, ReleaseGateDecisionKind::Pass);
+    assert_eq!(uncalibrated.behind_competitors, []);
+    assert!(
+        uncalibrated
+            .standings
+            .iter()
+            .all(|standing| !standing.publishable)
+    );
+}
+
+/// Covers: story:2-20, story:2-22
+#[test]
+fn release_checks_calibration_for_every_claim_even_when_base_satisfies_the_family_minimum() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (mut report, mut trials) = build_synthetic_run(
+        tmp.path(),
+        VERSION_COMMIT,
+        15,
+        sample_host("Hetzner CCX53", ExecutionClass::StrictExclusive),
+        true,
+    );
+    trials.retain(|r| {
+        r.family != "raw" || r.key.compile_axis == CompileAxis::Base || r.key.block < 12
+    });
+    report
+        .claims_manifest
+        .as_mut()
+        .unwrap()
+        .planned_blocks
+        .retain(|b| {
+            b.family.as_deref() != Some("raw")
+                || b.compile_axis == CompileAxis::Base
+                || b.block < 12
+        });
+    let mut input = release_input(&report, &trials);
+    input.calibration = Some(crate::common::calibrated_config(15));
+    let gate = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+    assert_eq!(gate.decision, ReleaseGateDecisionKind::InsufficientData);
+    assert!(
+        gate.blocking_reasons
+            .iter()
+            .all(|r| r.kind == "insufficient_blocks")
+    );
+    assert!(!gate.behind_competitors.iter().any(|r| r.family == "raw"));
+}
+
+/// Covers: story:2-20, story:2-22
+#[test]
+fn default_scoped_claims_cannot_represent_a_whole_release() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (mut report, mut trials) = build_synthetic_run(
+        tmp.path(),
+        VERSION_COMMIT,
+        12,
+        sample_host("Hetzner CCX53", ExecutionClass::StrictExclusive),
+        true,
+    );
+    let manifest = report.claims_manifest.as_mut().unwrap();
+    for key in manifest
+        .planned_blocks
+        .iter_mut()
+        .filter(|k| k.family.as_deref() == Some("browser"))
+    {
+        key.guarantee_axis = GuaranteeAxis::Default;
+    }
+    for claim in manifest.claims.iter_mut().filter(|c| c.family == "browser") {
+        claim.guarantee_axis = GuaranteeAxis::Default;
+    }
+    for row in trials.iter_mut().filter(|r| r.family == "browser") {
+        row.key.guarantee_axis = GuaranteeAxis::Default;
+        row.wall_ms = if row.key.arm == "collie" {
+            900.0
+        } else {
+            100.0
+        };
+        row.window_ms = row.wall_ms;
+        row.usage.wall_seconds = row.wall_ms / 1_000.0;
+    }
+    crate::common::plan_fixture_workloads(&mut trials, manifest);
+    for stripped in [false, true] {
+        if stripped {
+            for row in trials.iter_mut().filter(|r| r.family == "browser") {
+                row.provenance.as_mut().unwrap().workload = None;
+            }
+        }
+        let gate =
+            evaluate_release_gate_input(&release_input(&report, &trials), ReleaseGateMode::Release);
+        assert_eq!(gate.decision, ReleaseGateDecisionKind::Failed);
+        assert!(
+            gate.blocking_reasons
+                .iter()
+                .any(|r| r.kind == "invalid_claims_manifest")
+        );
+        assert_eq!(gate.standings, []);
+        assert_eq!(gate.behind_competitors, []);
+    }
+}
+
+/// Covers: story:2-20, story:2-22
+#[test]
+fn mixed_primary_metrics_in_one_family_cannot_produce_a_best_rival() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let run = tmp.path().join("run");
+    let root = tmp.path().join("repo");
+    let git = setup_repo_competitors(&root, FakeGitInspector::standard(), VERSION_COMMIT);
+    write_announced_spider_and_crawlee(&root);
+    let (mut report, mut trials) = build_synthetic_run(
+        &run,
+        VERSION_COMMIT,
+        12,
+        sample_host("Hetzner CCX53", ExecutionClass::StrictExclusive),
+        true,
+    );
+    let manifest = report.claims_manifest.as_mut().unwrap();
+    let mut claim = manifest
+        .claims
+        .iter()
+        .find(|c| c.family == "raw" && c.compile_axis == CompileAxis::Peak)
+        .unwrap()
+        .clone();
+    claim.rival_arm = "crawlee-js".to_owned();
+    claim.rival_allocator = Some("v8".to_owned());
+    claim.primary_metric = PrimaryMetric::WallMsPerVerified;
+    manifest.claims.push(claim);
+    for block in 0..12 {
+        let mut row = make_trial(
+            VERSION_COMMIT,
+            "raw",
+            "crawlee-js",
+            "3.18.2",
+            block,
+            10.0,
+            1000,
+            true,
+        );
+        crate::common::capture_fixture_workload(&mut row);
+        trials.push(row);
+    }
+    report.total_trial_records = trials.len();
+    report.warmup_iterations_discarded = crate::common::fixture_warmups(&trials);
+    write_campaign(&run, &report, &trials);
+    let mut req = PublishRequest::new(run, root);
+    req.version = Some("0.2.0".to_owned());
+    req.publish_date = Some(IsoDate::parse("2026-12-20").expect("date"));
+    assert!(matches!(publish_run_with_git(&req, &git),
+        Err(PublishError::InvalidClaimsEvidence { reason }) if reason.contains("multiple primary metrics")
+    ));
+}
+
+/// Covers: story:2-20, story:2-22
+#[test]
+fn spider_peak_control_cannot_replace_the_predeclared_primary_in_rankings() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let run = tmp.path().join("run");
+    let root = tmp.path().join("repo");
+    let git = setup_repo_competitors(&root, FakeGitInspector::standard(), VERSION_COMMIT);
+    write_announced_spider_and_crawlee(&root);
+    let (report, mut trials) = build_synthetic_run(
+        &run,
+        VERSION_COMMIT,
+        12,
+        sample_host("Hetzner CCX53", ExecutionClass::StrictExclusive),
+        true,
+    );
+    for row in &mut trials {
+        if row.key.arm == "spider" && row.key.allocator.as_deref() == Some("mimalloc") {
+            row.window_ms = 25.0;
+            row.wall_ms = 25.0;
+            row.usage.wall_seconds = 0.025;
+        }
+    }
+    std::fs::write(
+        run.join("trials.ndjson"),
+        serialize_ndjson(&trials).unwrap(),
+    )
+    .unwrap();
+    let mut req = PublishRequest::new(run, root);
+    req.version = Some("0.2.0".to_owned());
+    req.publish_date = Some(IsoDate::parse("2026-12-20").expect("date"));
+    let result = publish_run_with_git(&req, &git).expect("publish");
+    let summary = &result.summary;
+    let raw = summary
+        .best_rival_conclusions
+        .iter()
+        .find(|c| c.family == "raw" && c.compile_axis == CompileAxis::Peak)
+        .expect("Peak raw");
+    assert_eq!(raw.best_rival_allocator.as_deref(), Some("jemalloc"));
+    assert_eq!(raw.eligible_rivals.len(), 1);
+    assert!(
+        summary
+            .cells
+            .iter()
+            .any(|c| c.arm == "spider" && c.allocator.as_deref() == Some("mimalloc"))
+    );
+    assert!(summary.pareto_frontier_conclusions.iter().all(|c| {
+        !c.frontier_arms
+            .iter()
+            .any(|arm| arm.starts_with("spider") && arm.contains("mimalloc"))
+    }));
+    let gate =
+        evaluate_release_gate_input(&release_input(&report, &trials), ReleaseGateMode::Release);
+    assert_eq!(
+        gate.decision,
+        ReleaseGateDecisionKind::Pass,
+        "{:?}",
+        gate.blocking_reasons
+    );
+    assert!(
+        !gate
+            .behind_competitors
+            .iter()
+            .any(|row| row.competitor == "spider")
+    );
+}
+
+/// Covers: story:2-20, story:2-22
+#[test]
+fn descriptive_only_publication_discloses_observations_without_claims() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let run = tmp.path().join("run");
+    let root = tmp.path().join("repo");
+    let git = setup_repo_competitors(&root, FakeGitInspector::standard(), VERSION_COMMIT);
+    let (mut report, mut trials) = build_synthetic_run(
+        &run,
+        VERSION_COMMIT,
+        1,
+        sample_host("Hetzner CCX53", ExecutionClass::StrictExclusive),
+        true,
+    );
+    trials.retain(|row| row.key.arm == "collie");
+    assert_eq!(trials.len(), 1);
+    let row = &mut trials[0];
+    row.family = "auto".to_owned();
+    row.key.settings_profile = Some("descriptive/matched".to_owned());
+    report.claims_manifest = None;
+    report.total_trial_records = trials.len();
+    let mut req = PublishRequest::new(run.clone(), root);
+    req.version = Some("0.2.0".to_owned());
+    // A calibration file supplied at replay cannot override the runner's verdict.
+    let mut uncalibrated = report.clone();
+    uncalibrated.publishable = false;
+    write_campaign(&run, &uncalibrated, &trials);
+    assert!(matches!(
+        publish_run_with_git(&req, &git),
+        Err(PublishError::NotPublishable { .. })
+    ));
+    write_campaign(&run, &report, &trials);
+    let output = publish_run_with_git(&req, &git).expect("disclose descriptive measurements");
+    let summary = output.summary;
+    assert_eq!(summary.cells.len(), 1);
+    assert!(summary.cells[0].views.as_ref().unwrap().is_descriptive());
+    assert_eq!(summary.holm_family_size, 0);
+    assert!(summary.standings.is_empty() && summary.claims.is_empty());
+    assert!(
+        summary.pareto_frontier_conclusions.is_empty() && summary.best_rival_conclusions.is_empty()
+    );
+    let prose = std::fs::read_to_string(output.compare_dir.join("report.md")).unwrap();
+    assert!(prose.contains("Descriptive observations"));
+    assert_eq!(summary.products, ["Goodfetch Collie"]);
+    assert!(prose.contains("**Products:** Goodfetch Collie\n"));
+    assert!(prose.contains("descriptive/matched"));
+    let arm = &summary.nutrition_label.as_ref().unwrap().arm_summaries[0];
+    assert!(arm.compute_usd_per_1k_verified.is_none());
+    assert!(arm.dedicated_host_usd_per_1k_verified.is_none());
+    trials[0].oracle_ok = false;
+    trials[0].false_success_count = 1;
+    trials[0].invalidation = InvalidationState::InvalidatedOracle {
+        reason: "descriptive lifecycle mismatch".to_owned(),
+    };
+    write_campaign(&run, &report, &trials);
+    let output = publish_run_with_git(&req, &git).expect("retain the diagnostic failure");
+    let view = output.summary.cells[0].views.as_ref().unwrap();
+    assert_eq!(view.view1_raw.false_success_count, 1);
+    assert_eq!(view.blocks_completed, 0);
+    assert_eq!(output.summary.standings, []);
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/action_witness/negative_mixed_outcomes_and_invalid_observation.json");
+    trials[0].family = "collie".to_owned();
+    trials[0].invalidation = InvalidationState::Valid;
+    trials[0].action_witness =
+        Some(goodfetch_bench::witness::action::evaluate_action_witness_file(&fixture).unwrap());
+    write_campaign(&run, &report, &trials);
+    let actions = publish_run_with_git(&req, &git).expect("retain the action outcomes");
+    let evidence: goodfetch_bench::publish::PublishedTrialSummary =
+        serde_json::from_slice(&std::fs::read(actions.compare_dir.join("trials.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        evidence.published_trials[0].action_witness,
+        trials[0].action_witness
+    );
+    for reason in [
+        InvalidationState::InvalidatedHost {
+            reason: "host noise".to_owned(),
+        },
+        InvalidationState::InvalidatedNetwork {
+            reason: "shaper failed".to_owned(),
+        },
+    ] {
+        trials[0].invalidation = reason;
+        write_campaign(&run, &report, &trials);
+        assert!(matches!(
+            publish_run_with_git(&req, &git),
+            Err(PublishError::FailedSameWork { .. })
+        ));
+    }
+    trials[0].invalidation = InvalidationState::Valid;
+    trials[0].surviving_children = 1;
+    write_campaign(&run, &report, &trials);
+    assert!(matches!(
+        publish_run_with_git(&req, &git),
+        Err(PublishError::FailedSameWork { .. })
+    ));
+}
+
+/// Covers: story:2-20, story:2-22
+#[test]
+fn relabelled_diagnostics_cannot_acquire_a_speed_claim() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let run = tmp.path().join("run");
+    let root = tmp.path().join("repo");
+    let git = setup_repo_competitors(&root, FakeGitInspector::standard(), VERSION_COMMIT);
+    let (report, trials) = build_synthetic_run(
+        &run,
+        VERSION_COMMIT,
+        12,
+        sample_host("Hetzner CCX53", ExecutionClass::StrictExclusive),
+        true,
+    );
+    let mut req = PublishRequest::new(run.clone(), root);
+    req.version = Some("0.2.0".to_owned());
+    for family in ["auto", "collie", "w8-antibot"] {
+        let mut report = report.clone();
+        let mut trials = trials.clone();
+        for row in trials.iter_mut().filter(|r| r.family == "browser") {
+            row.family = family.to_owned();
+        }
+        let manifest = report.claims_manifest.as_mut().unwrap();
+        for key in manifest
+            .planned_blocks
+            .iter_mut()
+            .filter(|k| k.family.as_deref() == Some("browser"))
+        {
+            key.family = Some(family.to_owned());
+        }
+        for claim in manifest.claims.iter_mut().filter(|c| c.family == "browser") {
+            claim.family = family.to_owned();
+        }
+        write_campaign(&run, &report, &trials);
+        assert!(
+            matches!(
+                publish_run_with_git(&req, &git),
+                Err(PublishError::InvalidClaimsEvidence { .. })
+            ),
+            "{family}"
+        );
+        let gate =
+            evaluate_release_gate_input(&release_input(&report, &trials), ReleaseGateMode::Release);
+        assert!(
+            gate.blocking_reasons
+                .iter()
+                .any(|r| r.kind == "invalid_claims_manifest")
+        );
+        assert_eq!(gate.standings, []);
+    }
+}
+
+/// Covers: story:2-20, story:2-22
+#[test]
+fn descriptive_cells_stay_visible_without_changing_claims_or_coverage() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let run = tmp.path().join("run");
+    let root = tmp.path().join("repo");
+    let git = setup_repo_competitors(&root, FakeGitInspector::standard(), VERSION_COMMIT);
+    write_announced_spider_and_crawlee(&root);
+    let (report, mut trials) = build_synthetic_run(
+        &run,
+        VERSION_COMMIT,
+        12,
+        sample_host("Hetzner CCX53", ExecutionClass::StrictExclusive),
+        true,
+    );
+    let mut extra = trials[0].clone();
+    extra.key.attempt_id = "diagnostic".to_owned();
+    extra.family = "standalone".to_owned();
+    extra.key.settings_profile = Some("descriptive/matched".to_owned());
+    extra.provenance = None;
+    extra.oracle_ok = false;
+    extra.invalidation = InvalidationState::InvalidatedOracle {
+        reason: "diagnostic capability mismatch".to_owned(),
+    };
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/action_witness/negative_mixed_outcomes_and_invalid_observation.json");
+    extra.action_witness =
+        Some(goodfetch_bench::witness::action::evaluate_action_witness_file(&fixture).unwrap());
+    trials.push(extra);
+    write_campaign(&run, &report, &trials);
+    let mut req = PublishRequest::new(run, root);
+    req.version = Some("0.2.0".to_owned());
+    req.publish_date = Some(IsoDate::parse("2026-12-20").expect("date"));
+    let output = publish_run_with_git(&req, &git).expect("descriptive row disclosed");
+    assert!(output.summary.cells.iter().any(|c| {
+        c.family == "standalone"
+            && c.views
+                .as_ref()
+                .is_some_and(goodfetch_bench::views::CellThreePlusOneViews::is_descriptive)
+    }));
+    assert!(
+        output
+            .summary
+            .four_level
+            .as_ref()
+            .unwrap()
+            .level3_end_to_end_jobs
+            .job_axes_summary
+            .iter()
+            .all(|job| job.family != "standalone")
+    );
+    assert!(
+        !output
+            .summary
+            .pareto_frontier_conclusions
+            .iter()
+            .any(|scope| scope.family == "standalone")
+    );
+    let mut input = release_input(&report, &trials);
+    let mode = ReleaseGateMode::Release;
+    let decision = evaluate_release_gate_input(&input, mode);
+    assert_eq!(
+        decision.decision,
+        ReleaseGateDecisionKind::Pass,
+        "{:?}",
+        decision.blocking_reasons
+    );
+    assert_eq!(decision.action_outcomes.len(), 1);
+    for (invalidation, survivors, kind) in [
+        (
+            InvalidationState::InvalidatedHost {
+                reason: "host noise".to_owned(),
+            },
+            0,
+            "invalidated_host",
+        ),
+        (
+            InvalidationState::InvalidatedNetwork {
+                reason: "shaper failed".to_owned(),
+            },
+            0,
+            "invalidated_network",
+        ),
+        (InvalidationState::Valid, 1, "surviving_children"),
+    ] {
+        let mut contaminated = input.clone();
+        let diagnostic = contaminated.candidate_trials.last_mut().unwrap();
+        diagnostic.invalidation = invalidation;
+        diagnostic.surviving_children = survivors;
+        let blocked = evaluate_release_gate_input(&contaminated, mode);
+        assert_ne!(blocked.decision, ReleaseGateDecisionKind::Pass);
+        assert!(blocked.blocking_reasons.iter().any(|r| r.kind == kind));
+        assert!(
+            blocked
+                .standings
+                .iter()
+                .all(|standing| !standing.publishable)
+        );
+        assert_eq!(blocked.behind_competitors, []);
+    }
+    input
+        .required_families
+        .insert("foxhound".to_owned(), vec!["standalone".to_owned()]);
+    let decision = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+    assert!(
+        decision
+            .blocking_reasons
+            .iter()
+            .any(|r| r.kind == "missing_required_family")
+    );
+    assert!(
+        !decision
+            .blocking_reasons
+            .iter()
+            .any(|r| r.kind.starts_with("provenance_"))
+    );
+}
+
 /// Covers: story:2-20, story:2-22
 #[test]
 fn publishes_whole_run_including_losses_and_inconclusive_with_product_names_and_claims() {
@@ -810,31 +2599,7 @@ fn publishes_whole_run_including_losses_and_inconclusive_with_product_names_and_
         true,
     );
 
-    let mut spider_files = BTreeMap::new();
-    spider_files.insert("adapter.rs".to_owned(), b"fn main() {}\n".to_vec());
-    let spider_digest = compute_config_digest_from_parts(&spider_manifest("2.53.9"), &spider_files)
-        .expect("digest");
-    let mut crawlee_files = BTreeMap::new();
-    crawlee_files.insert("adapter.mjs".to_owned(), b"console.log('ok');\n".to_vec());
-    let crawlee_digest =
-        compute_config_digest_from_parts(&crawlee_manifest("3.18.2"), &crawlee_files)
-            .expect("digest");
-
-    write_review_windows(
-        &repo_root,
-        &format!(
-            r#"[[competitor]]
-name = "spider"
-config_digest = "{spider_digest}"
-announced_date = "2026-11-01"
-
-[[competitor]]
-name = "crawlee-js"
-config_digest = "{crawlee_digest}"
-announced_date = "2026-11-01"
-"#
-        ),
-    );
+    write_announced_spider_and_crawlee(&repo_root);
 
     let mut req = PublishRequest::new(run_dir, repo_root.clone());
     req.version = Some("0.2.0".to_owned());
@@ -843,6 +2608,39 @@ announced_date = "2026-11-01"
 
     // Whole run: every cell written, nothing omitted.
     assert_eq!(outcome.summary.cells.len(), raw_report.views.len());
+    // A single arm summary must never borrow a price from a different
+    // scenario or from the first of several builds. Keep each cell's cost.
+    let label = outcome.summary.nutrition_label.as_ref().unwrap();
+    for arm in &label.arm_summaries {
+        let rows: Vec<_> = outcome
+            .summary
+            .cells
+            .iter()
+            .filter(|c| c.arm == arm.arm)
+            .collect();
+        assert_eq!(arm.cells_count, Some(rows.len()));
+        for row in &rows {
+            let view = row.views.as_ref().expect("published view");
+            assert!(
+                view.view4_compute_density
+                    .usd_per_1k_verified
+                    .as_usd()
+                    .is_some()
+            );
+        }
+        assert_eq!(
+            arm.compute_usd_per_1k_verified.is_some(),
+            rows.len() == 1,
+            "{}",
+            arm.arm
+        );
+        assert_eq!(
+            arm.dedicated_host_usd_per_1k_verified.is_some(),
+            rows.len() == 1,
+            "{}",
+            arm.arm
+        );
+    }
     assert_eq!(
         outcome.summary.products,
         vec![
@@ -865,6 +2663,16 @@ announced_date = "2026-11-01"
     assert!(observed_verdicts.contains(&StandingVerdict::Behind));
     assert!(observed_verdicts.contains(&StandingVerdict::Inconclusive));
     assert_eq!(verdicts_json.claims.len(), verdicts_json.standings.len());
+    let unresolved = verdicts_json
+        .claims
+        .iter()
+        .find(|c| c.family == "browser")
+        .unwrap();
+    assert_eq!(unresolved.verdict, Some(StandingVerdict::Inconclusive));
+    assert_eq!(
+        serde_json::to_value(unresolved).unwrap()["inference"]["status"],
+        "evaluated"
+    );
 
     // Every result names its Product (ADR 0094).
     let compare_json: PublishedCompareReport = serde_json::from_str(
@@ -1032,26 +2840,30 @@ fn regenerates_root_benchmarks_page_with_products_history_rerun_and_correction_r
     assert_eq!(earlier_summary.published_date.to_string(), "2026-12-15");
 }
 
+fn git_at(repo: &Path) -> impl Fn(&[&str]) -> String + Copy + '_ {
+    move |args| {
+        let out = std::process::Command::new("git")
+            .current_dir(repo)
+            .args(["-c", "core.autocrlf=false"])
+            .args(args)
+            .output()
+            .expect("invoke git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+}
+
 #[test]
 fn system_git_inspector_verifies_real_tags_harness_diff_and_main_ancestry() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let repo_root = tmp.path().join("repo");
     std::fs::create_dir_all(&repo_root).expect("mkdir repo");
 
-    let run_git = |args: &[&str]| -> String {
-        let out = std::process::Command::new("git")
-            .current_dir(&repo_root)
-            .args(args)
-            .output()
-            .expect("invoke git");
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).trim().to_owned()
-    };
+    let run_git = git_at(&repo_root);
 
     run_git(&["init", "-b", "main"]);
     run_git(&["config", "user.name", "Test User"]);
@@ -1137,7 +2949,7 @@ fn review_regressions_redaction_json_min_blocks_and_claims_metadata() {
     );
     for claim in &outcome.summary.claims {
         assert!(
-            claim.id.contains("-c16"),
+            claim.id.contains(&format!("-c{}-", claim.concurrency)),
             "claim id must include concurrency: {}",
             claim.id
         );
@@ -1260,20 +3072,7 @@ fn review_regression_is_on_main_rejects_feature_branch_and_accepts_origin_main()
     let repo_root = tmp.path().join("repo");
     std::fs::create_dir_all(&repo_root).expect("mkdir repo");
 
-    let run_git = |args: &[&str]| -> String {
-        let out = std::process::Command::new("git")
-            .current_dir(&repo_root)
-            .args(args)
-            .output()
-            .expect("invoke git");
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).trim().to_owned()
-    };
+    let run_git = git_at(&repo_root);
 
     run_git(&["init", "-b", "main"]);
     run_git(&["config", "user.name", "Test User"]);
@@ -1339,6 +3138,29 @@ fn publish_rejects_uncalibrated_or_missing_calibration_config() {
         "expected Uncalibrated error, got: {err_uncal:?}"
     );
 
+    // An alternate configuration cannot substitute for the one used by the run.
+    let alternate = tmp.path().join("alternate.toml");
+    save_calibration_to_path(&alternate, &crate::common::calibrated_config(12)).unwrap();
+    req.calibration_config = Some(alternate);
+    assert!(matches!(
+        publish_run_with_git(&req, &git),
+        Err(PublishError::Calibration(
+            CalibrationConfigError::Uncalibrated { .. }
+        ))
+    ));
+    save_calibration_to_path(
+        &run_dir.join("calibration.toml"),
+        &crate::common::calibrated_config(15),
+    )
+    .unwrap();
+    assert!(matches!(
+        publish_run_with_git(&req, &git),
+        Err(PublishError::Calibration(CalibrationConfigError::Invalid(
+            _
+        )))
+    ));
+    req.calibration_config = None;
+
     // 2. Removing run_dir/calibration.toml falls back to uncalibrated built-in -> rejected fail-closed.
     std::fs::remove_file(run_dir.join("calibration.toml")).expect("remove calibration.toml");
     let err_missing = publish_run_with_git(&req, &git)
@@ -1367,30 +3189,12 @@ fn publish_rejects_uncalibrated_or_missing_calibration_config() {
 }
 
 fn write_announced_spider_and_crawlee(repo_root: &Path) {
-    let spider_digest = compute_config_digest_from_parts(
-        &spider_manifest("2.53.9"),
-        &BTreeMap::from([("adapter.rs".to_owned(), b"fn main() {}\n".to_vec())]),
-    )
-    .expect("spider digest");
-    let crawlee_digest = compute_config_digest_from_parts(
-        &crawlee_manifest("3.18.2"),
-        &BTreeMap::from([("adapter.mjs".to_owned(), b"console.log('ok');\n".to_vec())]),
-    )
-    .expect("crawlee digest");
-    write_review_windows(
+    crate::common::write_review_windows(
         repo_root,
-        &format!(
-            r#"[[competitor]]
-name = "spider"
-config_digest = "{spider_digest}"
-announced_date = "2026-11-01"
-
-[[competitor]]
-name = "crawlee-js"
-config_digest = "{crawlee_digest}"
-announced_date = "2026-11-01"
-"#
-        ),
+        &standard_competitors(FakeGitInspector::default(), VERSION_COMMIT),
+        VERSION_COMMIT,
+        &["spider", "crawlee-js", "playwright"],
+        "2026-11-01",
     );
 }
 
@@ -1485,7 +3289,7 @@ lifecycles = ["cold", "warm"]
         )
 }
 
-fn write_variant_arm_run(run_dir: &Path) {
+fn write_variant_arm_run(run_dir: &Path, git: &FakeGitInspector) {
     let mut trials = Vec::new();
     for b in 0..12u32 {
         for (arm, ver, base_ms) in [
@@ -1495,7 +3299,7 @@ fn write_variant_arm_run(run_dir: &Path) {
             ("puppeteer", "25.17.0", 610.0),
             ("stagehand", "4.4.0", 720.0),
         ] {
-            trials.push(make_trial(
+            let mut row = make_trial(
                 VERSION_COMMIT,
                 "collie",
                 arm,
@@ -1504,7 +3308,9 @@ fn write_variant_arm_run(run_dir: &Path) {
                 base_ms + f64::from(b),
                 50,
                 true,
-            ));
+            );
+            row.key.settings_profile = Some("descriptive/matched".to_owned());
+            trials.push(row);
         }
     }
 
@@ -1521,12 +3327,6 @@ fn write_variant_arm_run(run_dir: &Path) {
 
     let rate_card = ComputeRateCard::default_public();
     let views = build_views(&trials, &rate_card).expect("build views");
-    let standings = compare_campaign_arms(
-        &trials,
-        &["collie", "collie-guard-off"],
-        &PairedStatsConfig::confirmatory("collie"),
-    );
-    let manifest = manifest_from_fixture_standings(&standings, &trials);
     let report = CompetitiveReport {
         schema_version: COMPETITIVE_REPORT_SCHEMA_VERSION.to_owned(),
         commit: VERSION_COMMIT.to_owned(),
@@ -1537,8 +3337,8 @@ fn write_variant_arm_run(run_dir: &Path) {
         axes: vec![(CompileAxis::Peak, GuaranteeAxis::Matched)],
         rate_card,
         views,
-        standings,
-        claims_manifest: Some(manifest.clone()),
+        standings: Vec::new(),
+        claims_manifest: None,
         unsupported_rivals: Vec::new(),
         defaults_settlement: None,
         marginal_callgrind: Vec::new(),
@@ -1546,29 +3346,16 @@ fn write_variant_arm_run(run_dir: &Path) {
         collie_scenario: None,
         site_ledger: None,
         total_trial_records: trials.len(),
-        warmup_iterations_configured: 0,
-        warmup_iterations_discarded: 0,
+        warmup_iterations_configured: 1,
+        warmup_iterations_discarded: crate::common::fixture_warmups(&trials),
     };
 
-    std::fs::create_dir_all(run_dir).expect("mkdir run_dir");
-    std::fs::write(
-        run_dir.join("report.json"),
-        serde_json::to_string_pretty(&report).expect("serialize report"),
-    )
-    .expect("write report.json");
-    std::fs::write(
-        run_dir.join("claims-manifest.json"),
-        serde_json::to_string_pretty(&manifest).expect("serialize claims-manifest"),
-    )
-    .expect("write claims-manifest.json");
-    std::fs::write(
-        run_dir.join("trials.ndjson"),
-        serialize_ndjson(&trials).expect("serialize trials"),
-    )
-    .expect("write trials.ndjson");
-    let cal = crate::common::calibrated_config(12);
-    save_calibration_to_path(&run_dir.join("calibration.toml"), &cal)
-        .expect("write calibrated calibration.toml");
+    write_campaign_with_selection(
+        run_dir,
+        &report,
+        &trials,
+        &git.selection(VERSION_COMMIT, &trials),
+    );
 }
 
 #[test]
@@ -1579,13 +3366,16 @@ fn variant_arms_resolve_manifests_and_licenses_cleanly() {
     std::fs::create_dir_all(&repo_root).expect("mkdir repo");
 
     let git = setup_variant_arm_git();
-    write_variant_arm_run(&run_dir);
+    write_review_windows(&repo_root, PUBLIC_WITHOUT_ANNOUNCEMENTS);
+    write_variant_arm_run(&run_dir, &git);
 
     let mut req = PublishRequest::new(run_dir, repo_root);
     req.version = Some("0.2.0".to_owned());
     req.publish_date = Some(IsoDate::parse("2026-12-20").expect("date"));
     let outcome =
         publish_run_with_git(&req, &git).expect("variant arms must publish without path errors");
+    assert_eq!(outcome.summary.claims, []);
+    assert_eq!(outcome.summary.standings, []);
 
     let configs: goodfetch_bench::publish::PublishedConfigurations = serde_json::from_str(
         &std::fs::read_to_string(outcome.result_dir.join("configurations.json"))
@@ -1738,20 +3528,7 @@ fn refuses_to_publish_on_dirty_git_working_tree() {
     let repo_root = tmp.path().join("repo");
     std::fs::create_dir_all(&repo_root).expect("mkdir repo");
 
-    let run_git = |args: &[&str]| -> String {
-        let out = std::process::Command::new("git")
-            .current_dir(&repo_root)
-            .args(args)
-            .output()
-            .expect("invoke git");
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).trim().to_owned()
-    };
+    let run_git = git_at(&repo_root);
 
     run_git(&["init", "-b", "main"]);
     run_git(&["config", "user.name", "Test User"]);
@@ -1878,7 +3655,11 @@ fn publishes_redo_counts_and_typed_invalidation_reasons() {
         if let Some(p) = spi_mi.provenance.as_mut() {
             p.binary_sha256 = Some("sha256:spider-raw-peak-mimalloc".to_owned());
         }
-        let batch = vec![fox_peak, spi_je, spi_mi];
+        let mut batch = vec![fox_peak, spi_je, spi_mi];
+        for row in &mut batch {
+            row.key.run_id = format!("rerun-{seed}");
+            crate::common::capture_fixture_workload(row);
+        }
         merged = apply_interleaved_redo(&merged, &batch, ts, seed, Some(reason))
             .expect("apply interleaved redo");
     }
@@ -2006,7 +3787,7 @@ fn routes_failed_same_work_trials_into_ordinal_worst_rank_and_wilson_completion_
             s.family == "polite" && s.candidate_arm == "foxhound" && s.rival_arm == "crawlee-js"
         })
         .expect("polite foxhound vs crawlee-js standing");
-    assert_eq!(polite_row.ordinal_worst_rank_applied, Some(true));
+    assert_eq!(polite_row.ordinal_worst_rank_applied, Some(false));
     let polite_st = polite_row.standing.as_ref().expect("polite standing");
     assert_eq!(polite_st.verdict, StandingVerdict::Unreliable);
     assert_eq!(polite_st.candidate_completion_ci95, wilson_ci95(8, 12));
@@ -2015,12 +3796,34 @@ fn routes_failed_same_work_trials_into_ordinal_worst_rank_and_wilson_completion_
     let report_md =
         std::fs::read_to_string(outcome.compare_dir.join("report.md")).expect("read report.md");
     assert!(report_md.contains("Wilson 95% CI"));
-    assert!(report_md.contains("ordinal worst-rank"));
+    assert!(
+        report_md
+            .lines()
+            .any(|line| line.contains("| raw |") && line.contains("ordinal worst-rank"))
+    );
+    assert!(
+        !report_md
+            .lines()
+            .any(|line| line.contains("| polite |") && line.contains("ordinal worst-rank"))
+    );
+    let polite = outcome
+        .summary
+        .claims
+        .iter()
+        .find(|c| c.family == "polite")
+        .unwrap();
+    let status = &serde_json::to_value(polite).unwrap()["inference"];
+    assert_eq!(status["status"], "unreliable");
+    assert_eq!(status["reason"], polite_st.reason);
     assert!(report_md.contains("83.3%"));
     assert!(report_md.contains("unreliable"));
 }
 
-fn write_dedicated_puppeteer_stagehand_run(run_dir: &Path, commit: &str) {
+fn write_dedicated_puppeteer_stagehand_run(
+    run_dir: &Path,
+    commit: &str,
+    programs: &FakeGitInspector,
+) {
     let mut trials = Vec::new();
     for b in 0..12u32 {
         for (arm, ver, base_ms) in [
@@ -2047,6 +3850,7 @@ fn write_dedicated_puppeteer_stagehand_run(run_dir: &Path, commit: &str) {
     host.soft
         .pinned_versions
         .insert("stagehand".to_owned(), "4.4.0".to_owned());
+    crate::common::plan_fixture_workloads(&mut trials, &mut ClaimsManifest::default());
     let rate_card = ComputeRateCard::default_public();
     let views = build_views(&trials, &rate_card).expect("build views");
     let standings = compare_campaign_arms(
@@ -2066,7 +3870,7 @@ fn write_dedicated_puppeteer_stagehand_run(run_dir: &Path, commit: &str) {
         rate_card,
         views,
         standings,
-        claims_manifest: Some(manifest.clone()),
+        claims_manifest: Some(manifest),
         unsupported_rivals: Vec::new(),
         defaults_settlement: None,
         marginal_callgrind: Vec::new(),
@@ -2074,28 +3878,12 @@ fn write_dedicated_puppeteer_stagehand_run(run_dir: &Path, commit: &str) {
         collie_scenario: None,
         site_ledger: None,
         total_trial_records: trials.len(),
-        warmup_iterations_configured: 0,
-        warmup_iterations_discarded: 0,
+        warmup_iterations_configured: 1,
+        warmup_iterations_discarded: crate::common::fixture_warmups(&trials),
     };
-    std::fs::create_dir_all(run_dir).expect("mkdir run");
-    std::fs::write(
-        run_dir.join("report.json"),
-        serde_json::to_string_pretty(&report).expect("ser report"),
-    )
-    .expect("write report.json");
-    std::fs::write(
-        run_dir.join("claims-manifest.json"),
-        serde_json::to_string_pretty(&manifest).expect("ser claims-manifest"),
-    )
-    .expect("write claims-manifest.json");
-    std::fs::write(
-        run_dir.join("trials.ndjson"),
-        serialize_ndjson(&trials).expect("ser trials"),
-    )
-    .expect("write trials.ndjson");
-    let cal = crate::common::calibrated_config(12);
-    save_calibration_to_path(&run_dir.join("calibration.toml"), &cal)
-        .expect("write calibration.toml");
+    // Both Git inspectors see the same program bytes under different commit IDs.
+    let selection = programs.selection(VERSION_COMMIT, &trials);
+    write_campaign_with_selection(run_dir, &report, &trials, &selection);
 }
 
 fn dedicated_puppeteer_stagehand_files() -> Vec<(&'static str, &'static str)> {
@@ -2173,11 +3961,12 @@ fn publishes_dedicated_puppeteer_and_stagehand_manifests_with_relative_parent_lo
     let fake_repo = tmp_fake.path().join("repo");
     let fake_run = tmp_fake.path().join("run");
     std::fs::create_dir_all(&fake_repo).expect("mkdir fake repo");
-    write_dedicated_puppeteer_stagehand_run(&fake_run, VERSION_COMMIT);
+    write_review_windows(&fake_repo, PUBLIC_WITHOUT_ANNOUNCEMENTS);
     let mut fake_git = FakeGitInspector::standard();
     for &(rel, contents) in &files {
         fake_git = fake_git.with_file(VERSION_COMMIT, rel, contents);
     }
+    write_dedicated_puppeteer_stagehand_run(&fake_run, VERSION_COMMIT, &fake_git);
     let mut fake_req = PublishRequest::new(fake_run, fake_repo);
     fake_req.version = Some("0.2.0".to_owned());
     fake_req.publish_date = Some(IsoDate::parse("2026-12-20").expect("date"));
@@ -2204,20 +3993,9 @@ fn publishes_dedicated_puppeteer_and_stagehand_manifests_with_relative_parent_lo
     let real_repo = tmp_real.path().join("repo");
     let real_run = tmp_real.path().join("run");
     std::fs::create_dir_all(&real_repo).expect("mkdir real repo");
+    write_review_windows(&real_repo, PUBLIC_WITHOUT_ANNOUNCEMENTS);
 
-    let run_git = |args: &[&str]| -> String {
-        let out = std::process::Command::new("git")
-            .current_dir(&real_repo)
-            .args(args)
-            .output()
-            .expect("invoke git");
-        assert!(
-            out.status.success(),
-            "git {args:?} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).trim().to_owned()
-    };
+    let run_git = git_at(&real_repo);
 
     run_git(&["init", "-b", "main"]);
     run_git(&["config", "user.name", "Goodfetch Bench Test"]);
@@ -2232,7 +4010,7 @@ fn publishes_dedicated_puppeteer_and_stagehand_manifests_with_relative_parent_lo
     let commit = run_git(&["rev-parse", "HEAD"]);
     run_git(&["tag", "v0.2.0"]);
 
-    write_dedicated_puppeteer_stagehand_run(&real_run, &commit);
+    write_dedicated_puppeteer_stagehand_run(&real_run, &commit, &fake_git);
     let mut real_req = PublishRequest::new(real_run, real_repo);
     real_req.version = Some("0.2.0".to_owned());
     real_req.publish_date = Some(IsoDate::parse("2026-12-20").expect("date"));
@@ -2330,38 +4108,17 @@ mod review_deferral_and_dual_editions {
                         "console.log('pw');\n",
                     );
 
-            let spider_digest_v1 = compute_config_digest_from_parts(
-                &spider_manifest("2.53.9"),
-                &BTreeMap::from([("adapter.rs".to_owned(), b"fn main() {}\n".to_vec())]),
-            )
-            .expect("spider v1 digest");
-            let spider_digest_fixed = compute_config_digest_from_parts(
-                &spider_manifest("2.53.9"),
-                &BTreeMap::from([(
-                    "adapter.rs".to_owned(),
-                    b"fn main() { /* corrected */ }\n".to_vec(),
-                )]),
-            )
-            .expect("spider fixed digest");
-            let crawlee_digest = compute_config_digest_from_parts(
-                &crawlee_manifest("3.18.2"),
-                &BTreeMap::from([("adapter.mjs".to_owned(), b"console.log('ok');\n".to_vec())]),
-            )
-            .expect("crawlee digest");
-            let pw_digest = compute_config_digest_from_parts(
-                &pw_manifest,
-                &BTreeMap::from([("adapter.mjs".to_owned(), b"console.log('pw');\n".to_vec())]),
-            )
-            .expect("pw digest");
+            let original = git.program_digests(VERSION_COMMIT);
+            let corrected = git.program_digests(HARNESS_FIX_COMMIT);
 
             Self {
                 tmp,
                 repo_root,
                 git,
-                spider_digest_v1,
-                spider_digest_fixed,
-                crawlee_digest,
-                pw_digest,
+                spider_digest_v1: original["spider"].clone(),
+                spider_digest_fixed: corrected["spider"].clone(),
+                crawlee_digest: original["crawlee-js"].clone(),
+                pw_digest: original["playwright"].clone(),
             }
         }
 
@@ -2385,7 +4142,7 @@ mod review_deferral_and_dual_editions {
                     true,
                 );
                 fox_base.key.compile_axis = CompileAxis::Base;
-                fox_base.key.allocator = Some("system".to_owned());
+                fox_base.key.allocator = Some("mimalloc".to_owned());
                 fox_base.key.attempt_id = format!("{}-base", fox_base.key.attempt_id);
                 fox_base.provenance = Some(crate::common::valid_trial_provenance(
                     "foxhound",
@@ -2510,7 +4267,9 @@ mod review_deferral_and_dual_editions {
                 workload_size: None,
                 workload_digest: Some(format!("workload-{fam}")),
                 lifecycle: Some(LifecycleKind::Warm),
-                host_hard_hash: Some("hetzner-ccx53".to_owned()),
+                host_hard_hash: Some(
+                    sample_host("Hetzner CCX53", ExecutionClass::StrictExclusive).host_hard_hash,
+                ),
                 settings_profile: None,
                 candidate_allocator: c_alloc.map(str::to_owned),
                 rival_allocator: r_alloc.map(str::to_owned),
@@ -2525,7 +4284,7 @@ mod review_deferral_and_dual_editions {
                         "spider",
                         "raw",
                         CompileAxis::Base,
-                        Some("system"),
+                        Some("mimalloc"),
                         Some("system"),
                     ),
                     mk_claim(
@@ -2568,13 +4327,13 @@ mod review_deferral_and_dual_editions {
                 planned_blocks,
             };
 
-            write_run_bundle(&run_dir, commit, host, &trials, &manifest);
+            write_run_bundle(&self.git, &run_dir, commit, host, &trials, &manifest);
             run_dir
         }
 
         fn write_review_state(&self, spider_digest: &str, spider_announced: &str, corrected: bool) {
             let inherited = if corrected {
-                "inherited_window_start = \"2026-12-18\"\n"
+                "inherited_window_start = \"2026-12-16\"\n"
             } else {
                 ""
             };
@@ -2607,17 +4366,34 @@ maintainer_corrected = false
     }
 
     fn write_run_bundle(
+        git: &FakeGitInspector,
         run_dir: &Path,
         commit: &str,
         host: HostIdentity,
         trials: &[Layer3TrialRecord],
         manifest: &ClaimsManifest,
     ) {
+        let mut trials = trials.to_vec();
+        let mut manifest = manifest.clone();
+        crate::common::plan_fixture_workloads(&mut trials, &mut manifest);
+        // Level 4 requires actual histogram observations in every block.
+        let mut histogram =
+            goodfetch_bench::open_loop::histogram::HdrHistogram::new(1, 10_000_000, 2).unwrap();
+        histogram.record_n(2_000_000, 60);
+        let sample = histogram.to_snapshot();
+        for row in &mut trials {
+            row.latency_histogram = Some(sample.clone());
+        }
         let rate_card = ComputeRateCard::default_public();
-        let views = build_views(trials, &rate_card).expect("views");
+        let views = build_views(&trials, &rate_card).expect("views");
         let report = CompetitiveReport {
             schema_version: COMPETITIVE_REPORT_SCHEMA_VERSION.to_owned(),
-            campaign: "release-0.2.0".to_owned(),
+            campaign: trials
+                .first()
+                .expect("nonempty fixture")
+                .key
+                .campaign
+                .clone(),
             commit: commit.to_owned(),
             execution_class: ExecutionClass::StrictExclusive,
             publishable: true,
@@ -2626,7 +4402,7 @@ maintainer_corrected = false
             rate_card,
             views,
             standings: Vec::new(),
-            claims_manifest: Some(manifest.clone()),
+            claims_manifest: (!manifest.claims.is_empty()).then(|| manifest.clone()),
             unsupported_rivals: Vec::new(),
             defaults_settlement: None,
             marginal_callgrind: Vec::new(),
@@ -2634,26 +4410,10 @@ maintainer_corrected = false
             collie_scenario: None,
             site_ledger: None,
             total_trial_records: trials.len(),
-            warmup_iterations_configured: 0,
-            warmup_iterations_discarded: 0,
+            warmup_iterations_configured: 1,
+            warmup_iterations_discarded: crate::common::fixture_warmups(&trials),
         };
-        std::fs::write(
-            run_dir.join("report.json"),
-            serde_json::to_string_pretty(&report).expect("json"),
-        )
-        .expect("write report");
-        std::fs::write(
-            run_dir.join("trials.ndjson"),
-            serialize_ndjson(trials).expect("ndjson"),
-        )
-        .expect("write trials");
-        std::fs::write(
-            run_dir.join("claims-manifest.json"),
-            serde_json::to_string_pretty(manifest).expect("manifest json"),
-        )
-        .expect("write claims-manifest");
-        let cal = crate::common::calibrated_config(12);
-        save_calibration_to_path(&run_dir.join("calibration.toml"), &cal).expect("write cal");
+        write_campaign_with_selection(run_dir, &report, &trials, &git.selection(commit, &trials));
     }
 
     #[test]
@@ -2774,7 +4534,10 @@ maintainer_corrected = false
             .find(|c| c.family == "browser")
             .expect("browser best");
         assert_eq!(browser_best.status, DependentConclusionStatus::Published);
-        assert_eq!(browser_best.best_rival_arm.as_deref(), Some("playwright"));
+        assert_eq!(
+            browser_best.best_rival_arm.as_deref(),
+            Some("playwright[v8]")
+        );
 
         let browser_frontier = ed1
             .summary
@@ -2796,7 +4559,7 @@ maintainer_corrected = false
     fn post_disclosure_same_commit_recomputation_keeps_holm_invariant_and_retains_both_dated_editions()
      {
         let fx = TwoScopeFixture::new();
-        fx.write_review_state(&fx.spider_digest_v1, "2026-12-18", false);
+        fx.write_review_state(&fx.spider_digest_v1, "2026-12-16", false);
         let run_dir = fx.write_two_scope_run("run-same-commit", VERSION_COMMIT);
 
         let mut req1 = PublishRequest::new(run_dir.clone(), fx.repo_root.clone());
@@ -2812,10 +4575,10 @@ maintainer_corrected = false
             .and_then(|st| st.adjusted_p_value)
             .expect("ed1 crawlee adj_p");
 
-        // Publish again on 2027-01-02 (same commit, no correction_link) after spider's review window elapses.
+        // Publish the same commit when Spider's review window closes.
         let mut req2 = PublishRequest::new(run_dir, fx.repo_root.clone());
         req2.version = Some("0.2.0".to_owned());
-        req2.publish_date = Some(IsoDate::parse("2027-01-02").expect("date"));
+        req2.publish_date = Some(IsoDate::parse("2026-12-30").expect("date"));
         let ed2 = publish_run_with_git(&req2, &fx.git).expect("publish post-disclosure edition");
 
         assert_ne!(
@@ -2864,7 +4627,7 @@ maintainer_corrected = false
     fn harness_correction_after_initial_publish_retains_both_dated_editions_and_links_prior_folder()
     {
         let fx = TwoScopeFixture::new();
-        fx.write_review_state(&fx.spider_digest_v1, "2026-12-18", false);
+        fx.write_review_state(&fx.spider_digest_v1, "2026-12-16", false);
         let run1_dir = fx.write_two_scope_run("run1", VERSION_COMMIT);
         let mut req1 = PublishRequest::new(run1_dir, fx.repo_root.clone());
         req1.version = Some("0.2.0".to_owned());
@@ -2875,7 +4638,7 @@ maintainer_corrected = false
         let run2_dir = fx.write_two_scope_run("run2", HARNESS_FIX_COMMIT);
         let mut req2 = PublishRequest::new(run2_dir, fx.repo_root.clone());
         req2.version = Some("0.2.0".to_owned());
-        req2.publish_date = Some(IsoDate::parse("2027-01-02").expect("date"));
+        req2.publish_date = Some(IsoDate::parse("2026-12-30").expect("date"));
         req2.correction_link = Some("https://github.com/goodfetch/goodfetch/pull/9998".to_owned());
         let ed2 = publish_run_with_git(&req2, &fx.git).expect("publish correction edition");
 
@@ -2889,7 +4652,7 @@ maintainer_corrected = false
         );
         let doc = std::fs::read_to_string(fx.repo_root.join(BENCHMARKS_DOC_REL_PATH))
             .expect("read benchmarks.md");
-        assert!(doc.contains("2026-12-20") && doc.contains("2027-01-02"));
+        assert!(doc.contains("2026-12-20") && doc.contains("2026-12-30"));
         assert!(doc.contains("bench/results/0.2.0/compare/report.md"));
         assert!(doc.contains(&ed2.summary.compare_report_path));
     }
@@ -2915,6 +4678,7 @@ maintainer_corrected = false
                 .host_id(&host.host_hard_hash)
                 .compile_axis(axis)
                 .workload_size(sz)
+                .verified(sz)
                 .settings_profile(profile)
                 .window_and_wall_ms(ms, ms)
                 .sum_pss_bytes(pss * 1024 * 1024);
@@ -2938,7 +4702,7 @@ maintainer_corrected = false
                 "foxhound",
                 "0.2.0",
                 CompileAxis::Base,
-                Some("system"),
+                Some("mimalloc"),
                 100,
                 "profile-a",
                 b,
@@ -3010,7 +4774,7 @@ maintainer_corrected = false
                 "foxhound",
                 "0.2.0",
                 CompileAxis::Base,
-                Some("system"),
+                Some("mimalloc"),
                 10_000,
                 "profile-b",
                 b,
@@ -3110,7 +4874,7 @@ maintainer_corrected = false
                     "sz100-spider-base",
                     "spider",
                     CompileAxis::Base,
-                    "system",
+                    "mimalloc",
                     Some("system"),
                     100,
                     "profile-a",
@@ -3146,7 +4910,7 @@ maintainer_corrected = false
                     "sz10k-spider-base",
                     "spider",
                     CompileAxis::Base,
-                    "system",
+                    "mimalloc",
                     Some("system"),
                     10_000,
                     "profile-b",
@@ -3193,7 +4957,14 @@ maintainer_corrected = false
         std::fs::create_dir_all(&run_dir).expect("mkdir run");
         let host = sample_host("Hetzner CCX53", ExecutionClass::StrictExclusive);
         let (trials, manifest) = build_two_size_trials_and_manifest(&host);
-        write_run_bundle(&run_dir, VERSION_COMMIT, host.clone(), &trials, &manifest);
+        write_run_bundle(
+            &fx.git,
+            &run_dir,
+            VERSION_COMMIT,
+            host.clone(),
+            &trials,
+            &manifest,
+        );
 
         let mut req = PublishRequest::new(run_dir, fx.repo_root.clone());
         req.version = Some("0.2.0".to_owned());
@@ -3213,7 +4984,7 @@ maintainer_corrected = false
         );
         assert_eq!(small_best.settings_profile.as_deref(), Some("profile-a"));
         assert_eq!(small_best.host_hard_hash, host.host_hard_hash);
-        assert_eq!(small_best.workload_digest, "workload-raw-sz100");
+        assert_eq!(small_best.workload_digest.len(), 64);
 
         let large_best = outcome
             .summary
@@ -3221,9 +4992,9 @@ maintainer_corrected = false
             .iter()
             .find(|c| c.workload_size == Some(10_000) && c.compile_axis == CompileAxis::Peak)
             .expect("size 10000 peak best-rival");
-        assert_eq!(large_best.best_rival_arm.as_deref(), Some("crawlee-js"));
+        assert_eq!(large_best.best_rival_arm.as_deref(), Some("crawlee-js[v8]"));
         assert_eq!(large_best.settings_profile.as_deref(), Some("profile-b"));
-        assert_eq!(large_best.workload_digest, "workload-raw-sz10000");
+        assert_ne!(large_best.workload_digest, small_best.workload_digest);
 
         assert_eq!(outcome.summary.pareto_frontier_conclusions.len(), 4);
 
@@ -3236,12 +5007,12 @@ maintainer_corrected = false
         assert!(report_md.contains("| Peak sum(PSS) | Cgroup peak |"));
         assert!(report_md.contains("| External $/1k |"));
         assert!(report_md.contains(&format!(
-            "| raw | `{}` | `workload-raw-sz100` | 100 | warm |",
-            host.host_hard_hash
+            "| raw | `{}` | `{}` | 100 | warm |",
+            host.host_hard_hash, small_best.workload_digest
         )));
         assert!(report_md.contains(&format!(
-            "| raw | `{}` | `workload-raw-sz10000` | 10000 | warm |",
-            host.host_hard_hash
+            "| raw | `{}` | `{}` | 10000 | warm |",
+            host.host_hard_hash, large_best.workload_digest
         )));
         assert!(report_md.contains("profile-a") && report_md.contains("profile-b"));
     }
@@ -3293,6 +5064,7 @@ maintainer_corrected = false
                 .product_version("0.2.0")
                 .host_id(&host.host_hard_hash)
                 .workload_size(10_000)
+                .verified(10_000)
                 .window_and_wall_ms(320.0 + jitter, 320.0 + jitter)
                 .sum_pss_bytes(90 * 1024 * 1024)
                 .build();
@@ -3303,6 +5075,7 @@ maintainer_corrected = false
                 .product_version("3.18.2")
                 .host_id(&host.host_hard_hash)
                 .workload_size(10_000)
+                .verified(10_000)
                 .window_and_wall_ms(140.0 + jitter, 140.0 + jitter)
                 .sum_pss_bytes(70 * 1024 * 1024)
                 .build();
@@ -3340,7 +5113,14 @@ maintainer_corrected = false
 
         let run_fwd = fx.tmp.path().join("run-fwd");
         std::fs::create_dir_all(&run_fwd).expect("mkdir fwd");
-        write_run_bundle(&run_fwd, VERSION_COMMIT, host.clone(), &trials, &manifest);
+        write_run_bundle(
+            &fx.git,
+            &run_fwd,
+            VERSION_COMMIT,
+            host.clone(),
+            &trials,
+            &manifest,
+        );
         let mut req_fwd = PublishRequest::new(run_fwd, fx.repo_root.clone());
         req_fwd.version = Some("0.2.0".to_owned());
         req_fwd.publish_date = Some(IsoDate::parse("2026-12-20").expect("date"));
@@ -3351,6 +5131,7 @@ maintainer_corrected = false
         let run_rev = fx.tmp.path().join("run-rev");
         std::fs::create_dir_all(&run_rev).expect("mkdir rev");
         write_run_bundle(
+            &fx.git,
             &run_rev,
             VERSION_COMMIT,
             host.clone(),
@@ -3388,6 +5169,7 @@ maintainer_corrected = false
         let run_missing = fx.tmp.path().join("run-missing-pair");
         std::fs::create_dir_all(&run_missing).expect("mkdir missing");
         write_run_bundle(
+            &fx.git,
             &run_missing,
             VERSION_COMMIT,
             host.clone(),
@@ -3404,6 +5186,16 @@ maintainer_corrected = false
         );
 
         // 2. 94% vs 95% feasibility separate from correctness + faster 98/100 cannot outrank 99/100.
+        for (rel, contents) in dedicated_puppeteer_stagehand_files() {
+            fx.git = fx.git.with_file(VERSION_COMMIT, rel, contents);
+        }
+        crate::common::write_review_windows(
+            &fx.repo_root,
+            &fx.git,
+            VERSION_COMMIT,
+            &["playwright", "puppeteer", "stagehand"],
+            "2026-12-01",
+        );
         let mut feas_trials = Vec::new();
         let mut feas_blocks = Vec::new();
         for b in 0..100u32 {
@@ -3420,18 +5212,18 @@ maintainer_corrected = false
                 .build();
             cand.key.attempt_id = format!("cand98-b{b}");
 
-            // Crawlee-js: 99/100 completed, slower (150ms) — meets 95% floor and beats faster 98/100 in completion.
-            let mut crw = TrialBuilder::new("browser", "crawlee-js", "crawlee-js", b)
+            // Puppeteer: 99/100 completed, slower (150ms) — meets 95% floor and beats faster 98/100 in completion.
+            let mut pup = TrialBuilder::new("browser", "puppeteer", "puppeteer", b)
                 .campaign("release-0.5.0")
                 .commit(VERSION_COMMIT)
-                .product_version("3.18.2")
+                .product_version("25.17.0")
                 .host_id(&host.host_hard_hash)
                 .workload_size(100)
                 .window_and_wall_ms(150.0, 150.0)
                 .same_work_ok(b < 99)
                 .sum_pss_bytes(55 * 1024 * 1024)
                 .build();
-            crw.key.attempt_id = format!("crw99-b{b}");
+            pup.key.attempt_id = format!("pup99-b{b}");
 
             // Playwright: 94/100 completed, ultra fast (10ms), 0 false successes (oracle_ok=true) -> BelowFloor!
             let mut pw = TrialBuilder::new("browser", "playwright", "playwright", b)
@@ -3446,22 +5238,22 @@ maintainer_corrected = false
                 .build();
             pw.key.attempt_id = format!("pw94-b{b}");
 
-            // Spider: 95/100 completed, fast (30ms) -> MeetsFloor, but 99/100 crawlee-js still outranks 95/100 in best_rival!
-            let mut spi = TrialBuilder::new("browser", "spider", "spider", b)
+            // Stagehand: 95/100 completed, fast (30ms) -> MeetsFloor, but 99/100 puppeteer still outranks 95/100 in best_rival!
+            let mut stage = TrialBuilder::new("browser", "stagehand", "stagehand", b)
                 .campaign("release-0.5.0")
                 .commit(VERSION_COMMIT)
-                .product_version("2.53.9")
+                .product_version("4.4.0")
                 .host_id(&host.host_hard_hash)
                 .workload_size(100)
                 .window_and_wall_ms(30.0, 30.0)
                 .same_work_ok(b < 95)
                 .sum_pss_bytes(35 * 1024 * 1024)
                 .build();
-            spi.key.attempt_id = format!("spi95-b{b}");
+            stage.key.attempt_id = format!("stage95-b{b}");
 
             feas_blocks.push(cand.planned_block_join_key());
-            feas_trials.extend([cand, crw]);
-            feas_trials.extend([pw, spi]);
+            feas_trials.extend([cand, pup]);
+            feas_trials.extend([pw, stage]);
         }
         let mk_feas_claim = |id: &str, rival: &str| PreRegisteredClaim {
             id: Some(id.to_owned()),
@@ -3484,15 +5276,16 @@ maintainer_corrected = false
         };
         let feas_manifest = ClaimsManifest {
             claims: vec![
-                mk_feas_claim("cand98-vs-crw99", "crawlee-js"),
+                mk_feas_claim("cand98-vs-pup99", "puppeteer"),
                 mk_feas_claim("cand98-vs-pw94", "playwright"),
-                mk_feas_claim("cand98-vs-spi95", "spider"),
+                mk_feas_claim("cand98-vs-stage95", "stagehand"),
             ],
             planned_blocks: feas_blocks,
         };
         let run_feas = fx.tmp.path().join("run-feas");
         std::fs::create_dir_all(&run_feas).expect("mkdir feas");
         write_run_bundle(
+            &fx.git,
             &run_feas,
             VERSION_COMMIT,
             host,
@@ -3517,34 +5310,34 @@ maintainer_corrected = false
             goodfetch_bench::views::FeasibilityStatus::BelowFloor
         );
         assert_eq!(pw_cell.view1_raw.false_success_count, 0);
-        let spi_cell = out_feas
+        let stage_cell = out_feas
             .summary
             .cells
             .iter()
-            .find(|c| c.arm == "spider")
+            .find(|c| c.arm == "stagehand")
             .and_then(|c| c.views.as_ref())
-            .expect("spi cell");
+            .expect("stage cell");
         assert_eq!(
-            spi_cell.feasibility,
+            stage_cell.feasibility,
             goodfetch_bench::views::FeasibilityStatus::MeetsFloor
         );
 
-        // Faster 98/100 candidate cannot claim Ahead over 99/100 crawlee-js.
+        // Faster 98/100 candidate cannot claim Ahead over 99/100 puppeteer.
         let st = out_feas
             .summary
             .standings
             .iter()
-            .find(|s| s.rival_arm == "crawlee-js")
+            .find(|s| s.rival_arm == "puppeteer")
             .and_then(|s| s.standing.as_ref())
-            .expect("standing vs crawlee-js");
+            .expect("standing vs puppeteer");
         assert_ne!(st.verdict, StandingVerdict::Ahead);
 
-        // Faster 95/100 spider cannot outrank 99/100 crawlee-js in best_rival, and 94/100 playwright is excluded from Level 4 6D Pareto.
+        // Faster 95/100 stagehand cannot outrank 99/100 puppeteer in best_rival, and 94/100 playwright is excluded from Level 4 6D Pareto.
         assert_eq!(
             out_feas.summary.best_rival_conclusions[0]
                 .best_rival_arm
                 .as_deref(),
-            Some("crawlee-js")
+            Some("puppeteer[v8]")
         );
         let l4 = &out_feas
             .summary
@@ -3552,12 +5345,12 @@ maintainer_corrected = false
             .as_ref()
             .expect("four_level")
             .level4_pareto_6d[0];
-        assert!(!l4.frontier_arms.contains(&"playwright".to_owned()));
+        assert!(!l4.frontier_arms.contains(&"playwright[v8]".to_owned()));
         assert!(l4.infeasible_arms.iter().any(|n| {
-            n.arm_label == "playwright"
+            n.arm_label == "playwright[v8]"
                 && n.reasons.contains(&"below_95pct_validity_floor".to_owned())
         }));
-        assert!(l4.frontier_arms.contains(&"crawlee-js".to_owned()));
+        assert!(l4.frontier_arms.contains(&"puppeteer[v8]".to_owned()));
         assert!(l4.hypervolume.is_some_and(|hv| hv > 0.0 && hv <= 1.0));
     }
 
@@ -3571,8 +5364,9 @@ maintainer_corrected = false
         let mut planned_blocks = Vec::new();
         for b in 0..12u32 {
             let jitter = f64::from(b % 3) * 0.5;
-            // Level 1: parse-extract atomic component (foxhound vs crawlee-js).
-            let mut l1_fox = TrialBuilder::new("parse-extract", "foxhound", "foxhound", b)
+            // Level 1: the CDP component with Collie guard enabled and disabled.
+            let mut l1_on = TrialBuilder::new("browser-cdp", "collie", "collie", b)
+                .settings_profile("ablation:guard")
                 .campaign("release-0.2.0")
                 .commit(VERSION_COMMIT)
                 .product_version("0.2.0")
@@ -3581,18 +5375,19 @@ maintainer_corrected = false
                 .window_and_wall_ms(40.0 + jitter, 40.0 + jitter)
                 .sum_pss_bytes(25 * 1024 * 1024)
                 .build();
-            l1_fox.key.attempt_id = format!("l1-fox-b{b}");
-            let mut l1_crw = TrialBuilder::new("parse-extract", "crawlee-js", "crawlee-js", b)
+            l1_on.key.attempt_id = format!("l1-on-b{b}");
+            let mut l1_off = TrialBuilder::new("browser-cdp", "collie", "collie-guard-off", b)
+                .settings_profile("ablation:guard")
                 .campaign("release-0.2.0")
                 .commit(VERSION_COMMIT)
-                .product_version("3.18.2")
+                .product_version("0.2.0")
                 .host_id(&host.host_hard_hash)
                 .workload_size(100)
                 .window_and_wall_ms(95.0 + jitter, 95.0 + jitter)
                 .sum_pss_bytes(60 * 1024 * 1024)
                 .build();
-            l1_crw.key.attempt_id = format!("l1-crw-b{b}");
-            planned_blocks.push(l1_fox.planned_block_join_key());
+            l1_off.key.attempt_id = format!("l1-off-b{b}");
+            planned_blocks.push(l1_on.planned_block_join_key());
 
             // Level 2a: Self-Ablation (`ablation:adblock`: collie vs collie-guard-off).
             let mut l2a_on = TrialBuilder::new("ablation:adblock", "collie", "collie", b)
@@ -3620,8 +5415,9 @@ maintainer_corrected = false
             l2a_off.key.attempt_id = format!("l2a-off-b{b}");
             planned_blocks.push(l2a_on.planned_block_join_key());
 
-            // Level 2b: Cross-Tool Feature Parity (`f-extract`).
-            let mut parity_fox = TrialBuilder::new("f-extract", "foxhound", "foxhound", b)
+            // Level 2b: Cross-Tool Feature Parity (`extraction`).
+            let mut parity_fox = TrialBuilder::new("extraction", "foxhound", "foxhound", b)
+                .settings_profile("feature:extraction")
                 .campaign("release-0.2.0")
                 .commit(VERSION_COMMIT)
                 .product_version("0.2.0")
@@ -3632,7 +5428,8 @@ maintainer_corrected = false
                 .build();
             parity_fox.extraction_f1 = Some(0.92);
             parity_fox.key.attempt_id = format!("l2b-fox-b{b}");
-            let mut parity_crw = TrialBuilder::new("f-extract", "crawlee-js", "crawlee-js", b)
+            let mut parity_crw = TrialBuilder::new("extraction", "crawlee-js", "crawlee-js", b)
+                .settings_profile("feature:extraction")
                 .campaign("release-0.2.0")
                 .commit(VERSION_COMMIT)
                 .product_version("3.18.2")
@@ -3645,7 +5442,7 @@ maintainer_corrected = false
             parity_crw.key.attempt_id = format!("l2b-crw-b{b}");
             planned_blocks.push(parity_fox.planned_block_join_key());
 
-            // Level 3: symmetric `Default` and `Matched` axes on `polite`.
+            // Level 3: both axes are disclosed, only Matched is comparable.
             for axis in [GuaranteeAxis::Default, GuaranteeAxis::Matched] {
                 let mut l3_fox = TrialBuilder::new("polite", "foxhound", "foxhound", b)
                     .campaign("release-0.2.0")
@@ -3669,11 +5466,17 @@ maintainer_corrected = false
                     .sum_pss_bytes(75 * 1024 * 1024)
                     .build();
                 l3_crw.key.attempt_id = format!("l3-crw-{}-b{b}", axis.label());
-                planned_blocks.push(l3_fox.planned_block_join_key());
+                if axis == GuaranteeAxis::Default {
+                    for row in [&mut l3_fox, &mut l3_crw] {
+                        row.key.settings_profile = Some("descriptive/default".to_owned());
+                    }
+                } else {
+                    planned_blocks.push(l3_fox.planned_block_join_key());
+                }
                 trials.extend([l3_fox, l3_crw]);
             }
 
-            trials.extend([l1_fox, l1_crw]);
+            trials.extend([l1_on, l1_off]);
             trials.extend([l2a_on, l2a_off]);
             trials.extend([parity_fox, parity_crw]);
         }
@@ -3701,13 +5504,17 @@ maintainer_corrected = false
         };
         let manifest = ClaimsManifest {
             claims: vec![
-                mk_claim(
-                    "l1-parse",
-                    "foxhound",
-                    "crawlee-js",
-                    "parse-extract",
-                    GuaranteeAxis::Matched,
-                ),
+                {
+                    let mut claim = mk_claim(
+                        "l1-cdp",
+                        "collie",
+                        "collie-guard-off",
+                        "browser-cdp",
+                        GuaranteeAxis::Matched,
+                    );
+                    claim.settings_profile = Some("ablation:guard".to_owned());
+                    claim
+                },
                 mk_claim(
                     "l2-ablation",
                     "collie",
@@ -3719,15 +5526,8 @@ maintainer_corrected = false
                     "l2-extract",
                     "foxhound",
                     "crawlee-js",
-                    "f-extract",
+                    "extraction",
                     GuaranteeAxis::Matched,
-                ),
-                mk_claim(
-                    "l3-default",
-                    "foxhound",
-                    "crawlee-js",
-                    "polite",
-                    GuaranteeAxis::Default,
                 ),
                 mk_claim(
                     "l3-matched",
@@ -3742,7 +5542,7 @@ maintainer_corrected = false
 
         let run_dir = fx.tmp.path().join("run-4level");
         std::fs::create_dir_all(&run_dir).expect("mkdir 4level");
-        write_run_bundle(&run_dir, VERSION_COMMIT, host, &trials, &manifest);
+        write_run_bundle(&fx.git, &run_dir, VERSION_COMMIT, host, &trials, &manifest);
 
         // Reject linear weighted composite scoring fail-closed.
         let mut req_bad = PublishRequest::new(run_dir.clone(), fx.repo_root.clone());
@@ -3764,7 +5564,7 @@ maintainer_corrected = false
             .as_ref()
             .expect("four_level view");
         assert_eq!(fl.level1_atomic_components.len(), 2);
-        assert_eq!(fl.level1_atomic_components[0].family, "parse-extract");
+        assert_eq!(fl.level1_atomic_components[0].family, "browser-cdp");
         assert_eq!(fl.level2_capability_cells.self_ablation.len(), 2);
         assert_eq!(
             fl.level2_capability_cells.self_ablation[0].family,
@@ -3774,11 +5574,23 @@ maintainer_corrected = false
             fl.level2_capability_cells.cross_tool_feature_parity.len(),
             2
         );
-        assert_eq!(fl.level3_end_to_end_jobs.default_axis.len(), 2);
+        assert_eq!(fl.level3_end_to_end_jobs.default_axis, []);
+        assert_eq!(
+            outcome
+                .summary
+                .cells
+                .iter()
+                .filter(|c| {
+                    c.family == "polite"
+                        && c.settings_profile.as_deref() == Some("descriptive/default")
+                })
+                .count(),
+            2
+        );
         assert_eq!(fl.level3_end_to_end_jobs.matched_axis.len(), 2);
         assert_eq!(
             fl.level3_end_to_end_jobs.job_axes_summary[0].symmetry,
-            goodfetch_bench::publish::AxisSymmetry::Symmetric
+            goodfetch_bench::publish::AxisSymmetry::MatchedOnly
         );
         assert_ne!(fl.level4_pareto_6d.len(), 0);
         assert!(fl.level4_pareto_6d.iter().all(|s| s.hypervolume.is_some()));
@@ -3793,7 +5605,15 @@ maintainer_corrected = false
         assert!(
             report_md.contains("### Level 3 — End-to-End Job-to-be-Done (Default & Matched Axes)")
         );
-        assert!(report_md.contains("symmetric (Default + Matched)"));
+        assert!(report_md.contains("matched_only"));
+        let (_, level4) = report_md.split_once("### Level 4 —").expect("Level 4");
+        let level4 = level4.split("\n## ").next().unwrap();
+        assert!(level4.lines().any(|line| {
+            line.contains("| polite |")
+                && line.contains(&fl.level3_end_to_end_jobs.matched_axis[0].workload_digest)
+                && line.contains("warm")
+                && line.contains("matched")
+        }));
         assert!(
             report_md
                 .contains("### Level 4 — 6D Pareto Frontier & Hypervolume (>= 95% Validity Floor)")
@@ -3863,7 +5683,7 @@ maintainer_corrected = false
         };
         let run_dir = fx.tmp.path().join("run-pt");
         std::fs::create_dir_all(&run_dir).expect("mkdir pt");
-        write_run_bundle(&run_dir, VERSION_COMMIT, host, &trials, &manifest);
+        write_run_bundle(&fx.git, &run_dir, VERSION_COMMIT, host, &trials, &manifest);
 
         // 1. Explicit custom versioned compute Price table.
         let priced_path = fx.tmp.path().join("custom-price-table.toml");
@@ -3905,7 +5725,7 @@ usd_per_ram_gb_second = 0.00005
             out_priced.summary.best_rival_conclusions[0]
                 .best_rival_arm
                 .as_deref(),
-            Some("crawlee-js")
+            Some("crawlee-js[v8]")
         );
 
         // 2. Price table missing required `usd_per_cpu_second` -> cost rank & Level 4 6D Pareto unavailable.
@@ -3956,6 +5776,14 @@ usd_per_ram_gb_second = 0.00005
             .expect("standing");
         assert_eq!(st.verdict, StandingVerdict::Inconclusive);
         assert!(st.reason.contains("unavailable_rank"));
+        let claim = serde_json::to_value(&out_unpriced.summary.claims[0]).unwrap();
+        assert_eq!(claim["inference"]["status"], "unavailable");
+        assert_eq!(claim["inference"]["reason"], st.reason);
+        assert!(claim.get("verdict").is_none());
+        let md = std::fs::read_to_string(out_unpriced.compare_dir.join("report.md")).unwrap();
+        assert!(md.lines().any(
+            |line| line.contains("inference unavailable") && line.contains("unavailable_rank")
+        ));
     }
 
     #[test]
@@ -3975,15 +5803,6 @@ license = "Apache-2.0"
 "#;
         let crawl4ai_uv_lock = "[[package]]\nname = \"crawl4ai\"\nversion = \"0.9.6\"\n";
         let crawl4ai_adapter = "def main(): pass\n";
-        let crawl4ai_digest = compute_config_digest_from_parts(
-            crawl4ai_manifest,
-            &BTreeMap::from([(
-                "adapter.py".to_owned(),
-                crawl4ai_adapter.as_bytes().to_vec(),
-            )]),
-        )
-        .expect("crawl4ai digest");
-
         fx.git.files.insert(
             (
                 VERSION_COMMIT.to_owned(),
@@ -4006,25 +5825,13 @@ license = "Apache-2.0"
             crawl4ai_adapter.to_owned(),
         );
 
-        let reg_toml = format!(
-            r#"
-repository_public_date = "2026-12-01"
-
-[[competitor]]
-name = "crawlee-js"
-config_digest = "{}"
-announced_date = "2026-12-01"
-maintainer_corrected = false
-
-[[competitor]]
-name = "crawl4ai"
-config_digest = "{crawl4ai_digest}"
-announced_date = "2026-12-01"
-maintainer_corrected = false
-"#,
-            fx.crawlee_digest
+        crate::common::write_review_windows(
+            &fx.repo_root,
+            &fx.git,
+            VERSION_COMMIT,
+            &["crawlee-js", "crawl4ai"],
+            "2026-12-01",
         );
-        write_review_windows(&fx.repo_root, &reg_toml);
 
         let host = sample_host("Hetzner CCX53", ExecutionClass::StrictExclusive);
 
@@ -4080,6 +5887,7 @@ maintainer_corrected = false
         let run_noc4 = fx.tmp.path().join("run-noc4");
         std::fs::create_dir_all(&run_noc4).expect("mkdir noc4");
         write_run_bundle(
+            &fx.git,
             &run_noc4,
             VERSION_COMMIT,
             host.clone(),
@@ -4154,6 +5962,7 @@ maintainer_corrected = false
         let run_c4 = fx.tmp.path().join("run-with-c4");
         std::fs::create_dir_all(&run_c4).expect("mkdir c4");
         write_run_bundle(
+            &fx.git,
             &run_c4,
             VERSION_COMMIT,
             host,
@@ -4211,9 +6020,13 @@ maintainer_corrected = false
         )
     }
 
-    fn write_w8_adr0150_bundle(run_dir: &Path, bundle_host: HostIdentity, w8_reason: Option<&str>) {
+    fn write_w8_adr0150_bundle(
+        git: &FakeGitInspector,
+        run_dir: &Path,
+        bundle_host: HostIdentity,
+        w8_reason: Option<&str>,
+    ) {
         let mut trials = Vec::new();
-        let mut planned_blocks = Vec::new();
         for b in 0..12u32 {
             let mut col = TrialBuilder::new("w8-antibot", "collie", "collie-stealth-engine", b)
                 .campaign("release-0.2.0")
@@ -4248,33 +6061,20 @@ maintainer_corrected = false
                 .build();
             pw.key.attempt_id = format!("pw-w8-b{b}");
             pw.antibot_w8 = Some(make_w8_sample_evidence("playwright", None));
-            planned_blocks.push(col.planned_block_join_key());
+            col.key.settings_profile = Some("descriptive/default".to_owned());
+            pw.key.settings_profile = Some("descriptive/default".to_owned());
             trials.extend([col, pw]);
         }
-        let manifest = ClaimsManifest {
-            claims: vec![PreRegisteredClaim {
-                id: Some("w8-adr0150".to_owned()),
-                candidate_arm: "collie-stealth-engine".to_owned(),
-                rival_arm: "playwright".to_owned(),
-                family: "w8-antibot".to_owned(),
-                compile_axis: CompileAxis::Peak,
-                guarantee_axis: GuaranteeAxis::Default,
-                concurrency: 16,
-                primary_metric: PrimaryMetric::ThroughputVerifiedPerSec,
-                workload_size: Some(1),
-                workload_digest: Some("workload-w8-antibot-sz1".to_owned()),
-                lifecycle: Some(LifecycleKind::Warm),
-                host_hard_hash: Some(bundle_host.host_hard_hash.clone()),
-                settings_profile: None,
-                candidate_allocator: None,
-                rival_allocator: None,
-                candidate_build: None,
-                rival_build: None,
-            }],
-            planned_blocks,
-        };
+        let manifest = ClaimsManifest::default();
         std::fs::create_dir_all(run_dir).expect("mkdir w8 run");
-        write_run_bundle(run_dir, VERSION_COMMIT, bundle_host, &trials, &manifest);
+        write_run_bundle(
+            git,
+            run_dir,
+            VERSION_COMMIT,
+            bundle_host,
+            &trials,
+            &manifest,
+        );
     }
 
     #[test]
@@ -4286,6 +6086,7 @@ maintainer_corrected = false
         // 1. Forbidden ADR 0150 wording inside a W8 trial outcome reason fails closed before any write.
         let bad_reason_dir = fx.tmp.path().join("run-w8-bad-reason");
         write_w8_adr0150_bundle(
+            &fx.git,
             &bad_reason_dir,
             host.clone(),
             Some("unblocker required to bypass Cloudflare Turnstile"),
@@ -4313,7 +6114,7 @@ maintainer_corrected = false
         let mut bad_prose_host = host;
         bad_prose_host.soft.hardware = "Hetzner CCX53 undetectable anti-bot bypass host".to_owned();
         let bad_prose_dir = fx.tmp.path().join("run-w8-bad-prose");
-        write_w8_adr0150_bundle(&bad_prose_dir, bad_prose_host, None);
+        write_w8_adr0150_bundle(&fx.git, &bad_prose_dir, bad_prose_host, None);
         let mut req_prose = PublishRequest::new(bad_prose_dir, fx.repo_root.clone());
         req_prose.version = Some("0.2.0".to_owned());
         req_prose.publish_date = Some(IsoDate::parse("2026-12-20").expect("date"));
@@ -4347,21 +6148,17 @@ maintainer_corrected = false
             W8_SCENARIO_NAME, W8TaskOutcome, W8TaskPlan, W8VerificationOutcome,
             default_dimensions_for_arm, grade_build_age_on, validate_adr0150_wording,
         };
-        use goodfetch_bench::calibration::save_calibration_to_path;
+        use goodfetch_bench::calibration::load_builtin_calibrated;
         use goodfetch_bench::chrome::resolve_canonical_chrome;
         use goodfetch_bench::compare::{
             CampaignTier, CompareRequest, run_competitive_campaign_with_backend,
         };
-        use goodfetch_bench::competitor::{
-            CompileAxis, GuaranteeAxis, LifecycleKind, default_workspace_root,
-        };
+        use goodfetch_bench::competitor::{GuaranteeAxis, LifecycleKind};
         use goodfetch_bench::publish::{
-            DependentConclusionStatus, IsoDate, PublishRequest, compute_config_digest_from_parts,
+            IsoDate, PublishError, PublishRequest, compute_config_digest_from_parts,
             publish_run_with_git,
         };
-        use goodfetch_bench::stats::{
-            ClaimsManifest, PreRegisteredClaim, PrimaryMetric, StandingVerdict,
-        };
+        use goodfetch_bench::stats::ClaimsManifest;
         use goodfetch_bench::trial_schema::parse_ndjson;
         use goodfetch_bench::types::{
             CommandSpec, CoreIsolationMode, CpuUsage, ExecutionClass, HostCapabilities, HostError,
@@ -4375,7 +6172,7 @@ maintainer_corrected = false
         use super::{
             TwoScopeFixture, VERSION_COMMIT, sample_host, write_review_windows, write_run_bundle,
         };
-        use crate::common::TrialBuilder;
+        use crate::common::{FakeGitInspector, TrialBuilder};
 
         const CLEAN_CHROME_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36";
         const HEADLESS_CHROME_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.0.0 Safari/537.36";
@@ -4710,6 +6507,7 @@ maintainer_corrected = false
                     .expect("write adapter output");
 
                 Ok(WorkloadRun {
+                    launch_unix_micros: None,
                     termination: RunTermination::Exited { code: Some(0) },
                     usage: ProcessTreeUsage {
                         wall_seconds: wall_s,
@@ -4739,6 +6537,11 @@ maintainer_corrected = false
                 .expect("current exe")
                 .to_string_lossy()
                 .into_owned();
+            let (allocator, peak_pgo, ordered) = if name == "collie" {
+                ("mimalloc", "held-out", true)
+            } else {
+                ("system", "none", false)
+            };
             let manifest = format!(
                 r#"name = "{name}"
 display_name = "{name}"
@@ -4757,22 +6560,22 @@ default = []
 default = [{exe}, "--arm", "{name}"]
 
 [profiles.base_matched]
-allocator = "system"
+allocator = "{allocator}"
 row_class = "main"
 pgo = "none"
 symbol_ordering = false
 
 [profiles.peak_default]
-allocator = "system"
+allocator = "{allocator}"
 row_class = "main"
-pgo = "none"
-symbol_ordering = false
+pgo = "{peak_pgo}"
+symbol_ordering = {ordered}
 
 [profiles.peak_matched]
-allocator = "system"
+allocator = "{allocator}"
 row_class = "main"
-pgo = "none"
-symbol_ordering = false
+pgo = "{peak_pgo}"
+symbol_ordering = {ordered}
 
 [scenarios.{W8_SCENARIO_NAME}]
 supported = true
@@ -4820,10 +6623,9 @@ guarantees = ["executes-java-script"]
             )
         }
 
-        fn write_rung2_inconclusive_bundle(run_dir: &Path) {
+        fn write_rung2_inconclusive_bundle(git: &FakeGitInspector, run_dir: &Path) {
             let host = sample_host("Hetzner CCX53", ExecutionClass::StrictExclusive);
             let mut trials = Vec::new();
-            let mut planned_blocks = Vec::new();
             for b in 0..12u32 {
                 let mut col =
                     TrialBuilder::new(W8_SCENARIO_NAME, "collie", "collie-stealth-engine", b)
@@ -4862,33 +6664,13 @@ guarantees = ["executes-java-script"]
                 pw.key.attempt_id = format!("pw-r2-b{b}");
                 pw.antibot_w8 = Some(make_rung2_inconclusive_evidence("playwright"));
 
-                planned_blocks.push(col.planned_block_join_key());
+                col.key.settings_profile = Some("descriptive/default".to_owned());
+                pw.key.settings_profile = Some("descriptive/default".to_owned());
                 trials.extend([col, pw]);
             }
-            let manifest = ClaimsManifest {
-                claims: vec![PreRegisteredClaim {
-                    id: Some("w8-rung2-inconclusive".to_owned()),
-                    candidate_arm: "collie-stealth-engine".to_owned(),
-                    rival_arm: "playwright".to_owned(),
-                    family: W8_SCENARIO_NAME.to_owned(),
-                    compile_axis: CompileAxis::Peak,
-                    guarantee_axis: GuaranteeAxis::Default,
-                    concurrency: 16,
-                    primary_metric: PrimaryMetric::ThroughputVerifiedPerSec,
-                    workload_size: Some(2),
-                    workload_digest: Some("workload-w8-antibot-sz2".to_owned()),
-                    lifecycle: Some(LifecycleKind::Warm),
-                    host_hard_hash: Some(host.host_hard_hash.clone()),
-                    settings_profile: None,
-                    candidate_allocator: None,
-                    rival_allocator: None,
-                    candidate_build: None,
-                    rival_build: None,
-                }],
-                planned_blocks,
-            };
+            let manifest = ClaimsManifest::default();
             std::fs::create_dir_all(run_dir).expect("mkdir rung2");
-            write_run_bundle(run_dir, VERSION_COMMIT, host, &trials, &manifest);
+            write_run_bundle(git, run_dir, VERSION_COMMIT, host, &trials, &manifest);
         }
 
         fn run_rung2_inconclusive_publish_check(fx: &mut TwoScopeFixture) {
@@ -4896,7 +6678,7 @@ guarantees = ["executes-java-script"]
                 .version_commits
                 .insert("0.3.0".to_owned(), VERSION_COMMIT.to_owned());
             let run_dir = fx.tmp.path().join("run-w8-rung2-inconclusive");
-            write_rung2_inconclusive_bundle(&run_dir);
+            write_rung2_inconclusive_bundle(&fx.git, &run_dir);
 
             let mut req = PublishRequest::new(run_dir, fx.repo_root.clone());
             req.version = Some("0.3.0".to_owned());
@@ -4904,24 +6686,14 @@ guarantees = ["executes-java-script"]
             let out = publish_run_with_git(&req, &fx.git)
                 .expect("Rung 2 inconclusive-only W8 run publishes cleanly");
 
-            let l4 = &out
-                .summary
-                .four_level
-                .as_ref()
-                .expect("four_level")
-                .level4_pareto_6d[0];
-            assert!(
-                matches!(l4.status, DependentConclusionStatus::Unavailable { .. }),
-                "inconclusive-only Rung 2 scope must mark 6D Pareto Unavailable, got {:?}",
-                l4.status
-            );
-            assert!(l4.hypervolume.is_none());
-            assert_eq!(l4.frontier_arms, Vec::<String>::new());
-            assert_eq!(l4.infeasible_arms.len(), 2);
-            assert!(l4.infeasible_arms.iter().all(|note| {
-                note.reasons
-                    .iter()
-                    .any(|r| r == "w8_rung2_inconclusive_only")
+            assert_eq!(out.summary.standings, []);
+            assert_eq!(out.summary.claims, []);
+            assert_eq!(out.summary.pareto_frontier_conclusions, []);
+            assert_eq!(out.summary.cells.len(), 2);
+            assert!(out.summary.cells.iter().all(|cell| {
+                cell.views
+                    .as_ref()
+                    .is_some_and(goodfetch_bench::views::CellThreePlusOneViews::is_descriptive)
             }));
 
             let label = out
@@ -4950,6 +6722,14 @@ guarantees = ["executes-java-script"]
             );
         }
 
+        /// Covers: story:2-20, story:2-22
+        #[test]
+        fn inconclusive_access_observations_keep_the_factual_report_without_rankings() {
+            let mut fx = TwoScopeFixture::new();
+            fx.write_review_state(&fx.spider_digest_v1, "2026-12-01", false);
+            run_rung2_inconclusive_publish_check(&mut fx);
+        }
+
         #[test]
         fn w8_antibot_e2e_rung1_compare_and_publish_with_rung2_inconclusive() {
             if resolve_canonical_chrome(None, None).is_err() {
@@ -4961,11 +6741,12 @@ guarantees = ["executes-java-script"]
             }
 
             let mut fx = TwoScopeFixture::new();
-            let registry = fx.tmp.path().join("w8-registry");
+            let ws_root = fx.tmp.path().join("w8-synthetic");
+            let registry = ws_root.join("goodfetch-bench/competitors");
             // Register the real `collie` manifest (not a fake `collie-stealth-engine`
             // directory) so this E2E test exercises real `compare` W8 arm routing,
             // `spec.extra["w8_arm"]` + `w8_access_dimensions` wiring, and `standings`.
-            let _col_manifest = write_w8_stub_competitor(&registry, "collie", "0.2.0");
+            let col_manifest = write_w8_stub_competitor(&registry, "collie", "0.2.0");
             let pw_manifest = write_w8_stub_competitor(&registry, "playwright", "1.64.1");
             let pup_manifest = write_w8_stub_competitor(&registry, "puppeteer", "24.10.0");
 
@@ -4974,18 +6755,28 @@ guarantees = ["executes-java-script"]
             let ndjson_path = run_dir.join("trials.ndjson");
             let report_path = run_dir.join("report.json");
 
-            let ws_root = default_workspace_root();
+            {
+                let run_git = super::super::git_at(&ws_root);
+                run_git(&["init", "-q"]);
+                run_git(&["config", "user.name", "Test Signer"]);
+                run_git(&["config", "user.email", "test@example.com"]);
+                run_git(&["add", "goodfetch-bench/competitors"]);
+                run_git(&["commit", "-s", "-q", "-m", "Pin synthetic adapters"]);
+            }
             let head_sha = goodfetch_bench::session::resolve_git_head_sha(&ws_root);
-            let write_shipped_stub = |name: &str,
-                                      allocator: &str,
-                                      pgo: bool|
-             -> std::path::PathBuf {
+            let write_shipped_stub = |name: &str, pgo: bool| -> std::path::PathBuf {
                 #[cfg(unix)]
                 use std::os::unix::fs::PermissionsExt as _;
                 let info = goodfetch_bench::compare::ShippedBinaryBuildInfo {
-                    allocator: allocator.to_owned(),
+                    allocator: "mimalloc".to_owned(),
                     profile: "release".to_owned(),
-                    pgo_corpus_sha256: pgo.then(|| "a".repeat(64)),
+                    pgo_corpus_sha256: pgo.then(|| {
+                        goodfetch_bench::pgo::load_and_verify_pgo_manifest(
+                            &goodfetch_bench::pgo::default_committed_pgo_dir(),
+                        )
+                        .expect("held-out profile")
+                        .profdata_sha256
+                    }),
                     symbol_ordering: pgo,
                     target_triple: goodfetch_bench::types::SHIPPED_LINUX_MUSL_TARGET.to_owned(),
                     commit_sha: head_sha.clone(),
@@ -4994,7 +6785,7 @@ guarantees = ["executes-java-script"]
                 let payload = serde_json::to_string(&info).expect("encode build info");
                 let path = run_dir.join(name);
                 let script = format!(
-                    "#!/bin/sh\nif [ \"$1\" = \"--build-info-json\" ]; then\n  printf '%s\\n' '{}'\n  exit 0\nfi\nexit 1\n",
+                    "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'goodfetch-collie 0.2.0'; exit 0; fi\nif [ \"$1\" = \"--build-info-json\" ]; then\n  printf '%s\\n' '{}'\n  exit 0\nfi\nexit 1\n",
                     payload.replace('\'', "'\\''")
                 );
                 std::fs::write(&path, script).expect("write stub shipped binary");
@@ -5003,8 +6794,8 @@ guarantees = ["executes-java-script"]
                     .expect("chmod stub shipped binary");
                 path
             };
-            let base_bin = write_shipped_stub("collie-base-musl", "system", false);
-            let peak_bin = write_shipped_stub("collie-peak-musl", "mimalloc", true);
+            let base_bin = write_shipped_stub("collie-base-musl", false);
+            let peak_bin = write_shipped_stub("collie-peak-musl", true);
 
             let cmp_req = CompareRequest {
                 campaign: "release-0.2.0".to_owned(),
@@ -5047,15 +6838,9 @@ guarantees = ["executes-java-script"]
 
             let cmp_report = run_competitive_campaign_with_backend(&cmp_req, &LiveW8CompareBackend)
                 .expect("live Rung 1 W8 compare succeeds");
-            assert!(
-                cmp_report
-                    .standings
-                    .iter()
-                    .any(|s| s.candidate_arm == "collie-stealth-engine"),
-                "compare CompetitiveReport.standings must emit Standings for W8 first-party arm `collie-stealth-engine`, got {:?}",
-                cmp_report.standings
-            );
-            let mut records =
+            assert_eq!(cmp_report.standings, []);
+            assert!(cmp_report.claims_manifest.is_none());
+            let records =
                 parse_ndjson(&std::fs::read_to_string(&ndjson_path).expect("read ndjson"))
                     .expect("parse trials.ndjson");
             assert_eq!(
@@ -5065,10 +6850,8 @@ guarantees = ["executes-java-script"]
             );
 
             // 1. Live Proving ground W8 witness verification on every arm.
-            let mut planned_blocks = Vec::new();
-            let mut axis_workload: BTreeMap<(CompileAxis, GuaranteeAxis), (String, Option<u64>)> =
-                BTreeMap::new();
-            for rec in &mut records {
+            for rec in &records {
+                assert!(rec.is_descriptive());
                 let w8 = rec
                     .antibot_w8
                     .as_ref()
@@ -5085,26 +6868,6 @@ guarantees = ["executes-java-script"]
                         assert_eq!(rec.false_success_count, 0);
                         assert_eq!(w8.tasks_verified, w8.tasks_planned);
                         assert_eq!(w8.tasks_refuted, 0);
-                        // Attach shipped-musl provenance fields matching publish_run_with_git's
-                        // release gate while preserving all live W8 witness, guarantees & timing data.
-                        let shipped = crate::common::valid_trial_provenance(
-                            &rec.key.arm,
-                            rec.key.compile_axis,
-                        );
-                        if let Some(prov) = rec.provenance.as_mut() {
-                            prov.binary_target_triple = shipped.binary_target_triple;
-                            prov.binary_path = shipped.binary_path;
-                            prov.binary_sha256 = shipped.binary_sha256;
-                            prov.used_linked_fallback = false;
-                        } else {
-                            rec.provenance = Some(shipped);
-                        }
-                        planned_blocks.push(rec.planned_block_join_key());
-                        axis_workload
-                            .entry((rec.key.compile_axis, rec.key.guarantee_axis))
-                            .or_insert_with(|| {
-                                (rec.key.workload_digest.clone(), rec.key.workload_size)
-                            });
                     }
                     "playwright" | "stock-headful-chrome" => {
                         assert!(rec.oracle_ok, "{} failed oracle", rec.key.arm);
@@ -5120,55 +6883,35 @@ guarantees = ["executes-java-script"]
                     other => panic!("unexpected arm `{other}`"),
                 }
             }
-            std::fs::write(
-                &ndjson_path,
-                goodfetch_bench::trial_schema::serialize_ndjson(&records).expect("encode ndjson"),
-            )
-            .expect("rewrite ndjson with shipped provenance");
-
-            // 2. Stage claims manifest covering all 3 axis pairs x 2 rivals, calibration, and Git review windows.
+            // 2. Preserve the runner's raw evidence and pre-run plan unchanged.
             let cmp_commit = cmp_report.commit.clone();
-            let host_hash = cmp_report.host.host_hard_hash.clone();
-            let mut claims = Vec::new();
-            for ((compile_axis, guarantee_axis), (digest, size)) in &axis_workload {
-                for rival in ["playwright", "stock-headful-chrome", "puppeteer"] {
-                    claims.push(PreRegisteredClaim {
-                        id: Some(format!(
-                            "w8-{}-{}-vs-{rival}",
-                            compile_axis.label(),
-                            guarantee_axis.label()
-                        )),
-                        candidate_arm: "collie-stealth-engine".to_owned(),
-                        rival_arm: rival.to_owned(),
-                        family: W8_SCENARIO_NAME.to_owned(),
-                        compile_axis: *compile_axis,
-                        guarantee_axis: *guarantee_axis,
-                        concurrency: 1,
-                        primary_metric: PrimaryMetric::ThroughputVerifiedPerSec,
-                        workload_size: *size,
-                        workload_digest: Some(digest.clone()),
-                        lifecycle: Some(LifecycleKind::Cold),
-                        host_hard_hash: Some(host_hash.clone()),
-                        settings_profile: None,
-                        candidate_allocator: Some("system".to_owned()),
-                        rival_allocator: Some("system".to_owned()),
-                        candidate_build: None,
-                        rival_build: None,
-                    });
-                }
-            }
-            let manifest = ClaimsManifest {
-                claims,
-                planned_blocks,
-            };
-            std::fs::write(
-                run_dir.join("claims-manifest.json"),
-                serde_json::to_string_pretty(&manifest).expect("claims json"),
+            let preregistered: ClaimsManifest = serde_json::from_slice(
+                &std::fs::read(run_dir.join("trials.claims.json")).expect("pre-run plan"),
             )
-            .expect("write claims-manifest.json");
-            let cal = crate::common::calibrated_config(12);
-            save_calibration_to_path(&run_dir.join("calibration.toml"), &cal).expect("write cal");
+            .expect("claims json");
+            assert_eq!(preregistered, ClaimsManifest::default());
+            let calibration = load_builtin_calibrated();
+            assert_eq!(
+                cmp_report.publishable,
+                calibration
+                    .as_ref()
+                    .is_ok_and(|cal| cal.blocks <= cmp_req.blocks)
+            );
 
+            fx.git.files.insert(
+                (
+                    cmp_commit.clone(),
+                    "goodfetch-bench/competitors/collie/competitor.toml".to_owned(),
+                ),
+                col_manifest,
+            );
+            fx.git.files.insert(
+                (
+                    cmp_commit.clone(),
+                    "goodfetch-bench/competitors/collie/pnpm-lock.yaml".to_owned(),
+                ),
+                "'collie@0.2.0':\n  version: 0.2.0\n".to_owned(),
+            );
             let pw_digest = compute_config_digest_from_parts(&pw_manifest, &BTreeMap::new())
                 .expect("pw digest");
             let pup_digest = compute_config_digest_from_parts(&pup_manifest, &BTreeMap::new())
@@ -5226,81 +6969,58 @@ maintainer_corrected = false
             let mut pub_req = PublishRequest::new(run_dir, fx.repo_root.clone());
             pub_req.version = Some("0.2.0".to_owned());
             pub_req.publish_date = Some(IsoDate::parse("2026-12-20").expect("date"));
-            let outcome = publish_run_with_git(&pub_req, &fx.git)
-                .expect("publish live Rung 1 W8 compare run");
+            let result = publish_run_with_git(&pub_req, &fx.git);
+            if calibration.is_err() {
+                assert!(matches!(result, Err(PublishError::Calibration(_))));
+            } else if !cmp_report.publishable {
+                assert!(matches!(result, Err(PublishError::NotPublishable { .. })));
+            } else {
+                let outcome = result.expect("publish calibrated Rung 1 W8 compare run");
 
-            // 3. Deterministic Standing: collie-stealth-engine Ahead of playwright.
-            let standing = outcome
-                .summary
-                .standings
-                .iter()
-                .find(|s| s.candidate_arm == "collie-stealth-engine" && s.rival_arm == "playwright")
-                .and_then(|s| s.standing.as_ref())
-                .expect("published Standing for collie-stealth-engine vs playwright");
-            assert_eq!(standing.verdict, StandingVerdict::Ahead);
+                // 3. W8 outcomes are disclosed without generic speed or cost comparisons.
+                assert_eq!(outcome.summary.standings, []);
+                assert_eq!(outcome.summary.claims, []);
+                assert_eq!(outcome.summary.holm_family_size, 0);
+                assert_eq!(outcome.summary.best_rival_conclusions, []);
+                assert_eq!(outcome.summary.pareto_frontier_conclusions, []);
+                assert_eq!(outcome.summary.cells.len(), 12);
+                assert!(outcome.summary.cells.iter().all(|cell| {
+                    cell.views
+                        .as_ref()
+                        .is_some_and(goodfetch_bench::views::CellThreePlusOneViews::is_descriptive)
+                }));
 
-            // 4. Level 4 6D Pareto: Published, frontier includes collie-stealth-engine, puppeteer excluded.
-            let l4 = outcome
-                .summary
-                .four_level
-                .as_ref()
-                .expect("four_level")
-                .level4_pareto_6d
-                .iter()
-                .find(|s| {
-                    s.family == W8_SCENARIO_NAME
-                        && s.compile_axis == CompileAxis::Peak
-                        && s.guarantee_axis == GuaranteeAxis::Default
-                })
-                .expect("W8 Peak/Default 6D Pareto scope");
-            assert_eq!(l4.status, DependentConclusionStatus::Published);
-            assert!(l4.hypervolume.is_some());
-            assert!(
-                l4.frontier_arms
-                    .iter()
-                    .any(|arm| arm.starts_with("collie-stealth-engine")),
-                "expected collie-stealth-engine on 6D Pareto frontier, got {:?}",
-                l4.frontier_arms
-            );
-            assert!(
-                l4.infeasible_arms.iter().any(|note| {
-                    note.arm_label.starts_with("puppeteer")
-                        && note.reasons.iter().any(|r| r == "false_success_present")
-                }),
-                "expected headless-UA puppeteer excluded with false_success_present, got {:?}",
-                l4.infeasible_arms
-            );
+                // 4. Nutrition Label and ADR 0150 wording.
+                let label = outcome
+                    .summary
+                    .nutrition_label
+                    .as_ref()
+                    .expect("nutrition_label");
+                assert_eq!(label.antibot_w8_cells.len(), 12);
+                assert!(
+                    label
+                        .antibot_w8_cells
+                        .iter()
+                        .any(|row| row.arm == "stock-headful-chrome"),
+                    "expected published Nutrition Label W8 cell for stock-headful-chrome"
+                );
+                assert!(
+                    label
+                        .antibot_w8_cells
+                        .iter()
+                        .all(|row| row.summary.is_some() && row.factual_summary.is_some())
+                );
+                let md = std::fs::read_to_string(outcome.compare_dir.join("report.md"))
+                    .expect("read compare/report.md");
+                assert!(md.contains("### Anti-Bot W8 Access Summary"));
+                assert!(md.contains("Goodfetch Collie"));
+                assert_eq!(
+                    validate_adr0150_wording(&md, "compare/report.md"),
+                    Vec::new()
+                );
+            }
 
-            // 5. Nutrition Label & ADR 0150-clean report Markdown.
-            let label = outcome
-                .summary
-                .nutrition_label
-                .as_ref()
-                .expect("nutrition_label");
-            assert_eq!(label.antibot_w8_cells.len(), 12);
-            assert!(
-                label
-                    .antibot_w8_cells
-                    .iter()
-                    .any(|row| row.arm == "stock-headful-chrome"),
-                "expected published Nutrition Label W8 cell for stock-headful-chrome"
-            );
-            assert!(
-                label
-                    .antibot_w8_cells
-                    .iter()
-                    .all(|row| row.summary.is_some() && row.factual_summary.is_some())
-            );
-            let md = std::fs::read_to_string(outcome.compare_dir.join("report.md"))
-                .expect("read compare/report.md");
-            assert!(md.contains("### Anti-Bot W8 Access Summary"));
-            assert!(md.contains("Goodfetch Collie"));
-            assert_eq!(
-                validate_adr0150_wording(&md, "compare/report.md"),
-                Vec::new()
-            );
-
-            // 6. Rung 2 inconclusive handling in publish_run_with_git.
+            // 5. Rung 2 inconclusive handling in publish_run_with_git.
             let reg_r2 = format!(
                 r#"
 repository_public_date = "2026-12-01"

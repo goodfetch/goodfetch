@@ -31,8 +31,9 @@ function startRenderedGraphServer({ pageCount, delayMs }) {
       inFlight -= 1;
       res.writeHead(200, { "content-type": "text/html" });
       if (reqPath === "/") {
-        res.end(`<!doctype html><title>Root</title><ul id="links"></ul><script>
+        res.end(`<!doctype html><title>Root</title><ul class="pages" id="links"></ul><script>
           const ul = document.getElementById("links");
+          ul.dataset.renderedMarker = "root";
           for (let i = 1; i < ${pageCount}; i += 1) {
             const li = document.createElement("li");
             const a = document.createElement("a");
@@ -44,7 +45,8 @@ function startRenderedGraphServer({ pageCount, delayMs }) {
         </script>`);
         return;
       }
-      res.end(`<!doctype html><title>${reqPath}</title><main>Rendered ${reqPath}</main>`);
+      res.end(`<!doctype html><title>${reqPath}</title><ul class="pages"></ul>
+        <script>document.querySelector("ul").dataset.renderedMarker = location.pathname</script>`);
     }, delayMs);
   });
 
@@ -158,6 +160,7 @@ void test("playwright drives rendered scenario concurrently with bounded page po
         proving_ground_addr: `127.0.0.1:${srv.port}`,
         expected_pages: 9,
         concurrency: 4,
+        extra: { require_sandbox: false, account: "unconfigured-account" },
         render_js: true,
         timeout_ms: 20000,
       }),
@@ -176,8 +179,16 @@ void test("playwright drives rendered scenario concurrently with bounded page po
     assert.equal(typeof result.delivery_timing.first_result_ms, "number");
     assert.equal(typeof result.delivery_timing.close_completed_ms, "number");
     assert.ok(result.rendered_lifetime, "rendered trial must emit rendered_lifetime");
-    assert.equal(result.rendered_lifetime.sandbox?.state, "full");
-    assert.equal(result.items[0]?.rendered_page?.sandbox?.state, "full");
+    assert.equal(result.rendered_lifetime.sandbox.state, "disabled");
+    assert.equal(result.rendered_lifetime.session_reuse, "shared_within_job");
+    assert.equal(result.items[0].script_marker, "root");
+    for (const [index, item] of result.items.entries()) {
+      assert.equal(item.rendered_page.sandbox.state, "disabled");
+      assert.equal(item.rendered_page.account, "public");
+      assert.equal(item.title, undefined);
+      assert.equal(item.status, 200);
+      if (index > 0) assert.equal(item.script_marker, new URL(item.url).pathname);
+    }
     assert.ok(
       srv.getMaxInFlight() >= 3,
       `expected bounded concurrent page pool (concurrency=4), observed maxInFlight=${srv.getMaxInFlight()}`,

@@ -78,14 +78,17 @@ browser = "never"
 
 [scenarios.raw]
 supported = true
+max_concurrency = 1
 guarantees = ["no-browser-on-http"]
 
 [scenarios.polite]
 supported = true
+max_concurrency = 1
 guarantees = ["respects-robots-txt", "no-browser-on-http"]
 
 [scenarios.extraction]
 supported = true
+max_concurrency = 1
 guarantees = ["no-browser-on-http", "extracts-main-content"]
 
 [scenarios.rendered]

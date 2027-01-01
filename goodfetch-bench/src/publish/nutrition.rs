@@ -11,6 +11,7 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
+use super::conclusions::{complete_compute_cost, ranked_in_scope};
 use super::four_level::{AxisSymmetry, FourLevelBenchmarkView};
 use super::pareto::{Level4ParetoScope, ParetoScoringPolicy};
 use super::price_table::ComputePriceTable;
@@ -81,10 +82,12 @@ pub struct NutritionLabelArmSummary {
     /// Worst feasibility status observed across this arm's cells (`None` while held).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worst_feasibility: Option<FeasibilityStatus>,
-    /// Representative compute cost `$/1,000 verified` (`None` while held).
+    /// Compute cost `$/1,000 verified` for one measured, comparable cell.
+    /// Omitted for held arms, mixed scopes and incomplete measurements.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compute_usd_per_1k_verified: Option<CostValue>,
-    /// Representative dedicated host rental `$/1,000 verified` (`None` while held).
+    /// Dedicated host rent `$/1,000 verified` for one measured, comparable cell.
+    /// Omitted for held arms, mixed scopes and incomplete measurements.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dedicated_host_usd_per_1k_verified: Option<CostValue>,
 }
@@ -486,8 +489,12 @@ pub(crate) fn build_nutrition_label(inputs: &NutritionLabelInputs<'_>) -> Benchm
         let mut min_completion: Option<f64> = None;
         let mut worst_feas = FeasibilityStatus::MeetsFloor;
         let mut saw_view = false;
-        let mut first_compute_cost: Option<CostValue> = None;
-        let mut first_host_cost: Option<CostValue> = None;
+        // A multi-cell arm has no single workload or allocator price. Its
+        // measured per-cell prices remain available in the results table.
+        let single = match arm_cells {
+            [cell] if !cell.is_descriptive() => cell.views.as_ref().filter(|v| ranked_in_scope(v)),
+            _ => None,
+        };
 
         for cell in arm_cells {
             if let Some(views) = &cell.views {
@@ -498,12 +505,6 @@ pub(crate) fn build_nutrition_label(inputs: &NutritionLabelInputs<'_>) -> Benchm
                     min_completion.map_or(views.completion_rate, |m| m.min(views.completion_rate)),
                 );
                 worst_feas = worse_feasibility(worst_feas, views.feasibility);
-                if first_compute_cost.is_none() {
-                    first_compute_cost = Some(views.view4_compute_density.usd_per_1k_verified);
-                }
-                if first_host_cost.is_none() {
-                    first_host_cost = Some(views.view3_dedicated_host.usd_per_1k_verified);
-                }
             }
         }
 
@@ -519,8 +520,15 @@ pub(crate) fn build_nutrition_label(inputs: &NutritionLabelInputs<'_>) -> Benchm
             false_success_count: saw_view.then_some(false_sum),
             min_completion_rate: min_completion,
             worst_feasibility: saw_view.then_some(worst_feas),
-            compute_usd_per_1k_verified: first_compute_cost,
-            dedicated_host_usd_per_1k_verified: first_host_cost,
+            compute_usd_per_1k_verified: single
+                .filter(|view| complete_compute_cost(view).is_some())
+                .map(|view| view.view4_compute_density.usd_per_1k_verified),
+            dedicated_host_usd_per_1k_verified: single
+                .map(|view| view.view3_dedicated_host.usd_per_1k_verified)
+                .filter(|cost| {
+                    cost.as_usd()
+                        .is_some_and(|price| price.is_finite() && price >= 0.0)
+                }),
         });
     }
 
@@ -643,6 +651,7 @@ pub(crate) struct AcmBundleInputs<'a> {
     pub folder_name: &'a str,
     pub proving_ground_seed: u64,
     pub host: &'a HostIdentity,
+    pub shipped: &'a ShippedBinariesMetadata,
     pub calibration: &'a CalibrationConfig,
     pub price_table: &'a ComputePriceTable,
     pub redo_disclosure: &'a RedoDisclosure,
@@ -673,7 +682,6 @@ pub(crate) fn build_acm_reproducibility_bundle(
             )
         },
     );
-    let shipped = ShippedBinariesMetadata::from_host(inputs.host).unwrap_or_default();
     let mut pinned_versions = inputs.host.soft.pinned_versions.clone();
     for cfg in inputs.arm_configs {
         pinned_versions
@@ -714,8 +722,8 @@ pub(crate) fn build_acm_reproducibility_bundle(
             build_profile: inputs.host.hard.build_profile.clone(),
             pgo: inputs.host.hard.pgo.clone(),
             symbol_ordering: inputs.host.hard.symbol_ordering,
-            shipped_base: shipped.base,
-            shipped_peak: shipped.peak,
+            shipped_base: inputs.shipped.base.clone(),
+            shipped_peak: inputs.shipped.peak.clone(),
             pinned_versions,
         },
         calibration_proofs: AcmCalibrationProof {
@@ -811,9 +819,9 @@ pub(crate) fn render_four_level_markdown(md: &mut String, view: &FourLevelBenchm
     } else {
         let _ = writeln!(
             md,
-            "| Job family | Size | Compile | Concurrency | Default axis arms | Matched axis arms | Symmetry |"
+            "| Job family | Host | Workload digest | Size | Lifecycle | Compile | Settings | Concurrency | Default axis arms | Matched axis arms | Symmetry |"
         );
-        let _ = writeln!(md, "|---|---:|---|---:|---|---|---|");
+        let _ = writeln!(md, "|---|---|---|---:|---|---|---|---:|---|---|---|");
         for job in &view.level3_end_to_end_jobs.job_axes_summary {
             let def_str = if job.default_arms.is_empty() {
                 "—".to_owned()
@@ -827,15 +835,20 @@ pub(crate) fn render_four_level_markdown(md: &mut String, view: &FourLevelBenchm
             };
             let sym_str = match job.symmetry {
                 AxisSymmetry::Symmetric => "symmetric (Default + Matched)",
+                AxisSymmetry::DifferentArms => "different_arms",
                 AxisSymmetry::DefaultOnly => "default_only",
                 AxisSymmetry::MatchedOnly => "matched_only",
             };
             let _ = writeln!(
                 md,
-                "| {} | {} | {} | {} | {} | {} | {} |",
+                "| {} | `{}` | `{}` | {} | {} | {} | {} | {} | {} | {} | {} |",
                 job.family,
+                job.host_hard_hash,
+                job.workload_digest,
                 format_size_label(job.workload_size),
+                job.lifecycle.label(),
                 job.compile_axis.label(),
+                job.settings_profile.as_deref().unwrap_or("—"),
                 job.concurrency,
                 def_str,
                 mat_str,
@@ -859,9 +872,12 @@ pub(crate) fn render_four_level_markdown(md: &mut String, view: &FourLevelBenchm
     } else {
         let _ = writeln!(
             md,
-            "| Family | Size | Axes | Concurrency | Frontier arms | Hypervolume (HV) | Infeasible (<95% / excluded) | Status |"
+            "| Family | Host | Workload digest | Size | Lifecycle | Axes | Settings | Network | Concurrency | Frontier arms | Hypervolume (HV) | Infeasible (<95% / excluded) | Status |"
         );
-        let _ = writeln!(md, "|---|---:|---|---:|---|---:|---|---|");
+        let _ = writeln!(
+            md,
+            "|---|---|---|---:|---|---|---|---|---:|---|---:|---|---|"
+        );
         for scope in &view.level4_pareto_6d {
             let axes = format!(
                 "{} x {}",
@@ -903,10 +919,15 @@ pub(crate) fn render_four_level_markdown(md: &mut String, view: &FourLevelBenchm
             };
             let _ = writeln!(
                 md,
-                "| {} | {} | {} | {} | {} | {} | {} | {} |",
+                "| {} | `{}` | `{}` | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
                 scope.family,
+                scope.host_hard_hash,
+                scope.workload_digest,
                 format_size_label(scope.workload_size),
+                scope.lifecycle.label(),
                 axes,
+                scope.settings_profile.as_deref().unwrap_or("—"),
+                scope.network_profile.proving_ground_arg(),
                 scope.concurrency,
                 frontier_col,
                 hv_col,
@@ -921,9 +942,12 @@ pub(crate) fn render_four_level_markdown(md: &mut String, view: &FourLevelBenchm
 fn render_compact_level_table(md: &mut String, rows: &[PublishedCellRow]) {
     let _ = writeln!(
         md,
-        "| Family | Product / Arm | Axes | Size | Concurrency | Completion | Feasibility | Verified/s | Peak sum(PSS) | Compute $/1k | Status |"
+        "| Family | Product / Arm | Host | Workload digest | Size | Lifecycle | Axes | Settings | Allocator | Concurrency | Completion | Feasibility | Verified/s | Peak sum(PSS) | Compute $/1k | Status |"
     );
-    let _ = writeln!(md, "|---|---|---|---:|---:|---|---|---:|---:|---:|---|");
+    let _ = writeln!(
+        md,
+        "|---|---|---|---|---:|---|---|---|---|---:|---|---|---:|---:|---:|---|"
+    );
     for cell in rows {
         let axes = format!(
             "{} x {}",
@@ -935,6 +959,20 @@ fn render_compact_level_table(md: &mut String, rows: &[PublishedCellRow]) {
         } else {
             format!("{} (`{}`)", cell.product, cell.arm)
         };
+        let _ = write!(
+            md,
+            "| {} | {} | `{}` | `{}` | {} | {} | {} | {} | {} | {} |",
+            cell.family,
+            label,
+            cell.host_hard_hash,
+            cell.workload_digest,
+            format_size_label(cell.workload_size),
+            cell.lifecycle.label(),
+            axes,
+            cell.settings_profile.as_deref().unwrap_or("—"),
+            cell.allocator.as_deref().unwrap_or("—"),
+            cell.concurrency,
+        );
         if let Some(views) = &cell.views {
             let completion = format_completion_with_ci(
                 views.blocks_completed,
@@ -944,12 +982,7 @@ fn render_compact_level_table(md: &mut String, rows: &[PublishedCellRow]) {
             );
             let _ = writeln!(
                 md,
-                "| {} | {} | {} | {} | {} | {} | {} | {:.2} | {} | {} | {} |",
-                cell.family,
-                label,
-                axes,
-                format_size_label(cell.workload_size),
-                cell.concurrency,
+                " {} | {} | {:.2} | {} | {} | {} |",
                 completion,
                 format_feasibility_label(views.feasibility),
                 views.view1_raw.throughput_verified_per_sec,
@@ -961,16 +994,7 @@ fn render_compact_level_table(md: &mut String, rows: &[PublishedCellRow]) {
                 cell.hold_label
             );
         } else {
-            let _ = writeln!(
-                md,
-                "| {} | {} | {} | {} | {} | — | — | — | — | — | {} |",
-                cell.family,
-                label,
-                axes,
-                format_size_label(cell.workload_size),
-                cell.concurrency,
-                cell.hold_label
-            );
+            let _ = writeln!(md, " — | — | — | — | — | {} |", cell.hold_label);
         }
     }
     let _ = writeln!(md);
@@ -1013,6 +1037,10 @@ pub(crate) fn render_nutrition_label_markdown(md: &mut String, label: &Benchmark
         md,
         "| Compute Price table | `{}` (effective {}, failed/timed-out attempts priced in numerator, verified deliveries only in divisor) |",
         label.price_table_version, label.price_table_effective_date
+    );
+    let _ = writeln!(
+        md,
+        "| Per-arm costs | Shown only for a single measured comparative cell. See individual results for each scenario and build. |"
     );
     let _ = writeln!(
         md,
@@ -1395,6 +1423,8 @@ mod tests {
             allocator: None,
             concurrency: 1,
             network_profile: NetworkLatencyProfile::None,
+            descriptive_reasons: BTreeSet::new(),
+            job_constraints: None,
             arm: arm.to_owned(),
             blocks_total: 12,
             blocks_completed: 12,
@@ -1471,6 +1501,9 @@ mod tests {
                 settings_profile: None,
                 allocator: None,
                 concurrency: 1,
+                network_profile: NetworkLatencyProfile::None,
+                descriptive_reasons: BTreeSet::new(),
+                job_constraints: None,
                 arm: "collie".to_owned(),
                 hold_status: HoldStatus::Published,
                 hold_label: HoldStatus::Published.display_label(),
@@ -1491,6 +1524,9 @@ mod tests {
                 settings_profile: None,
                 allocator: None,
                 concurrency: 1,
+                network_profile: NetworkLatencyProfile::None,
+                descriptive_reasons: BTreeSet::new(),
+                job_constraints: None,
                 arm: "camoufox".to_owned(),
                 hold_status: HoldStatus::HeldNotAnnounced,
                 hold_label: HoldStatus::HeldNotAnnounced.display_label(),

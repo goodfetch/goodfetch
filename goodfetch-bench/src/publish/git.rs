@@ -78,6 +78,33 @@ pub trait GitInspector {
 pub struct SystemGitInspector;
 
 impl SystemGitInspector {
+    /// Inspect runtime source trees without loading each tracked file into
+    /// the benchmark process. Include staged work and new importable files.
+    pub(crate) fn unchanged_inputs(
+        root: &Path,
+        commit: &str,
+        paths: &[&str],
+    ) -> Result<bool, PublishError> {
+        for args in [
+            &["diff", "--name-only", "-z", commit, "--"][..],
+            &["ls-files", "-z", "--others", "--exclude-standard", "--"],
+        ] {
+            let out = Self::run_git(root, &[args, paths].concat())?;
+            if !out.status.success() {
+                return Err(PublishError::GitError {
+                    detail: format!(
+                        "checking the measured source files: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ),
+                });
+            }
+            if !out.stdout.is_empty() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     fn run_git(repo_root: &Path, args: &[&str]) -> Result<std::process::Output, PublishError> {
         ProcessCommand::new("git")
             .current_dir(repo_root)

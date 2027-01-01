@@ -13,13 +13,16 @@ from __future__ import annotations
 import atexit
 import http.client
 import json
+import math
 import os
+import re
 import shutil
 import signal
 import socket
 import subprocess
 import threading
 import time
+from abc import ABC, abstractmethod
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -195,10 +198,26 @@ def _parse_smaps_rollup(pid: int) -> tuple[int, int, int] | None:
     return (pss_kb * 1024, (priv_clean_kb + priv_dirty_kb) * 1024, rss_kb * 1024)
 
 
+def ram_gb_seconds(pss_bytes: int, elapsed_seconds: float) -> float:
+    """Integrate simultaneous PSS in the host collector's decimal GB·s."""
+    if not math.isfinite(elapsed_seconds) or elapsed_seconds <= 0:
+        return 0.0
+    return pss_bytes * elapsed_seconds / 1_000_000_000
+
+
 def _parse_proc_stat(pid: int, ticks_per_sec: float) -> tuple[float, float, int] | None:
     try:
         raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
     except OSError:
+        return None
+    return process_cpu_sample(raw, ticks_per_sec)
+
+
+def process_cpu_sample(
+    raw: str, ticks_per_sec: float
+) -> tuple[float, float, int] | None:
+    """Read own ticks and start time. Children have separate process identities."""
+    if not math.isfinite(ticks_per_sec) or ticks_per_sec <= 0:
         return None
     rparen = raw.rfind(")")
     if rparen < 0:
@@ -209,16 +228,12 @@ def _parse_proc_stat(pid: int, ticks_per_sec: float) -> tuple[float, float, int]
     try:
         utime = int(fields[11])
         stime = int(fields[12])
-        cutime = max(0, int(fields[13]))
-        cstime = max(0, int(fields[14]))
         starttime = int(fields[19])
     except ValueError:
         return None
-    return (
-        (utime + cutime) / ticks_per_sec,
-        (stime + cstime) / ticks_per_sec,
-        starttime,
-    )
+    if min(utime, stime, starttime) < 0:
+        return None
+    return (utime / ticks_per_sec, stime / ticks_per_sec, starttime)
 
 
 def _parse_cgroup_cpu_stat(cg_dir: Path) -> tuple[float, float] | None:
@@ -249,19 +264,24 @@ def _collect_container_pids(
     self_cg = _self_cgroup_v2_path()
     if cgroup_path:
         trimmed = cgroup_path.strip()
-        if trimmed and trimmed != self_cg:
+        if (
+            trimmed
+            and trimmed != "/"
+            and self_cg
+            and not Path(self_cg).is_relative_to(trimmed)
+            and not Path(trimmed).is_relative_to(self_cg)
+        ):
             cg_dir = Path("/sys/fs/cgroup") / trimmed.lstrip("/")
-            procs_file = cg_dir / "cgroup.procs"
             try:
-                raw = procs_file.read_text(encoding="utf-8")
-                for line in raw.splitlines():
-                    s = line.strip()
-                    if s.isdigit():
-                        pids.add(int(s))
-                if pids or state_pid == 0:
+                # cpu.stat includes descendants, so memory must cover those too.
+                for procs_file in cg_dir.rglob("cgroup.procs"):
+                    raw = procs_file.read_text(encoding="utf-8")
+                    pids.update(int(s) for s in raw.splitlines() if s.isdigit())
+                if state_pid in pids and os.getpid() not in pids:
                     return (pids, cg_dir)
             except OSError:
-                pids.clear()
+                pass
+            pids.clear()
 
     if state_pid <= 0:
         return (pids, None)
@@ -310,6 +330,38 @@ def _collect_container_pids(
     return (pids, None)
 
 
+def observed_image(info: dict[str, Any], service: dict[str, Any]) -> str:
+    """Prove the declared pin using the inspected image digest or local ID."""
+    digest = str(service["image_digest"])
+    if (
+        not re.fullmatch(r"sha256:[a-f0-9]{64}", digest)
+        or digest == "sha256:" + "0" * 64
+        or digest not in (info.get("image_digest"), info.get("image_id"))
+    ):
+        raise RuntimeError(f"unverified image {digest} on {info.get('name')}")
+    return digest
+
+
+def verify_disjoint_services(workload: list[dict[str, Any]]) -> None:
+    """Reject duplicate roots and overlapping CPU charges before any addition."""
+    roots = {os.getpid()}
+    groups: list[Path] = []
+    for service in workload:
+        root = int(service["pid"])
+        if root <= 1 or root in roots:
+            raise RuntimeError(f"invalid or overlapping service PID {root}")
+        roots.add(root)
+        path = service.get("cgroup_path")
+        if path:
+            group = Path(path)
+            if any(
+                group.is_relative_to(other) or other.is_relative_to(group)
+                for other in groups
+            ):
+                raise RuntimeError(f"overlapping service cgroups at {group}")
+            groups.append(group)
+
+
 def inspect_pod_containers(runtime: str, pod_name: str) -> list[dict[str, Any]]:
     """Inspect all containers inside `pod_name` via `podman pod inspect`."""
     proc = subprocess.run(
@@ -323,37 +375,36 @@ def inspect_pod_containers(runtime: str, pod_name: str) -> list[dict[str, Any]]:
             f"{runtime} pod inspect {pod_name} failed: {proc.stderr.strip()}"
         )
     entries = json.loads(proc.stdout or "[]")
-    if not isinstance(entries, list):
-        return []
+    if not isinstance(entries, list) or not entries:
+        raise RuntimeError(f"empty pod inventory for {pod_name}")
+    ids = {str(entry["Id"]) for entry in entries}
+    ins = subprocess.run(
+        [runtime, "inspect", *sorted(ids), "--format", "json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if ins.returncode != 0:
+        raise RuntimeError(f"{runtime} inspect failed: {ins.stderr.strip()}")
+    parsed = json.loads(ins.stdout or "[]")
+    if {item.get("Id") for item in parsed} != ids or len(parsed) != len(ids):
+        raise RuntimeError(f"incomplete inspection of {pod_name}")
     results: list[dict[str, Any]] = []
-    for entry in entries:
-        cid = entry.get("Id")
-        if not isinstance(cid, str) or not cid:
-            continue
-        ins = subprocess.run(
-            [runtime, "inspect", cid, "--format", "json"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if ins.returncode != 0:
-            continue
-        parsed = json.loads(ins.stdout or "[]")
-        item = parsed[0] if isinstance(parsed, list) and parsed else parsed
-        if not isinstance(item, dict):
-            continue
+    for item in parsed:
         state = item.get("State") or {}
-        name = str(item.get("Name") or entry.get("Name") or "").lstrip("/")
+        name = str(item["Name"]).lstrip("/")
         is_infra = bool(item.get("IsInfra", name.endswith("-infra")))
+        image_id = str(item.get("Image") or "").removeprefix("sha256:")
         results.append(
             {
-                "id": str(item.get("Id") or cid),
+                "id": str(item["Id"]),
                 "name": name,
-                "state": str(state.get("Status") or entry.get("State") or ""),
+                "state": str(state.get("Status") or ""),
                 "pid": int(state.get("Pid") or 0),
                 "cgroup_path": state.get("CgroupPath") or None,
                 "is_infra": is_infra,
                 "image_digest": item.get("ImageDigest") or None,
+                "image_id": f"sha256:{image_id}" if image_id else None,
             }
         )
     return results
@@ -408,6 +459,10 @@ def start_container(
             cmd.extend(["-e", f"{k}={v}"])
     if extra_args:
         cmd.extend(extra_args)
+    if hasattr(os, "sched_getaffinity"):
+        cpus = sorted(os.sched_getaffinity(0))
+        if len(cpus) < (os.cpu_count() or 0):
+            cmd.extend(["--cpuset-cpus", ",".join(map(str, cpus))])
     cmd.append(image)
     if command:
         cmd.extend(command)
@@ -510,79 +565,106 @@ class PodTelemetryTracker:
             float(os.sysconf("SC_CLK_TCK")) if hasattr(os, "sysconf") else 100.0
         )
         self._accumulators: dict[str, dict[str, Any]] = {}
-        self._peak_total_pss = 0
-        self._ram_gb_seconds = 0.0
-        self._memory_samples = 0
-        self._last_sample_ts = time.monotonic()
-        self._missing_required: list[str] = []
-        self._omitted_children: list[str] = []
-        self._sample_internal(is_baseline=True)
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._sampling_failure: Exception | None = None
+        self._workload = [
+            info
+            for info in inspect_pod_containers(runtime, pod_name)
+            if not info["is_infra"]
+        ]
+        verify_disjoint_services(self._workload)
+        self._roots: dict[str, tuple[int, int]] = {}
+        self._cpus = (
+            os.sched_getaffinity(0) if hasattr(os, "sched_getaffinity") else None
+        )
+        if self._cpus is not None:
+            self.effective_options["allowed_cpus"] = ",".join(
+                map(str, sorted(self._cpus))
+            )
+        for info in self._workload:
+            matches = [
+                s
+                for s in services
+                if _container_matches_service(info["name"], s["name"])
+            ]
+            if len(matches) != 1 or info["state"] != "running":
+                raise RuntimeError(f"unaccounted service {info['name']}")
+            service = matches[0]
+            info["service"] = service
+            info["verified_image"] = observed_image(info, service)
+            pid = int(info["pid"])
+            stat = _parse_proc_stat(pid, self._ticks_per_sec)
+            if stat is None or service["name"] in self._roots:
+                raise RuntimeError(f"missing or duplicate service {service['name']}")
+            self._roots[service["name"]] = (pid, stat[2])
+        for service in services:
+            if service.get("required", True) and service["name"] not in self._roots:
+                raise RuntimeError(f"missing required service {service['name']}")
+        self.effective_options["resource_window"] = "ready-through-final-sample"
+        self.reset_window()
 
     def reset_window(self) -> None:
         """Reset monotonic baselines for the next warm trial."""
+        self.stop_sampling()
         self._accumulators.clear()
         self._peak_total_pss = 0
         self._ram_gb_seconds = 0.0
         self._memory_samples = 0
         self._last_sample_ts = time.monotonic()
-        self._missing_required = []
-        self._omitted_children = []
+        self._sampling_failure = None
         self._sample_internal(is_baseline=True)
 
-    def sample(self) -> int:
-        """Take one simultaneous pod-wide `sum(PSS)` + monotonic CPU sample."""
-        return self._sample_internal(is_baseline=False)
+    def start_sampling(self, *, warm: bool) -> None:
+        """Sample local kernel counters on the host's cadence, off the HTTP path."""
+        if self._thread is not None:
+            raise RuntimeError("pod sampler already active")
+        interval = 0.015 if warm else 0.025
+        self._stop.clear()
+
+        def run() -> None:
+            try:
+                while not self._stop.wait(interval):
+                    self._sample_internal(is_baseline=False)
+            except Exception as exc:
+                self._sampling_failure = exc
+
+        self._thread = threading.Thread(target=run, daemon=True)
+        self._thread.start()
+
+    def stop_sampling(self) -> None:
+        """Join the collector before resetting its state or destroying the pod."""
+        if self._thread is not None:
+            self._stop.set()
+            self._thread.join()
+            self._thread = None
+
+    def service_pid(self, name: str) -> int:
+        """Return the root PID bound to this service at attachment."""
+        return self._roots[name][0]
+
+    def service_processes(self, name: str) -> set[int]:
+        """Resolve the current host processes of a single service."""
+        info = next(c for c in self._workload if c["service"]["name"] == name)
+        pids, _ = _collect_container_pids(info["pid"], info.get("cgroup_path"))
+        return pids
 
     def _sample_internal(self, *, is_baseline: bool) -> int:
         now = time.monotonic()
         dt = max(0.0, now - self._last_sample_ts) if not is_baseline else 0.0
         self._last_sample_ts = now
 
-        observed = inspect_pod_containers(self.runtime, self.pod_name)
-        workload = [
-            c
-            for c in observed
-            if not c["is_infra"] and str(c["state"]).lower() == "running"
-        ]
-
-        missing_req: list[str] = []
-        for svc in self.services:
-            if svc.get("required", True):
-                if not any(
-                    _container_matches_service(c["name"], svc["name"]) for c in workload
-                ):
-                    missing_req.append(str(svc["name"]))
-        self._missing_required = missing_req
-
         simultaneous_pss = 0
-        accounted_names: set[str] = set()
-        for info in workload:
-            cname = str(info["name"])
-            accounted_names.add(cname)
-            matched = next(
-                (
-                    s
-                    for s in self.services
-                    if _container_matches_service(cname, str(s["name"]))
-                ),
-                None,
-            )
-            svc_name = str(matched["name"]) if matched else cname
-            role = str(matched.get("role", "sidecar")) if matched else "sidecar"
-            exe = (
-                str(matched.get("executable"))
-                if matched and matched.get("executable")
-                else None
-            )
-            decl_digest = (
-                str(matched.get("image_digest"))
-                if matched and matched.get("image_digest")
-                else None
-            )
-
+        accounted_pids = {os.getpid()}
+        for info in self._workload:
+            service = info["service"]
+            svc_name = service["name"]
             pids, cg_dir = _collect_container_pids(
                 int(info["pid"]), info.get("cgroup_path")
             )
+            if not accounted_pids.isdisjoint(pids):
+                raise RuntimeError(f"overlapping process tree for {svc_name}")
+            accounted_pids.update(pids)
             c_pss = 0
             c_uss = 0
             proc_cpu: dict[tuple[int, int], tuple[float, float]] = {}
@@ -594,7 +676,18 @@ class PodTelemetryTracker:
                 st = _parse_proc_stat(pid, self._ticks_per_sec)
                 if st is not None:
                     proc_cpu[(pid, st[2])] = (st[0], st[1])
+                    if self._cpus is not None:
+                        try:
+                            if not os.sched_getaffinity(pid) <= self._cpus:
+                                raise RuntimeError(
+                                    f"unbounded CPU affinity: {svc_name}"
+                                )
+                        except ProcessLookupError:
+                            # A child can exit between /proc/stat and the CPU check.
+                            continue
 
+            if self._roots[svc_name] not in proc_cpu:
+                raise RuntimeError(f"service process exited or changed for {svc_name}")
             simultaneous_pss += c_pss
             cpu_source = "proc-pid-namespace"
             cg_cpu = _parse_cgroup_cpu_stat(cg_dir) if cg_dir is not None else None
@@ -605,9 +698,9 @@ class PodTelemetryTracker:
             if acc is None:
                 acc = {
                     "name": svc_name,
-                    "role": role,
-                    "executable": exe,
-                    "image_digest": info.get("image_digest") or decl_digest,
+                    "role": service["role"],
+                    "executable": service["executable"],
+                    "image_digest": info["verified_image"],
                     "peak_sum_pss_bytes": 0,
                     "peak_sum_uss_bytes": 0,
                     "seen_pids": set(),
@@ -621,8 +714,9 @@ class PodTelemetryTracker:
 
             acc["peak_sum_pss_bytes"] = max(acc["peak_sum_pss_bytes"], c_pss)
             acc["peak_sum_uss_bytes"] = max(acc["peak_sum_uss_bytes"], c_uss)
-            acc["seen_pids"].update(pids)
-            acc["cpu_source"] = cpu_source
+            acc["seen_pids"].update(proc_cpu)
+            if acc["cpu_source"] != cpu_source:
+                raise RuntimeError(f"CPU accounting source changed for {svc_name}")
             if cg_cpu is not None:
                 acc["cgroup_latest"] = (
                     max(acc["cgroup_latest"][0], cg_cpu[0]),
@@ -634,22 +728,21 @@ class PodTelemetryTracker:
                     prev_u, prev_s = hw.get(key, (0.0, 0.0))
                     hw[key] = (max(prev_u, u_s), max(prev_s, s_s))
 
-        self._omitted_children = [
-            str(c["name"]) for c in workload if str(c["name"]) not in accounted_names
-        ]
         self._peak_total_pss = max(self._peak_total_pss, simultaneous_pss)
         self._memory_samples += 1
-        if dt > 0.0:
-            self._ram_gb_seconds += (simultaneous_pss / (1024.0**3)) * dt
+        self._ram_gb_seconds += ram_gb_seconds(simultaneous_pss, dt)
         return simultaneous_pss
 
     def snapshot_evidence(self, *, surviving_containers: int = 0) -> dict[str, Any]:
         """Take a final sample and emit a `ContainerPodEvidence`-compatible dict."""
-        self.sample()
+        self.stop_sampling()
+        if self._sampling_failure is not None:
+            raise RuntimeError("pod sampling failed") from self._sampling_failure
+        self._sample_internal(is_baseline=False)
         per_container: dict[str, dict[str, Any]] = {}
         total_u = 0.0
         total_s = 0.0
-        total_pids: set[int] = set()
+        total_pids: set[tuple[int, int]] = set()
 
         for svc_name, acc in sorted(self._accumulators.items()):
             if acc["cpu_source"] == "dedicated-cgroup-v2" and acc["cgroup_baseline"]:
@@ -690,8 +783,8 @@ class PodTelemetryTracker:
             "effective_options": self.effective_options,
             "unavailable_hosted_features": self.unavailable_hosted_features,
             "accounted_containers": sorted(per_container.keys()),
-            "omitted_children": list(self._omitted_children),
-            "missing_required_services": list(self._missing_required),
+            "omitted_children": [],
+            "missing_required_services": [],
             "per_container": per_container,
             "total_peak_sum_pss_bytes": int(self._peak_total_pss),
             "total_ram_gb_seconds": self._ram_gb_seconds,
@@ -704,6 +797,81 @@ class PodTelemetryTracker:
         }
 
 
+class _ProxyHandler(BaseHTTPRequestHandler, ABC):
+    protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
+    _upstream: http.client.HTTPConnection | None = None
+    _target: tuple[str, int, str] | None = None
+
+    def log_message(self, format: str, *args: object) -> None:
+        del format, args
+
+    def finish(self) -> None:
+        if self._upstream is not None:
+            self._upstream.close()
+        super().finish()
+
+    def _relay(
+        self,
+        pg_host: str,
+        pg_port: int,
+        host: str,
+        path: str,
+        reverse: LocalReverseProxy | None = None,
+    ) -> None:
+        # Keep one upstream connection per downstream client and origin.
+        # A warm trial may replace the Proving ground on the same proxy.
+        target = (pg_host, pg_port, host)
+        if self._upstream is None or target != self._target:
+            if self._upstream is not None:
+                self._upstream.close()
+            self._upstream = http.client.HTTPConnection(pg_host, pg_port, timeout=30)
+            self._target = target
+        length = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(length) if length > 0 else None
+        headers = {
+            k: v
+            for k, v in self.headers.items()
+            if k.lower() not in ("proxy-connection", "connection", "keep-alive", "host")
+        }
+        headers["Host"] = host
+        self._upstream.request(self.command, path, body=body, headers=headers)
+        response = self._upstream.getresponse()
+        payload = response.read()
+        if reverse is not None and self.command == "GET":
+            reverse.record_response(host, path, response.status, payload)
+        self.send_response(response.status, response.reason)
+        for key, value in response.getheaders():
+            low = key.lower()
+            if low in ("transfer-encoding", "connection", "content-length"):
+                continue
+            if low == "location" and reverse is not None:
+                location = urlsplit(value)
+                if location.scheme in ("http", "https") and location.netloc:
+                    value = reverse.wrap_url(value)
+                elif value.startswith("/"):
+                    value = f"{reverse.HOST_PREFIX}{host}{value}"
+            self.send_header(key, value)
+        size = response.getheader("Content-Length") if self.command == "HEAD" else None
+        self.send_header("Content-Length", size or str(len(payload)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(payload)
+
+    @abstractmethod
+    def _forward(self) -> None:
+        """Resolve this request through the selected local proxy."""
+
+    def do_GET(self) -> None:
+        self._forward()
+
+    def do_HEAD(self) -> None:
+        self._forward()
+
+    def do_POST(self) -> None:
+        self._forward()
+
+
 class LocalForwardProxy:
     """In-process loopback HTTP forward proxy routing Proving ground hosts."""
 
@@ -714,7 +882,9 @@ class LocalForwardProxy:
         self._pg_port = pg_port
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), self._make_handler())
         self.port = int(self._server.server_address[1])
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread = threading.Thread(
+            target=self._server.serve_forever, args=(0.01,), daemon=True
+        )
         self._thread.start()
 
     def set_target(self, pg_host: str, pg_port: int) -> None:
@@ -735,64 +905,19 @@ class LocalForwardProxy:
     def _make_handler(self) -> type[BaseHTTPRequestHandler]:
         proxy_self = self
 
-        class _ProxyHandler(BaseHTTPRequestHandler):
-            protocol_version = "HTTP/1.1"
-
-            def log_message(self, format: str, *args: object) -> None:
-                del format, args
-
+        class _ForwardHandler(_ProxyHandler):
             def _forward(self) -> None:
                 pg_host, pg_port = proxy_self._get_target()
                 parsed = urlsplit(self.path)
-                target_path = parsed.path or "/"
+                path = parsed.path or "/"
                 if parsed.query:
-                    target_path = f"{target_path}?{parsed.query}"
-                host_header = (
+                    path = f"{path}?{parsed.query}"
+                host = (
                     parsed.netloc or self.headers.get("Host") or f"{pg_host}:{pg_port}"
                 )
-                length = int(self.headers.get("Content-Length", "0"))
-                body = self.rfile.read(length) if length > 0 else None
+                self._relay(pg_host, pg_port, host, path)
 
-                out_headers: dict[str, str] = {}
-                for k, v in self.headers.items():
-                    low = k.lower()
-                    if low in ("proxy-connection", "connection", "keep-alive", "host"):
-                        continue
-                    out_headers[k] = v
-                out_headers["Host"] = host_header
-                out_headers["Connection"] = "close"
-
-                conn = http.client.HTTPConnection(pg_host, pg_port, timeout=30.0)
-                try:
-                    conn.request(
-                        self.command, target_path, body=body, headers=out_headers
-                    )
-                    resp = conn.getresponse()
-                    payload = resp.read()
-                    self.send_response(resp.status, resp.reason)
-                    for k, v in resp.getheaders():
-                        low = k.lower()
-                        if low in ("transfer-encoding", "connection", "content-length"):
-                            continue
-                        self.send_header(k, v)
-                    self.send_header("Content-Length", str(len(payload)))
-                    self.send_header("Connection", "close")
-                    self.end_headers()
-                    if self.command != "HEAD":
-                        self.wfile.write(payload)
-                finally:
-                    conn.close()
-
-            def do_GET(self) -> None:
-                self._forward()
-
-            def do_HEAD(self) -> None:
-                self._forward()
-
-            def do_POST(self) -> None:
-                self._forward()
-
-        return _ProxyHandler
+        return _ForwardHandler
 
     def close(self) -> None:
         """Stop the local forward proxy thread cleanly."""
@@ -853,11 +978,14 @@ class LocalReverseProxy:
         self._pg_host = pg_host
         self._pg_port = pg_port
         self._default_host = default_host
+        self._responses: dict[tuple[str, str], tuple[int, bytes]] = {}
         self.bind_ip = bind_ip or detect_non_loopback_ipv4()
         self._allowed_clients = {self.bind_ip, "127.0.0.1"}
         self._server = ThreadingHTTPServer((self.bind_ip, 0), self._make_handler())
         self.port = int(self._server.server_address[1])
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread = threading.Thread(
+            target=self._server.serve_forever, args=(0.01,), daemon=True
+        )
         self._thread.start()
 
     def set_target(
@@ -872,6 +1000,23 @@ class LocalReverseProxy:
             self._pg_host = pg_host
             self._pg_port = pg_port
             self._default_host = default_host
+            self._responses.clear()
+
+    def record_response(
+        self, host: str, path: str, status: int, payload: bytes
+    ) -> None:
+        """Keep the original response until its serial client consumes it."""
+        with self._target_lock:
+            self._responses[(host, path)] = status, payload
+
+    def take_response(self, url: str) -> tuple[int, bytes]:
+        """Consume the exact response or report unknown status without a re-fetch."""
+        parsed = urlsplit(url)
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+        with self._target_lock:
+            return self._responses.pop((parsed.netloc, path), (0, b""))
 
     def _get_target(self) -> tuple[str, int, str | None]:
         with self._target_lock:
@@ -929,12 +1074,7 @@ class LocalReverseProxy:
     def _make_handler(self) -> type[BaseHTTPRequestHandler]:
         proxy_self = self
 
-        class _ReverseHandler(BaseHTTPRequestHandler):
-            protocol_version = "HTTP/1.1"
-
-            def log_message(self, format: str, *args: object) -> None:
-                del format, args
-
+        class _ReverseHandler(_ProxyHandler):
             def _forward(self) -> None:
                 if self.client_address[0] not in proxy_self._allowed_clients:
                     self.send_response(403, "Forbidden")
@@ -959,53 +1099,7 @@ class LocalReverseProxy:
                 target_path = (
                     req_path if not parsed.query else f"{req_path}?{parsed.query}"
                 )
-                length = int(self.headers.get("Content-Length", "0"))
-                body = self.rfile.read(length) if length > 0 else None
-
-                out_headers: dict[str, str] = {}
-                for k, v in self.headers.items():
-                    low = k.lower()
-                    if low in ("connection", "keep-alive", "host", "accept-encoding"):
-                        continue
-                    out_headers[k] = v
-                out_headers["Host"] = host_header
-                out_headers["Connection"] = "close"
-
-                conn = http.client.HTTPConnection(pg_host, pg_port, timeout=30.0)
-                try:
-                    conn.request(
-                        self.command, target_path, body=body, headers=out_headers
-                    )
-                    resp = conn.getresponse()
-                    payload = resp.read()
-                    self.send_response(resp.status, resp.reason)
-                    for k, v in resp.getheaders():
-                        low = k.lower()
-                        if low in ("transfer-encoding", "connection", "content-length"):
-                            continue
-                        if low == "location":
-                            loc = urlsplit(v)
-                            if loc.scheme in ("http", "https") and loc.netloc:
-                                v = proxy_self.wrap_url(v)
-                            elif v.startswith("/"):
-                                v = f"{proxy_self.HOST_PREFIX}{host_header}{v}"
-                        self.send_header(k, v)
-                    self.send_header("Content-Length", str(len(payload)))
-                    self.send_header("Connection", "close")
-                    self.end_headers()
-                    if self.command != "HEAD":
-                        self.wfile.write(payload)
-                finally:
-                    conn.close()
-
-            def do_GET(self) -> None:
-                self._forward()
-
-            def do_HEAD(self) -> None:
-                self._forward()
-
-            def do_POST(self) -> None:
-                self._forward()
+                self._relay(pg_host, pg_port, host_header, target_path, proxy_self)
 
         return _ReverseHandler
 

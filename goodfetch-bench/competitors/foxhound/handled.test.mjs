@@ -2,6 +2,13 @@ import assert from "node:assert/strict";
 import { performance } from "node:perf_hooks";
 import test from "node:test";
 
+import { handlerOf } from "../../../sdks/typescript/foxhound/src/crawl.ts";
+import {
+  DeadlineExceededError,
+  EngineExitedError,
+  EngineOutputInvalidError,
+} from "../../../sdks/typescript/foxhound/src/index.ts";
+
 import {
   drainHandledSnapshot,
   HANDLED_FIELDS,
@@ -72,6 +79,25 @@ void test("drainHandledSnapshot drains 1,002 records across pinned through snaps
     { after: undefined, through: undefined, limit: 1_000 },
     { after: 1_000, through: 1_002, limit: 1_000 },
   ]);
+});
+
+void test("handled snapshot never invents HTTP success or byte counts", async () => {
+  const drained = await drainHandledSnapshot(
+    async () => ({
+      through: 1,
+      records: [
+        {
+          number: 1,
+          url: "http://article.localhost/a",
+          value: { title: "Unknown response status" },
+        },
+      ],
+    }),
+    performance.now(),
+  );
+  assert.equal(drained.items[0]?.status, 0);
+  assert.equal(drained.items[0]?.bytes, 0);
+  assert.equal(drained.firstResultMs, drained.lastConsumedMs);
 });
 
 void test("drainHandledSnapshot rejects missing continuation before pinned through", async () => {
@@ -154,12 +180,36 @@ async function* warmHandledInputLines() {
   });
 }
 
+async function deliverRecord(crawl, url, status, values, tier = "http") {
+  const handle = handlerOf(crawl, "page");
+  assert.ok(handle);
+  let record;
+  await handle({
+    tier: () => tier,
+    response: { url: () => url, status: () => status },
+    page: { read: async () => ({ values }), locator: () => null },
+    push: async (_dataset, value) => {
+      record = { number: 1, url, value };
+    },
+    enqueueLinks: async () => 0,
+  });
+  assert.ok(record);
+  return record;
+}
+
 void test("runWarmHandledLoop executes multiple jobs on one persistent Foxhound connection until quit", async () => {
   const startedRuns = [];
   const outputs = [];
+  const records = new Map();
   const fakeFoxhound = {
-    async startCrawl(_crawl, options) {
+    async startCrawl(crawl, options) {
       startedRuns.push(options.runId);
+      records.set(
+        options.runId,
+        await deliverRecord(crawl, "http://article.localhost:18080/sites/1/1", 200, {
+          title: `Run ${options.runId}`,
+        }),
+      );
       return {
         async finish() {
           return {
@@ -176,13 +226,7 @@ void test("runWarmHandledLoop executes multiple jobs on one persistent Foxhound 
       return {
         through: 1,
         next: null,
-        records: [
-          {
-            number: 1,
-            url: `http://article.localhost:18080/sites/1/1`,
-            value: { title: `Run ${String(params["run_id"])}` },
-          },
-        ],
+        records: [records.get(params["run_id"])],
       };
     },
   };
@@ -193,8 +237,150 @@ void test("runWarmHandledLoop executes multiple jobs on one persistent Foxhound 
 
   assert.deepEqual(startedRuns, ["warm-1", "warm-2"]);
   assert.equal(outputs.length, 2);
+  assert.ok(outputs.every((output) => output.ok && output.handler_calls === 1));
   assert.equal(outputs[0]?.pages_fetched, 1);
   assert.equal(outputs[1]?.items?.[0]?.title, "Run warm-2");
+});
+
+void test("an engine exit stops the warm reader without reporting a completed job", async () => {
+  const outputs = [];
+  const connection = {
+    async startCrawl() {
+      throw new EngineExitedError("engine exited");
+    },
+  };
+
+  await assert.rejects(
+    runWarmHandledLoop(connection, warmHandledInputLines(), (line) => outputs.push(line)),
+    { code: "engine_exited" },
+  );
+  assert.deepEqual(outputs, []);
+});
+
+void test("a deadline counts, then invalid engine output during delivery ends the warm session", async () => {
+  const outputs = [];
+  const connection = {
+    async startCrawl(_crawl, { runId }) {
+      if (runId === "warm-1") {
+        throw new DeadlineExceededError("deadline", {
+          code: "deadline_exceeded",
+          group: "deadline_exceeded",
+          retryable: false,
+        });
+      }
+      return {
+        finish: async () => ({
+          lifecycle: "finished",
+          completeness: "complete",
+          requests: { succeeded: 1 },
+          usage: { browserTime: 0 },
+        }),
+      };
+    },
+    async call() {
+      throw new EngineOutputInvalidError("no response frame");
+    },
+  };
+
+  await assert.rejects(
+    runWarmHandledLoop(connection, warmHandledInputLines(), (line) =>
+      outputs.push(JSON.parse(line)),
+    ),
+    { code: "engine_output_invalid" },
+  );
+  assert.equal(outputs.length, 1);
+  assert.equal(outputs[0].ok, false);
+  assert.equal(outputs[0].pages_fetched, 0);
+});
+
+void test("an unsuccessful handler invocation still counts", async () => {
+  const trial = await runHandledCrawlOnConnection(
+    {
+      async startCrawl(crawl) {
+        const handle = handlerOf(crawl, "page");
+        assert.ok(handle);
+        await handle({
+          tier: () => "browser",
+          response: { url: () => "http://article.localhost/a", status: () => 200 },
+          page: {
+            async read() {
+              throw new Error("read failed");
+            },
+          },
+        });
+        assert.fail("the read must fail");
+      },
+    },
+    {
+      url: "http://article.localhost/a",
+      settings: {},
+      runId: "failed",
+      datasetName: "pages",
+      mode: "read",
+    },
+  );
+  assert.equal(trial.ok, false);
+  assert.equal(trial.error, "read failed");
+  assert.equal(trial.handler_calls, 1);
+  assert.equal(trial.browser_launched, true);
+});
+
+void test("Default's HTTP and browser callbacks count even when browser time is zero", async () => {
+  const url = "http://article.localhost/a";
+  let record;
+  const trial = await runHandledCrawlOnConnection(
+    {
+      async startCrawl(crawl) {
+        await deliverRecord(crawl, url, 200, { title: "HTTP" });
+        record = await deliverRecord(crawl, url, 200, { title: "Rendered" }, "browser");
+        return {
+          finish: async () => ({
+            lifecycle: "finished",
+            completeness: "complete",
+            requests: { succeeded: 1 },
+            usage: { browserTime: 0 },
+          }),
+        };
+      },
+      call: async () => ({ through: 1, records: [record] }),
+    },
+    { url, settings: {}, runId: "default", datasetName: "pages", mode: "read" },
+  );
+  assert.equal(trial.ok, false);
+  assert.equal(trial.handler_calls, 2);
+  assert.equal(trial.browser_launched, true);
+  assert.equal(trial.items[0]?.title, "Rendered");
+});
+
+void test("the delivered item carries the observed status and the pre-connection clock", async () => {
+  const url = "http://article.localhost/a";
+  const fields = { title: "Unavailable" };
+  let record;
+  const trial = await runHandledCrawlOnConnection(
+    {
+      async startCrawl(crawl) {
+        record = await deliverRecord(crawl, url, 503, fields);
+        return {
+          finish: async () => ({
+            lifecycle: "finished",
+            completeness: "complete",
+            requests: { succeeded: 1 },
+            usage: { browserTime: 0 },
+          }),
+        };
+      },
+      call: async () => ({ through: 1, records: [record] }),
+    },
+    { url, settings: {}, runId: "status", datasetName: "pages", mode: "read" },
+    performance.now() - 500,
+  );
+  assert.equal(trial.handler_calls, 1);
+  assert.equal(trial.items[0]?.status, 503);
+  assert.equal(trial.items[0]?.bytes, 0);
+  assert.equal(trial.ok, false);
+  assert.ok(trial.delivery_timing.first_result_ms >= 500);
+  assert.equal(trial.delivery_timing.last_consumed_ms, trial.delivery_timing.first_result_ms);
+  assert.ok(trial.delivery_timing.close_completed_ms >= trial.delivery_timing.last_consumed_ms);
 });
 
 void test("a handled trial without request counts fails but still accounts for browser use", async () => {

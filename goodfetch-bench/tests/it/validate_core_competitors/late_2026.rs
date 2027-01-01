@@ -13,7 +13,7 @@ use goodfetch_bench::competitor::{
     COMPETITOR_LICENSES_FILE, CompetitorTier, DeclaredGuarantee, GuaranteeAxis, LifecycleKind,
     discover_competitors, load_competitor_dir, resolve_executable_on_path,
 };
-use goodfetch_bench::validate::{ValidateRequest, validate_competitor};
+use goodfetch_bench::validate::{ValidateReport, ValidateRequest, validate_competitor};
 use rstest::rstest;
 
 fn workspace_root() -> PathBuf {
@@ -371,86 +371,7 @@ fn late_2026_browser_agent_mcp_competitor_passes_live_validate_against_proving_g
     #[case] competitor: &str,
     #[case] required_bins: &[&str],
 ) {
-    let missing_bins: Vec<&str> = required_bins
-        .iter()
-        .copied()
-        .filter(|bin| resolve_executable_on_path(bin).is_none())
-        .collect();
-    if !missing_bins.is_empty() {
-        crate::skip_or_fail_missing_tool(
-            &format!("late-2026 competitor `{competitor}` validation"),
-            &format!("missing required executables {missing_bins:?} on PATH"),
-        );
-        return;
-    }
-
-    let root = workspace_root();
-    let dir = root.join("goodfetch-bench/competitors").join(competitor);
-    let loaded = load_competitor_dir(&dir, &root)
-        .unwrap_or_else(|err| panic!("competitor `{competitor}` manifest invalid: {err}"));
-    let supported_scenarios = loaded
-        .manifest
-        .scenarios
-        .values()
-        .filter(|cap| cap.supported)
-        .count();
-    let expected_checks = supported_scenarios * loaded.manifest.lifecycles.len();
-
-    for guarantee_axis in [GuaranteeAxis::Matched, GuaranteeAxis::Default] {
-        let mut req = ValidateRequest::for_target(competitor);
-        req.explicit_dir = Some(dir.clone());
-        req.workspace_root = Some(root.clone());
-        req.smoke_pages = 5;
-        req.guarantee_axis = guarantee_axis;
-        req.build_timeout = Duration::from_secs(600);
-        req.trial_timeout = Duration::from_secs(90);
-
-        let report = validate_competitor(&req).unwrap_or_else(|err| {
-            panic!("validate infrastructure error for `{competitor}` ({guarantee_axis:?}): {err}")
-        });
-        assert!(
-            report.manifest_ok,
-            "competitor `{competitor}` manifest check failed: {:?}",
-            report.violations
-        );
-        assert!(
-            report.build_ok,
-            "competitor `{competitor}` build failed: {:?}",
-            report.violations
-        );
-        assert!(
-            report.passed,
-            "competitor `{competitor}` ({guarantee_axis:?}) failed validate:\nviolations={:?}\nscenarios={:#?}",
-            report.violations, report.scenarios
-        );
-        assert_eq!(
-            report.scenarios.len(),
-            expected_checks,
-            "expected {expected_checks} (supported scenarios x lifecycles) checks for `{competitor}`"
-        );
-        for sc in &report.scenarios {
-            assert!(
-                sc.same_work_ok,
-                "{competitor}/{}/{:?} ({guarantee_axis:?}) same_work failed: {:?}",
-                sc.scenario, sc.lifecycle, sc.violations
-            );
-            assert!(
-                sc.oracle_ok,
-                "{competitor}/{}/{:?} ({guarantee_axis:?}) oracle failed: {:?}",
-                sc.scenario, sc.lifecycle, sc.violations
-            );
-            assert!(
-                sc.guarantees_ok,
-                "{competitor}/{}/{:?} ({guarantee_axis:?}) guarantees failed: {:?}",
-                sc.scenario, sc.lifecycle, sc.violations
-            );
-            assert_eq!(
-                sc.surviving_children, 0,
-                "{competitor}/{}/{:?} ({guarantee_axis:?}) left orphans",
-                sc.scenario, sc.lifecycle
-            );
-        }
-    }
+    check_live_scenarios(competitor, required_bins, Duration::from_secs(90));
 }
 
 #[rstest]
@@ -461,6 +382,10 @@ fn late_2026_crawl_competitor_passes_live_validate_against_proving_ground(
     #[case] competitor: &str,
     #[case] required_bins: &[&str],
 ) {
+    check_live_scenarios(competitor, required_bins, Duration::from_secs(60));
+}
+
+fn check_live_scenarios(competitor: &str, required_bins: &[&str], timeout: Duration) {
     let missing_bins: Vec<&str> = required_bins
         .iter()
         .copied()
@@ -481,10 +406,10 @@ fn late_2026_crawl_competitor_passes_live_validate_against_proving_ground(
     let supported_scenarios = loaded
         .manifest
         .scenarios
-        .values()
-        .filter(|cap| cap.supported)
-        .count();
-    let expected_checks = supported_scenarios * loaded.manifest.lifecycles.len();
+        .iter()
+        .filter(|(_, cap)| cap.supported)
+        .map(|(name, _)| name)
+        .collect::<Vec<_>>();
 
     for guarantee_axis in [GuaranteeAxis::Matched, GuaranteeAxis::Default] {
         let mut req = ValidateRequest::for_target(competitor);
@@ -493,52 +418,68 @@ fn late_2026_crawl_competitor_passes_live_validate_against_proving_ground(
         req.smoke_pages = 5;
         req.guarantee_axis = guarantee_axis;
         req.build_timeout = Duration::from_secs(600);
-        req.trial_timeout = Duration::from_secs(60);
+        req.trial_timeout = timeout;
 
         let report = validate_competitor(&req).unwrap_or_else(|err| {
             panic!("validate infrastructure error for `{competitor}` ({guarantee_axis:?}): {err}")
         });
-        assert!(
-            report.manifest_ok,
-            "competitor `{competitor}` manifest check failed: {:?}",
-            report.violations
-        );
-        assert!(
-            report.build_ok,
-            "competitor `{competitor}` build failed: {:?}",
-            report.violations
-        );
-        assert!(
-            report.passed,
-            "competitor `{competitor}` ({guarantee_axis:?}) failed validate:\nviolations={:?}\nscenarios={:#?}",
-            report.violations, report.scenarios
-        );
+        assert_eq!(report.settings.guarantee_axis, guarantee_axis);
         assert_eq!(
             report.scenarios.len(),
-            expected_checks,
-            "expected {expected_checks} (supported scenarios x lifecycles) checks for `{competitor}`"
+            supported_scenarios.len() * loaded.manifest.lifecycles.len()
         );
-        for sc in &report.scenarios {
+        for scenario in &supported_scenarios {
+            for lifecycle in &loaded.manifest.lifecycles {
+                assert!(
+                    report
+                        .scenarios
+                        .iter()
+                        .any(|cell| &cell.scenario == *scenario && cell.lifecycle == *lifecycle),
+                    "missing {competitor}/{scenario}/{lifecycle:?}"
+                );
+            }
+        }
+        assert_delivered_work(competitor, &report);
+    }
+}
+
+fn assert_delivered_work(competitor: &str, report: &ValidateReport) {
+    assert_eq!(report.competitor, competitor);
+    assert!(report.manifest_ok && report.build_ok, "{report:#?}");
+    assert_eq!(report.violations, Vec::<String>::new());
+    assert_eq!(report.passed, competitor != "camoufox", "{report:#?}");
+    for cell in &report.scenarios {
+        let browser = matches!(cell.scenario.as_str(), "rendered" | "browser");
+        let jobs = if cell.scenario != "w8-antibot" && cell.lifecycle == LifecycleKind::Warm {
+            2
+        } else {
+            1
+        };
+        assert_eq!(cell.jobs_checked, jobs, "{cell:#?}");
+        assert_eq!(cell.surviving_children, 0, "{cell:#?}");
+        assert!(
+            cell.same_work_ok && cell.oracle_ok && cell.functional_smoke_ok,
+            "{cell:#?}"
+        );
+        if competitor == "camoufox" && browser {
+            // Firefox can deliver the page but cannot attest Chromium's sandbox.
+            let [reason] = cell.comparison_ineligible.as_slice() else {
+                panic!("expected exactly one sandbox mismatch: {cell:#?}");
+            };
             assert!(
-                sc.same_work_ok,
-                "{competitor}/{}/{:?} ({guarantee_axis:?}) same_work failed: {:?}",
-                sc.scenario, sc.lifecycle, sc.violations
+                reason.contains("sandbox") && reason.contains("Unknown"),
+                "{cell:#?}"
             );
+            assert_eq!(cell.violations.len(), jobs as usize);
             assert!(
-                sc.oracle_ok,
-                "{competitor}/{}/{:?} ({guarantee_axis:?}) oracle failed: {:?}",
-                sc.scenario, sc.lifecycle, sc.violations
+                cell.violations.iter().all(|text| text.ends_with(reason)),
+                "{cell:#?}"
             );
-            assert!(
-                sc.guarantees_ok,
-                "{competitor}/{}/{:?} ({guarantee_axis:?}) guarantees failed: {:?}",
-                sc.scenario, sc.lifecycle, sc.violations
-            );
-            assert_eq!(
-                sc.surviving_children, 0,
-                "{competitor}/{}/{:?} ({guarantee_axis:?}) left orphans",
-                sc.scenario, sc.lifecycle
-            );
+            assert!(!cell.passed && !cell.guarantees_ok, "{cell:#?}");
+        } else {
+            assert!(cell.passed && cell.guarantees_ok, "{cell:#?}");
+            assert_eq!(cell.comparison_ineligible, Vec::<String>::new());
+            assert_eq!(cell.violations, Vec::<String>::new());
         }
     }
 }

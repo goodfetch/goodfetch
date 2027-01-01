@@ -67,7 +67,8 @@ def test_resolve_canonical_chrome_enforces_existence_and_version_parity() -> Non
         else:
             fake_bin = Path(tmp) / "chrome"
             fake_bin.write_text(
-                "#!/bin/sh\necho 'Google Chrome for Testing 159.0.8154.6'\n",
+                '#!/bin/sh\nprintf x >> "$0.probes"\n'
+                "echo 'Google Chrome for Testing 159.0.8154.6'\n",
                 encoding="utf-8",
             )
             fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IXUSR)
@@ -127,6 +128,8 @@ def test_resolve_canonical_chrome_enforces_existence_and_version_parity() -> Non
 
         with pytest.raises(RuntimeError, match="CHROME_BIN must be set"):
             rt.resolve_canonical_chrome({}, env={})
+        if sys.platform != "win32":
+            assert fake_bin.with_suffix(".probes").read_text(encoding="utf-8") == "x"
 
 
 def _build_synthetic_pe64(major: int, minor: int, build: int, patch: int) -> bytes:
@@ -223,6 +226,23 @@ def _build_synthetic_pe64_bomb(entries_per_level: int) -> bytes:
     buf[vi + 6 : vi + 38] = "VS_VERSION_INFO\0".encode("utf-16-le")
     struct.pack_into("<I", buf, vi + 40, 0xFEEF_04BD)
     return bytes(buf)
+
+
+def test_warm_chrome_version_detects_replacement(tmp_path: Path) -> None:
+    """Recheck the pin when a binary changes at the same path, size and mtime."""
+    executable = tmp_path / "chrome.exe"
+    replacement = tmp_path / "next.exe"
+    env = {"CHROME_BIN": str(executable)}
+    spec = {"extra": {"expected_chrome_version": "159.0.8154.6"}}
+    executable.write_bytes(_build_synthetic_pe64(159, 0, 8154, 6))
+    replacement.write_bytes(_build_synthetic_pe64(160, 0, 8154, 6))
+    for file in (executable, replacement):
+        os.utime(file, (1_700_000_000, 1_700_000_000))
+    assert rt.resolve_canonical_chrome(spec, env=env).numeric_version == "159.0.8154.6"
+    replacement.replace(executable)
+    with pytest.raises(RuntimeError, match="CHROME_BIN version mismatch"):
+        rt.resolve_canonical_chrome(spec, env=env)
+    assert rt.resolve_canonical_chrome({}, env=env).numeric_version == "160.0.8154.6"
 
 
 def test_resolve_canonical_chrome_reads_pe_version_without_spawning() -> None:
@@ -441,6 +461,10 @@ def test_timing_lifetime_w8_and_url_helpers() -> None:
     assert rt.parse_page_cache_mode("invalid") == "unchanged"
     assert rt.sandbox_from_launch_args(["--no-sandbox"]) == {"state": "disabled"}
     assert rt.sandbox_from_launch_args([]) == {"state": "full"}
+    assert rt.sandbox_from_launch_args(None) == {"state": "unknown"}
+    assert rt.sandbox_from_launch_args(["--disable-seccomp-filter-sandbox"]) == {
+        "state": "reduced"
+    }
 
     lifetime = rt.build_rendered_lifetime(
         spec={"extra": {"page_cache": "cold", "applied_page_cache": "cold"}},
@@ -451,6 +475,7 @@ def test_timing_lifetime_w8_and_url_helpers() -> None:
         chrome_version="Chrome 159.0.0.0",
     )
     assert lifetime["driver_process"]["pid"] == os.getpid()
+    assert "engine_process" not in lifetime
     assert lifetime["engine_instance_id"] == "eng-1"
     assert lifetime["browser_instance_ids"] == ["br-1"]
     assert lifetime["requested_page_cache"] == "cold"
@@ -507,6 +532,54 @@ def test_timing_lifetime_w8_and_url_helpers() -> None:
         )
         == "http://sub.localhost:8080/c"
     )
+
+
+def test_loaded_browser_result_requires_an_observed_document() -> None:
+    """Keep unknown status explicit and reject incomplete or failed navigation."""
+    data: dict[str, Any] = {
+        "url": "http://site.test/plain",
+        "readyState": "complete",
+        "status": 0,
+        "width": 817,
+        "height": 578,
+        "scriptMarker": "page-load-ready-plain",
+        "mainText": "Café\n\npage-load-ready-plain",
+        "bytes": 171,
+        "hrefs": [],
+    }
+    sandbox = {"state": "unknown"}
+    item = rt.build_inspected_item(data, scenario="browser", sandbox=sandbox)
+    assert item == {
+        "url": data["url"],
+        "status": 0,
+        "script_marker": data["scriptMarker"],
+        "main_text": data["mainText"],
+        "format": "text",
+        "bytes": 171,
+        "rendered_page": {
+            "account": "public",
+            "viewport": {"width": 817, "height": 578},
+            "sandbox": sandbox,
+        },
+    }
+    for bad in [
+        {},
+        {**data, "url": ""},
+        {**data, "url": "file://local/plain"},
+        {**data, "status": False},
+        {**data, "status": 404},
+        {**data, "readyState": "interactive"},
+        {**data, "width": None},
+        {**data, "bytes": -1},
+        {**data, "scriptMarker": None},
+        {**data, "mainText": ""},
+    ]:
+        with pytest.raises(ValueError, match="page evidence"):
+            rt.build_inspected_item(bad, scenario="browser", sandbox=sandbox)
+    with pytest.raises(ValueError, match="page evidence"):
+        rt.build_inspected_item(data, scenario="rendered", sandbox=sandbox)
+    with pytest.raises(ValueError, match="page evidence"):
+        rt.build_inspected_item(data, scenario="browser", sandbox=sandbox, status=404)
 
 
 def test_extract_handled_fields_and_rendered_page_pool() -> None:
@@ -568,7 +641,8 @@ def test_extract_handled_fields_and_rendered_page_pool() -> None:
             wait_until: str,
             timeout: int,
         ) -> Awaitable[FakeResp]:
-            del wait_until, timeout
+            assert wait_until == "load"
+            assert timeout == 5000
 
             async def _visit() -> FakeResp:
                 self.url = url
@@ -577,16 +651,15 @@ def test_extract_handled_fields_and_rendered_page_pool() -> None:
 
             return _visit()
 
-        async def content(self) -> str:
-            return f"<html><title>{self.url}</title></html>"
-
-        async def title(self) -> str:
-            return self.url
-
         async def evaluate(self, expression: str) -> dict[str, Any]:
             del expression
             return {
+                "url": self.url,
+                "readyState": "complete",
+                "status": 0,
+                "bytes": 78,
                 "scriptMarker": "m1",
+                "publicContextMarker": "fixture-origin",
                 "width": 1280,
                 "height": 720,
                 "hrefs": graph.get(self.url, []),
@@ -613,12 +686,18 @@ def test_extract_handled_fields_and_rendered_page_pool() -> None:
             concurrency=2,
             timeout_ms=5000,
             started=0.0,
-            viewport={"width": 1280, "height": 720},
-            account="public",
+            scenario="rendered",
             sandbox={"state": "full"},
         )
     )
     assert len(items) == 3
+    assert all(item["status"] == 200 and item["bytes"] == 78 for item in items)
+    assert all(item["rendered_page"]["account"] == "public" for item in items)
+    assert all(
+        item["rendered_page"]["public_context_marker"] == "fixture-origin"
+        for item in items
+    )
+    assert all("title" not in item and "main_text" not in item for item in items)
     assert sorted(item["url"] for item in items) == [
         "http://site.test/1",
         "http://site.test/2",

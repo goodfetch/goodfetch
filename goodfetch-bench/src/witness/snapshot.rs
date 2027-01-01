@@ -15,11 +15,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::time::Instant;
 
+use super::raw_visit::trial_http_url;
 use goodfetch_test_support::{ArticleAnswer, ArticleAnswers};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
-use url::Url;
+use url::Origin;
 
 use crate::adapter::{AdapterItem, AdapterTrialSpec, DeliveryTiming};
 use crate::extraction::{
@@ -259,6 +260,8 @@ pub struct SnapshotPageRequest {
 pub enum SnapshotPayloadMode {
     /// Code-free extraction records carrying a materialized text or markdown body (`#4775`).
     Extraction(ExtractionFormat),
+    /// Matched text extraction using the public CSS field list.
+    ArticleParagraphs,
     /// Handled crawl records carrying the 20 structured fields pushed by a handler (`#4777`).
     HandledFields,
     /// Rendered crawl records carrying per-page script-execution markers (`#4778`).
@@ -305,7 +308,11 @@ impl SnapshotDrainState {
         Self::with_mode(page_limit, SnapshotPayloadMode::RenderedMarker, started)
     }
 
-    fn with_mode(page_limit: u32, payload_mode: SnapshotPayloadMode, started: Instant) -> Self {
+    pub(crate) fn with_mode(
+        page_limit: u32,
+        payload_mode: SnapshotPayloadMode,
+        started: Instant,
+    ) -> Self {
         Self {
             limit: page_limit.clamp(1, DATASET_PAGE_MAX_LIMIT),
             payload_mode,
@@ -613,35 +620,30 @@ fn parse_snapshot_record_item(
     rec: &Value,
     payload_mode: SnapshotPayloadMode,
 ) -> Result<AdapterItem, SnapshotDrainError> {
+    // DatasetRecord carries the request URL and provenance, but no HTTP
+    // status. The site witness independently checks the response for it.
+    let status = 0;
     match payload_mode {
         SnapshotPayloadMode::Extraction(requested_format) => {
-            let title = rec["value"]["metadata"]["title"]
-                .as_str()
-                .or_else(|| rec["value"]["title"].as_str())
-                .map(str::to_owned);
-            let content_field = match requested_format {
-                ExtractionFormat::Text => rec["value"]["text"].as_str(),
-                ExtractionFormat::Markdown => rec["value"]["markdown"].as_str(),
-            };
-            let Some(main_text) = content_field.filter(|s| !s.trim().is_empty()) else {
-                return Err(SnapshotDrainError::MissingRequestedFormat {
-                    record_number: number,
-                    url,
-                    format: requested_format,
-                });
-            };
-            let bytes = main_text.len() as u64;
-            Ok(AdapterItem {
+            let value = &rec["value"];
+            article_record(
+                number,
                 url,
-                status: 200,
-                title,
-                main_text: Some(main_text.to_owned()),
-                format: Some(requested_format.label().to_owned()),
-                fields: None,
-                script_marker: None,
-                rendered_page: None,
-                bytes,
-            })
+                requested_format,
+                value["metadata"]["title"].as_str(),
+                value[requested_format.label()].as_str().map(str::to_owned),
+            )
+        }
+        SnapshotPayloadMode::ArticleParagraphs => {
+            let value = &rec["value"];
+            let fields = value.get("fields").unwrap_or(value);
+            article_record(
+                number,
+                url,
+                ExtractionFormat::Text,
+                fields["title"].as_str(),
+                selected_article_text(fields),
+            )
         }
         SnapshotPayloadMode::HandledFields => {
             let Some(value_obj) = rec.get("value").and_then(Value::as_object) else {
@@ -660,7 +662,7 @@ fn parse_snapshot_record_item(
             let bytes = serde_json::to_vec(&fields).map_or(0, |buf| buf.len() as u64);
             Ok(AdapterItem {
                 url,
-                status: 200,
+                status,
                 title,
                 main_text: None,
                 format: Some("fields".to_owned()),
@@ -681,12 +683,16 @@ fn parse_snapshot_record_item(
                 .and_then(parse_rendered_viewport);
             let rendered_page = observed_viewport.map(|vp| crate::types::RenderedPageEvidence {
                 viewport: Some(vp),
+                public_context_marker: rec["value"]["rendered_context"]
+                    .as_str()
+                    .or_else(|| rec["value"]["fields"]["rendered_context"].as_str())
+                    .map(str::to_owned),
                 ..crate::types::RenderedPageEvidence::default()
             });
             let bytes = script_marker.as_deref().map_or(0, str::len) as u64;
             Ok(AdapterItem {
                 url,
-                status: 200,
+                status,
                 title: None,
                 main_text: None,
                 format: None,
@@ -697,6 +703,42 @@ fn parse_snapshot_record_item(
             })
         }
     }
+}
+
+pub(crate) fn selected_article_text(fields: &Value) -> Option<String> {
+    let paragraphs = fields["paragraphs"].as_array()?;
+    let lines = paragraphs
+        .iter()
+        .map(|text| text.as_str().filter(|s| !s.trim().is_empty()))
+        .collect::<Option<Vec<_>>>()?;
+    (!lines.is_empty()).then(|| lines.join("\n\n"))
+}
+
+fn article_record(
+    number: u64,
+    url: String,
+    requested_format: ExtractionFormat,
+    title: Option<&str>,
+    content: Option<String>,
+) -> Result<AdapterItem, SnapshotDrainError> {
+    let Some(main_text) = content.filter(|text| !text.trim().is_empty()) else {
+        return Err(SnapshotDrainError::MissingRequestedFormat {
+            record_number: number,
+            url,
+            format: requested_format,
+        });
+    };
+    Ok(AdapterItem {
+        url,
+        status: 0,
+        title: title.map(normalize_whitespace),
+        bytes: main_text.len() as u64,
+        main_text: Some(main_text),
+        format: Some(requested_format.label().to_owned()),
+        fields: None,
+        script_marker: None,
+        rendered_page: None,
+    })
 }
 
 /// Parses a DOM-stamped `"<width>x<height>"` viewport string (`data-rendered-viewport`).
@@ -755,8 +797,11 @@ pub fn verify_article_delivery(
     answers: &ArticleAnswers,
     expected_pages: u64,
     expected_format: Option<ExtractionFormat>,
+    seed_url: &str,
 ) -> ArticleDeliveryReport {
-    let (delivered_by_path, unexpected_identities) = index_delivered_articles(items, answers);
+    let origin = trial_http_url(seed_url).ok().map(|seed| seed.origin());
+    let (delivered_by_path, unexpected_identities) =
+        index_delivered_articles(items, answers, origin.as_ref());
 
     let mut missing_identities = Vec::new();
     let mut duplicate_identities = BTreeMap::new();
@@ -802,13 +847,12 @@ pub fn verify_article_delivery(
                 true
             };
 
-        let clean_ok =
-            if let Some(marker) = check_boilerplate_leak(candidate_text, &answers.boilerplate) {
-                boilerplate_leaks.push(format!("{}: leaked boilerplate `{marker}`", answer.path));
-                false
-            } else {
-                true
-            };
+        let clean_ok = if let Some(marker) = check_boilerplate_leak(candidate_text, answers) {
+            boilerplate_leaks.push(format!("{}: leaked boilerplate `{marker}`", answer.path));
+            false
+        } else {
+            true
+        };
 
         if group.len() == 1 && format_ok && content_ok && clean_ok {
             verified_pages = verified_pages.saturating_add(1);
@@ -866,6 +910,7 @@ pub fn verify_article_delivery(
 fn index_delivered_articles<'a>(
     items: &'a [AdapterItem],
     answers: &ArticleAnswers,
+    origin: Option<&Origin>,
 ) -> (BTreeMap<String, Vec<&'a AdapterItem>>, Vec<String>) {
     let expected_paths: BTreeSet<&str> = answers
         .pages
@@ -875,7 +920,7 @@ fn index_delivered_articles<'a>(
     let mut delivered_by_path: BTreeMap<String, Vec<&'a AdapterItem>> = BTreeMap::new();
     let mut unexpected_identities: Vec<String> = Vec::new();
     for item in items {
-        let Some(norm_path) = normalize_article_identity(&item.url) else {
+        let Some(norm_path) = normalize_article_identity(&item.url, origin) else {
             unexpected_identities.push(item.url.clone());
             continue;
         };
@@ -888,16 +933,12 @@ fn index_delivered_articles<'a>(
     (delivered_by_path, unexpected_identities)
 }
 
-fn normalize_article_identity(raw_url: &str) -> Option<String> {
-    if raw_url.starts_with('/') {
-        let path = raw_url.split(['?', '#']).next().unwrap_or(raw_url);
-        return (!path.is_empty()).then(|| path.to_owned());
-    }
-    let parsed = Url::parse(raw_url).ok()?;
-    if let Some(host) = parsed.host_str()
-        && host != "article.localhost"
-        && host != "127.0.0.1"
-        && host != "localhost"
+fn normalize_article_identity(raw_url: &str, origin: Option<&Origin>) -> Option<String> {
+    let parsed = trial_http_url(raw_url).ok()?;
+    if &parsed.origin() != origin?
+        || parsed.host_str() != Some("article.localhost")
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
     {
         return None;
     }
@@ -906,13 +947,10 @@ fn normalize_article_identity(raw_url: &str) -> Option<String> {
 }
 
 fn check_expected_format(item: &AdapterItem, expected_format: Option<ExtractionFormat>) -> bool {
-    let Some(expected) = expected_format else {
-        return true;
-    };
-    match item.format.as_deref() {
-        Some(actual) => actual == expected.label(),
-        None => false,
-    }
+    item.format.as_deref().is_some_and(|actual| {
+        matches!(actual, "text" | "markdown")
+            && expected_format.is_none_or(|expected| actual == expected.label())
+    })
 }
 
 fn check_independent_content_markers(
@@ -921,6 +959,12 @@ fn check_independent_content_markers(
     score: &PageQualityScore,
 ) -> Option<String> {
     let candidate_text = item.main_text.as_deref().unwrap_or("");
+    if !matches!(item.status, 0 | 200) {
+        return Some(format!(
+            "{}: unexpected status {}",
+            answer.path, item.status
+        ));
+    }
     if !score.meets_article_oracle() {
         return Some(format!(
             "{}: recall={:.2} f1={:.2} (min {:.2}/{:.2})",
@@ -937,22 +981,39 @@ fn check_independent_content_markers(
             answer.path, answer.name
         ));
     }
-    if let Some(title) = item.title.as_deref() {
-        let norm_title = normalize_whitespace(title);
-        let norm_expected = normalize_whitespace(&answer.title);
-        if norm_title != norm_expected {
-            return Some(format!(
-                "{}: title `{norm_title}` did not match expected `{norm_expected}`",
-                answer.path
-            ));
-        }
+    let norm_title = normalize_whitespace(item.title.as_deref().unwrap_or_default());
+    let norm_expected = normalize_whitespace(&answer.title);
+    if norm_title.is_empty() || norm_title != norm_expected {
+        return Some(format!(
+            "{}: title `{norm_title}` did not match expected `{norm_expected}`",
+            answer.path
+        ));
+    }
+    // A high token score can hide dropped or duplicated sentences. The
+    // fixture's body is plain prose, optionally preceded by its heading.
+    let body = normalize_whitespace(candidate_text);
+    let expected = normalize_whitespace(&answer.paragraphs.join(" "));
+    if body != expected
+        && body != format!("{} {expected}", answer.name)
+        && !(item.format.as_deref() == Some("markdown")
+            && body == format!("# {} {expected}", answer.name))
+    {
+        return Some(format!(
+            "{}: body does not match the complete article in order",
+            answer.path
+        ));
     }
     None
 }
 
-fn check_boilerplate_leak<'a>(candidate_text: &str, boilerplate: &'a [String]) -> Option<&'a str> {
-    boilerplate
+fn check_boilerplate_leak<'a>(
+    candidate_text: &str,
+    answers: &'a ArticleAnswers,
+) -> Option<&'a str> {
+    answers
+        .boilerplate
         .iter()
+        .chain(std::iter::once(&answers.ad))
         .find(|marker| !marker.is_empty() && candidate_text.contains(marker.as_str()))
         .map(String::as_str)
 }
@@ -1156,6 +1217,7 @@ mod tests {
                 &answers,
                 size,
                 Some(ExtractionFormat::Text),
+                &format!("http://article.localhost:8080/sites/{size}/1"),
             );
             assert!(report.ok, "size {size} failed: {:?}", report.failure_reason);
             assert_eq!(report.verified_pages, size);
@@ -1304,6 +1366,72 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_status_is_unknown_and_article_titles_and_clean_complete_text_are_required() {
+        let mut answers = fake_answers(1);
+        let url = "http://article.localhost:8080/sites/1/1".to_owned();
+        let record = fake_record_json(1, 1, ExtractionFormat::Text);
+        let actual = parse_snapshot_record_item(
+            1,
+            url.clone(),
+            &record,
+            SnapshotPayloadMode::Extraction(ExtractionFormat::Text),
+        )
+        .unwrap();
+        for mode in [
+            SnapshotPayloadMode::HandledFields,
+            SnapshotPayloadMode::RenderedMarker,
+        ] {
+            assert_eq!(
+                parse_snapshot_record_item(1, url.clone(), &record, mode)
+                    .unwrap()
+                    .status,
+                0
+            );
+        }
+        assert_eq!(actual.status, 0);
+        let verify = |item: &AdapterItem| {
+            verify_article_delivery(
+                std::slice::from_ref(item),
+                &answers,
+                1,
+                None,
+                "http://article.localhost:8080/sites/1/1",
+            )
+            .ok
+        };
+        assert!(verify(&actual));
+        let mut other_origin = actual.clone();
+        other_origin.url = actual.url.replace("8080", "18080");
+        assert!(!verify(&other_origin));
+        let mut missing_title = actual.clone();
+        missing_title.title = None;
+        assert!(!verify(&missing_title));
+        let mut no_format = actual.clone();
+        no_format.format = None;
+        assert!(!verify(&no_format));
+        let mut polluted = actual.clone();
+        polluted.main_text = Some(format!("{} {}", answers.pages[0].paragraphs[0], answers.ad));
+        assert!(!verify(&polluted));
+        let mut failed = actual.clone();
+        failed.status = 503;
+        assert!(!verify(&failed));
+        let mut wrong_url = actual.clone();
+        wrong_url.url.push_str("?wrong=1");
+        assert!(!verify(&wrong_url));
+        answers.pages[0].paragraphs.push("End.".to_owned());
+        assert!(
+            !verify_article_delivery(
+                &[actual],
+                &answers,
+                1,
+                Some(ExtractionFormat::Text),
+                "http://article.localhost:8080/sites/1/1"
+            )
+            .ok
+        );
+    }
+
+    #[test]
     fn verify_article_delivery_rejects_duplicate_hiding_missing_and_format_mismatch() {
         let answers = fake_answers(5);
         let mut items: Vec<AdapterItem> = (1..=4)
@@ -1322,7 +1450,9 @@ mod tests {
         // Duplicate item 1 so total length == 5 while item 5 is missing.
         items.push(items[0].clone());
 
-        let report = verify_article_delivery(&items, &answers, 5, Some(ExtractionFormat::Text));
+        let seed_url = "http://article.localhost:8080/sites/5/1";
+        let report =
+            verify_article_delivery(&items, &answers, 5, Some(ExtractionFormat::Text), seed_url);
         assert!(!report.ok);
         assert_eq!(report.missing_identities, vec!["/sites/5/5"]);
         assert_eq!(report.duplicate_identities.get("/sites/5/1"), Some(&2));
@@ -1342,8 +1472,13 @@ mod tests {
                 bytes: 48,
             })
             .collect();
-        let fmt_report =
-            verify_article_delivery(&good_text, &answers, 5, Some(ExtractionFormat::Markdown));
+        let fmt_report = verify_article_delivery(
+            &good_text,
+            &answers,
+            5,
+            Some(ExtractionFormat::Markdown),
+            seed_url,
+        );
         assert!(!fmt_report.ok);
         assert_eq!(fmt_report.format_mismatches.len(), 5);
 
@@ -1360,6 +1495,7 @@ mod tests {
             &answers,
             5,
             Some(ExtractionFormat::Markdown),
+            seed_url,
         );
         assert!(!missing_fmt_report.ok);
         assert_eq!(missing_fmt_report.format_mismatches.len(), 5);

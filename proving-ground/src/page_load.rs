@@ -55,6 +55,15 @@ const CONTENT: &str = "<main id=\"content\"><h1>A page of many parts</h1>\
 <p>This article loads its scripts, style sheets, images and fonts before its load event.</p>\
 <p>Its text is the same on the page with ads and on the page without.</p></main>";
 
+/// Keep the marker out of the source document and publish it only on load.
+const LOAD_PROOF: &[u8] = br"window.addEventListener('load', () => {
+    const proof = document.createElement('p');
+    proof.id = 'load-proof';
+    proof.textContent = 'page-load-ready-' + location.pathname.slice(1);
+    document.getElementById('content').append(proof);
+}, { once: true });
+";
+
 /// One page: `/ads` when `ads`, else `/plain`, its ad subresources on
 /// `port` of each ad host.
 fn page(ads: bool, port: u16) -> String {
@@ -142,6 +151,7 @@ pub(crate) fn respond(port: u16, name: &str, request: &Request<'_>) -> Option<Re
 fn asset_of(name: Option<&str>) -> Option<Reply> {
     let name = name?;
     let (content_type, body): (&'static str, &'static [u8]) = match name.rsplit_once('.')?.1 {
+        "js" if name == "script-1.js" => ("application/javascript", LOAD_PROOF),
         "js" => ("application/javascript", b"void 0;\n"),
         "css" => ("text/css", b"main { margin: 1em; }\n"),
         "gif" => ("image/gif", GIF),
@@ -173,6 +183,18 @@ mod tests {
             }
         }
         found
+    }
+
+    #[test]
+    fn only_a_loaded_page_exposes_the_javascript_proof() {
+        let body = asset_of(Some("script-1.js"))
+            .expect("first-party script")
+            .body;
+        let script = std::str::from_utf8(&body).expect("JavaScript source");
+        assert!(script.contains("addEventListener('load'"));
+        assert!(script.contains("page-load-ready-"));
+        assert!(script.contains("load-proof"));
+        assert!(!page(false, 4000).contains("page-load-ready-"));
     }
 
     #[test]

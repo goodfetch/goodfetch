@@ -7,15 +7,18 @@ use std::path::Path;
 
 use super::review::HoldStatus;
 use super::schema::{
-    BestRivalConclusion, ClaimDirection, DependentConclusionStatus, PublishedCellRow,
-    PublishedClaim, PublishedStandingRow, PublishedTrialSummary,
+    BestRivalConclusion, ClaimDirection, ClaimInference, DependentConclusionStatus,
+    PublishedCellRow, PublishedClaim, PublishedStandingRow, PublishedTrialSummary,
 };
 use super::types::{PublishError, is_first_party_arm, product_display_name};
 use crate::competitor::{CompileAxis, GuaranteeAxis, LifecycleKind};
 use crate::stats::{PrimaryMetric, StandingComparison, wilson_ci95};
 use crate::trial_schema::Layer3TrialRecord;
 use crate::types::{ExcludedRecoveryTool, Metric};
-use crate::views::{CellThreePlusOneViews, FeasibilityStatus};
+use crate::views::{
+    CellThreePlusOneViews, FeasibilityStatus, is_spider_http_workload,
+    spider_documented_primary_allocator,
+};
 
 pub(super) fn collect_products_reached(
     views: &[CellThreePlusOneViews],
@@ -64,6 +67,9 @@ pub(super) fn build_published_cells(
                 settings_profile: cell.settings_profile.clone(),
                 allocator: cell.allocator.clone(),
                 concurrency: cell.concurrency,
+                network_profile: cell.network_profile,
+                descriptive_reasons: cell.descriptive_reasons.clone(),
+                job_constraints: cell.job_constraints.clone(),
                 arm: cell.arm.clone(),
                 hold_status,
                 hold_label: hold_status.display_label(),
@@ -111,8 +117,9 @@ pub(super) fn build_published_standings(
                 hold_label: hold_status.display_label(),
                 standing: (!hold_status.is_held()).then(|| st.clone()),
                 ordinal_worst_rank_applied: (!hold_status.is_held()).then_some(
-                    st.candidate_blocks_ok < st.blocks_total
-                        || st.rival_blocks_ok < st.blocks_total,
+                    st.wilcoxon_p_value.is_some()
+                        && (st.candidate_blocks_ok < st.blocks_total
+                            || st.rival_blocks_ok < st.blocks_total),
                 ),
             }
         })
@@ -192,6 +199,11 @@ fn published_claim_from_standing(
             st.concurrency
         )
     });
+    let inference = (!hold_status.is_held()).then(|| ClaimInference::from_standing(st));
+    let verdict = match &inference {
+        Some(ClaimInference::Evaluated | ClaimInference::Unreliable { .. }) => Some(st.verdict),
+        Some(ClaimInference::Unavailable { .. }) | None => None,
+    };
     PublishedClaim {
         id,
         product,
@@ -218,7 +230,8 @@ fn published_claim_from_standing(
         },
         minimum_effect_delta: st.rope_delta,
         margin_convention: st.margin_convention,
-        verdict: (!hold_status.is_held()).then_some(st.verdict),
+        inference,
+        verdict,
         hold_status,
     }
 }
@@ -339,25 +352,58 @@ impl ConclusionScopeKey {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct CellEligibilityKey {
-    pub(super) family: String,
-    pub(super) host_hard_hash: String,
-    pub(super) lifecycle: LifecycleKind,
-    pub(super) workload_digest: String,
-    pub(super) workload_size: Option<u64>,
-    pub(super) compile_axis: CompileAxis,
-    pub(super) guarantee_axis: GuaranteeAxis,
-    pub(super) settings_profile: Option<String>,
-    pub(super) concurrency: u32,
-    pub(super) network_profile: crate::types::NetworkLatencyProfile,
-    pub(super) arm: String,
-    pub(super) allocator: Option<String>,
+/// One measured arm on one workload, configuration and host.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub struct CellEligibilityKey {
+    /// Experiment recorded on the ledger.
+    pub campaign: String,
+    /// Scenario family.
+    pub family: String,
+    /// Stable host fingerprint.
+    pub host_hard_hash: String,
+    /// Cold or warm start.
+    pub lifecycle: LifecycleKind,
+    /// Digest of the performed job and its controls.
+    pub workload_digest: String,
+    /// Planned deliveries per job.
+    pub workload_size: Option<u64>,
+    /// Base or Peak build.
+    pub compile_axis: CompileAxis,
+    /// Matched or Default guarantees.
+    pub guarantee_axis: GuaranteeAxis,
+    /// Settings affecting this comparison.
+    pub settings_profile: Option<String>,
+    /// Effective concurrency.
+    pub concurrency: u32,
+    /// Applied latency profile.
+    pub network_profile: crate::types::NetworkLatencyProfile,
+    /// Competitor or Product identifier.
+    pub arm: String,
+    /// Allocator for this build.
+    pub allocator: Option<String>,
 }
 
 impl CellEligibilityKey {
-    pub(super) fn from_trial(trial: &Layer3TrialRecord) -> Self {
+    /// Paired statistics already require one common network profile inside
+    /// the digest. Preserve the observed profile on the reported cell.
+    pub(crate) fn matches_rival(&self, st: &StandingComparison) -> bool {
+        self.arm == st.rival_arm
+            && self.allocator == st.rival_allocator
+            && self.campaign == st.campaign
+            && self.family == st.family
+            && self.host_hard_hash == st.host_hard_hash
+            && self.lifecycle == st.lifecycle
+            && self.workload_digest == st.workload_digest
+            && self.workload_size == st.workload_size
+            && self.compile_axis == st.compile_axis
+            && self.guarantee_axis == st.guarantee_axis
+            && self.settings_profile == st.settings_profile
+            && self.concurrency == st.concurrency
+    }
+
+    pub(crate) fn from_trial(trial: &Layer3TrialRecord) -> Self {
         Self {
+            campaign: trial.key.campaign.clone(),
             family: trial.family.clone(),
             host_hard_hash: trial.key.host_id.clone(),
             lifecycle: trial.lifecycle,
@@ -373,8 +419,9 @@ impl CellEligibilityKey {
         }
     }
 
-    pub(super) fn from_cell(cell: &CellThreePlusOneViews) -> Self {
+    pub(crate) fn from_cell(cell: &CellThreePlusOneViews) -> Self {
         Self {
+            campaign: cell.campaign.clone(),
             family: cell.family.clone(),
             host_hard_hash: cell.host_hard_hash.clone(),
             lifecycle: cell.lifecycle,
@@ -391,29 +438,27 @@ impl CellEligibilityKey {
     }
 }
 
+pub(crate) fn rival_correctness_failed(trial: &Layer3TrialRecord) -> bool {
+    trial.has_oracle_failure()
+        || trial.false_success_count > 0
+        || !trial.witness_eligibility.is_eligible()
+        || trial.surviving_children > 0
+        || trial.has_action_witness_failure()
+}
+
 pub(super) fn collect_ineligible_rival_cells(
     trials: &[Layer3TrialRecord],
 ) -> BTreeSet<CellEligibilityKey> {
     let mut ineligible = BTreeSet::new();
     for trial in trials {
         if !trial.is_active()
-            || trial.is_descriptive_site_ledger()
+            || trial.is_descriptive()
             || is_first_party_arm(&trial.key.arm)
             || trial.key.arm.ends_with("@previous")
         {
             continue;
         }
-        let action_failed = trial.action_witness.as_ref().is_some_and(|v| {
-            !v.forced_dispatch_contract_ok
-                || v.totals.reported_success_contradicted_by_site > 0
-                || v.totals.tool_failed > 0
-        });
-        let correctness_failed = !trial.oracle_ok
-            || trial.false_success_count > 0
-            || !trial.witness_eligibility.is_eligible()
-            || trial.surviving_children > 0
-            || action_failed;
-        if correctness_failed {
+        if rival_correctness_failed(trial) {
             ineligible.insert(CellEligibilityKey::from_trial(trial));
         }
     }
@@ -437,23 +482,74 @@ pub(super) fn is_recovery_excluded(
         .any(|excl| excl.arm == arm && excl.family == family)
 }
 
+/// A campaign-wide headline follows the declared Peak allocator even if a
+/// disclosed sensitivity build delivered more results.
+fn is_primary_rival(
+    arm: &str,
+    family: &str,
+    compile: CompileAxis,
+    allocator: Option<&str>,
+) -> bool {
+    !arm.eq_ignore_ascii_case("spider")
+        || !is_spider_http_workload(family)
+        || (compile == CompileAxis::Peak
+            && allocator == Some(spider_documented_primary_allocator(family)))
+}
+
+pub(super) fn ranked_in_scope(cell: &CellThreePlusOneViews) -> bool {
+    // A Base-only comparison keeps its own system baseline.
+    cell.compile_axis == CompileAxis::Base
+        || is_primary_rival(
+            &cell.arm,
+            &cell.family,
+            cell.compile_axis,
+            cell.allocator.as_deref(),
+        )
+}
+
+/// Correctness and primary-build selection apply to both frontier rankings
+/// and release losses. Feasibility applies only to rankings (ADR 0025).
+pub(crate) fn rival_cell_comparable(
+    cell: &CellThreePlusOneViews,
+    excluded_tools: &[ExcludedRecoveryTool],
+    ineligible_rival_cells: &BTreeSet<CellEligibilityKey>,
+) -> bool {
+    !cell.is_descriptive()
+        && ranked_in_scope(cell)
+        && cell.invalidation.is_valid()
+        && cell.view1_raw.verified_results > 0
+        && cell.view1_raw.false_success_count == 0
+        && !is_recovery_excluded(excluded_tools, &cell.arm, &cell.family)
+        && !ineligible_rival_cells.contains(&CellEligibilityKey::from_cell(cell))
+}
+
+pub(super) fn complete_compute_cost(cell: &CellThreePlusOneViews) -> Option<f64> {
+    let compute = &cell.view4_compute_density;
+    let valid = |v: &f64| v.is_finite() && *v >= 0.0;
+    compute.cpu_seconds_per_1k_verified.filter(valid)?;
+    compute.ram_gb_seconds_per_1k_verified.filter(valid)?;
+    compute.usd_per_1k_verified.as_usd().filter(valid)
+}
+
+pub(super) fn complete_peak_pss(cell: &CellThreePlusOneViews) -> Option<u64> {
+    match cell.view2_per_verified.peak_sum_pss_bytes {
+        Metric::Measured(bytes) if bytes > 0 => Some(bytes),
+        _ => None,
+    }
+}
+
 fn cell_metric_value(cell: &CellThreePlusOneViews, metric: PrimaryMetric) -> Option<f64> {
     let val = match metric {
         PrimaryMetric::ThroughputVerifiedPerSec => Some(cell.view1_raw.throughput_verified_per_sec),
         PrimaryMetric::WallMsPerVerified => cell.view2_per_verified.wall_ms_per_verified,
-        PrimaryMetric::ComputeDensityUsdPer1k => {
-            cell.view4_compute_density.usd_per_1k_verified.as_usd()
-        }
+        PrimaryMetric::ComputeDensityUsdPer1k => complete_compute_cost(cell),
         PrimaryMetric::DedicatedUsdPer1k => cell.view3_dedicated_host.usd_per_1k_verified.as_usd(),
         PrimaryMetric::PeakMemoryBytes => {
             #[expect(
                 clippy::cast_precision_loss,
                 reason = "byte counts fit well within f64 for ranking comparison"
             )]
-            let pss = match cell.view2_per_verified.peak_sum_pss_bytes {
-                Metric::Measured(b) => Some(b as f64),
-                _ => None,
-            };
+            let pss = complete_peak_pss(cell).map(|bytes| bytes as f64);
             pss
         }
     };
@@ -485,7 +581,8 @@ pub(super) fn build_best_rival_conclusions(
         BTreeMap<crate::types::NetworkLatencyProfile, Vec<&CellThreePlusOneViews>>,
     > = BTreeMap::new();
     for cell in views {
-        if is_first_party_arm(&cell.arm) || cell.arm.ends_with("@previous") {
+        if cell.is_descriptive() || is_first_party_arm(&cell.arm) || cell.arm.ends_with("@previous")
+        {
             continue;
         }
         let scope = ConclusionScopeKey::from_cell(cell);
@@ -572,20 +669,16 @@ fn evaluate_best_rival_for_scope(
 
     let mut eligible: Vec<(String, Option<String>, usize, usize, f64)> = Vec::new();
     let mut ineligible: BTreeSet<String> = BTreeSet::new();
-    let mut feasible_missing_price = false;
+    let mut feasible_missing_input = false;
     let mut any_verified_delivery = false;
     for &cell in rival_cells {
-        if cell.view1_raw.verified_results > 0 {
+        if ranked_in_scope(cell) && cell.view1_raw.verified_results > 0 {
             any_verified_delivery = true;
         }
         let label = arm_variant_label(&cell.arm, cell.allocator.as_deref());
-        let is_feasible = cell.invalidation.is_valid()
-            && cell.feasibility == FeasibilityStatus::MeetsFloor
-            && cell.view1_raw.verified_results > 0
-            && cell.view1_raw.false_success_count == 0
-            && !is_recovery_excluded(excluded_tools, &cell.arm, &cell.family)
-            && !ineligible_rival_cells.contains(&CellEligibilityKey::from_cell(cell));
-        if !is_feasible {
+        if !rival_cell_comparable(cell, excluded_tools, ineligible_rival_cells)
+            || cell.feasibility != FeasibilityStatus::MeetsFloor
+        {
             ineligible.insert(label);
             continue;
         }
@@ -598,34 +691,34 @@ fn evaluate_best_rival_for_scope(
                 val,
             ));
         } else {
-            if matches!(
-                primary_metric,
-                PrimaryMetric::ComputeDensityUsdPer1k | PrimaryMetric::DedicatedUsdPer1k
-            ) {
-                feasible_missing_price = true;
-            }
+            feasible_missing_input = true;
             ineligible.insert(label);
         }
     }
 
-    if matches!(
-        primary_metric,
-        PrimaryMetric::ComputeDensityUsdPer1k | PrimaryMetric::DedicatedUsdPer1k
-    ) && (feasible_missing_price || !any_verified_delivery)
-    {
-        let reason = if any_verified_delivery {
-            format!(
-                "best-rival rank unavailable for `{}` ({}): missing required compute Price table unit rate",
-                scope.family,
-                primary_metric.label()
-            )
-        } else {
-            format!(
-                "best-rival rank unavailable for `{}` ({}): zero verified deliveries",
-                scope.family,
-                primary_metric.label()
-            )
-        };
+    // Dropping a feasible peer with missing telemetry would let the best
+    // instrumented rival inherit the rank.
+    let unavailable = match primary_metric {
+        PrimaryMetric::ComputeDensityUsdPer1k | PrimaryMetric::DedicatedUsdPer1k => {
+            if any_verified_delivery {
+                feasible_missing_input.then_some(
+                    "missing required compute Price table unit rate or CPU/RAM telemetry",
+                )
+            } else {
+                Some("zero verified deliveries")
+            }
+        }
+        PrimaryMetric::PeakMemoryBytes => {
+            feasible_missing_input.then_some("incomplete simultaneous sum(PSS) measurements")
+        }
+        PrimaryMetric::ThroughputVerifiedPerSec | PrimaryMetric::WallMsPerVerified => None,
+    };
+    if let Some(detail) = unavailable {
+        let reason = format!(
+            "best-rival rank unavailable for `{}` ({}) due to {detail}",
+            scope.family,
+            primary_metric.label()
+        );
         return BestRivalConclusion {
             family: scope.family.clone(),
             host_hard_hash: scope.host_hard_hash.clone(),

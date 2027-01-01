@@ -548,7 +548,7 @@ fn hash_reader(reader: &mut impl std::io::Read, path: &Path) -> Result<(String, 
     Ok((format!("{:x}", hasher.finalize()), total))
 }
 
-fn is_sha256_hex(digest: &str) -> bool {
+pub(crate) fn is_sha256_hex(digest: &str) -> bool {
     digest.len() == 64
         && digest
             .bytes()

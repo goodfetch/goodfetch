@@ -7,14 +7,24 @@ use std::path::{Path, PathBuf};
 
 use super::nutrition;
 use super::schema::{
-    BestRivalConclusion, DependentConclusionStatus, ParetoFrontierConclusion, PublishedCellRow,
-    PublishedCompareReport, PublishedStandingRow, PublishedSummary, ReleaseAssetEntry,
+    BestRivalConclusion, ClaimInference, DependentConclusionStatus, ParetoFrontierConclusion,
+    PublishedCellRow, PublishedCompareReport, PublishedStandingRow, PublishedSummary,
+    ReleaseAssetEntry,
 };
 use super::types::PublishError;
 use super::{BENCHMARKS_DOC_REL_PATH, CORRECTION_ISSUES_URL, write_text_file};
+use crate::compare::UnsupportedRivalRecord;
 use crate::stats::WilsonInterval;
 use crate::types::{ExcludedRecoveryTool, Metric};
-use crate::views::FeasibilityStatus;
+use crate::views::{FeasibilityStatus, JobConstraints};
+
+fn product_list(products: &[String]) -> String {
+    if products.is_empty() {
+        "No Goodfetch product measured".to_owned()
+    } else {
+        products.join(", ")
+    }
+}
 
 pub(super) fn render_compare_report_markdown(report: &PublishedCompareReport) -> String {
     let mut md = String::new();
@@ -23,6 +33,7 @@ pub(super) fn render_compare_report_markdown(report: &PublishedCompareReport) ->
         nutrition::render_four_level_markdown(&mut md, four_level);
     }
     render_report_cells_table(&mut md, &report.cells);
+    render_unsupported_profiles(&mut md, &report.unsupported_rivals);
     render_report_standings_table(&mut md, &report.standings);
     render_report_dependent_conclusions(&mut md, report);
     if let Some(label) = &report.nutrition_label {
@@ -47,11 +58,7 @@ fn render_report_header(md: &mut String, report: &PublishedCompareReport) {
     if let Some(version) = &report.version {
         let _ = writeln!(md, "- **Version:** `{version}`");
     }
-    let products_str = if report.products.is_empty() {
-        "Goodfetch Collie, Goodfetch Foxhound".to_owned()
-    } else {
-        report.products.join(", ")
-    };
+    let products_str = product_list(&report.products);
     let _ = writeln!(md, "- **Products:** {products_str}");
     let _ = writeln!(
         md,
@@ -154,16 +161,108 @@ pub(super) fn format_size_label(size: Option<u64>) -> String {
     size.map_or_else(|| "—".to_owned(), |s| s.to_string())
 }
 
-fn render_report_cells_table(md: &mut String, cells: &[PublishedCellRow]) {
+/// Render a single cell even for multiline capability notes in a manifest.
+fn table_text(text: &str) -> String {
+    text.replace('\\', "\\\\")
+        .replace('|', "\\|")
+        .replace(['\r', '\n'], " ")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn render_unsupported_profiles(md: &mut String, profiles: &[UnsupportedRivalRecord]) {
+    if profiles.is_empty() {
+        return;
+    }
+    let _ = writeln!(md, "\n## Unsupported profiles\n");
+    let _ = writeln!(
+        md,
+        "These requested profiles could not run. They contribute no measurements or Standings.\n"
+    );
+    let _ = writeln!(
+        md,
+        "| Family | Rival | Compile | Guarantee | Lifecycle | Reason |"
+    );
+    let _ = writeln!(md, "|---|---|---|---|---|---|");
+    for gap in profiles {
+        let profile = &gap.profile;
+        let _ = writeln!(
+            md,
+            "| {} | {} (`{}`) | {} | {} | {} | {} |",
+            table_text(&profile.family),
+            table_text(&gap.display_name),
+            table_text(&profile.rival),
+            profile.compile_axis.label(),
+            profile.guarantee_axis.label(),
+            profile.lifecycle.label(),
+            table_text(&gap.reason)
+        );
+    }
+}
+
+fn cell_status(cell: &PublishedCellRow) -> String {
+    let mut label = cell.hold_label.clone();
+    if cell.is_descriptive() {
+        label.push_str(" · descriptive");
+        for reason in &cell.descriptive_reasons {
+            let _ = write!(label, " · {}", table_text(reason));
+        }
+    }
+    label
+}
+
+fn job_label(cell: &PublishedCellRow) -> String {
+    let mut label = format!("network={}", cell.network_profile.proving_ground_arg());
+    match &cell.job_constraints {
+        None => (),
+        Some(JobConstraints::Inconsistent) => label.push_str(" · inconsistent job inputs"),
+        Some(JobConstraints::Consistent(job)) => {
+            let _ = write!(
+                label,
+                " · requested {} pages at C={} · {} ms · {} · seed={} · warmups={} · robots={} · JS={} · extraction={}",
+                job.requested_pages,
+                job.requested_concurrency,
+                job.timeout_ms,
+                job.target,
+                job.seed,
+                job.warmup_iterations,
+                job.respect_robots,
+                job.render_js,
+                job.extract_main_content
+            );
+            for (key, value) in &job.controls {
+                let _ = write!(label, " · {key}=");
+                if key != "viewport" && (value.is_array() || value.is_object()) {
+                    label.push_str("see report.json");
+                } else {
+                    let _ = write!(label, "{value}");
+                }
+            }
+        }
+    }
+    table_text(&label)
+}
+
+fn render_report_cells_header(md: &mut String, cells: &[PublishedCellRow]) {
     let _ = writeln!(md, "## Results (whole run — ADR 0025 3+1 views)\n");
+    if cells.iter().any(PublishedCellRow::is_descriptive) {
+        let _ = writeln!(
+            md,
+            "Descriptive observations use the `descriptive/` settings prefix. They are excluded from comparative claims, coverage and rankings.\n"
+        );
+    }
     let _ = writeln!(
         md,
-        "| Family | Host | Workload digest | Size | Lifecycle | Product / Arm | Axes | Settings | Allocator | Concurrency | Completion (Wilson 95% CI) | Feasibility | Raw verified/s | Verified | False successes | Wall ms/verified | Peak sum(PSS) | Cgroup peak | Dedicated $/1k | Compute $/1k | External $/1k | Status |"
+        "| Family | Host | Workload digest | Size | Lifecycle | Product / Arm | Axes | Settings | Allocator | Concurrency | Job constraints | Completion (Wilson 95% CI) | Feasibility | Raw verified/s | Verified | False successes | Wall ms/verified | Peak sum(PSS) | Cgroup peak | Dedicated $/1k | Compute $/1k | External $/1k | Status |"
     );
     let _ = writeln!(
         md,
-        "|---|---|---|---:|---|---|---|---|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|"
+        "|---|---|---|---:|---|---|---|---|---|---:|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|"
     );
+}
+
+fn render_report_cells_table(md: &mut String, cells: &[PublishedCellRow]) {
+    render_report_cells_header(md, cells);
     for cell in cells {
         let size_col = format_size_label(cell.workload_size);
         let lifecycle_col = cell.lifecycle.label();
@@ -179,7 +278,9 @@ fn render_report_cells_table(md: &mut String, cells: &[PublishedCellRow]) {
         } else {
             format!("{} (`{}`)", cell.product, cell.arm)
         };
-        if let Some(views) = &cell.views {
+        if !cell.hold_status.is_held()
+            && let Some(views) = &cell.views
+        {
             let completion = format_completion_with_ci(
                 views.blocks_completed,
                 views.blocks_total,
@@ -212,7 +313,7 @@ fn render_report_cells_table(md: &mut String, cells: &[PublishedCellRow]) {
             };
             let _ = writeln!(
                 md,
-                "| {} | `{}` | `{}` | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                "| {} | `{}` | `{}` | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
                 cell.family,
                 cell.host_hard_hash,
                 cell.workload_digest,
@@ -223,6 +324,7 @@ fn render_report_cells_table(md: &mut String, cells: &[PublishedCellRow]) {
                 settings_col,
                 alloc_col,
                 cell.concurrency,
+                job_label(cell),
                 completion,
                 feasibility,
                 rate,
@@ -234,12 +336,12 @@ fn render_report_cells_table(md: &mut String, cells: &[PublishedCellRow]) {
                 dedicated_cost,
                 comp_cost,
                 ext_cost,
-                cell.hold_label
+                cell_status(cell)
             );
         } else {
             let _ = writeln!(
                 md,
-                "| {} | `{}` | `{}` | {} | {} | {} | {} | {} | {} | {} | — | — | — | — | — | — | — | — | — | — | — | {} |",
+                "| {} | `{}` | `{}` | {} | {} | {} | {} | {} | {} | {} | {} | — | — | — | — | — | — | — | — | — | — | — | {} |",
                 cell.family,
                 cell.host_hard_hash,
                 cell.workload_digest,
@@ -250,7 +352,8 @@ fn render_report_cells_table(md: &mut String, cells: &[PublishedCellRow]) {
                 settings_col,
                 alloc_col,
                 cell.concurrency,
-                cell.hold_label
+                job_label(cell),
+                cell_status(cell)
             );
         }
     }
@@ -300,7 +403,15 @@ fn render_report_standings_table(md: &mut String, standings: &[PublishedStanding
                 comp.rival_completion_ci95,
             );
             let completion_cell = format!("cand: {cand_completion}; rival: {rival_completion}");
-            let base_verdict = format!("{:?}", comp.verdict).to_ascii_lowercase();
+            let base_verdict = match ClaimInference::from_standing(comp) {
+                ClaimInference::Evaluated => format!("{:?}", comp.verdict).to_ascii_lowercase(),
+                ClaimInference::Unreliable { reason } => {
+                    format!("unreliable ({})", table_text(&reason))
+                }
+                ClaimInference::Unavailable { reason } => {
+                    format!("inference unavailable ({})", table_text(&reason))
+                }
+            };
             let verdict_str = if st.ordinal_worst_rank_applied == Some(true) {
                 format!("{base_verdict} (ordinal worst-rank)")
             } else {
@@ -605,11 +716,7 @@ fn render_benchmarks_entries_table(md: &mut String, entries: &[PublishedSummary]
                 }
             },
         );
-        let products = if item.products.is_empty() {
-            "Goodfetch Collie, Goodfetch Foxhound".to_owned()
-        } else {
-            item.products.join(", ")
-        };
+        let products = product_list(&item.products);
         let machine = format!("{} ({})", item.host.soft.hardware, item.host.hard.os);
         let convention = format!("`{}`", item.margin_convention.label());
         let report_url = format!(

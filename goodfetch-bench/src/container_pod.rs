@@ -274,6 +274,12 @@ pub enum ContainerPodError {
         /// Host PIDs omitted from accounting.
         omitted: Vec<u32>,
     },
+    /// A pod sample would have double-counted one process or cgroup.
+    #[error("overlapping service accounting for `{service}`")]
+    OverlappingServices {
+        /// Service whose process set overlaps existing accounting.
+        service: String,
+    },
 }
 
 /// Checks whether a container name matches a declared service name (exact match
@@ -950,8 +956,10 @@ fn collect_container_pids_linux(
     // harness's ambient session cgroup (for example rootless podman with systemd delegation).
     if let Some(cg_rel) = &info.cgroup_path {
         let trimmed = cg_rel.trim();
-        let is_shared = self_cg.as_deref().is_some_and(|mine| mine == trimmed);
-        if !trimmed.is_empty() && !is_shared {
+        let dedicated = self_cg.as_deref().is_some_and(|mine| {
+            !Path::new(mine).starts_with(trimmed) && !Path::new(trimmed).starts_with(mine)
+        });
+        if !trimmed.is_empty() && dedicated {
             let cg_dir = Path::new("/sys/fs/cgroup").join(trimmed.trim_start_matches('/'));
             let procs_path = cg_dir.join("cgroup.procs");
             if let Ok(raw) = std::fs::read_to_string(&procs_path) {
@@ -960,9 +968,10 @@ fn collect_container_pids_linux(
                         pids.insert(pid);
                     }
                 }
-                if !pids.is_empty() || info.pid == 0 {
+                if pids.contains(&info.pid) && !pids.contains(&std::process::id()) {
                     return (pids, Some(cg_dir));
                 }
+                pids.clear();
             }
         }
     }
@@ -1239,6 +1248,8 @@ impl PodTelemetryTracker {
         let _ = verify_pod_completeness(&self.declared_services, &observed, &accounted_names)?;
 
         let mut simultaneous_pss_bytes: u64 = 0;
+        let mut charged_pids = BTreeSet::from([std::process::id()]);
+        let mut charged_services = BTreeSet::new();
         for info in workload {
             let matched_spec = self
                 .declared_services
@@ -1249,6 +1260,13 @@ impl PodTelemetryTracker {
             let executable = matched_spec.map(|s| s.executable.clone());
 
             let (sample, proc_cpu) = sample_container_linux(info, role);
+            if !charged_services.insert(service_name.clone())
+                || sample.pids.iter().any(|pid| !charged_pids.insert(*pid))
+            {
+                return Err(ContainerPodError::OverlappingServices {
+                    service: service_name,
+                });
+            }
             simultaneous_pss_bytes = simultaneous_pss_bytes.saturating_add(sample.sum_pss_bytes);
 
             let acc = self
@@ -1258,10 +1276,7 @@ impl PodTelemetryTracker {
                     service_name,
                     role,
                     executable,
-                    image_digest: sample
-                        .image_digest
-                        .clone()
-                        .or_else(|| matched_spec.map(|s| s.image_digest.clone())),
+                    image_digest: sample.image_digest.clone(),
                     peak_sum_pss_bytes: 0,
                     peak_sum_uss_bytes: 0,
                     seen_pids: BTreeSet::new(),
@@ -1298,14 +1313,8 @@ impl PodTelemetryTracker {
 
         self.total_peak_sum_pss_bytes = self.total_peak_sum_pss_bytes.max(simultaneous_pss_bytes);
         self.memory_samples = self.memory_samples.saturating_add(1);
-        if dt_seconds > 0.0 {
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "PSS byte counts convert cleanly to GiB for ram_gb_seconds integration"
-            )]
-            let gib = simultaneous_pss_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-            self.total_ram_gb_seconds += gib * dt_seconds;
-        }
+        self.total_ram_gb_seconds +=
+            crate::platform::accumulate_ram_gb_seconds(simultaneous_pss_bytes, dt_seconds);
         Ok(simultaneous_pss_bytes)
     }
 
@@ -1373,89 +1382,192 @@ impl PodTelemetryTracker {
     }
 }
 
-/// Merges out-of-process container pod resource accounting into the harness's
-/// local client [`ProcessTreeUsage`] so `compare` and `publish` charge the full
-/// client + container pod (primary + every sidecar).
-#[must_use]
-pub fn merge_pod_evidence_into_usage(
-    mut client_usage: ProcessTreeUsage,
-    evidence: &ContainerPodEvidence,
-) -> ProcessTreeUsage {
-    let pod_user = evidence.total_cpu_user_seconds.max(0.0);
-    let pod_sys = evidence.total_cpu_system_seconds.max(0.0);
-    client_usage.cpu = match client_usage.cpu {
-        Metric::Measured(c) => Metric::Measured(CpuUsage {
-            user_seconds: c.user_seconds + pod_user,
-            system_seconds: c.system_seconds + pod_sys,
-        }),
-        Metric::Partial { value: c, reason } => Metric::Partial {
-            value: CpuUsage {
-                user_seconds: c.user_seconds + pod_user,
-                system_seconds: c.system_seconds + pod_sys,
-            },
-            reason,
-        },
-        _ => Metric::Measured(CpuUsage {
-            user_seconds: pod_user,
-            system_seconds: pod_sys,
-        }),
-    };
-
-    let pod_pss = evidence.total_peak_sum_pss_bytes;
-    let pod_unique_bytes: u64 = evidence
-        .per_container
-        .values()
-        .fold(0u64, |acc, c| acc.saturating_add(c.peak_sum_uss_bytes));
-    client_usage.peak_memory_bytes = match client_usage.peak_memory_bytes {
-        Metric::Measured(v) => Metric::Measured(v.saturating_add(pod_pss)),
-        Metric::Partial { value, reason } => Metric::Partial {
-            value: value.saturating_add(pod_pss),
-            reason,
-        },
-        _ => Metric::Measured(pod_pss),
-    };
-    client_usage.memory_sample = MemorySample {
-        sum_pss_bytes: match client_usage.memory_sample.sum_pss_bytes {
-            Metric::Measured(v) => Metric::Measured(v.saturating_add(pod_pss)),
-            Metric::Partial { value, reason } => Metric::Partial {
-                value: value.saturating_add(pod_pss),
-                reason,
-            },
-            _ => Metric::Measured(pod_pss),
-        },
-        sum_uss_bytes: match client_usage.memory_sample.sum_uss_bytes {
-            Metric::Measured(v) => Metric::Measured(v.saturating_add(pod_unique_bytes)),
-            Metric::Partial { value, reason } => Metric::Partial {
-                value: value.saturating_add(pod_unique_bytes),
-                reason,
-            },
-            _ => Metric::Measured(pod_unique_bytes),
-        },
-        ..client_usage.memory_sample
-    };
-    client_usage.ram_gb_seconds = match client_usage.ram_gb_seconds {
-        Metric::Measured(v) => Metric::Measured(v + evidence.total_ram_gb_seconds.max(0.0)),
-        Metric::Partial { value, reason } => Metric::Partial {
-            value: value + evidence.total_ram_gb_seconds.max(0.0),
-            reason,
-        },
-        _ => Metric::Measured(evidence.total_ram_gb_seconds.max(0.0)),
-    };
-    client_usage.processes_observed = client_usage
-        .processes_observed
-        .saturating_add(evidence.total_processes_observed);
-    client_usage.memory_samples = client_usage
-        .memory_samples
-        .saturating_add(evidence.memory_samples);
-    client_usage
+fn partial<T>(metric: Metric<T>, detail: &str) -> Metric<T> {
+    match metric {
+        Metric::Measured(value) => Metric::partial(value, detail),
+        Metric::Partial { value, reason } => Metric::partial(value, format!("{reason}. {detail}")),
+        unavailable => unavailable,
+    }
 }
 
-/// Validates container pod telemetry evidence emitted by an adapter against its
-/// declared `[container]` scaffold manifest. Returns a list of violations (empty when valid).
+fn partial_usage(mut client: ProcessTreeUsage, window: &str, peak: &str) -> ProcessTreeUsage {
+    client.cpu = partial(client.cpu, window);
+    client.ram_gb_seconds = partial(client.ram_gb_seconds, window);
+    client.peak_memory_bytes = partial(client.peak_memory_bytes, peak);
+    let sample = client.memory_sample;
+    let local = "client only, excludes external pod";
+    client.memory_sample = MemorySample {
+        sum_pss_bytes: partial(sample.sum_pss_bytes, peak),
+        sum_uss_bytes: partial(sample.sum_uss_bytes, peak),
+        rss_anon_bytes: partial(sample.rss_anon_bytes, local),
+        cgroup_working_set_bytes: partial(sample.cgroup_working_set_bytes, local),
+        cgroup_peak_bytes: partial(sample.cgroup_peak_bytes, local),
+        phys_footprint_bytes: partial(sample.phys_footprint_bytes, local),
+        private_working_set_bytes: partial(sample.private_working_set_bytes, local),
+        max_rss_bytes: partial(sample.max_rss_bytes, local),
+        idle_memory_bytes: partial(sample.idle_memory_bytes, local),
+    };
+    client
+}
+
+/// A failed or malformed pod reply cannot turn client-only counters into total costs.
+pub(crate) fn mark_unobserved_pod_usage(client: ProcessTreeUsage) -> ProcessTreeUsage {
+    let detail = "client only, missing external pod telemetry";
+    partial_usage(client, detail, detail)
+}
+
+/// Combine additive diagnostics while preserving missing and denied tags. The
+/// pod collector observes service work after readiness and before teardown.
+/// Neither collector proves a shared interval or disjoint process trees, so
+/// these estimates must not enter full-cost rankings. A sum of independent
+/// maxima is an upper bound on the observed peaks, never a simultaneous peak.
+#[must_use]
+pub fn merge_pod_evidence_into_usage(
+    mut client: ProcessTreeUsage,
+    evidence: &ContainerPodEvidence,
+) -> ProcessTreeUsage {
+    if !valid_counter(evidence.total_cpu_user_seconds)
+        || !valid_counter(evidence.total_cpu_system_seconds)
+        || !valid_counter(evidence.total_ram_gb_seconds)
+    {
+        return mark_unobserved_pod_usage(client);
+    }
+    client.cpu = client.cpu.map(|cpu| CpuUsage {
+        user_seconds: cpu.user_seconds + evidence.total_cpu_user_seconds,
+        system_seconds: cpu.system_seconds + evidence.total_cpu_system_seconds,
+    });
+    client.ram_gb_seconds = client
+        .ram_gb_seconds
+        .map(|gb_seconds| gb_seconds + evidence.total_ram_gb_seconds);
+    let add_pss = |bytes: u64| bytes.saturating_add(evidence.total_peak_sum_pss_bytes);
+    client.peak_memory_bytes = client.peak_memory_bytes.map(add_pss);
+    client.memory_sample.sum_pss_bytes = client.memory_sample.sum_pss_bytes.map(add_pss);
+    client.memory_sample.sum_uss_bytes = client.memory_sample.sum_uss_bytes.map(|bytes| {
+        evidence
+            .per_container
+            .values()
+            .fold(bytes, |sum, svc| sum.saturating_add(svc.peak_sum_uss_bytes))
+    });
+    client.processes_observed = client
+        .processes_observed
+        .saturating_add(evidence.total_processes_observed);
+    // Each sampler retains its own count. There are no additional joint samples.
+    partial_usage(
+        client,
+        "pod window excludes setup and teardown, process-tree disjointness unverified",
+        "upper bound from independently sampled client and service peaks",
+    )
+}
+
+fn valid_counter(value: f64) -> bool {
+    value.is_finite() && value >= 0.0
+}
+
+fn valid_digest(digest: &str) -> bool {
+    digest.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64
+            && hex.bytes().all(|b| b.is_ascii_hexdigit())
+            && hex.bytes().any(|b| b != b'0')
+    })
+}
+
+fn same_cpu(left: f64, right: f64) -> bool {
+    valid_counter(left) && valid_counter(right) && (left - right).abs() <= 1e-9 * left.max(1.0)
+}
+
+fn validate_services(
+    manifest: &ContainerScaffoldManifest,
+    evidence: &ContainerPodEvidence,
+    scenario: &str,
+    violations: &mut Vec<String>,
+) {
+    let names = evidence
+        .accounted_containers
+        .iter()
+        .collect::<BTreeSet<_>>();
+    if names.len() != evidence.accounted_containers.len()
+        || !names.into_iter().eq(evidence.per_container.keys())
+    {
+        violations.push("duplicate or inconsistent container accounting".to_owned());
+    }
+    for svc in &manifest.services {
+        let renderer = svc.name == "playwright-service" && !svc.required;
+        let present = evidence.per_container.contains_key(&svc.name);
+        if !present && (svc.required || renderer && scenario == "rendered") {
+            violations.push(format!("missing required pod service `{}`", svc.name));
+        }
+        if renderer && scenario != "rendered" && present {
+            violations.push("browser service active during HTTP-only work".to_owned());
+        }
+    }
+
+    let mut total_user = 0.0;
+    let mut total_system = 0.0;
+    let mut n_processes = 0_u32;
+    let mut sum_peaks = 0_u64;
+    for (name, summary) in &evidence.per_container {
+        let Some(svc) = manifest.services.iter().find(|s| s.name == *name) else {
+            violations.push(format!("undeclared pod service `{name}`"));
+            continue;
+        };
+        if summary.name != *name
+            || summary.role != svc.role
+            || summary.executable.as_deref() != Some(&svc.executable)
+            || summary.image_digest.as_deref() != Some(&svc.image_digest)
+            || !valid_digest(&svc.image_digest)
+        {
+            violations.push(format!(
+                "pod service `{name}` has inconsistent identity or image"
+            ));
+        }
+        if summary.peak_sum_pss_bytes == 0
+            || summary.peak_sum_pss_bytes > evidence.total_peak_sum_pss_bytes
+            || summary.processes_observed == 0
+        {
+            violations.push(format!(
+                "pod service `{name}` has incomplete process accounting"
+            ));
+        }
+        if !valid_counter(summary.cpu_user_seconds)
+            || !valid_counter(summary.cpu_system_seconds)
+            || !same_cpu(
+                summary.cpu_total_seconds,
+                summary.cpu_user_seconds + summary.cpu_system_seconds,
+            )
+        {
+            violations.push(format!("pod service `{name}` has invalid CPU accounting"));
+        }
+        total_user += summary.cpu_user_seconds;
+        total_system += summary.cpu_system_seconds;
+        n_processes = n_processes.saturating_add(summary.processes_observed);
+        sum_peaks = sum_peaks.saturating_add(summary.peak_sum_pss_bytes);
+    }
+    if n_processes == 0 || n_processes != evidence.total_processes_observed {
+        violations.push("pod process totals disagree or overlap".to_owned());
+    }
+    if !same_cpu(total_user, evidence.total_cpu_user_seconds)
+        || !same_cpu(total_system, evidence.total_cpu_system_seconds)
+        || !same_cpu(total_user + total_system, evidence.total_cpu_total_seconds)
+    {
+        violations.push("pod CPU totals disagree with service accounting".to_owned());
+    }
+    if evidence.memory_samples < 2
+        || evidence.total_peak_sum_pss_bytes == 0
+        || evidence.total_peak_sum_pss_bytes > sum_peaks
+    {
+        violations.push("incomplete or inconsistent pod PSS samples".to_owned());
+    }
+    if !valid_counter(evidence.total_ram_gb_seconds) || evidence.total_ram_gb_seconds == 0.0 {
+        violations.push("pod RAM integral is missing or invalid".to_owned());
+    }
+}
+
+/// Validates pod identity, membership and counter consistency for the requested scenario.
 #[must_use]
 pub fn validate_container_pod_evidence(
     manifest: &ContainerScaffoldManifest,
     evidence: &ContainerPodEvidence,
+    scenario: &str,
 ) -> Vec<String> {
     let mut violations = Vec::new();
     if evidence.deployment_shape != manifest.deployment_shape {
@@ -1470,12 +1582,7 @@ pub fn validate_container_pod_evidence(
             manifest.executable, evidence.executable
         ));
     }
-    if evidence.image_digest.trim().is_empty() || !evidence.image_digest.starts_with("sha256:") {
-        violations.push(format!(
-            "container pod image_digest `{}` must be a sha256 digest",
-            evidence.image_digest
-        ));
-    } else if manifest.containerfile.is_none() && evidence.image_digest != manifest.image_digest {
+    if !valid_digest(&evidence.image_digest) || evidence.image_digest != manifest.image_digest {
         violations.push(format!(
             "container pod image_digest mismatch: manifest pins `{}`, adapter ran `{}`",
             manifest.image_digest, evidence.image_digest
@@ -1493,37 +1600,7 @@ pub fn validate_container_pod_evidence(
             evidence.omitted_children.join(", ")
         ));
     }
-    for svc in manifest.services.iter().filter(|s| s.required) {
-        match evidence.per_container.get(&svc.name) {
-            None => violations.push(format!(
-                "container pod evidence missing required service `{}` in per_container accounting",
-                svc.name
-            )),
-            Some(summary) => {
-                if summary.peak_sum_pss_bytes == 0 {
-                    violations.push(format!(
-                        "container pod service `{}` reported zero sum(PSS) bytes",
-                        svc.name
-                    ));
-                }
-                if summary.cpu_total_seconds < 0.0 || !summary.cpu_total_seconds.is_finite() {
-                    violations.push(format!(
-                        "container pod service `{}` reported invalid monotonic CPU time: {}",
-                        svc.name, summary.cpu_total_seconds
-                    ));
-                }
-            }
-        }
-    }
-    if evidence.total_peak_sum_pss_bytes == 0 {
-        violations.push("container pod reported zero total_peak_sum_pss_bytes".to_owned());
-    }
-    if evidence.total_cpu_total_seconds < 0.0 || !evidence.total_cpu_total_seconds.is_finite() {
-        violations.push(format!(
-            "container pod reported invalid total_cpu_total_seconds: {}",
-            evidence.total_cpu_total_seconds
-        ));
-    }
+    validate_services(manifest, evidence, scenario, &mut violations);
     if evidence.surviving_containers > 0 {
         violations.push(format!(
             "container pod reported {} surviving container(s) after teardown",
@@ -1568,7 +1645,7 @@ pub(crate) mod tests {
             parse_proc_stat_cpu_and_starttime(stat, 250.0).expect("CPU sample");
 
         assert!((user - 0.5).abs() < f64::EPSILON);
-        assert!((system - 1.5).abs() < f64::EPSILON);
+        assert!((system - 1.0).abs() < f64::EPSILON);
         assert_eq!(started, 789);
     }
 
@@ -1609,8 +1686,8 @@ Private_Dirty:      1024 kB
         let proc_line = "1234 (firecrawl (local)) S 1 1 1 0 -1 4194304 0 0 0 0 150 50 25 10 20 0 1 0 987654 0 0";
         let (pu, ps, boot_ticks) =
             parse_proc_stat_cpu_and_starttime(proc_line, 100.0).expect("parse proc stat");
-        assert!((pu - 1.75).abs() < 1e-9);
-        assert!((ps - 0.60).abs() < 1e-9);
+        assert!((pu - 1.50).abs() < 1e-9);
+        assert!((ps - 0.50).abs() < 1e-9);
         assert_eq!(boot_ticks, 987_654);
     }
 
@@ -1686,29 +1763,12 @@ Private_Dirty:      1024 kB
         assert!(verify_no_omitted_pid_children(&observed, &observed).is_ok());
     }
 
-    #[test]
-    fn merge_pod_evidence_adds_pod_pss_and_cpu_to_client_usage() {
-        let client = ProcessTreeUsage {
-            cpu: Metric::Measured(CpuUsage {
-                user_seconds: 0.1,
-                system_seconds: 0.05,
-            }),
-            peak_memory_bytes: Metric::Measured(10_000_000),
-            ram_gb_seconds: Metric::Measured(0.01),
-            memory_samples: 2,
-            memory_sample: MemorySample {
-                sum_pss_bytes: Metric::Measured(10_000_000),
-                sum_uss_bytes: Metric::Measured(8_000_000),
-                ..MemorySample::not_applicable()
-            },
-            processes_observed: 1,
-            wall_seconds: 1.0,
-        };
-        let evidence = ContainerPodEvidence {
+    fn sample_evidence() -> ContainerPodEvidence {
+        ContainerPodEvidence {
             deployment_shape: "self-hosted-multi-service-pod".to_owned(),
             pod_name: "pod-1".to_owned(),
             executable: "node".to_owned(),
-            image_digest: format!("sha256:{}", "a".repeat(64)),
+            image_digest: format!("sha256:{}", "1".repeat(64)),
             effective_options: BTreeMap::new(),
             unavailable_hosted_features: Vec::new(),
             accounted_containers: vec!["api".to_owned(), "redis".to_owned()],
@@ -1721,7 +1781,7 @@ Private_Dirty:      1024 kB
                         name: "api".to_owned(),
                         role: ContainerServiceRole::Primary,
                         executable: Some("node".to_owned()),
-                        image_digest: None,
+                        image_digest: Some(format!("sha256:{}", "1".repeat(64))),
                         peak_sum_pss_bytes: 50_000_000,
                         peak_sum_uss_bytes: 40_000_000,
                         cpu_user_seconds: 0.5,
@@ -1737,7 +1797,7 @@ Private_Dirty:      1024 kB
                         name: "redis".to_owned(),
                         role: ContainerServiceRole::Sidecar,
                         executable: Some("redis-server".to_owned()),
-                        image_digest: None,
+                        image_digest: Some(format!("sha256:{}", "1".repeat(64))),
                         peak_sum_pss_bytes: 20_000_000,
                         peak_sum_uss_bytes: 18_000_000,
                         cpu_user_seconds: 0.2,
@@ -1756,8 +1816,164 @@ Private_Dirty:      1024 kB
             total_processes_observed: 3,
             memory_samples: 4,
             surviving_containers: 0,
+        }
+    }
+
+    #[test]
+    fn pod_image_and_accounting_require_observed_matching_services() {
+        let services = sample_services();
+        let mut evidence = sample_evidence();
+        let manifest = ContainerScaffoldManifest {
+            deployment_shape: evidence.deployment_shape.clone(),
+            distinct_from: Vec::new(),
+            executable: evidence.executable.clone(),
+            image: services[0].image.clone(),
+            image_digest: services[0].image_digest.clone(),
+            containerfile: Some("Containerfile".to_owned()),
+            services,
+            effective_options: BTreeMap::new(),
+            unavailable_hosted_features: Vec::new(),
         };
+        assert_eq!(
+            validate_container_pod_evidence(&manifest, &evidence, "raw"),
+            Vec::<String>::new()
+        );
+        for invalid in [
+            "sha256:abc".to_owned(),
+            format!("sha256:{}", "0".repeat(64)),
+            format!("sha256:{}", "b".repeat(64)),
+        ] {
+            evidence.image_digest = invalid;
+            assert!(
+                validate_container_pod_evidence(&manifest, &evidence, "raw")
+                    .iter()
+                    .any(|issue| issue.contains("image_digest mismatch"))
+            );
+        }
+        let mut partial = sample_evidence();
+        partial
+            .per_container
+            .get_mut("redis")
+            .expect("service")
+            .image_digest = None;
+        assert_eq!(
+            validate_container_pod_evidence(&manifest, &partial, "raw"),
+            ["pod service `redis` has inconsistent identity or image"]
+        );
+        let mut duplicate = sample_evidence();
+        duplicate.accounted_containers.push("redis".to_owned());
+        assert_eq!(
+            validate_container_pod_evidence(&manifest, &duplicate, "raw"),
+            ["duplicate or inconsistent container accounting"]
+        );
+        let mut invalid = sample_evidence();
+        invalid.total_cpu_user_seconds = -1.0;
+        invalid.total_ram_gb_seconds = f64::NAN;
+        invalid.memory_samples = 0;
+        assert!(validate_container_pod_evidence(&manifest, &invalid, "raw").len() >= 3);
+    }
+
+    #[test]
+    fn browser_sidecar_is_required_for_rendering_and_forbidden_for_http() {
+        let mut services = sample_services();
+        let browser = "playwright-service";
+        services[1].name = browser.to_owned();
+        services[1].required = false;
+        let mut evidence = sample_evidence();
+        let manifest = ContainerScaffoldManifest {
+            deployment_shape: evidence.deployment_shape.clone(),
+            distinct_from: Vec::new(),
+            executable: evidence.executable.clone(),
+            image: services[0].image.clone(),
+            image_digest: services[0].image_digest.clone(),
+            containerfile: None,
+            services,
+            effective_options: BTreeMap::new(),
+            unavailable_hosted_features: Vec::new(),
+        };
+        let mut renderer = evidence.per_container.remove("redis").expect("service");
+        renderer.name = browser.to_owned();
+        evidence.per_container.insert(browser.to_owned(), renderer);
+        evidence.accounted_containers[1] = browser.to_owned();
+        assert_eq!(
+            validate_container_pod_evidence(&manifest, &evidence, "rendered"),
+            Vec::<String>::new()
+        );
+        for scenario in ["raw", "polite", "extraction"] {
+            assert_eq!(
+                validate_container_pod_evidence(&manifest, &evidence, scenario),
+                ["browser service active during HTTP-only work"]
+            );
+        }
+        evidence.per_container.remove(browser);
+        evidence.accounted_containers.pop();
+        evidence.total_processes_observed = 2;
+        evidence.total_peak_sum_pss_bytes = 50_000_000;
+        evidence.total_cpu_user_seconds = 0.5;
+        evidence.total_cpu_system_seconds = 0.1;
+        evidence.total_cpu_total_seconds = 0.6;
+        assert_eq!(
+            validate_container_pod_evidence(&manifest, &evidence, "raw"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            validate_container_pod_evidence(&manifest, &evidence, "rendered"),
+            ["missing required pod service `playwright-service`"]
+        );
+    }
+
+    #[test]
+    fn merge_pod_evidence_adds_pod_pss_and_cpu_to_client_usage() {
+        let client = ProcessTreeUsage {
+            cpu: Metric::Measured(CpuUsage {
+                user_seconds: 0.1,
+                system_seconds: 0.05,
+            }),
+            peak_memory_bytes: Metric::Measured(10_000_000),
+            ram_gb_seconds: Metric::Measured(0.01),
+            memory_samples: 2,
+            memory_sample: MemorySample {
+                sum_pss_bytes: Metric::Measured(10_000_000),
+                sum_uss_bytes: Metric::Measured(8_000_000),
+                ..MemorySample::not_applicable()
+            },
+            processes_observed: 1,
+            wall_seconds: 1.0,
+        };
+        let evidence = sample_evidence();
+        let unavailable = merge_pod_evidence_into_usage(
+            ProcessTreeUsage {
+                cpu: Metric::Denied,
+                ram_gb_seconds: Metric::Unsupported,
+                peak_memory_bytes: Metric::Denied,
+                memory_sample: MemorySample::not_applicable(),
+                ..client.clone()
+            },
+            &evidence,
+        );
+        assert_eq!(unavailable.cpu, Metric::Denied);
+        assert_eq!(unavailable.ram_gb_seconds, Metric::Unsupported);
+        assert_eq!(unavailable.peak_memory_bytes, Metric::Denied);
+        assert_eq!(
+            unavailable.memory_sample.sum_pss_bytes,
+            Metric::NotApplicable
+        );
+        let incomplete = mark_unobserved_pod_usage(client.clone());
+        assert!(matches!(incomplete.cpu, Metric::Partial { .. }));
+        assert!(matches!(incomplete.ram_gb_seconds, Metric::Partial { .. }));
+        assert!(matches!(
+            incomplete.peak_memory_bytes,
+            Metric::Partial { .. }
+        ));
+        assert!((incomplete.wall_seconds - client.wall_seconds).abs() < f64::EPSILON);
         let merged = merge_pod_evidence_into_usage(client, &evidence);
+        // Sampling starts at service readiness. Independent peaks are only upper bounds.
+        assert!(!merged.cpu.is_measured());
+        assert!(!merged.ram_gb_seconds.is_measured());
+        assert!(!merged.peak_memory_bytes.is_measured());
+        assert!(!merged.memory_sample.sum_pss_bytes.is_measured());
+        assert!(!merged.memory_sample.sum_uss_bytes.is_measured());
+        assert_eq!(merged.memory_samples, 2);
         assert_eq!(merged.peak_memory_bytes.copied_value(), Some(80_000_000));
         assert_eq!(
             merged.memory_sample.sum_pss_bytes.copied_value(),

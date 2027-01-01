@@ -26,13 +26,15 @@ allocator = "v8"
 row_class = "main"
 pgo = "none"
 symbol_ordering = false
-notes = "Crawlee JS 3.18.2 CheerioCrawler / PlaywrightCrawler peak matched profile."
+notes = "Crawlee JS 3.18.2 CheerioCrawler with in-memory storage, fixed concurrency and no retries."
 
 [scenarios.raw]
 supported = true
 guarantees = ["no-browser-on-http"]
 
 [scenarios.polite]
+# Crawlee checks the in-flight per-origin robots policy before navigation.
+# The HTTP client and policy fetches both use the same Proving ground DNS route.
 supported = true
 guarantees = ["respects-robots-txt", "no-browser-on-http"]
 

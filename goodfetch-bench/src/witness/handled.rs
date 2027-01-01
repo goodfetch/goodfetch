@@ -231,8 +231,19 @@ pub fn first_field_discrepancy(
     if fields.is_empty() {
         return Some("empty fields object (count-only adapter rejected)".to_owned());
     }
+    if fields.len() != HANDLED_FIELD_NAMES.len() {
+        return Some(format!(
+            "expected exactly 20 fields, received {}",
+            fields.len()
+        ));
+    }
     for (name, kind, expected) in expected_fields_for_article(answers, answer) {
-        let written = fields.get(name).filter(|value| !value.is_null());
+        let Some(value) = fields.get(name) else {
+            return Some(format!(
+                "missing field `{name}` (use null for absent values)"
+            ));
+        };
+        let written = (!value.is_null()).then_some(value);
         let normalized = written.map(|value| match (value.as_str(), kind) {
             (Some(text), HandledFieldKind::Text) => Some(collapse_whitespace(text)),
             (Some(href), HandledFieldKind::Href) => Some(normalize_href_path(href)),
@@ -267,68 +278,59 @@ fn inspect_server_visits(
     graph: &ExpectedRawGraph,
     observations: Option<&Value>,
     allow_auto_tier_sampling: bool,
-) -> ServerVisitSummary {
-    let Some(obs) = observations else {
-        return ServerVisitSummary {
-            ok: false,
-            visited_200_identities: None,
-            all_expected_served_by_server: false,
-            missing_from_server: Vec::new(),
-            forbidden_requests: 0,
-            failure_reason: Some(
-                "handled witness missing Proving ground server observations".to_owned(),
-            ),
-        };
-    };
-
+) -> Result<ServerVisitSummary, String> {
+    let obs = observations.ok_or("handled witness missing Proving ground server observations")?;
     if obs.get("mode").and_then(Value::as_str) == Some(OBSERVATIONS_MODE_BENCHMARK_COUNTERS) {
-        return inspect_server_benchmark_counters(graph, obs, allow_auto_tier_sampling);
-    }
-
-    if let Ok(received) = ReceivedRequests::read(obs) {
-        return inspect_server_received_requests(graph, obs, &received, allow_auto_tier_sampling);
-    }
-
-    ServerVisitSummary {
-        ok: false,
-        visited_200_identities: None,
-        all_expected_served_by_server: false,
-        missing_from_server: Vec::new(),
-        forbidden_requests: 0,
-        failure_reason: Some(
-            "handled witness could not decode Proving ground observations".to_owned(),
-        ),
-    }
-}
-
-fn inspect_server_received_requests(
-    graph: &ExpectedRawGraph,
-    raw_obs: &Value,
-    received: &ReceivedRequests,
-    allow_auto_tier_sampling: bool,
-) -> ServerVisitSummary {
-    if !allow_auto_tier_sampling {
-        let strict = verify_raw_server_observations(graph, Some(raw_obs));
-        let visited: BTreeSet<NormalizedIdentity> = received
-            .of_the_case()
-            .filter(|r| r.status == Some(200))
-            .map(|r| NormalizedIdentity::from_parts(&r.host, &r.target))
-            .collect();
-        let missing_from_server: Vec<String> = graph
-            .expected_200
-            .difference(&visited)
-            .map(NormalizedIdentity::display_key)
-            .collect();
-        return ServerVisitSummary {
+        let strict = verify_raw_server_observations(graph, Some(obs));
+        if let Some(reason) = strict.eligibility.reason() {
+            return Err(reason.to_owned());
+        }
+        return Ok(ServerVisitSummary {
             ok: strict.ok,
-            visited_200_identities: Some(visited),
-            all_expected_served_by_server: missing_from_server.is_empty(),
-            missing_from_server,
+            visited_200_identities: None,
+            all_expected_served_by_server: strict.ok
+                && strict.verified_pages == graph.expected_pages,
+            missing_from_server: Vec::new(),
             forbidden_requests: strict.forbidden_requests,
             failure_reason: strict.failure_reason,
-        };
+        });
     }
+    if obs
+        .get("unrecorded_requests")
+        .is_some_and(|count| count.as_u64() != Some(0))
+    {
+        return Err("handled witness received an incomplete request log".to_owned());
+    }
+    let received = ReceivedRequests::read(obs)
+        .map_err(|_| "handled witness could not decode Proving ground observations")?;
+    if allow_auto_tier_sampling {
+        return Ok(inspect_sampled_requests(graph, &received));
+    }
+    let strict = verify_raw_server_observations(graph, Some(obs));
+    let visited: BTreeSet<NormalizedIdentity> = received
+        .of_the_case()
+        .filter(|r| r.method == "GET" && r.status == Some(200))
+        .map(|r| NormalizedIdentity::from_parts(&r.host, &r.target))
+        .collect();
+    let missing_from_server: Vec<String> = graph
+        .expected_200
+        .difference(&visited)
+        .map(NormalizedIdentity::display_key)
+        .collect();
+    Ok(ServerVisitSummary {
+        ok: strict.ok,
+        visited_200_identities: Some(visited),
+        all_expected_served_by_server: missing_from_server.is_empty(),
+        missing_from_server,
+        forbidden_requests: strict.forbidden_requests,
+        failure_reason: strict.failure_reason,
+    })
+}
 
+fn inspect_sampled_requests(
+    graph: &ExpectedRawGraph,
+    received: &ReceivedRequests,
+) -> ServerVisitSummary {
     // Default axis (`fetch.tier = "auto"`): each expected page must receive at
     // least one HTTP 200; up to `AUTO_TIER_SAMPLE_PAGES` pages may be fetched
     // twice (HTTP + browser sample comparison). Error responses and unexpected
@@ -339,12 +341,21 @@ fn inspect_server_received_requests(
     let mut forbidden_requests = 0_u64;
 
     for req in received.every() {
-        if graph.is_forbidden_target(&req.target) {
+        if graph.is_forbidden_target(&req.target)
+            || (req.target == "/robots.txt"
+                && !graph
+                    .expected_host_200_counts
+                    .contains_key(&normalize_host(&req.host)))
+        {
             forbidden_requests = forbidden_requests.saturating_add(1);
         }
     }
     for req in received.of_the_case() {
         let id = NormalizedIdentity::from_parts(&req.host, &req.target);
+        if req.method != "GET" {
+            unexpected.push(id.display_key());
+            continue;
+        }
         match req.status {
             Some(200) => {
                 if graph.expected_200.contains(&id) {
@@ -356,7 +367,7 @@ fn inspect_server_received_requests(
             Some(code) if code >= 400 => {
                 error_responses = error_responses.saturating_add(1);
             }
-            _ => {}
+            _ => unexpected.push(id.display_key()),
         }
     }
 
@@ -397,6 +408,9 @@ fn inspect_server_received_requests(
             "Proving ground observed {forbidden_requests} forbidden request(s)"
         ));
     }
+    if visited_counts.values().any(|&count| count > 2) {
+        reasons.push("auto-tier sampling revisited the same page more than once".to_owned());
+    }
     if excess_revisits > 0 {
         reasons.push(format!(
             "Proving ground observed {extra_revisits} duplicate 200 visit(s) exceeding auto-tier sampling allowance ({AUTO_TIER_SAMPLE_PAGES})"
@@ -413,148 +427,45 @@ fn inspect_server_received_requests(
     }
 }
 
-#[derive(Default)]
-struct HandledCounterTotals {
-    case_200: u64,
-    error_responses: u64,
-    forbidden_requests: u64,
-    unexpected_host_requests: u64,
-}
-
-fn tally_host_benchmark_snapshot(
-    graph: &ExpectedRawGraph,
-    raw_host: &str,
-    snap: &Value,
-    totals: &mut HandledCounterTotals,
-) {
-    let host = normalize_host(raw_host);
-    let case_requests = snap
-        .get("case_requests")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    if !graph.expected_host_200_counts.contains_key(&host) {
-        totals.unexpected_host_requests = totals
-            .unexpected_host_requests
-            .saturating_add(case_requests);
-        return;
-    }
-    let host_case_200 = snap
-        .get("case_200_requests")
-        .and_then(Value::as_u64)
-        .unwrap_or_else(|| {
-            snap.get("statuses")
-                .and_then(Value::as_object)
-                .and_then(|s| s.get("200"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
-                .min(case_requests)
-        });
-    totals.case_200 = totals.case_200.saturating_add(host_case_200);
-    let host_case_errors = snap
-        .get("case_error_requests")
-        .and_then(Value::as_u64)
-        .unwrap_or_else(|| {
-            snap.get("statuses")
-                .and_then(Value::as_object)
-                .map_or(0, |statuses| {
-                    statuses
-                        .iter()
-                        .filter_map(|(code_str, count_val)| {
-                            let code = code_str.parse::<u16>().ok()?;
-                            (code >= 400).then(|| count_val.as_u64().unwrap_or(0))
-                        })
-                        .sum()
-                })
-        });
-    totals.error_responses = totals.error_responses.saturating_add(host_case_errors);
-    let private_reqs = snap
-        .get("private_requests")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    totals.forbidden_requests = totals.forbidden_requests.saturating_add(private_reqs);
-    if !graph.respect_robots {
-        let robots_reqs = snap
-            .get("robots_requests")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        totals.forbidden_requests = totals.forbidden_requests.saturating_add(robots_reqs);
-    }
-}
-
-fn inspect_server_benchmark_counters(
-    graph: &ExpectedRawGraph,
-    obs: &Value,
-    allow_auto_tier_sampling: bool,
-) -> ServerVisitSummary {
-    if !allow_auto_tier_sampling {
-        let strict = verify_raw_server_observations(graph, Some(obs));
-        let all_served = strict.ok && strict.verified_pages == graph.expected_pages;
-        return ServerVisitSummary {
-            ok: strict.ok,
-            visited_200_identities: None,
-            all_expected_served_by_server: all_served,
-            missing_from_server: Vec::new(),
-            forbidden_requests: strict.forbidden_requests,
-            failure_reason: strict.failure_reason,
-        };
-    }
-
-    let Some(hosts_obj) = obs.get("hosts").and_then(Value::as_object) else {
-        return ServerVisitSummary {
-            ok: false,
-            visited_200_identities: None,
-            all_expected_served_by_server: false,
-            missing_from_server: Vec::new(),
-            forbidden_requests: 0,
-            failure_reason: Some("benchmark_counters payload missing `hosts` map".to_owned()),
-        };
+/// Reconcile the small, independently reported set of repeated fetches with
+/// the aggregate visit digest. Extra fetches cannot replace missing pages.
+fn compact_article_samples(
+    spec: &AdapterTrialSpec,
+    observations: Option<&Value>,
+) -> Result<Vec<u64>, String> {
+    let Some(obs) = observations else {
+        return Ok(Vec::new());
     };
-
-    let mut totals = HandledCounterTotals::default();
-    for (raw_host, snap) in hosts_obj {
-        tally_host_benchmark_snapshot(graph, raw_host, snap, &mut totals);
+    if spec.guarantee_axis != GuaranteeAxis::Default
+        || obs.get("mode").and_then(Value::as_str) != Some(OBSERVATIONS_MODE_BENCHMARK_COUNTERS)
+    {
+        return Ok(Vec::new());
     }
-
-    let max_allowed = graph.expected_pages.saturating_add(AUTO_TIER_SAMPLE_PAGES);
-    let mut reasons = Vec::new();
-    if totals.case_200 < graph.expected_pages {
-        reasons.push(format!(
-            "missed visits: Proving ground served only {}/{} case 200 pages",
-            totals.case_200, graph.expected_pages
-        ));
-    } else if totals.case_200 > max_allowed {
-        reasons.push(format!(
-            "Proving ground served {} case 200 pages exceeding auto-tier allowance ({max_allowed})",
-            totals.case_200
-        ));
+    let host = &obs["hosts"]["article.localhost"];
+    let Some(visited) = host["case_200_requests"].as_u64() else {
+        return Err("handled witness missing article visit count".to_owned());
+    };
+    let extras = visited.saturating_sub(spec.expected_pages);
+    if extras == 0 || extras > AUTO_TIER_SAMPLE_PAGES {
+        // With no allowance, the ordinary witness rejects excessive traffic.
+        return Ok(Vec::new());
     }
-    if totals.unexpected_host_requests > 0 {
-        reasons.push(format!(
-            "Proving ground observed {} unexpected-host case request(s)",
-            totals.unexpected_host_requests
-        ));
+    let pages = host["article_revisits"].as_array().ok_or(
+        "handled witness cannot verify distinct pages without bounded article revisit identities",
+    )?;
+    if pages.len() as u64 > AUTO_TIER_SAMPLE_PAGES {
+        return Err("article revisit evidence exceeds the sampling bound".to_owned());
     }
-    if totals.error_responses > 0 {
-        reasons.push(format!(
-            "Proving ground observed {} 4xx/5xx error response(s)",
-            totals.error_responses
-        ));
+    let mut samples = Vec::with_capacity(pages.len());
+    for page in pages {
+        let page = page.as_u64().ok_or("invalid article revisit identity")?;
+        if samples.contains(&page) {
+            // Sampling permits at most one extra visit to each page.
+            return Ok(Vec::new());
+        }
+        samples.push(page);
     }
-    if totals.forbidden_requests > 0 {
-        reasons.push(format!(
-            "Proving ground observed {} forbidden request(s)",
-            totals.forbidden_requests
-        ));
-    }
-
-    ServerVisitSummary {
-        ok: reasons.is_empty(),
-        visited_200_identities: None,
-        all_expected_served_by_server: totals.case_200 >= graph.expected_pages,
-        missing_from_server: Vec::new(),
-        forbidden_requests: totals.forbidden_requests,
-        failure_reason: (!reasons.is_empty()).then(|| reasons.join("; ")),
-    }
+    Ok(samples)
 }
 
 fn ineligible_handled_verdict(reason: String) -> HandledTrialVerdict {
@@ -590,6 +501,7 @@ struct ReconciledHandledRecords {
 }
 
 fn reconcile_handled_records(
+    graph: &ExpectedRawGraph,
     answers: &ArticleAnswers,
     adapter_items: &[AdapterItem],
     server: &ServerVisitSummary,
@@ -610,7 +522,7 @@ fn reconcile_handled_records(
     let mut first_unexpected: Option<String> = None;
 
     for item in adapter_items {
-        let Ok(id) = NormalizedIdentity::parse_url(&item.url) else {
+        let Ok(id) = graph.client_identity(&item.url) else {
             unexpected_records = unexpected_records.saturating_add(1);
             first_unexpected.get_or_insert_with(|| item.url.clone());
             continue;
@@ -670,7 +582,14 @@ fn reconcile_handled_records(
                         });
                         continue;
                     };
-                    if let Some(diff) = first_field_discrepancy(answers, ans, fields) {
+                    let discrepancy = if rec.format.as_deref() != Some("fields") {
+                        Some("expected fields format".to_owned())
+                    } else if rec.status != 200 && !(rec.status == 0 && server.ok) {
+                        Some(format!("unverified HTTP status {}", rec.status))
+                    } else {
+                        first_field_discrepancy(answers, ans, fields)
+                    };
+                    if let Some(diff) = discrepancy {
                         rec_out.field_mismatches = rec_out.field_mismatches.saturating_add(1);
                         page_valid = false;
                         rec_out
@@ -750,12 +669,15 @@ fn collect_handled_failure_reasons(
             rec.unexpected_records
         ));
     }
-    if let Some(calls) = handler_calls
-        && calls < expected_pages
-    {
-        reasons.push(format!(
+    match handler_calls {
+        Some(calls) if calls < expected_pages => reasons.push(format!(
             "omitted callbacks: client handler ran {calls}/{expected_pages} times"
-        ));
+        )),
+        Some(calls) if calls > expected_pages => reasons.push(format!(
+            "duplicate callbacks: client handler ran {calls}/{expected_pages} times"
+        )),
+        None => reasons.push("missing client handler callback count".into()),
+        Some(_) => {}
     }
     reasons
 }
@@ -772,11 +694,16 @@ pub fn verify_handled_trial(
     answers: Option<&ArticleAnswers>,
     handler_calls: Option<u64>,
 ) -> HandledTrialVerdict {
-    let graph = match ExpectedRawGraph::from_spec(
+    let samples = match compact_article_samples(spec, observations) {
+        Ok(samples) => samples,
+        Err(reason) => return ineligible_handled_verdict(reason),
+    };
+    let graph = match ExpectedRawGraph::with_article_samples(
         &spec.scenario,
         &spec.seed_url,
         spec.expected_pages,
         spec.respect_robots,
+        &samples,
     ) {
         Ok(g) => g,
         Err(err) => return ineligible_handled_verdict(err.to_string()),
@@ -797,25 +724,32 @@ pub fn verify_handled_trial(
     }
 
     let allow_auto_tier_sampling = spec.guarantee_axis == GuaranteeAxis::Default;
-    let server = inspect_server_visits(&graph, observations, allow_auto_tier_sampling);
-    let rec = reconcile_handled_records(answers, adapter_items, &server);
-    let reasons = collect_handled_failure_reasons(
+    let server = match inspect_server_visits(&graph, observations, allow_auto_tier_sampling) {
+        Ok(server) => server,
+        Err(reason) => return ineligible_handled_verdict(reason),
+    };
+    let rec = reconcile_handled_records(&graph, answers, adapter_items, &server);
+    let mut reasons = collect_handled_failure_reasons(
         server.failure_reason,
         &rec,
         spec.expected_pages,
         handler_calls,
     );
 
-    let verified_out = if adapter_ok && server.ok {
-        rec.verified_pages
-    } else if adapter_ok {
-        rec.verified_pages.min(
+    if adapter_reported != spec.expected_pages {
+        reasons.push(format!(
+            "reported {adapter_reported} pages, expected {}",
             spec.expected_pages
-                .saturating_sub(rec.missed_visits.len() as u64),
-        )
-    } else {
-        0
-    };
+        ));
+    }
+    // Server work must be attested before crediting individual Records.
+    // Permit partial delivery only for an observed callback per returned item.
+    let verified_out =
+        if adapter_ok && server.ok && handler_calls == Some(adapter_items.len() as u64) {
+            rec.verified_pages.min(adapter_reported)
+        } else {
+            0
+        };
     let false_success_count = if adapter_ok {
         adapter_reported
             .max(adapter_items.len() as u64)
@@ -953,19 +887,21 @@ mod tests {
         })
     }
 
-    fn benchmark_counters_for(pages: u64, served_pages: u64) -> Value {
+    fn benchmark_counters_for(pages: u64, revisits: &[u64]) -> Value {
         let mut lanes = [0_u64; 4];
-        for p in 1..=served_pages {
+        for p in (1..=pages).chain(revisits.iter().copied()) {
             let delta =
                 case_200_visit_digest_lanes("article.localhost", &format!("/sites/{pages}/{p}"));
             for (acc, d) in lanes.iter_mut().zip(delta) {
                 *acc = acc.wrapping_add(d);
             }
         }
+        let served_pages = pages + revisits.len() as u64;
         let digest = format_digest_lanes(lanes);
         json!({
             "mode": "benchmark_counters",
             "total_requests": served_pages,
+            "case_requests": served_pages,
             "case_200_requests": served_pages,
             "case_error_requests": 0,
             "robots_requests": 0,
@@ -975,6 +911,10 @@ mod tests {
                 "article.localhost": {
                     "requests": served_pages,
                     "case_requests": served_pages,
+                    "article_revisits": revisits,
+                    "case_301_requests": 0,
+                    "case_301_visit_digest": format_digest_lanes([0;4]),
+                    "case_non_get_requests": 0,
                     "case_200_requests": served_pages,
                     "case_error_requests": 0,
                     "robots_requests": 0,
@@ -1002,6 +942,111 @@ mod tests {
                 bytes: 512,
             })
             .collect()
+    }
+
+    #[rstest::rstest]
+    #[case::extra_key("extra_key")]
+    #[case::missing_null("missing_null")]
+    #[case::wrong_format("format")]
+    #[case::refuted_status("status")]
+    #[case::wrong_scheme("scheme")]
+    #[case::wrong_port("port")]
+    #[case::missing_calls("missing_calls")]
+    #[case::extra_calls("extra_calls")]
+    #[case::underreported("count")]
+    fn incomplete_or_inconsistent_handled_evidence_is_rejected(#[case] fault: &str) {
+        let answers = synthetic_answers(1);
+        let mut items = valid_items(&answers);
+        let mut count = 1;
+        let mut calls = Some(1);
+        match fault {
+            "extra_key" => {
+                items[0]
+                    .fields
+                    .as_mut()
+                    .expect("map")
+                    .insert("extra".into(), Value::Null);
+            }
+            "missing_null" => {
+                let fields = items[0].fields.as_mut().expect("map");
+                let key = fields
+                    .iter()
+                    .find(|(_, value)| value.is_null())
+                    .expect("absent child")
+                    .0
+                    .clone();
+                fields.remove(&key);
+            }
+            "format" => items[0].format = Some("text".into()),
+            "status" => items[0].status = 500,
+            "scheme" => items[0].url = items[0].url.replace("http://", "https://"),
+            "port" => items[0].url = items[0].url.replace("18080", "18081"),
+            "missing_calls" => calls = None,
+            "extra_calls" => calls = Some(2),
+            "count" => count = 0,
+            _ => unreachable!(),
+        }
+        let verdict = verify_handled_trial(
+            &handled_spec(1, GuaranteeAxis::Matched),
+            true,
+            count,
+            &items,
+            Some(&received_requests_for(1, None)),
+            Some(&answers),
+            calls,
+        );
+        assert!(!verdict.ok, "{verdict:?}");
+        assert!(verdict.failure_reason.is_some());
+        assert_eq!(verdict.verified_pages, 0, "{fault}: {verdict:?}");
+        assert_eq!(verdict.false_success_count, 1, "{fault}: {verdict:?}");
+    }
+
+    #[test]
+    fn failed_adapter_or_refuted_server_cannot_claim_all_records() {
+        let answers = synthetic_answers(5);
+        let items = valid_items(&answers);
+        let mut full = received_requests_for(5, None);
+        let mut compact = benchmark_counters_for(5, &[]);
+        for axis in [GuaranteeAxis::Matched, GuaranteeAxis::Default] {
+            let spec = handled_spec(5, axis);
+            for obs in [&full, &compact] {
+                let failed = verify_handled_trial(
+                    &spec,
+                    false,
+                    5,
+                    &items,
+                    Some(obs),
+                    Some(&answers),
+                    Some(5),
+                );
+                assert!(!failed.ok);
+                assert_eq!((failed.verified_pages, failed.false_success_count), (0, 0));
+            }
+        }
+        full["requests"][0]["method"] = json!("HEAD");
+        compact["hosts"]["article.localhost"]["case_non_get_requests"] = json!(1);
+        for axis in [GuaranteeAxis::Matched, GuaranteeAxis::Default] {
+            let spec = handled_spec(5, axis);
+            for obs in [&full, &compact] {
+                let contradicted = verify_handled_trial(
+                    &spec,
+                    true,
+                    5,
+                    &items,
+                    Some(obs),
+                    Some(&answers),
+                    Some(5),
+                );
+                assert!(!contradicted.ok);
+                assert_eq!(
+                    (
+                        contradicted.verified_pages,
+                        contradicted.false_success_count
+                    ),
+                    (0, 5)
+                );
+            }
+        }
     }
 
     #[test]
@@ -1110,6 +1155,10 @@ mod tests {
         );
         assert!(!verdict_cb.ok);
         assert_eq!(
+            (verdict_cb.verified_pages, verdict_cb.false_success_count),
+            (4, 1)
+        );
+        assert_eq!(
             verdict_cb.omitted_callbacks,
             vec!["article.localhost/sites/5/4"]
         );
@@ -1134,6 +1183,13 @@ mod tests {
             Some(4),
         );
         assert!(!verdict_missed.ok);
+        assert_eq!(
+            (
+                verdict_missed.verified_pages,
+                verdict_missed.false_success_count
+            ),
+            (0, 4)
+        );
         assert_eq!(
             verdict_missed.missed_visits,
             vec!["article.localhost/sites/5/4"]
@@ -1221,7 +1277,7 @@ mod tests {
         assert_eq!(outcome.pages_read, 2);
         assert_eq!(outcome.items.len(), 1_002);
 
-        let obs = benchmark_counters_for(1_002, 1_002);
+        let obs = benchmark_counters_for(1_002, &[]);
         let spec = handled_spec(1_002, GuaranteeAxis::Matched);
         let verdict = verify_handled_trial(
             &spec,
@@ -1288,6 +1344,86 @@ mod tests {
     }
 
     #[test]
+    fn live_compact_article_revisits_cannot_replace_a_missing_page() {
+        use crate::proving_ground::{ProvingGroundHandle, ProvingGroundLaunchOptions};
+        let pg = ProvingGroundHandle::start_with_options(
+            4777,
+            None,
+            &ProvingGroundLaunchOptions {
+                benchmark_observations: true,
+                ..ProvingGroundLaunchOptions::default()
+            },
+        )
+        .expect("start local fixture");
+        let host = "article.localhost";
+        let answers = synthetic_answers(5);
+        let mut items = valid_items(&answers);
+        for (item, answer) in items.iter_mut().zip(&answers.pages) {
+            item.url = pg.url(host, &answer.path);
+        }
+        let mut spec = handled_spec(5, GuaranteeAxis::Default);
+        spec.seed_url = pg.url(host, "/sites/5/1");
+        spec.proving_ground_addr = pg.address().to_string();
+        for (pages, ok) in [
+            ([1, 2, 2, 3, 4, 4, 5], true),
+            ([1, 2, 2, 3, 4, 4, 1], false),
+        ] {
+            pg.reset_observations().expect("fresh trial");
+            for page in pages {
+                assert_eq!(
+                    pg.http_get(Some(host), &format!("/sites/5/{page}"))
+                        .expect("article")
+                        .0,
+                    200
+                );
+            }
+            let obs = pg.observations().expect("server observations");
+            let verdict =
+                verify_handled_trial(&spec, true, 5, &items, Some(&obs), Some(&answers), Some(5));
+            assert_eq!(verdict.ok, ok, "{pages:?}: {verdict:?}");
+        }
+    }
+
+    #[test]
+    fn default_samples_require_exact_revisit_identities_and_get_requests() {
+        let host = "article.localhost";
+        let answers = synthetic_answers(5);
+        let items = valid_items(&answers);
+        let mut spec = handled_spec(5, GuaranteeAxis::Default);
+        spec.respect_robots = true;
+        let verify = |obs: &Value| {
+            verify_handled_trial(&spec, true, 5, &items, Some(obs), Some(&answers), Some(5))
+        };
+        let samples = benchmark_counters_for(5, &[2, 4]);
+        assert!(verify(&samples).ok);
+        let mut ambiguous = samples.clone();
+        ambiguous["hosts"][host]["article_revisits"] = Value::Null;
+        let verdict = verify(&ambiguous);
+        assert!(
+            !verdict.ok && !verdict.eligibility.is_eligible(),
+            "{verdict:?}"
+        );
+        let mut substitution = samples.clone();
+        substitution["hosts"][host]["article_revisits"] = json!([1, 4]);
+        assert!(!verify(&substitution).ok);
+        assert!(!verify(&benchmark_counters_for(5, &[2, 2])).ok);
+        let mut head = samples.clone();
+        head["hosts"][host]["case_non_get_requests"] = json!(1);
+        assert!(!verify(&head).ok);
+        let mut full = received_requests_for(5, None);
+        full["requests"][0]["method"] = json!("HEAD");
+        assert!(!verify(&full).ok);
+        let mut stray = received_requests_for(5, None);
+        stray["requests"].as_array_mut().expect("log").push(obs_req(
+            6,
+            "stray.localhost",
+            "/robots.txt",
+            404,
+        ));
+        assert!(!verify(&stray).ok);
+    }
+
+    #[test]
     fn benchmark_counters_ignores_robots_txt_404_and_rejects_unexpected_hosts() {
         let answers = synthetic_answers(1_002);
         let items = valid_items(&answers);
@@ -1296,19 +1432,12 @@ mod tests {
 
         // Proving ground records OWN_TARGETS (/robots.txt 404) in `statuses["404"]`
         // and `robots_requests`, while excluding them from `case_error_requests`.
-        let obs_with_robots_404 = json!({
-            "mode": "benchmark_counters",
-            "hosts": {
-                "article.localhost": {
-                    "case_requests": 1_005,
-                    "case_200_requests": 1_005,
-                    "case_error_requests": 0,
-                    "robots_requests": 1,
-                    "private_requests": 0,
-                    "statuses": { "200": 1_005, "404": 1 }
-                }
-            }
-        });
+        let mut obs_with_robots_404 = benchmark_counters_for(1_002, &[1, 2, 3]);
+        obs_with_robots_404["robots_requests"] = json!(1);
+        obs_with_robots_404["hosts"]["article.localhost"]["robots_requests"] = json!(1);
+        obs_with_robots_404["hosts"]["article.localhost"]["statuses"]["404"] = json!(1);
+        obs_with_robots_404["total_requests"] = json!(1_006);
+        obs_with_robots_404["hosts"]["article.localhost"]["requests"] = json!(1_006);
         let pass_verdict = verify_handled_trial(
             &spec,
             true,
@@ -1325,26 +1454,12 @@ mod tests {
         assert_eq!(pass_verdict.verified_pages, 1_002);
 
         // Non-zero case_requests on an unexpected host must fail closed.
-        let obs_with_unexpected_host = json!({
-            "mode": "benchmark_counters",
-            "hosts": {
-                "article.localhost": {
-                    "case_requests": 1_002,
-                    "case_200_requests": 1_002,
-                    "case_error_requests": 0,
-                    "robots_requests": 1,
-                    "private_requests": 0,
-                    "statuses": { "200": 1_002, "404": 1 }
-                },
-                "stray.localhost": {
-                    "case_requests": 2,
-                    "case_200_requests": 2,
-                    "case_error_requests": 0,
-                    "robots_requests": 0,
-                    "private_requests": 0,
-                    "statuses": { "200": 2 }
-                }
-            }
+        let mut obs_with_unexpected_host = obs_with_robots_404.clone();
+        obs_with_unexpected_host["hosts"]["stray.localhost"] = json!({
+            "case_requests": 2, "case_200_requests": 2, "case_error_requests": 0,
+            "case_301_requests": 0, "case_non_get_requests": 0, "robots_requests": 0,
+            "case_301_visit_digest": format_digest_lanes([0; 4]),
+            "case_200_visit_digest": format_digest_lanes([0; 4]),
         });
         let fail_verdict = verify_handled_trial(
             &spec,

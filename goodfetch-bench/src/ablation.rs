@@ -1473,17 +1473,17 @@ where
     loop {
         let next = tokio::time::timeout(Duration::from_secs(60), lines.next_line())
             .await
-            .map_err(|_| MicroError::WorkerFailed {
-                brick: label.to_owned(),
-                detail: format!("timed out waiting for `{method}` reply"),
+            .map_err(|_| MicroError::Io {
+                context: format!("{label}: waiting for `{method}` reply"),
+                source: std::io::ErrorKind::TimedOut.into(),
             })?
             .map_err(|source| MicroError::Io {
                 context: format!("{label}: reading `{method}` reply"),
                 source,
             })?
-            .ok_or_else(|| MicroError::WorkerFailed {
-                brick: label.to_owned(),
-                detail: format!("engine closed before `{method}` reply"),
+            .ok_or_else(|| MicroError::Io {
+                context: format!("{label}: engine closed before `{method}` reply"),
+                source: std::io::ErrorKind::UnexpectedEof.into(),
             })?;
         let parsed: Value = serde_json::from_str(&next).map_err(|source| MicroError::Json {
             context: format!("{label}: parsing `{method}` JSON-RPC line"),
@@ -2135,6 +2135,7 @@ mod tests {
             )
             .expect("write worker output");
             Ok(WorkloadRun {
+                launch_unix_micros: None,
                 termination: RunTermination::Exited { code: Some(0) },
                 usage: ProcessTreeUsage {
                     cpu: Metric::Measured(CpuUsage {

@@ -169,16 +169,21 @@ fn non_empty_trimmed(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|s| !s.is_empty())
 }
 
-/// Formats the current wall-clock UTC timestamp as RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`).
-#[must_use]
+/// Wall-clock time shared by benchmark artifacts and same-host request observations.
 #[expect(
     clippy::disallowed_methods,
     reason = "stamps wall-clock UTC timestamps for benchmark artifacts via SystemTime::now (STYLE.md)"
 )]
-pub fn format_utc_now() -> String {
-    let secs = std::time::SystemTime::now()
+pub(crate) fn unix_time_now() -> Option<std::time::Duration> {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+        .ok()
+}
+
+/// Formats the current wall-clock UTC timestamp as RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`).
+#[must_use]
+pub fn format_utc_now() -> String {
+    let secs = unix_time_now().map_or(0, |d| d.as_secs());
     let days = secs / 86_400;
     let rem = secs % 86_400;
     let hour = rem / 3600;

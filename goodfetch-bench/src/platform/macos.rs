@@ -5,11 +5,65 @@
 
 pub mod parse;
 
+use crate::platform::memory::SampledMemory;
+use crate::types::{CpuUsage, MemorySample, Metric, MissingReason, ProcessTreeUsage};
+
 pub use parse::{
     MacOsRusageSample, MacOsTreeAccumulator, aggregate_tree_rusage, classify_xcpm_thermal_level,
     collect_tree_descendants, mach_ticks_to_ns, macos_capabilities, parse_iostat_sample,
     parse_pmset_therm, parse_vm_pressure_level, validate_macos_page_cache,
 };
+
+fn current_footprint(live: &[u32], samples: &[(u32, MacOsRusageSample)]) -> Metric<u64> {
+    let current: std::collections::BTreeMap<_, _> = samples.iter().copied().collect();
+    let mut total = 0u64;
+    let mut missing = 0usize;
+    for pid in live {
+        if let Some(sample) = current.get(pid) {
+            total = total.saturating_add(sample.phys_footprint_bytes);
+        } else {
+            missing += 1;
+        }
+    }
+    if total == 0 {
+        Metric::Missing(MissingReason::NoSamplesCollected {})
+    } else if missing > 0 {
+        Metric::partial(
+            total,
+            format!("missing {missing} live process footprint(s)"),
+        )
+    } else {
+        Metric::Measured(total)
+    }
+}
+
+fn macos_usage(
+    cpu: Metric<CpuUsage>,
+    memory: &SampledMemory,
+    max_processes: u32,
+    wall_seconds: f64,
+) -> ProcessTreeUsage {
+    let phys_footprint_bytes = memory.peak();
+    ProcessTreeUsage {
+        cpu,
+        peak_memory_bytes: phys_footprint_bytes.clone(),
+        ram_gb_seconds: memory.ram_gb_seconds(wall_seconds),
+        memory_samples: memory.samples,
+        memory_sample: MemorySample {
+            sum_pss_bytes: Metric::Unsupported,
+            sum_uss_bytes: Metric::Unsupported,
+            rss_anon_bytes: Metric::Unsupported,
+            cgroup_working_set_bytes: Metric::Unsupported,
+            cgroup_peak_bytes: Metric::Unsupported,
+            phys_footprint_bytes,
+            private_working_set_bytes: Metric::Unsupported,
+            max_rss_bytes: Metric::NotApplicable,
+            idle_memory_bytes: Metric::NotApplicable,
+        },
+        processes_observed: max_processes.max(1),
+        wall_seconds,
+    }
+}
 
 /// Cross-platform per-trial delta tracker for macOS warm adapter sessions
 /// using recursive `proc_listchildpids` trees and simultaneous
@@ -18,9 +72,7 @@ pub use parse::{
 pub struct MacOsWarmTrialTracker {
     baseline_cpu: std::collections::BTreeMap<u32, (u64, u64)>,
     latest_cpu: std::collections::BTreeMap<u32, (u64, u64)>,
-    peak_footprint_bytes: u64,
-    ram_gb_seconds: f64,
-    memory_samples: u64,
+    memory: SampledMemory,
     max_processes: u32,
 }
 
@@ -49,9 +101,7 @@ impl MacOsWarmTrialTracker {
         samples: &[(u32, MacOsRusageSample)],
         dt: f64,
     ) {
-        let mut by_pid = std::collections::BTreeMap::new();
         for &(pid, sample) in samples {
-            by_pid.insert(pid, sample);
             self.latest_cpu
                 .entry(pid)
                 .and_modify(|(u, s)| {
@@ -63,16 +113,8 @@ impl MacOsWarmTrialTracker {
         self.max_processes = self
             .max_processes
             .max(u32::try_from(live_pids.len()).unwrap_or(u32::MAX));
-        let simultaneous_fp: u64 = live_pids
-            .iter()
-            .filter_map(|pid| by_pid.get(pid))
-            .map(|s| s.phys_footprint_bytes)
-            .fold(0u64, u64::saturating_add);
-        if simultaneous_fp > 0 {
-            self.peak_footprint_bytes = self.peak_footprint_bytes.max(simultaneous_fp);
-            self.ram_gb_seconds += crate::platform::accumulate_ram_gb_seconds(simultaneous_fp, dt);
-            self.memory_samples = self.memory_samples.saturating_add(1);
-        }
+        self.memory
+            .record(current_footprint(live_pids, samples), dt);
     }
 
     /// Finalizes tagged [`crate::types::ProcessTreeUsage`] for this warm trial.
@@ -81,9 +123,7 @@ impl MacOsWarmTrialTracker {
         clippy::cast_precision_loss,
         reason = "nanosecond CPU deltas stay well below 2^52 precision threshold"
     )]
-    pub fn into_usage(self, wall_seconds: f64) -> crate::types::ProcessTreeUsage {
-        use crate::types::{CpuUsage, MemorySample, Metric, MissingReason, ProcessTreeUsage};
-
+    pub fn into_usage(self, wall_seconds: f64) -> ProcessTreeUsage {
         let mut delta_user_ns = 0u64;
         let mut delta_system_ns = 0u64;
         for (&pid, &(end_u, end_s)) in &self.latest_cpu {
@@ -99,35 +139,7 @@ impl MacOsWarmTrialTracker {
                 system_seconds: delta_system_ns as f64 / 1_000_000_000.0,
             })
         };
-        let phys_footprint_bytes = if self.memory_samples > 0 {
-            Metric::Measured(self.peak_footprint_bytes)
-        } else {
-            Metric::Missing(MissingReason::NoSamplesCollected {})
-        };
-        let ram_gb_seconds = if self.memory_samples > 0 {
-            Metric::Measured(self.ram_gb_seconds)
-        } else {
-            Metric::Missing(MissingReason::NoSamplesCollected {})
-        };
-        ProcessTreeUsage {
-            cpu,
-            peak_memory_bytes: phys_footprint_bytes.clone(),
-            ram_gb_seconds,
-            memory_samples: self.memory_samples,
-            memory_sample: MemorySample {
-                sum_pss_bytes: Metric::Unsupported,
-                sum_uss_bytes: Metric::Unsupported,
-                rss_anon_bytes: Metric::Unsupported,
-                cgroup_working_set_bytes: Metric::Unsupported,
-                cgroup_peak_bytes: Metric::Unsupported,
-                phys_footprint_bytes,
-                private_working_set_bytes: Metric::Unsupported,
-                max_rss_bytes: Metric::NotApplicable,
-                idle_memory_bytes: Metric::NotApplicable,
-            },
-            processes_observed: self.max_processes.max(1),
-            wall_seconds,
-        }
+        macos_usage(cpu, &self.memory, self.max_processes, wall_seconds)
     }
 }
 
@@ -157,7 +169,8 @@ mod native {
         parse_pmset_therm, parse_vm_pressure_level, validate_macos_page_cache,
     };
     use crate::platform::read_through_file;
-    use crate::platform::unix::{is_pid_alive, send_sigkill, send_sigkill_pgroup};
+    use crate::platform::timing::{ColdClock, Finish};
+    use crate::platform::unix::{is_pid_alive, send_sigkill, send_sigkill_pgroup, wait_for_exit};
     use crate::types::{
         CommandSpec, HostCapabilities, HostError, HostProbe, OptionalCapabilityState,
         PageCacheMode, RunTermination, ThermalState, TransparentHugePagesState, WorkloadRun,
@@ -327,40 +340,47 @@ mod native {
             u32::try_from(self.root_pid).unwrap_or(0)
         }
 
-        fn try_wait(&mut self) -> Result<Option<RunTermination>, HostError> {
+        fn reap_exit(&mut self) -> Result<RunTermination, HostError> {
             let mut status: c_int = 0;
-            // SAFETY: `self.root_pid` is a child spawned by `posix_spawnp` in this process.
-            let waited = unsafe { libc::waitpid(self.root_pid, &raw mut status, libc::WNOHANG) };
-            if waited == 0 {
-                return Ok(None);
-            }
-            if waited < 0 {
-                return Err(HostError::Io {
-                    context: "polling workload exit status on macOS".to_owned(),
-                    source: std::io::Error::last_os_error(),
-                });
+            loop {
+                // SAFETY: only this guard can reap the spawned child. The
+                // scoped waiter has joined, and status is writable.
+                if unsafe { libc::waitpid(self.root_pid, &raw mut status, 0) } >= 0 {
+                    break;
+                }
+                let source = std::io::Error::last_os_error();
+                if source.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(HostError::Io {
+                        context: "reaping exited workload on macOS".to_owned(),
+                        source,
+                    });
+                }
             }
             self.reaped = true;
+            self.seen_pids.remove(&self.root_pid_u32());
             let code = if libc::WIFEXITED(status) {
                 Some(libc::WEXITSTATUS(status))
             } else {
                 None
             };
-            Ok(Some(RunTermination::Exited { code }))
+            Ok(RunTermination::Exited { code })
         }
 
-        fn terminate_group(&mut self) -> u32 {
-            let root = self.root_pid_u32();
-            send_sigkill_pgroup(root);
-            send_sigkill(root);
+        fn signal_group(&mut self) {
+            send_sigkill_pgroup(self.root_pid_u32());
             for &pid in &self.seen_pids {
                 send_sigkill(pid);
             }
+        }
+
+        fn terminate_group(&mut self) -> u32 {
+            self.signal_group();
+            self.settle_group()
+        }
+
+        fn settle_group(&mut self) -> u32 {
             if !self.reaped {
-                let mut status: c_int = 0;
-                // SAFETY: reap the spawned child after sending `SIGKILL`.
-                let _ = unsafe { libc::waitpid(self.root_pid, &raw mut status, 0) };
-                self.reaped = true;
+                let _ = self.reap_exit();
             }
             let settle_deadline = Instant::now() + Duration::from_millis(500);
             loop {
@@ -566,54 +586,49 @@ mod native {
     }
 
     fn run_in_process_group(spec: &CommandSpec) -> Result<WorkloadRun, HostError> {
-        let root_pid = spawn_in_process_group(spec)?;
+        let (numerator, denominator) = read_timebase();
+        let (clock, root_pid) = ColdClock::launch(spec.timeout, spec.sample_interval, || {
+            spawn_in_process_group(spec)
+        })?;
         let root_u32 = u32::try_from(root_pid).unwrap_or(0);
         let mut guard = ProcessGroupGuard {
             root_pid,
             seen_pids: BTreeSet::from([root_u32]),
             reaped: false,
         };
-
-        let (numerator, denominator) = read_timebase();
-        let started = Instant::now();
-        let deadline = started + spec.timeout;
-        let sample_interval = spec
-            .sample_interval
-            .clamp(Duration::from_millis(5), Duration::from_millis(250));
-
-        let mut last_tick = started;
         let mut acc = MacOsTreeAccumulator::default();
-
-        let termination = loop {
-            let now = Instant::now();
-            let dt = now.saturating_duration_since(last_tick).as_secs_f64();
-            last_tick = now;
-            sample_macos_tree(&mut acc, &mut guard, numerator, denominator, dt);
-
-            if let Some(term) = guard.try_wait()? {
-                break term;
-            }
-
-            if Instant::now() >= deadline {
-                let surviving_children = guard.terminate_group();
-                return Ok(WorkloadRun {
-                    termination: RunTermination::TimedOut,
-                    usage: acc.into_usage(started.elapsed().as_secs_f64()),
-                    surviving_children,
-                });
-            }
-
-            std::thread::sleep(sample_interval);
-        };
-
+        let launch_unix_micros = clock.launch_unix_micros;
+        let finish = clock
+            .observe(
+                &mut guard,
+                move || wait_for_exit(root_u32),
+                |guard, _, dt| sample_macos_tree(&mut acc, guard, numerator, denominator, dt),
+                ProcessGroupGuard::signal_group,
+            )
+            .map_err(|source| HostError::Io {
+                context: "waiting for workload exit status on macOS".to_owned(),
+                source,
+            })?;
+        let wall_seconds = finish.elapsed().as_secs_f64();
+        if matches!(finish, Finish::TimedOut(_)) {
+            return Ok(WorkloadRun {
+                launch_unix_micros,
+                termination: RunTermination::TimedOut,
+                usage: acc.into_usage(wall_seconds),
+                surviving_children: guard.settle_group(),
+            });
+        }
+        let termination = guard.reap_exit()?;
+        acc.include_until_exit(wall_seconds);
         let surviving_children = if guard.count_surviving_pids() > 0 {
             guard.terminate_group()
         } else {
             0
         };
         Ok(WorkloadRun {
+            launch_unix_micros,
             termination,
-            usage: acc.into_usage(started.elapsed().as_secs_f64()),
+            usage: acc.into_usage(wall_seconds),
             surviving_children,
         })
     }
@@ -774,7 +789,37 @@ pub(crate) use native::{collect_descendants, read_pid_rusage, read_timebase};
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::Metric;
+
+    #[test]
+    fn macos_missing_footprints_must_not_reuse_an_old_child_sample() {
+        let live = &[100, 200];
+        let sample = |bytes| MacOsRusageSample {
+            user_ns: 1,
+            system_ns: 1,
+            phys_footprint_bytes: bytes,
+        };
+        let first = &[(100, sample(1_000_000_000)), (200, sample(2_000_000_000))];
+        let later = &[(100, sample(4_000_000_000))];
+        let mut warm = MacOsWarmTrialTracker::with_baseline(live, first);
+        let mut cold = MacOsTreeAccumulator::default();
+        warm.record_sample(live, first, 1.0);
+        cold.record_sample(live, first, 1.0);
+        warm.record_sample(live, later, 1.0);
+        cold.record_sample(live, later, 1.0);
+        for usage in [cold.into_usage(2.0), warm.into_usage(2.0)] {
+            assert!(matches!(
+                usage.ram_gb_seconds,
+                Metric::Partial { value: 7.0, .. }
+            ));
+            assert!(matches!(
+                usage.peak_memory_bytes,
+                Metric::Partial {
+                    value: 4_000_000_000,
+                    ..
+                }
+            ));
+        }
+    }
 
     #[test]
     fn macos_warm_trial_tracker_computes_per_trial_cpu_delta_and_simultaneous_footprint() {

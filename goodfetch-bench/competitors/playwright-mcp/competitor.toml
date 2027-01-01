@@ -44,6 +44,7 @@ notes = "Playwright MCP (@playwright/mcp 0.0.87) headless Chromium over stdio MC
 
 [scenarios.rendered]
 supported = true
+max_concurrency = 1
 guarantees = ["executes-java-script"]
 
 [scenarios.browser]

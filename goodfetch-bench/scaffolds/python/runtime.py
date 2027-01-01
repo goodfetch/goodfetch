@@ -15,7 +15,6 @@ lockfiles.
 from __future__ import annotations
 
 import asyncio
-import importlib.util
 import json
 import os
 import re
@@ -26,13 +25,10 @@ import tempfile
 import time
 import urllib.parse
 from collections import deque
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, BinaryIO, Protocol, TextIO, TypeVar
-
-if TYPE_CHECKING:
-    import types
+from typing import Any, BinaryIO, Literal, Protocol, TextIO, TypedDict, TypeVar
 
 
 class _XPathElement(Protocol):
@@ -54,12 +50,10 @@ class _BrowserPage(Protocol):
         self,
         url: str,
         *,
-        wait_until: str,
+        wait_until: Literal["load"],
         timeout: int,
     ) -> Awaitable[_BrowserResponse | None]: ...
 
-    async def content(self) -> str: ...
-    async def title(self) -> str: ...
     async def evaluate(self, expression: str) -> dict[str, Any]: ...
     async def close(self) -> None: ...
 
@@ -73,7 +67,8 @@ class _PodTracker(Protocol):
 
 
 class _PodSession(Protocol):
-    tracker: _PodTracker
+    @property
+    def tracker(self) -> _PodTracker: ...
 
     def close(self) -> int: ...
 
@@ -91,10 +86,14 @@ __all__ = [
     "W8_DEFAULT_PLAN",
     "W8_FIREFOX_STABLE",
     "WARM_PROTOCOL_VERSION",
+    "BrowserObservation",
     "ChromeBinaryInfo",
+    "ViewportSize",
     "assert_chrome_version_matches",
     "assert_launched_chrome_parity",
+    "build_browser_trial_output",
     "build_delivery_timing",
+    "build_inspected_item",
     "build_rendered_lifetime",
     "collapse_ws",
     "compute_steady_rate",
@@ -112,9 +111,9 @@ __all__ = [
     "is_disallowed",
     "is_w8_report_page",
     "is_w8_scenario",
-    "load_container_pod",
     "next_instance_id",
     "normalize_in_scope_url",
+    "observe_browser",
     "parse_adapter_cli_args",
     "parse_disallow_rules",
     "parse_host_port",
@@ -258,16 +257,31 @@ HANDLED_FIELD_XPATHS: tuple[tuple[str, str, str | None], ...] = (
     ("paragraph_8", f"{_ARTICLE_ITEM_XPATH}/p[8]", None),
 )
 
-RENDERED_PAGE_EVAL_FN = """() => ({
-  scriptMarker:
-    document.querySelector("ul.pages")?.dataset?.renderedMarker ?? null,
-  width: window.innerWidth,
-  height: window.innerHeight,
-  hrefs: Array.from(document.querySelectorAll("a[href]")).map((a) => a.href)
-})"""
+RENDERED_PAGE_EVAL_FN = """async () => {
+  if (document.readyState !== "complete") {
+    // The driver can register before page scripts. Read after all load listeners.
+    await new Promise((resolve) =>
+      window.addEventListener("load", () => setTimeout(resolve, 0), { once: true }));
+  }
+  const navigation = performance.getEntriesByType("navigation")[0];
+  const proof = document.querySelector("main#content #load-proof");
+  const rendered = proof ? null : document.querySelector("ul.pages")?.dataset;
+  return {
+    url: document.URL,
+    readyState: document.readyState,
+    status: navigation?.responseStatus ?? 0,
+    bytes: navigation?.decodedBodySize ?? 0,
+    scriptMarker: proof?.textContent ?? rendered?.renderedMarker ?? null,
+    publicContextMarker: rendered?.renderedContext ?? null,
+    mainText: proof ? document.querySelector("main#content").innerText : null,
+    width: window.innerWidth,
+    height: window.innerHeight,
+    hrefs: proof ? [] : Array.from(document.querySelectorAll("a[href]"), (a) => a.href),
+  };
+}"""
 
 _INSTANCE_SEQ = 0
-_CHROME_VERSION_CACHE: dict[str, ChromeBinaryInfo] = {}
+_CHROME_VERSION_CACHE: dict[str, tuple[tuple[int, ...], ChromeBinaryInfo]] = {}
 
 
 @dataclass(frozen=True)
@@ -472,20 +486,35 @@ def _read_pe_file_version(executable_path: str) -> str | None:
         return None
 
 
+def _chrome_file_identity(executable_path: str) -> tuple[int, ...]:
+    stat = Path(executable_path).stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_ctime_ns, stat.st_mtime_ns
+
+
 def probe_chrome_version(executable_path: str) -> ChromeBinaryInfo:
-    """Probe Chrome version once (cached), reading PE metadata without spawning."""
+    """Cache Unix subprocess probes by executable identity. Read Windows PE directly."""
+    if sys.platform == "win32":
+        return _read_chrome_version(executable_path)
+    identity = _chrome_file_identity(executable_path)
     cached = _CHROME_VERSION_CACHE.get(executable_path)
-    if cached is not None:
-        return cached
+    if cached is not None and cached[0] == identity:
+        return cached[1]
+    info = _read_chrome_version(executable_path)
+    if _chrome_file_identity(executable_path) != identity:
+        msg = f"Chrome executable changed during version probe: {executable_path}"
+        raise RuntimeError(msg)
+    _CHROME_VERSION_CACHE[executable_path] = identity, info
+    return info
+
+
+def _read_chrome_version(executable_path: str) -> ChromeBinaryInfo:
     pe_version = _read_pe_file_version(executable_path)
     if pe_version is not None:
-        info = ChromeBinaryInfo(
+        return ChromeBinaryInfo(
             executable_path=executable_path,
             version_string=pe_version,
             numeric_version=pe_version,
         )
-        _CHROME_VERSION_CACHE[executable_path] = info
-        return info
     try:
         if sys.platform == "win32":
             with tempfile.TemporaryDirectory(prefix="gf-chrome-ver-") as tmp_dir:
@@ -516,13 +545,11 @@ def probe_chrome_version(executable_path: str) -> ChromeBinaryInfo:
         msg = f"`{executable_path} --version` returned an empty version string"
         raise RuntimeError(msg)
 
-    info = ChromeBinaryInfo(
+    return ChromeBinaryInfo(
         executable_path=executable_path,
         version_string=version_string,
         numeric_version=extract_chrome_numeric_version(version_string),
     )
-    _CHROME_VERSION_CACHE[executable_path] = info
-    return info
 
 
 def assert_chrome_version_matches(
@@ -690,7 +717,14 @@ def normalize_in_scope_url(
     return parsed._replace(fragment="").geturl()
 
 
-def requested_viewport(spec: Mapping[str, Any]) -> dict[str, int]:
+class ViewportSize(TypedDict):
+    """Viewport dimensions in CSS pixels accepted by Playwright contexts."""
+
+    width: int
+    height: int
+
+
+def requested_viewport(spec: Mapping[str, Any]) -> ViewportSize:
     """Extract requested `{width, height}` viewport from `spec.extra.viewport`."""
     extra = spec.get("extra")
     if isinstance(extra, Mapping):
@@ -698,12 +732,7 @@ def requested_viewport(spec: Mapping[str, Any]) -> dict[str, int]:
         if isinstance(vp, Mapping):
             width = vp.get("width")
             height = vp.get("height")
-            if (
-                isinstance(width, int)
-                and width > 0
-                and isinstance(height, int)
-                and height > 0
-            ):
+            if type(width) is int and width > 0 and type(height) is int and height > 0:
                 return {"width": width, "height": height}
     return {"width": 1280, "height": 720}
 
@@ -722,8 +751,63 @@ def sandbox_from_require(require_sandbox: bool) -> dict[str, str]:
 
 def sandbox_from_launch_args(args: Sequence[str] | None) -> dict[str, str]:
     """Build a `SandboxCondition` wire dict from browser launch flags."""
-    has_no_sandbox = bool(args) and "--no-sandbox" in args
-    return {"state": "disabled" if has_no_sandbox else "full"}
+    if args is None:
+        return {"state": "unknown"}
+    if "--no-sandbox" in args:
+        return {"state": "disabled"}
+    if any(
+        flag in args
+        for flag in (
+            "--disable-seccomp-filter-sandbox",
+            "--disable-setuid-sandbox",
+            "--disable-namespace-sandbox",
+        )
+    ):
+        return {"state": "reduced"}
+    return {"state": "full"}
+
+
+@dataclass(frozen=True)
+class BrowserObservation:
+    """Browser and driver identities read before the owner tears them down."""
+
+    browser_processes: list[dict[str, Any]]
+    engine_process: dict[str, Any] | None
+    sandbox: dict[str, str]
+
+
+def observe_browser(
+    executable_path: str, *, chromium: bool = True
+) -> BrowserObservation:
+    """Inspect this driver's descendants for the launched browser."""
+    pending: list[tuple[int, int | None]] = [(os.getpid(), None)]
+    while sys.platform.startswith("linux") and pending:
+        pid, parent = pending.pop()
+        proc = Path(f"/proc/{pid}")
+        try:
+            if parent is not None and (proc / "exe").samefile(executable_path):
+                # Chrome may rewrite argv into a single space-separated title.
+                title = (proc / "cmdline").read_text(encoding="utf-8", errors="replace")
+                args = re.split(r"[\0\s]+", title)
+                if any(arg.startswith("--type=") for arg in args):
+                    continue
+                engine = (
+                    read_process_identity(parent) if parent != os.getpid() else None
+                )
+                return BrowserObservation(
+                    browser_processes=[read_process_identity(pid)],
+                    engine_process=engine,
+                    sandbox=sandbox_from_launch_args(
+                        args if chromium and title else None
+                    ),
+                )
+            for task in (proc / "task").iterdir():
+                children = (task / "children").read_text(encoding="ascii")
+                pending.extend((int(child), pid) for child in children.split())
+        except OSError:
+            # A subprocess exited or the host does not expose its processes.
+            continue
+    return BrowserObservation([], None, {"state": "unknown"})
 
 
 def read_process_identity(pid: int) -> dict[str, Any]:
@@ -795,7 +879,8 @@ def build_rendered_lifetime(
     *,
     spec: Mapping[str, Any],
     engine_instance_id: str,
-    browser_instance_id: str,
+    browser_instance_id: str | None = None,
+    engine_process: dict[str, Any] | None = None,
     sandbox: Mapping[str, str],
     browser_lifetime: str = "fresh_per_job",
     session_reuse: str = "fresh_per_job",
@@ -804,7 +889,8 @@ def build_rendered_lifetime(
     chrome_version: str | None = None,
 ) -> dict[str, Any]:
     """Build a `RenderedLifetimeEvidence`-compatible wire dict."""
-    extra = spec.get("extra") if isinstance(spec.get("extra"), Mapping) else {}
+    settings = spec.get("extra")
+    extra = settings if isinstance(settings, Mapping) else {}
     driver_proc = read_process_identity(os.getpid())
     missing_metric: dict[str, Any] = {
         "status": "missing",
@@ -812,10 +898,9 @@ def build_rendered_lifetime(
     }
     lifetime: dict[str, Any] = {
         "driver_process": driver_proc,
-        "engine_process": driver_proc,
         "engine_instance_id": engine_instance_id,
         "browser_processes": list(browser_processes or []),
-        "browser_instance_ids": [browser_instance_id],
+        "browser_instance_ids": [browser_instance_id] if browser_instance_id else [],
         "browser_lifetime": browser_lifetime,
         "session_reuse": session_reuse,
         "requested_page_cache": parse_page_cache_mode(extra.get("page_cache")),
@@ -839,9 +924,60 @@ def build_rendered_lifetime(
         },
         "sandbox": dict(sandbox),
     }
+    if engine_process is not None:
+        lifetime["engine_process"] = engine_process
     if chrome_version:
         lifetime["chrome_version"] = chrome_version
     return lifetime
+
+
+def build_browser_trial_output(
+    *,
+    label: str,
+    spec: Mapping[str, Any],
+    items: list[dict[str, Any]],
+    started: float,
+    open_elapsed_ms: float,
+    first_result_ms: float | None,
+    last_consumed_ms: float | None,
+    observation: BrowserObservation,
+    chrome_version: str | None = None,
+) -> dict[str, Any]:
+    """Finish a job after closing its browser, driver and other owned resources."""
+    close_ms = (time.perf_counter() - started) * 1000.0
+    target = max(1, int(spec.get("expected_pages") or 1))
+    ok = len(items) == target
+    engine = observation.engine_process
+    instance = (
+        f"{label}-{engine['pid']}-{engine.get('start_time_ticks', '')}"
+        if engine
+        else next_instance_id(label)
+    )
+    return {
+        "ok": ok,
+        "error": None if ok else f"{label} fetched {len(items)}/{target} pages",
+        "pages_fetched": len(items),
+        "items": items,
+        "browser_launched": True,
+        "elapsed_ms": close_ms,
+        "delivery_timing": build_delivery_timing(
+            len(items), first_result_ms, last_consumed_ms, close_ms
+        ),
+        "rendered_lifetime": build_rendered_lifetime(
+            spec=spec,
+            engine_instance_id=instance,
+            engine_process=engine,
+            browser_processes=observation.browser_processes,
+            session_reuse=(
+                "shared_within_job"
+                if spec["scenario"] == "rendered"
+                else "fresh_per_job"
+            ),
+            sandbox=observation.sandbox,
+            open_elapsed_ms=open_elapsed_ms,
+            chrome_version=chrome_version,
+        ),
+    }
 
 
 def empty_handled_fields() -> dict[str, str | None]:
@@ -973,24 +1109,67 @@ def is_w8_report_page(pathname: str) -> bool:
     return pathname in ("/probe", "/cdp-probe") or pathname.startswith("/detectors/")
 
 
-def load_container_pod(caller_file: str | Path) -> types.ModuleType:
-    """Load `goodfetch-bench/scaffolds/http/container_pod.py` from any cwd."""
-    helper_path = (
-        Path(caller_file).resolve().parents[2]
-        / "scaffolds"
-        / "http"
-        / "container_pod.py"
-    )
-    spec = importlib.util.spec_from_file_location(
-        "goodfetch_container_pod",
-        helper_path,
-    )
-    if spec is None or spec.loader is None:
-        msg = f"unable to load container_pod helper from {helper_path}"
-        raise RuntimeError(msg)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+def build_inspected_item(
+    data: Mapping[str, Any],
+    *,
+    scenario: str,
+    sandbox: Mapping[str, str],
+    status: int | None = None,
+) -> dict[str, Any]:
+    """Build the delivered item from a single post-load read of the actual page."""
+    browser = scenario == "browser"
+    url = data.get("url")
+    parsed = urllib.parse.urlsplit(url) if isinstance(url, str) else None
+    size = data.get("bytes", 0)
+    navigation_status = data.get("status")
+    if status is None:
+        status = navigation_status
+    width = data.get("width")
+    height = data.get("height")
+    marker = data.get("scriptMarker")
+    text = data.get("mainText")
+    if (
+        data.get("readyState") != "complete"
+        or parsed is None
+        or parsed.scheme not in ("http", "https")
+        or not parsed.netloc
+        or type(size) is not int
+        or size < 0
+        or type(status) is not int
+        or (status != 200 and not (browser and status == 0))
+        or (navigation_status and navigation_status != status)
+        or type(width) is not int
+        or width <= 0
+        or type(height) is not int
+        or height <= 0
+        or not isinstance(marker, str)
+        or not marker.strip()
+        or (browser and (not isinstance(text, str) or not text.strip()))
+        or not isinstance(data.get("hrefs"), list)
+    ):
+        msg = (
+            f"Invalid {scenario} page evidence for {url} (status {status}, "
+            f"state {data.get('readyState')}, viewport {width}x{height}, "
+            f"bytes {size}, marker present {bool(marker)}, text present {bool(text)})"
+        )
+        raise ValueError(msg)
+    page: dict[str, object] = {
+        "account": "public",
+        "viewport": {"width": width, "height": height},
+        "sandbox": dict(sandbox),
+    }
+    if not browser:
+        page["public_context_marker"] = data.get("publicContextMarker")
+    item = {
+        "url": url,
+        "status": status,
+        "script_marker": marker,
+        "rendered_page": page,
+        "bytes": size,
+    }
+    if browser:
+        item.update(main_text=text, format="text")
+    return item
 
 
 async def crawl_rendered_page_pool(
@@ -1001,8 +1180,7 @@ async def crawl_rendered_page_pool(
     concurrency: int,
     timeout_ms: int,
     started: float,
-    viewport: Mapping[str, int],
-    account: str,
+    scenario: str,
     sandbox: Mapping[str, str],
 ) -> tuple[list[dict[str, Any]], float | None, float | None]:
     """Drive a bounded pool of Playwright-compatible pages over a same-origin site."""
@@ -1036,52 +1214,34 @@ async def crawl_rendered_page_pool(
                         wait_until="load",
                         timeout=timeout_ms,
                     )
-                    status = resp.status if resp is not None else 0
-                    if status == 200 and len(items) < target_pages:
-                        html = await page.content()
-                        title = await page.title()
-                        ev = await page.evaluate(RENDERED_PAGE_EVAL_FN)
-                        async with cond:
-                            if len(items) < target_pages:
-                                now_ms = (time.perf_counter() - started) * 1000.0
-                                if first_result_ms is None:
-                                    first_result_ms = now_ms
-                                last_consumed_ms = now_ms
-                                items.append(
-                                    {
-                                        "url": current,
-                                        "status": status,
-                                        "title": title,
-                                        "script_marker": ev.get("scriptMarker"),
-                                        "rendered_page": {
-                                            "account": account,
-                                            "viewport": {
-                                                "width": int(
-                                                    ev.get("width") or viewport["width"]
-                                                ),
-                                                "height": int(
-                                                    ev.get("height")
-                                                    or viewport["height"]
-                                                ),
-                                            },
-                                            "sandbox": dict(sandbox),
-                                        },
-                                        "bytes": len(html.encode("utf-8")),
-                                    }
+                    ev = await page.evaluate(RENDERED_PAGE_EVAL_FN)
+                    item = build_inspected_item(
+                        ev,
+                        scenario=scenario,
+                        sandbox=sandbox,
+                        status=resp.status if resp is not None else None,
+                    )
+                    if item["url"] != current:
+                        msg = f"Unexpected document URL {item['url']} for {current}"
+                        raise ValueError(msg)
+                    async with cond:
+                        if len(items) < target_pages:
+                            items.append(item)
+                            now_ms = (time.perf_counter() - started) * 1000.0
+                            if first_result_ms is None:
+                                first_result_ms = now_ms
+                            last_consumed_ms = now_ms
+                        if len(items) < target_pages:
+                            for raw_href in ev["hrefs"]:
+                                if not isinstance(raw_href, str):
+                                    continue
+                                clean = normalize_in_scope_url(
+                                    current, raw_href, seed_origin=seed_origin
                                 )
-                            if len(items) < target_pages:
-                                for raw_href in ev.get("hrefs") or []:
-                                    if not isinstance(raw_href, str):
-                                        continue
-                                    clean = normalize_in_scope_url(
-                                        current,
-                                        raw_href,
-                                        seed_origin=seed_origin,
-                                    )
-                                    if clean is not None and clean not in visited:
-                                        visited.add(clean)
-                                        queue.append(clean)
-                                cond.notify_all()
+                                if clean is not None and clean not in visited:
+                                    visited.add(clean)
+                                    queue.append(clean)
+                            cond.notify_all()
                 finally:
                     async with cond:
                         in_flight -= 1
@@ -1269,7 +1429,9 @@ def run_sync_adapter_cli(
 
 
 def run_async_adapter_cli(
-    run_trial: Callable[[dict[str, Any], str | None], Awaitable[dict[str, Any]]],
+    run_trial: Callable[
+        [dict[str, Any], str | None], Coroutine[Any, Any, dict[str, Any]]
+    ],
     *,
     warm_prefix: str | None = None,
     on_warm_start: Callable[[], None] | None = None,

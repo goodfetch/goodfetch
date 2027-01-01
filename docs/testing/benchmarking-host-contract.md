@@ -14,7 +14,7 @@ Every benchmark run declares one of two execution classes:
 
 | Class | Intended use | Host lock | Quiet-host check | Core layout | Publishable |
 |---|---|---|---|---|---|
-| `strict-exclusive` | Layer 2 validation, Layer 3 comparison runs, Baseline 0, and every publishable report | Required (`HostLockManager`) | Once per block: CPU idle, memory/I/O pressure, disk busy, thermal throttling | Disjoint Proving ground vs tool cores (hard pinning on Linux/Windows; `best_effort_qos` on macOS) | `true` (unless invalidated) |
+| `strict-exclusive` | Layer 2 validation, Layer 3 comparison runs, Baseline 0, and every publishable report | Required (`HostLockManager`) | Once per block: CPU idle, memory/I/O pressure, disk busy, thermal throttling | Disjoint Proving ground vs tool cores (hard pinning on Linux/Windows; `best_effort_qos` on macOS) | Host eligible unless invalidated. Campaign checks still apply. |
 | `dev-isolated` | Explicit opt-in for Layer 1 rapid iteration only | Required for timed wall runs; skipped on deterministic counted runs | `0 s` wait on deterministic counted runs; explicit reserved quiet-share core idle + disk busy checks on quick wall runs | Explicit `reserved_quiet_cores` (required on quick wall runs; fails closed if empty) | Always `false` |
 
 - **`strict-exclusive` is the default for timed comparisons.** It checks host calm once per block via `evaluate_block_start` instead of sleeping 3 seconds before every trial. Default thresholds (`QuietThresholds`): host CPU idle `>= 90%`, Linux CPU PSI `some avg10 <= 2.0%`, memory PSI `some avg10 <= 1.0%`, available physical memory `>= 15%`, I/O PSI `some avg10 <= 2.0%`, disk busy `<= 10.0%` (protecting SQLite WAL durability measurements), and zero thermal throttling. Mandatory cross-platform telemetry (`cpu_idle_percent`, `memory_available_percent`, `disk_busy_percent`) fails closed when unreadable (`None`); Linux-only kernel PSI metrics remain optional on macOS and Windows.
@@ -68,12 +68,145 @@ Every derived report view (raw metrics, per-verified-result ratios, resource-cos
 | `invalidated_network` (`HostError::InvalidatedNetwork`) | Non-local WAN network shaping capability was missing or setup failed under `strict-exclusive` (never silently degrades to loopback or sleep timers) | Restore the required namespace/qdisc/network-administration setup (or select the supported shaper mode) and rerun; never publish or cite an `invalidated_network` report |
 | `unsupported_on_os` (`HostError::UnsupportedOnOs`) | A strict capability (`--page-cache cold`, `--netem`, or Linux core pinning without `cgroup v2`) is unavailable on the active OS without elevation | Switch explicitly to the supported cross-platform mode (`--page-cache warm`, Proving ground user-space shaper) or run on Linux where rootless `POSIX_FADV_DONTNEED`, `cgroup v2` delegation, or configured `tc netem` is supported |
 
+### Competitive workload and evidence
+
+A comparison starts from the supported scenarios and build profiles in each
+`goodfetch-bench/competitors/*/competitor.toml`. Validate a single path with
+`goodfetch-bench validate <competitor> --scenario <name> --smoke-pages 11 --concurrency 4`.
+This exercises the adapter against a local Proving ground. Validation runs
+each allocator scheduled for the selected axes. For example, Spider's
+`--compile-axis peak --guarantee-axis matched` checks both jemalloc and
+mimalloc. Each result names the `allocator` and marks the `primary_allocator`
+for its workload. For the crawl, extraction, browser and action workloads,
+validation checks two successive jobs in one warm process. A site reset
+between them makes each job prove delivery independently. Browser and
+rendered jobs also preserve their process and cache evidence in
+`rendered_lifetime`. The access checks retain their own task budget.
+The report keeps the requested pages, concurrency, build, guarantees and
+seed in `settings`. Each scenario lists its checked `jobs`, effective task
+size, worker ceiling, timeout and independent site traffic. Peaks describe
+overlapping requests globally and per origin. They cannot establish DNS
+latency, connection reuse or attempts that never reached the site.
+`functional_smoke_ok` checks
+delivery. `comparison_ineligible` lists incompatible browser settings such as
+a different engine, viewport or sandbox. These cause `passed` to be false
+even when the driver delivered the work. Passing validation alone confers no
+Standing. Pairing also requires the same workload and process lifecycle.
+
+`baseline-0` defaults to cold jobs because the required Collie page load
+has a compatible browser peer at that boundary. An explicit warm run
+retains unmatched observations as diagnostics. `compare` still defaults to
+warm jobs and admits only lifecycle-compatible pairs.
+
+`compare` fixes the profile selection, claims and paired blocks before warmup.
+For publication, run `compare` with `--json <run>/report.json --ndjson <run>/trials.ndjson`.
+Keep `trials.profiles.json` and `trials.claims.json` alongside both files.
+`publish` also accepts `trials.json` in place of `trials.ndjson` and still
+requires both predeclared files. Their names replace the ledger extension
+with `.profiles.json` and `.claims.json`. Without a ledger, `compare` uses the
+report stem for these files.
+The selection includes each requested tool, scenario, build, guarantee and
+lifecycle, even when the tool cannot run a single job. Its
+`configuration_digests` identify the adapters and shared code on disk.
+Strict runs check the registry path, exact manifest, lockfile and program
+against the run commit before building and after the last block. Publication
+checks the measured configuration digests and unsupported profiles against
+that commit and the raw trials. Preserve the pre-run files independently to
+detect replacement of all local copies. Redo checks both files, keeps the
+site seed and changes the shuffle seed for each
+generation. Without `--ndjson`, redo updates the original ledger atomically
+and keeps all superseded attempts in it. A public comparison must reproduce
+the plan from the accompanying evidence. Missing, duplicate or unplanned
+pairs prevent confirmation.
+
+- **Matched** compares a common result under the same task, guarantees,
+  network profile, workload size, seed, timeout, worker ceiling and lifecycle.
+  Where a rival has a lower ceiling, the reference runs at that ceiling too.
+  Observed request counts and peak simultaneous requests describe site traffic.
+  A configured worker limit does not establish observed parallelism.
+- **Default** keeps scenario-specific constraints, including the requested
+  fetch tier and pacing. These rows remain descriptive. The ledger records
+  the reason for each exclusion. A missing lifecycle or build profile is
+  reported as unsupported. No substitution is made.
+- The compared unit is an end-to-end job. Cold jobs include process startup.
+  A warm driver may recreate the engine or browser on each job. Browser
+  comparisons require compatible boundaries and process start identities.
+  An interrupted warm session stops the campaign. If any attempts were recorded,
+  `compare` writes them to an invalidated `.partial.ndjson` file beside the
+  ledger or, without a ledger, beside the report. Ordinary failed results count
+  against completion and consume their measured windows. A cold browser
+  timeout without output, launch or site traffic earns zero delivery credit
+  and counts as a missed block. Contradictory claims, unobserved work and
+  surviving descendants still fail verification.
+
+| Workload | Required evidence and comparison scope |
+|---|---|
+| `raw`, `realistic` | Verify HTTP discovery and one materialized delivery per canonical page at the client. A client may report a declared redirect alias or omit redirect rows. The site independently verifies terminal responses, redirect sources and their multiplicities. Client status `0` means unknown and requires complete site confirmation. `realistic` uses at least seven pages. Selecting both names for the same graph schedules it once. |
+| `polite` | The site checks that each origin supplied its own policy before protected work. Matched starts each job with an empty policy cache. Warm Default may reuse policies proved in the same process for less than 24 hours. |
+| `handled` | One callback per page and the full set of 20 typed fields including absent values. Include delivery to the consumer, any storage and reread, and teardown. |
+| `extraction` | Compare the title and complete ordered text from the known template (`title`, `article.item > p`), excluding ads. Record the extraction method and format. Keep automatic extraction, service HTML and Collie's explicit browser URL list separate from the matched HTTP crawl. This workload does not test generalization to unseen layouts. |
+| `rendered` | Verify each document, JavaScript marker, account, viewport, sandbox and isolation. Separate warm jobs with different engine or browser lifetimes. |
+| `browser` | One navigation to `/plain`, the 150 required assets, the script's effect and the delivered text. Missing independent evidence cannot earn a success. |
+| `collie` | Check the action plan, dispatch mode and independent effects. Report attempted gestures and outcomes by task. For each arm, divide total wall time and CPU across attempts by verified tasks when the measurements are complete and at least one task is verified. Estimate Guard cost per action only within Collie for paired blocks with verified tasks and identical controls apart from Guard and force settings. Different gestures and audit windows make cross-tool timings descriptive only. |
+| `auto`, `w8-antibot` | Report the single-product sampling control and the individual access tasks separately. Neither supports a general throughput claim. |
+
+Service APIs, alternative engines and command or server interfaces carry
+separate execution and delivery costs. Their descriptive observations stay in
+the ledger. The Puppeteer compatibility entry resolves to the same arm as
+Puppeteer. Spider's allocator variants have distinct identities. Only the
+declared primary allocator for the workload can represent its Peak result in
+the overall comparison. Spider uses its native Website crawler for `raw` and
+`realistic`. Its `polite` and `handled` adapters schedule Spider Pages to
+preserve per-origin policies and pending links within the same worker limit.
+
+For direct cold `raw` trials on a strict Linux host, the runner requests
+`POSIX_FADV_DONTNEED` for the launcher and, where applicable, the interpreter
+or shipped executable. It records acceptance of the advisory. The kernel
+does not guarantee physical eviction. The predeclared inputs and trial
+receipt must agree on replay. A cold service or a warm driver has a separate
+lifecycle.
+
+Crawl targets use a publishable `strict-exclusive` cold `raw` comparison,
+Peak × Matched, with `--network-profile none` and `--concurrency 16`.
+At 1,000 pages, select the eligible primary rival with the shortest median
+time from launch to the first document request admitted by the Proving ground.
+Independently select the one with the highest median steady throughput.
+The server's monotonic clock measures the 800 intervals between successful
+document responses 100 and 900. A missing eligible observation withholds
+the corresponding timing target. At 100, 1,000 and 10,000 pages, compare
+against Spider at the same size when eligible memory measurements exist.
+Sum process-tree PSS at each sample, take each trial's peak sum, then take
+the median across trials.
+
+Compute density uses decimal GB·s. Collect the whole process tree, including
+the client and sidecars. Independent process peaks cannot establish a
+simultaneous peak. Partial telemetry withholds the corresponding cost or
+memory ranking. The reliability test applies the same failure threshold to
+both arms. Report completion beside effects calculated on completed pairs.
+
+`compare` embeds `goodfetch-bench/calibration.toml` at build time.
+If calibration is unavailable or the block count falls short of the
+calibrated or family minimum, Standings remain exploratory and
+`targets_summary` has no measurements. Increasing `--blocks` alone cannot
+remedy the pre-Baseline 0 default of `calibrated = false`.
+A missing input or insufficient interval resolution leaves the reason in
+the claim and withholds its verdict. An evaluated test can still be
+inconclusive. The ordinal worst-rank label appears only if the ordinal
+test ran. A reliability failure stops it early.
+
+A previous release is a separate baseline of the same Product. It needs its
+own tagged source and build identity, paired with the named candidate.
+Its rows cannot win a competitor ranking. A harness correction cannot count
+the release it corrects as a previous version.
+
 ### Publishing benchmark and comparison runs
 
 Published benchmark results and comparison reports are committed to the main repository by `goodfetch-bench publish` ([ADR 0025](../adr/0025-benchmark-per-verified-result-on-the-proving-ground.md), [ADR 0032](../adr/0032-one-repository-build-once-publish-per-registry-tiered-ci.md), [ADR 0094](../adr/0094-both-products-are-released-and-signed-together-and-each-test-runs-on-collie-unless-it-needs-foxhound.md), [ADR 0097](../adr/0097-one-docs-site-renders-each-products-section-from-one-source-and-neither-product-leads-with-access.md); `#2452`, `#179`):
 
 1. **Pin competitors before a version's run:** Before running a minor or major version's comparison campaign, bump each external competitor in `goodfetch-bench/competitors/<name>/` to its latest stable release and commit the updated lockfile.
-2. **Run in `strict-exclusive` mode on a named machine:** Only `strict-exclusive` runs with `publishable = true`, a calibrated host config (`calibrated: true`), a complete named two-tier `HostIdentity`, passing `same_work` and oracle checks, at least the confirmatory paired-block floor (`n >= ceil(log2(2m / alpha))`, `6` for `m = 1`, `12` for `m <= 100`, default `12`) per cell, and competitor versions matching the committed lockfiles at the run's commit can be published. `goodfetch-bench publish` recomputes all Standings and summary tables directly from raw `trials.ndjson`.
+2. **Run in `strict-exclusive` mode on a named machine.** Publication requires `publishable = true`, a calibrated host configuration, a complete named two-tier `HostIdentity` and competitor versions matching the lockfiles at the run's commit. `goodfetch-bench publish` recomputes Standings and summary tables from the raw trials.
+   - Each comparative cell needs at least the largest of `--min-blocks` (minimum accepted value 5), calibrated `B` (at least 12) and `ceil(log2(2m / alpha))` paired blocks, where `m` counts predeclared claims. For one claim at `alpha = 0.05`, only the resolution term is 6. Descriptive cells skip this floor and receive no Standing.
+   - Check `same_work` and oracle evidence. A valid failed delivery counts against completion. A first-party correctness failure in a comparative cell blocks publication. A rival-only correctness failure can leave that rival ineligible while the run remains publishable.
 3. **Publish a minor/major version (`x.y.0`, including `0.y.0` previews):**
    - `goodfetch-bench publish --run-dir <run-folder> --version <x.y.0>`
    - Refuses patch versions (`x.y.z` with `z != 0`) and nightlies, writing nothing.
@@ -82,10 +215,12 @@ Published benchmark results and comparison reports are committed to the main rep
 4. **Publish an owner-requested inter-version run:**
    - `goodfetch-bench publish --run-dir <run-folder> --commit <sha>`
    - Verifies `<sha>` is on public `main` and writes to `bench/results/<date>-<commit>/compare/`. Omitting both `--version` and `--commit` refuses and writes nothing.
-5. **14-day maintainer review hold-back (`bench/review-windows.toml`):**
+5. **The 14-day maintainer review window follows `bench/review-windows.toml`.**
+   - Publication of the entire first report waits for a recorded public repository date and 14 full days. A requested publication date later than the current UTC day is invalid.
    - Each external competitor's crawl program and settings (excluding version bumps and lockfiles) are hashed to a canonical `sha256:<hex>` digest.
    - Rows whose digest has no announcement entry read `held: not announced`; rows announced less than 14 days ago (counted no earlier than `repository_public_date`) read `held until <YYYY-MM-DD>: maintainers' review`.
-   - A version bump alone changes no digest and opens no new window. A configuration marked `maintainer_corrected = true` is not held again. Re-running `goodfetch-bench publish` on the same run folder after the 14-day date fills the held row from that run.
+   - A version bump alone changes no digest and opens no new window. A maintainer correction needs a recorded announcement and preserves any remaining review period. Running `goodfetch-bench publish` again after the deadline fills the held rows from the same run.
 6. **Redacted release assets and Benchmarks docs page:**
    - Raw trials, redacted traces, and Callgrind outputs are scrubbed of credentials, tokens, cookies, personal home paths, and email addresses, staged under `target/bench-release-assets/<folder>/` (or `--assets-out`), and linked by SHA-256 digest in `release-assets.json` and `compare/report.md` rather than committed to Git.
+   - During a hold, name a trace or Callgrind file `<arm>.<ext>` or `<arm>-raw.<ext>` for one disclosed arm. Files with ambiguous ownership or a reference to a held arm stay out. Use an empty asset directory if an earlier edition contains traces that must now be withheld.
    - Every successful publish regenerates `docs/root/benchmarks.md` (`goodfetch.dev/docs/benchmarks`), listing all dated results and comparison reports newest-first with Products reached, machine, links, and correction instructions.

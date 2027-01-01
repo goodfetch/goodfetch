@@ -1,5 +1,5 @@
 //! What `report` reads: hyperfine's export of each Product's startup, the
-//! peaks `xtask rss measure` wrote, the latest `just compare`
+//! peaks `xtask rss measure` wrote, the latest `just bench compare`
 //! report and the optimization pass's write-ups. A missing file is a
 //! figure not measured yet, never an error.
 #![expect(
@@ -76,46 +76,6 @@ pub(crate) struct Startup {
     pub(crate) runs: usize,
 }
 
-/// One tool's median pages per second in scenario 1 of a `just compare`
-/// report; the crawl's peaks are the resident-memory check's crawl
-/// scenarios'.
-#[derive(Deserialize)]
-pub(crate) struct CrawlFigures {
-    pub(crate) pages_per_second: f64,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct SpiderTools {
-    pub(crate) foxhound: CrawlFigures,
-    pub(crate) spider: CrawlFigures,
-}
-
-/// One tool's figures at one point of the sizes cell: its peak, when
-/// measured.
-#[derive(Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub(crate) enum SizeFigures {
-    Measured { peak_bytes: u64 },
-    NotMeasured {},
-}
-
-/// One size and concurrency of the sizes cell, each tool's figures by its
-/// name.
-#[derive(Deserialize)]
-pub(crate) struct SizePoint {
-    pub(crate) site_pages: u64,
-    pub(crate) concurrency: u32,
-    pub(crate) tools: BTreeMap<String, SizeFigures>,
-}
-
-/// The sizes cell of a `just compare` report.
-#[derive(Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub(crate) enum Sizes {
-    NotRun {},
-    Measured { points: Vec<SizePoint> },
-}
-
 /// Expected `schema_version` of a unified `goodfetch-bench compare` JSON report.
 const UNIFIED_BENCH_REPORT_SCHEMA_VERSION: &str = "goodfetch-bench.layer3.report.v1";
 
@@ -124,8 +84,13 @@ const UNIFIED_BENCH_REPORT_SCHEMA_VERSION: &str = "goodfetch-bench.layer3.report
 #[derive(Debug, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 enum TaggedMetric<T> {
-    Measured { data: T },
-    Partial { data: PartialMeasurement<T> },
+    Measured {
+        data: T,
+    },
+    Partial {
+        #[serde(rename = "data")]
+        _data: PartialMeasurement<T>,
+    },
     Missing,
     Denied,
     Unsupported,
@@ -134,15 +99,19 @@ enum TaggedMetric<T> {
 
 #[derive(Debug, Deserialize)]
 struct PartialMeasurement<T> {
-    value: T,
+    #[serde(rename = "value")]
+    _value: T,
 }
 
-impl<T: Copy> TaggedMetric<T> {
-    const fn copied_value(&self) -> Option<T> {
+impl<T> TaggedMetric<T> {
+    fn into_measurement(self) -> Option<T> {
         match self {
-            Self::Measured { data } => Some(*data),
-            Self::Partial { data } => Some(data.value),
-            Self::Missing | Self::Denied | Self::Unsupported | Self::NotApplicable => None,
+            Self::Measured { data } => Some(data),
+            Self::Partial { .. }
+            | Self::Missing
+            | Self::Denied
+            | Self::Unsupported
+            | Self::NotApplicable => None,
         }
     }
 }
@@ -153,20 +122,28 @@ impl<T: Copy> TaggedMetric<T> {
 struct UnifiedBenchReport {
     schema_version: String,
     commit: String,
+    execution_class: String,
+    publishable: bool,
     targets_summary: UnifiedTargetsSummary,
 }
 
 #[derive(Deserialize)]
 struct UnifiedTargetsSummary {
     cell: UnifiedTargetsCell,
-    foxhound_pages_per_sec: TaggedMetric<f64>,
-    spider_pages_per_sec: TaggedMetric<f64>,
-    spider_peak_memory_bytes: TaggedMetric<u64>,
+    steady_pages_per_sec: TaggedMetric<ComparisonTarget>,
+    first_request_ms: TaggedMetric<ComparisonTarget>,
+    spider_median_peak_sum_pss_bytes: TaggedMetric<u64>,
     spider_size_points: Vec<UnifiedSizePoint>,
 }
 
 #[derive(Deserialize)]
 struct UnifiedTargetsCell {
+    family: String,
+    compile_axis: String,
+    guarantee_axis: String,
+    lifecycle: String,
+    network_profile: String,
+    spider_allocator: String,
     site_pages: u64,
     concurrency: u32,
 }
@@ -175,11 +152,11 @@ struct UnifiedTargetsCell {
 struct UnifiedSizePoint {
     site_pages: u64,
     concurrency: u32,
-    spider_peak_memory_bytes: TaggedMetric<u64>,
+    spider_median_peak_sum_pss_bytes: TaggedMetric<u64>,
 }
 
 impl UnifiedBenchReport {
-    fn into_spider_report(self) -> Result<Option<SpiderReport>> {
+    fn into_comparison(self) -> Result<Option<ComparisonReport>> {
         if self.schema_version != UNIFIED_BENCH_REPORT_SCHEMA_VERSION {
             bail!(
                 "unsupported compare report schema_version `{}` (expected `{UNIFIED_BENCH_REPORT_SCHEMA_VERSION}`)",
@@ -189,71 +166,161 @@ impl UnifiedBenchReport {
         if self.commit.trim().is_empty() {
             bail!("compare report commit must not be empty");
         }
-        let Some(foxhound_pps) = self.targets_summary.foxhound_pages_per_sec.copied_value() else {
-            return Ok(None);
-        };
-        let Some(spider_pps) = self.targets_summary.spider_pages_per_sec.copied_value() else {
-            return Ok(None);
-        };
-        let mut points = Vec::new();
-        for point in self.targets_summary.spider_size_points {
-            if point.site_pages == 0 || point.concurrency == 0 {
-                bail!(
-                    "spider_size_points entry must declare positive site_pages ({}) and concurrency ({})",
-                    point.site_pages,
-                    point.concurrency
-                );
-            }
-            let mut tools = BTreeMap::new();
-            let figures = match point.spider_peak_memory_bytes.copied_value() {
-                Some(peak_bytes) => SizeFigures::Measured { peak_bytes },
-                None => SizeFigures::NotMeasured {},
-            };
-            tools.insert("spider".to_owned(), figures);
-            points.push(SizePoint {
-                site_pages: point.site_pages,
-                concurrency: point.concurrency,
-                tools,
-            });
-        }
-        if points.is_empty()
-            && let Some(peak_bytes) = self.targets_summary.spider_peak_memory_bytes.copied_value()
-            && self.targets_summary.cell.site_pages > 0
-            && self.targets_summary.cell.concurrency > 0
+        let UnifiedTargetsSummary {
+            cell,
+            steady_pages_per_sec,
+            first_request_ms,
+            spider_median_peak_sum_pss_bytes,
+            spider_size_points,
+        } = self.targets_summary;
+        let peaks = spider_peaks(&cell, spider_median_peak_sum_pss_bytes, spider_size_points)?;
+        if !self.publishable
+            || self.execution_class != "strict-exclusive"
+            || cell.family != "raw"
+            || cell.compile_axis != "peak"
+            || cell.guarantee_axis != "matched"
+            || cell.lifecycle != "cold"
+            || cell.network_profile != "none"
+            || cell.site_pages == 0
+            || cell.concurrency == 0
         {
-            let mut tools = BTreeMap::new();
-            tools.insert("spider".to_owned(), SizeFigures::Measured { peak_bytes });
-            points.push(SizePoint {
-                site_pages: self.targets_summary.cell.site_pages,
-                concurrency: self.targets_summary.cell.concurrency,
-                tools,
-            });
+            return Ok(None);
         }
-        let sizes = if points.is_empty() {
-            Sizes::NotRun {}
-        } else {
-            Sizes::Measured { points }
+        let allocators = raw_allocators()?;
+        let spider_selected = allocators.get("spider") == Some(&cell.spider_allocator);
+        let timing = |metric: TaggedMetric<ComparisonTarget>| {
+            metric.into_measurement().filter(|target| {
+                cell.site_pages == 1_000
+                    && cell.concurrency == CONCURRENCY
+                    && target.eligible(&allocators)
+                    && (target.rival != "spider" || spider_selected)
+            })
         };
-        Ok(Some(SpiderReport {
+        let steady_pages_per_sec = timing(steady_pages_per_sec);
+        let first_request_ms = timing(first_request_ms);
+        let spider_peaks = if spider_selected {
+            peaks
+        } else {
+            BTreeMap::new()
+        };
+        if steady_pages_per_sec.is_none() && first_request_ms.is_none() && spider_peaks.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(ComparisonReport {
             commit: self.commit,
-            tools: SpiderTools {
-                foxhound: CrawlFigures {
-                    pages_per_second: foxhound_pps,
-                },
-                spider: CrawlFigures {
-                    pages_per_second: spider_pps,
-                },
-            },
-            sizes,
+            steady_pages_per_sec,
+            first_request_ms,
+            spider_peaks,
         }))
     }
 }
 
-/// The parts of a `goodfetch-bench compare` report the targets read.
-pub(crate) struct SpiderReport {
+/// A separate series can supply other sizes. When a point also describes
+/// the summary's own job, both sources must agree on the measured peak.
+fn spider_peaks(
+    cell: &UnifiedTargetsCell,
+    cell_peak: TaggedMetric<u64>,
+    points: Vec<UnifiedSizePoint>,
+) -> Result<BTreeMap<u64, u64>> {
+    let eligible = |pages, workers| workers == CONCURRENCY && matches!(pages, 100 | 1_000 | 10_000);
+    let mut peaks = BTreeMap::new();
+    for point in points {
+        if point.site_pages == 0 || point.concurrency == 0 {
+            bail!("spider_size_points entries require positive site_pages and concurrency");
+        }
+        if !eligible(point.site_pages, point.concurrency) {
+            continue;
+        }
+        let peak = point
+            .spider_median_peak_sum_pss_bytes
+            .into_measurement()
+            .filter(|peak| *peak > 0);
+        if peaks.insert(point.site_pages, peak).is_some() {
+            bail!(
+                "duplicate Spider size point for {} pages at {CONCURRENCY} in flight",
+                point.site_pages
+            );
+        }
+    }
+    if eligible(cell.site_pages, cell.concurrency)
+        && let Some(peak) = cell_peak.into_measurement().filter(|peak| *peak > 0)
+    {
+        let reported = peaks.entry(cell.site_pages).or_insert(Some(peak));
+        if *reported != Some(peak) {
+            bail!("Spider size point disagrees with the median peak in the summary cell");
+        }
+    }
+    Ok(peaks
+        .into_iter()
+        .filter_map(|(size, peak)| peak.map(|bytes| (size, bytes)))
+        .collect())
+}
+
+/// Only direct HTTP crawlers can supply the C=16 raw comparison. Read the
+/// preselected allocator from their committed manifests, never from a local
+/// override directory or from whichever allocator recorded the best time.
+fn raw_allocators() -> Result<BTreeMap<String, String>> {
+    #[derive(Deserialize)]
+    struct Manifest {
+        name: String,
+        profiles: Profiles,
+        primary_allocator_by_workload: Option<Raw>,
+    }
+    #[derive(Deserialize)]
+    struct Profiles {
+        peak_matched: Profile,
+    }
+    #[derive(Deserialize)]
+    struct Profile {
+        allocator: String,
+    }
+    #[derive(Deserialize)]
+    struct Raw {
+        raw: String,
+    }
+    let manifests = [
+        include_str!("../../../goodfetch-bench/competitors/colly/competitor.toml"),
+        include_str!("../../../goodfetch-bench/competitors/crawl4ai/competitor.toml"),
+        include_str!("../../../goodfetch-bench/competitors/crawlee-js/competitor.toml"),
+        include_str!("../../../goodfetch-bench/competitors/crawlee-py/competitor.toml"),
+        include_str!("../../../goodfetch-bench/competitors/scrapling/competitor.toml"),
+        include_str!("../../../goodfetch-bench/competitors/scrapy/competitor.toml"),
+        include_str!("../../../goodfetch-bench/competitors/spider/competitor.toml"),
+    ];
+    let mut allocators = BTreeMap::new();
+    for manifest in manifests {
+        let tool: Manifest = toml::from_str(manifest)?;
+        let primary = tool
+            .primary_allocator_by_workload
+            .map_or(tool.profiles.peak_matched.allocator, |raw| raw.raw);
+        allocators.insert(tool.name, primary);
+    }
+    Ok(allocators)
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct ComparisonTarget {
+    pub(crate) foxhound: f64,
+    pub(crate) rival: String,
+    pub(crate) rival_allocator: String,
+    pub(crate) rival_value: f64,
+}
+
+impl ComparisonTarget {
+    fn eligible(&self, allocators: &BTreeMap<String, String>) -> bool {
+        allocators.get(&self.rival) == Some(&self.rival_allocator)
+            && [self.foxhound, self.rival_value]
+                .into_iter()
+                .all(|value| value.is_finite() && value > 0.0)
+    }
+}
+
+/// Timing and memory targets can be available independently.
+pub(crate) struct ComparisonReport {
     pub(crate) commit: String,
-    pub(crate) tools: SpiderTools,
-    pub(crate) sizes: Sizes,
+    pub(crate) steady_pages_per_sec: Option<ComparisonTarget>,
+    pub(crate) first_request_ms: Option<ComparisonTarget>,
+    spider_peaks: BTreeMap<u64, u64>,
 }
 
 #[derive(Deserialize)]
@@ -267,7 +334,7 @@ struct WriteUp {
 pub(crate) struct Measured {
     pub(crate) startup: BTreeMap<Product, Startup>,
     pub(crate) peaks: Vec<Peak>,
-    pub(crate) spider: Option<SpiderReport>,
+    pub(crate) comparison: Option<ComparisonReport>,
     /// The write-ups, by target name and Product.
     write_ups: BTreeMap<(String, Product), String>,
 }
@@ -327,12 +394,15 @@ impl Measured {
             .collect()
     }
 
-    /// Metric labels for the readings that supply the target median.
-    pub(crate) fn metrics(&self, scenario: Scenario, product: Product) -> Vec<&str> {
-        peaks::primary(&self.peaks)
+    /// Only a single metric can supply a target median. Keep unlabelled
+    /// readings distinct from every known metric.
+    pub(crate) fn metrics(&self, scenario: Scenario, product: Product) -> Vec<Option<RssMetric>> {
+        let mut metrics: Vec<_> = peaks::primary(&self.peaks)
             .filter(|peak| peak.product == product && peak.scenario == scenario)
-            .filter_map(|peak| peak.metric.map(RssMetric::as_str))
-            .collect()
+            .map(|peak| peak.metric)
+            .collect();
+        metrics.dedup();
+        metrics
     }
 
     /// Fallback disclosures (`(metric, reason)`) recorded for `scenario` on `product`.
@@ -360,20 +430,15 @@ impl Measured {
             .fold(0u64, u64::saturating_add)
     }
 
-    /// Spider's median peak at `pages` pages and [`CONCURRENCY`] in flight
-    /// in the latest `just compare` report, with its commit, if measured.
-    pub(crate) fn spider_peak(&self, pages: u64) -> Option<(u64, &str)> {
-        let report = self.spider.as_ref()?;
-        let Sizes::Measured { points } = &report.sizes else {
+    /// Only compare the same whole-tree PSS statistic. A fallback cgroup
+    /// high-water mark cannot supply the other half of a PSS comparison.
+    pub(crate) fn spider_peak(&self, scenario: Scenario) -> Option<(u64, &str)> {
+        let report = self.comparison.as_ref()?;
+        let pages = scenario.crawl()?.pages;
+        if self.metrics(scenario, Product::Foxhound) != [Some(RssMetric::SumPss)] {
             return None;
-        };
-        let point = points
-            .iter()
-            .find(|point| point.site_pages == pages && point.concurrency == CONCURRENCY)?;
-        match point.tools.get("spider")? {
-            SizeFigures::Measured { peak_bytes } => Some((*peak_bytes, report.commit.as_str())),
-            SizeFigures::NotMeasured {} => None,
         }
+        Some((*report.spider_peaks.get(&pages)?, report.commit.as_str()))
     }
 
     /// The optimization pass's write-up of `target` on `product`.
@@ -416,14 +481,14 @@ pub(crate) fn read(
         }
         None => BTreeMap::new(),
     };
-    let spider = json::<UnifiedBenchReport>(spider)?
-        .map(UnifiedBenchReport::into_spider_report)
+    let comparison = json::<UnifiedBenchReport>(spider)?
+        .map(UnifiedBenchReport::into_comparison)
         .transpose()?
         .flatten();
     Ok(Measured {
         startup,
         peaks,
-        spider,
+        comparison,
         write_ups,
     })
 }
@@ -457,70 +522,140 @@ mod tests {
         json!({
             "schema_version": "goodfetch-bench.layer3.report.v1",
             "commit": "0123456789abcdef0123456789abcdef01234567",
+            "execution_class": "strict-exclusive",
+            "publishable": true,
             "targets_summary": {
                 "cell": {
+                    "family": "raw",
+                    "compile_axis": "peak",
+                    "guarantee_axis": "matched",
+                    "lifecycle": "cold",
+                    "network_profile": "none",
+                    "spider_allocator": "jemalloc",
                     "site_pages": site_pages,
                     "concurrency": concurrency,
                 },
-                "foxhound_pages_per_sec": { "status": "measured", "data": 120.0 },
-                "spider_pages_per_sec": { "status": "measured", "data": 100.0 },
-                "spider_peak_memory_bytes": { "status": "measured", "data": 26_214_400 },
+                "steady_pages_per_sec": {"status": "measured", "data": throughput_pair()},
+                "first_request_ms": {"status":"missing", "data":{"reason":"no_samples_collected"}},
+                "spider_median_peak_sum_pss_bytes": { "status": "measured", "data": 26_214_400 },
                 "spider_size_points": spider_size_points,
             },
         })
     }
 
-    fn read_targets(payload: &str) -> Result<Option<SpiderReport>> {
+    fn throughput_pair() -> Value {
+        json!({"foxhound":120.0,"rival":"spider","rival_allocator":"jemalloc","rival_value":100.0})
+    }
+
+    fn read_targets(payload: &str) -> Result<Option<ComparisonReport>> {
         let dir = tempfile::tempdir().unwrap();
         let report = dir.path().join("competitive-report.json");
         std::fs::write(&report, payload).unwrap();
-        Ok(read(dir.path(), &report, &dir.path().join("gaps.toml"), &[])?.spider)
+        Ok(read(dir.path(), &report, &dir.path().join("gaps.toml"), &[])?.comparison)
     }
 
     fn assert_target_figures(payload: &str) {
-        let spider = read_targets(payload)
+        let comparison = read_targets(payload)
             .unwrap()
-            .expect("expected Spider measurements");
-        assert_eq!(spider.commit, "0123456789abcdef0123456789abcdef01234567");
-        assert!((spider.tools.foxhound.pages_per_second - 120.0).abs() < f64::EPSILON);
-        assert!((spider.tools.spider.pages_per_second - 100.0).abs() < f64::EPSILON);
-        let Sizes::Measured { points } = spider.sizes else {
-            panic!("expected measured Spider sizes");
-        };
-        let [point] = points.as_slice() else {
-            panic!("expected one Spider measurement");
-        };
-        assert_eq!((point.site_pages, point.concurrency), (10, 4));
-        assert!(matches!(
-            point.tools.get("spider"),
-            Some(SizeFigures::Measured {
-                peak_bytes: 26_214_400
-            })
-        ));
+            .expect("expected measurements");
+        assert_eq!(
+            comparison.commit,
+            "0123456789abcdef0123456789abcdef01234567"
+        );
+        let pair = comparison
+            .steady_pages_per_sec
+            .expect("expected throughput");
+        assert!((pair.foxhound - 120.0).abs() < f64::EPSILON);
+        assert!((pair.rival_value - 100.0).abs() < f64::EPSILON);
+        assert_eq!(pair.rival, "spider");
+        assert!(comparison.first_request_ms.is_none());
+        assert_eq!(
+            comparison.spider_peaks,
+            BTreeMap::from([(1_000, 26_214_400)])
+        );
     }
 
     #[test]
     fn reads_targets_from_the_serialized_competitive_report() {
-        assert_target_figures(COMPETITIVE_REPORT);
+        // This valid report measures a warm, ten-page job at C=4 and has
+        // aggregate throughput. It cannot certify any of the cold targets.
+        assert!(read_targets(COMPETITIVE_REPORT).unwrap().is_none());
+    }
+
+    #[rstest::rstest]
+    #[case::unpublishable("/publishable", json!(false))]
+    #[case::development("/execution_class", json!("dev-isolated"))]
+    #[case::family("/targets_summary/cell/family", json!("polite"))]
+    #[case::base("/targets_summary/cell/compile_axis", json!("base"))]
+    #[case::default("/targets_summary/cell/guarantee_axis", json!("default"))]
+    #[case::missing_lifecycle("/targets_summary/cell/lifecycle", json!(""))]
+    #[case::missing_allocator("/targets_summary/cell/spider_allocator", json!(""))]
+    #[case::no_pages("/targets_summary/cell/site_pages", json!(0))]
+    #[case::no_workers("/targets_summary/cell/concurrency", json!(0))]
+    #[case::zero_rate("/targets_summary/steady_pages_per_sec/data/foxhound", json!(0.0))]
+    #[case::negative_rate("/targets_summary/steady_pages_per_sec/data/rival_value", json!(-1.0))]
+    #[case::wrong_build("/targets_summary/steady_pages_per_sec/data/rival_allocator", json!("mimalloc"))]
+    #[case::self_pair("/targets_summary/steady_pages_per_sec/data/rival", json!("foxhound"))]
+    #[case::service("/targets_summary/steady_pages_per_sec/data/rival", json!("firecrawl"))]
+    fn exploratory_or_unsupported_measurements_cannot_set_targets(
+        #[case] field: &str,
+        #[case] value: Value,
+    ) {
+        let mut payload = target_inputs(1_000, 16, &json!([]));
+        payload["targets_summary"]["spider_median_peak_sum_pss_bytes"] =
+            json!({"status":"unsupported"});
+        *payload.pointer_mut(field).unwrap() = value;
+        assert!(read_targets(&payload.to_string()).unwrap().is_none());
     }
 
     #[test]
     fn campaign_evidence_does_not_change_the_target_figures() {
-        let mut payload: Value = serde_json::from_str(COMPETITIVE_REPORT).unwrap();
+        let mut payload = target_inputs(1_000, 16, &json!([]));
         payload["campaign_evidence"] = json!({"trial": 42});
 
         assert_target_figures(&payload.to_string());
     }
 
     #[rstest::rstest]
-    #[case::measured(json!({"status": "measured", "data": 120.0, "evidence": "trial"}))]
-    #[case::partial(json!({"status": "partial", "data": {"value": 120.0, "reason": "coverage", "extra": 1}}))]
-    #[case::only_value(json!({"status": "partial", "data": {"value": 120.0}}))]
-    fn throughput_uses_the_measurement_independently_of_diagnostics(#[case] metric: Value) {
-        let mut payload = target_inputs(10, 4, &json!([]));
-        payload["targets_summary"]["foxhound_pages_per_sec"] = metric;
+    #[case::colly("colly", "go-runtime")]
+    #[case::crawl4ai("crawl4ai", "system")]
+    #[case::crawlee_js("crawlee-js", "v8")]
+    #[case::crawlee_py("crawlee-py", "system")]
+    #[case::scrapling("scrapling", "system")]
+    #[case::scrapy("scrapy", "system")]
+    fn a_first_request_can_be_measured_without_spider_or_steady_timing(
+        #[case] rival: &str,
+        #[case] allocator: &str,
+    ) {
+        let mut payload = target_inputs(1_000, 16, &json!([]));
+        let summary = &mut payload["targets_summary"];
+        summary["cell"]["spider_allocator"] = json!("");
+        summary["steady_pages_per_sec"] = json!({"status":"unsupported"});
+        summary["spider_median_peak_sum_pss_bytes"] = json!({"status":"unsupported"});
+        summary["first_request_ms"] = json!({
+            "status":"measured",
+            "data":{"foxhound":11.0, "rival":rival, "rival_allocator":allocator, "rival_value":13.0},
+        });
 
-        assert_target_figures(&payload.to_string());
+        let comparison = read_targets(&payload.to_string()).unwrap().unwrap();
+
+        assert!(comparison.steady_pages_per_sec.is_none());
+        assert_eq!(comparison.first_request_ms.unwrap().rival, rival);
+    }
+
+    #[rstest::rstest]
+    #[case::measured(json!({"status": "measured", "data": throughput_pair(), "evidence": "trial"}), true)]
+    #[case::partial(json!({"status": "partial", "data": {"value": throughput_pair(), "reason": "coverage", "extra": 1}}), false)]
+    #[case::only_value(json!({"status": "partial", "data": {"value": throughput_pair()}}), false)]
+    fn throughput_uses_the_measurement_independently_of_diagnostics(
+        #[case] metric: Value,
+        #[case] complete: bool,
+    ) {
+        let mut payload = target_inputs(1_000, 16, &json!([]));
+        payload["targets_summary"]["steady_pages_per_sec"] = metric;
+        let comparison = read_targets(&payload.to_string()).unwrap().unwrap();
+        assert_eq!(comparison.steady_pages_per_sec.is_some(), complete);
+        assert_eq!(comparison.spider_peaks.get(&1_000), Some(&26_214_400));
     }
 
     #[rstest::rstest]
@@ -529,10 +664,10 @@ mod tests {
     #[case::unsupported(json!({"status": "unsupported"}))]
     #[case::not_applicable(json!({"status": "not_applicable"}))]
     fn unavailable_throughput_does_not_report_a_zero_rate(#[case] metric: Value) {
-        let mut payload = target_inputs(10, 4, &json!([]));
-        payload["targets_summary"]["foxhound_pages_per_sec"] = metric;
-
-        assert!(read_targets(&payload.to_string()).unwrap().is_none());
+        let mut payload = target_inputs(1_000, 16, &json!([]));
+        payload["targets_summary"]["steady_pages_per_sec"] = metric;
+        let comparison = read_targets(&payload.to_string()).unwrap().unwrap();
+        assert!(comparison.steady_pages_per_sec.is_none());
     }
 
     #[test]
@@ -541,18 +676,62 @@ mod tests {
             20,
             8,
             &json!([{
-                "site_pages": 10,
-                "concurrency": 4,
-                "spider_peak_memory_bytes": { "status": "measured", "data": 26_214_400 },
+                "site_pages": 10_000,
+                "concurrency": 16,
+                "spider_median_peak_sum_pss_bytes": { "status": "measured", "data": 36_700_160 },
+            },{
+                "site_pages": 1_000,
+                "concurrency": 64,
+                "spider_median_peak_sum_pss_bytes": { "status": "measured", "data": 42_000_000 },
             }]),
         );
-        assert_target_figures(&payload.to_string());
+        let comparison = read_targets(&payload.to_string()).unwrap().unwrap();
+        assert!(comparison.steady_pages_per_sec.is_none());
+        assert_eq!(
+            comparison.spider_peaks,
+            BTreeMap::from([(10_000, 36_700_160)])
+        );
     }
 
     #[test]
     fn a_summary_without_size_points_uses_the_reported_cell() {
-        let payload = target_inputs(10, 4, &json!([]));
+        let payload = target_inputs(1_000, 16, &json!([]));
         assert_target_figures(&payload.to_string());
+    }
+
+    #[test]
+    fn another_size_does_not_hide_the_measured_summary_cell() {
+        let payload = target_inputs(
+            1_000,
+            16,
+            &json!([{
+                "site_pages": 100,
+                "concurrency": 16,
+                "spider_median_peak_sum_pss_bytes": {"status": "measured", "data": 18_874_368},
+            }]),
+        );
+
+        let comparison = read_targets(&payload.to_string()).unwrap().unwrap();
+
+        assert_eq!(
+            comparison.spider_peaks,
+            BTreeMap::from([(100, 18_874_368), (1_000, 26_214_400)])
+        );
+    }
+
+    #[test]
+    fn conflicting_peaks_at_the_same_size_cannot_choose_a_more_favourable_bar() {
+        let payload = target_inputs(
+            1_000,
+            16,
+            &json!([{
+                "site_pages": 1_000,
+                "concurrency": 16,
+                "spider_median_peak_sum_pss_bytes": {"status": "measured", "data": 32_505_856},
+            }]),
+        );
+
+        assert!(read_targets(&payload.to_string()).is_err());
     }
 
     #[rstest::rstest]
@@ -560,20 +739,32 @@ mod tests {
         payload.as_object_mut().unwrap().remove("commit");
     })]
     #[case::blank_commit(|payload: &mut Value| payload["commit"] = json!(" "))]
+    #[case::missing_status(|payload: &mut Value| {
+        payload.as_object_mut().unwrap().remove("publishable");
+    })]
     #[case::wrong_schema(|payload: &mut Value| {
         payload["schema_version"] = json!("goodfetch-bench.layer3.report.v999");
     })]
     #[case::missing_cell(|payload: &mut Value| {
         payload["targets_summary"].as_object_mut().unwrap().remove("cell");
     })]
+    #[case::missing_network(|payload: &mut Value| {
+        payload["targets_summary"]["cell"].as_object_mut().unwrap().remove("network_profile");
+    })]
     #[case::untagged(|payload: &mut Value| {
-        payload["targets_summary"]["foxhound_pages_per_sec"] = json!(120.5);
+        payload["targets_summary"]["steady_pages_per_sec"] = json!(120.5);
     })]
     #[case::missing_partial_value(|payload: &mut Value| {
-        payload["targets_summary"]["foxhound_pages_per_sec"] = json!({"status":"partial","data":{"reason":"offline"}});
+        payload["targets_summary"]["steady_pages_per_sec"] = json!({"status":"partial","data":{"reason":"offline"}});
     })]
     #[case::unknown_status(|payload: &mut Value| {
-        payload["targets_summary"]["foxhound_pages_per_sec"] = json!({"status":"unknown"});
+        payload["targets_summary"]["steady_pages_per_sec"] = json!({"status":"unknown"});
+    })]
+    #[case::duplicate_size(|payload: &mut Value| {
+        payload["targets_summary"]["spider_size_points"] = json!([
+            {"site_pages":1_000,"concurrency":16,"spider_median_peak_sum_pss_bytes":{"status":"measured","data":10}},
+            {"site_pages":1_000,"concurrency":16,"spider_median_peak_sum_pss_bytes":{"status":"measured","data":100}}
+        ]);
     })]
     #[case::zero_pages(|payload: &mut Value| {
         payload["targets_summary"]["spider_size_points"][0]["site_pages"] = json!(0);
@@ -613,7 +804,7 @@ mod tests {
         );
         assert_eq!(
             measured.metrics(Scenario::Crawl1000, Product::Foxhound),
-            ["sum_pss", "sum_pss"]
+            [Some(RssMetric::SumPss)]
         );
         assert_eq!(
             measured.fallback_disclosures(Scenario::Crawl1000, Product::Foxhound),
@@ -682,7 +873,7 @@ mod tests {
         );
         assert_eq!(
             measured.metrics(Scenario::Crawl1000, Product::Foxhound),
-            vec!["sum_pss"]
+            [Some(RssMetric::SumPss)]
         );
         assert_eq!(
             measured.fallback_disclosures(Scenario::Crawl1000, Product::Foxhound),
@@ -699,7 +890,7 @@ mod tests {
         );
         assert_eq!(
             measured.metrics(Scenario::IdleAttachedEngine, Product::Collie),
-            vec!["phys_footprint"]
+            [Some(RssMetric::PhysFootprint)]
         );
         assert_eq!(
             measured.fallback_disclosures(Scenario::IdleAttachedEngine, Product::Collie),

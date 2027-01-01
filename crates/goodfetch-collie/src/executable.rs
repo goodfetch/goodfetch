@@ -1169,14 +1169,7 @@ fn run(
             command_line::print(engine.identity().product, start.commands)
         }
         Command::AttachedEngine { .. } => run_attached(engine, dependencies, &machine),
-        Command::Browser { command, .. } => match command {
-            BrowserCommand::Install { names, json } => {
-                browsers::install(&machine, dependencies, (&names, json), human)
-            }
-            BrowserCommand::Clean { dry_run, json } => {
-                browsers::clean(&machine, (dry_run, json), human)
-            }
-        },
+        Command::Browser { command, .. } => browsers::run(command, &machine, dependencies, human),
         Command::BrowserHost(arguments) => {
             browser_host::run(&arguments, engine, dependencies, &machine)
         }

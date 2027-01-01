@@ -226,9 +226,12 @@ pairs prevent confirmation.
   shutdown failure, even when all three occur on one job. A duplicate
   visit can hide a missing page in the request total. Use the site
   evidence available for that scenario, without inferring a site problem
-  from missing client output. The private handled client appends a close
-  failure after `;` and a space when a job has already failed. The ledger
-  reports that exact suffix once under shutdown and keeps the job error.
+  from missing client output. Compact site counters omit untouched hosts.
+  An absent article host in a complete snapshot establishes zero visits.
+  A missing count on a reported host leaves the evidence incomplete.
+  The private handled client appends a close failure after `;` and a space
+  when a job has already failed. The ledger reports that exact suffix
+  once under shutdown and keeps the job error.
 - First-party workers that close after each job get up to two seconds
   to exit after the final RPC or a complete handled reply. A matching
   rejection and a later exit failure are separate evidence. Each shutdown
@@ -268,8 +271,11 @@ pairs prevent confirmation.
   full IDs share a prefix, a short listing can be disambiguated if both
   inspections confirm distinct members and the exact full parent IDs in
   their respective listings. An explicit full listing still counts as
-  evidence of membership. Other confirmed resources remain eligible for
-  cleanup. An unavailable runtime or a failed inspection stops dispatch
+  evidence of membership. If a complete member record from an interrupted
+  pod listing remains unconfirmed, preserve the pod because removing it
+  would remove the member too. An unterminated final record from that
+  listing proves no membership. Other confirmed resources remain eligible
+  for cleanup. An unavailable runtime or a failed inspection stops dispatch
   and preserves the known survivors and independent cleanup errors
   without adding an unobserved survivor.
 - Ordinary failed results count against completion and consume their

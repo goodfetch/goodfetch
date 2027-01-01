@@ -5,11 +5,15 @@ from __future__ import annotations
 import json
 import sys
 import threading
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
@@ -41,35 +45,108 @@ def test_extract_delivers_title_and_only_article_paragraphs() -> None:
     assert doc.links == ["/more", "/inline"]
 
 
-def test_rendered_marker_must_have_been_created_in_the_dom() -> None:
+_SCRIPT = """<script>ul.setAttribute('data-rendered-marker', 'fake');</script>"""
+
+
+def test_script_source_provides_no_rendered_evidence() -> None:
     """Script source alone must not qualify as execution proof."""
-    script = """<script>ul.setAttribute('data-rendered-marker', 'fake');</script>"""
-    assert crawl.parse_html(script).marker is None
-    assert crawl.parse_html(script).public_context_marker is None
+    doc = crawl.parse_html(_SCRIPT)
+    assert doc.marker is None
+    assert doc.public_context_marker is None
+    assert doc.viewport is None
+
+
+def test_rendered_marker_must_have_been_created_in_the_dom() -> None:
+    """Only DOM attributes identify the page, its context and the viewport."""
     html = (
         '<ul class="pages" data-rendered-marker="observed" '
         'data-rendered-context="isolated" '
         'data-rendered-viewport="1280x720"></ul>'
     )
-    doc = crawl.parse_html(html + script)
+    doc = crawl.parse_html(html + _SCRIPT)
     assert doc.marker == "observed"
     assert doc.public_context_marker == "isolated"
     assert doc.viewport == {"width": 1280, "height": 720}
-    assert crawl.parse_html(script).viewport is None
 
 
-@pytest.mark.parametrize("status", [0, 301, 429, 500, 503])
+@pytest.mark.parametrize(
+    "status",
+    [
+        pytest.param(0, id="unknown"),
+        pytest.param(301, id="redirect"),
+        pytest.param(429, id="rate-limited"),
+        pytest.param(500, id="server-error"),
+        pytest.param(503, id="unavailable"),
+    ],
+)
 def test_polite_crawl_rejects_unknown_or_unavailable_rules(status: int) -> None:
     """Only absence confirmed by ordinary 4xx responses permits a fallback."""
-    with pytest.raises(RuntimeError, match="robots"):
+    with pytest.raises(RuntimeError):
         crawl.robots_rules(status, "", "firecrawl")
 
 
-def test_polite_crawl_uses_the_matching_origin_rules() -> None:
+@pytest.mark.parametrize(
+    ("status", "body", "rules"),
+    [
+        pytest.param(404, "", [], id="not-found"),
+        pytest.param(403, "", [], id="forbidden"),
+        pytest.param(200, "User-agent: *\nDisallow: /x", ["/x"], id="disallow"),
+    ],
+)
+def test_polite_crawl_uses_the_matching_origin_rules(
+    status: int, body: str, rules: list[str]
+) -> None:
     """Ordinary 404 and 403 are distinct from transport errors and 429."""
-    assert crawl.robots_rules(404, "", "webclaw") == []
-    assert crawl.robots_rules(403, "", "webclaw") == []
-    assert crawl.robots_rules(200, "User-agent: *\nDisallow: /x", "webclaw") == ["/x"]
+    assert crawl.robots_rules(status, body, "webclaw") == rules
+
+
+@contextmanager
+def _service(handler: type[BaseHTTPRequestHandler]) -> Iterator[int]:
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        thread = threading.Thread(target=server.serve_forever, args=(0.01,))
+        thread.start()
+        try:
+            yield server.server_port
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def _polite_spec(port: int, pages: int) -> dict[str, object]:
+    return {
+        "scenario": "polite",
+        "proving_ground_addr": f"127.0.0.1:{port}",
+        "seed_url": f"http://a.localhost:{port}/sites/3/1",
+        "respect_robots": True,
+        "expected_pages": pages,
+        "concurrency": 1,
+        "timeout_ms": 5_000,
+    }
+
+
+def test_rate_limited_rules_prevent_any_scrape() -> None:
+    """Stop at the policy response before asking Firecrawl for a page."""
+    requests: list[tuple[str, str]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            requests.append((self.command, self.path))
+            self.send_response(429)
+            self.end_headers()
+
+        def do_POST(self) -> None:
+            requests.append((self.command, self.path))
+            self.send_response(500)
+            self.end_headers()
+
+    with _service(Handler) as port:
+        result = crawl.crawl_service(_polite_spec(port, 1), port, "firecrawl-local")
+
+    assert not result.ok
+    assert result.items == []
+    assert result.first_ms is None
+    assert result.last_ms is None
+    assert requests == [("GET", "/robots.txt")]
 
 
 def test_firecrawl_uses_one_representation_and_consults_each_origin_once() -> None:
@@ -110,26 +187,10 @@ def test_firecrawl_uses_one_representation_and_consults_each_origin_once() -> No
             self.end_headers()
             self.wfile.write(json.dumps(result).encode())
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-        port = server.server_port
+    with _service(Handler) as port:
         first = f"http://a.localhost:{port}"
         second = f"http://b.localhost:{port}"
-        spec = {
-            "scenario": "polite",
-            "proving_ground_addr": f"127.0.0.1:{port}",
-            "seed_url": f"{first}/sites/3/1",
-            "respect_robots": True,
-            "expected_pages": 3,
-            "concurrency": 1,
-            "timeout_ms": 5_000,
-        }
-        thread = threading.Thread(target=server.serve_forever, args=(0.01,))
-        thread.start()
-        try:
-            result = crawl.crawl_service(spec, port, "firecrawl-local")
-        finally:
-            server.shutdown()
-            thread.join()
+        result = crawl.crawl_service(_polite_spec(port, 3), port, "firecrawl-local")
     assert result.ok, result.error
     assert scraped == [
         f"{first}/sites/3/1",

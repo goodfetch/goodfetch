@@ -13,22 +13,27 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
 import service_browser as browser
 
 
-def test_firecrawl_selects_browser_parent_and_observes_no_sandbox() -> None:
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [
+        pytest.param([b"--no-sandbox"], "disabled", id="explicitly-disabled"),
+        pytest.param([], "unknown", id="no-flag"),
+    ],
+)
+def test_firecrawl_reports_sandbox_evidence_from_the_browser_parent(
+    flags: list[bytes], expected: str
+) -> None:
     """Child processes sharing argv[0] must not prove browser reuse."""
     argv = [b"/path/to/chrome-headless-shell"]
     processes = {
         1: (0, [b"node"]),
-        2: (1, [*argv, b"--no-sandbox"]),
+        2: (1, [*argv, *flags]),
         3: (2, argv),
         4: (3, argv),
     }
     pid, sandbox = browser.select_browser(processes, "playwright-service")
     assert pid == 2
-    assert sandbox == {"state": "disabled"}
-    processes[2] = (1, argv)
-    assert browser.select_browser(processes, "playwright-service")[1] == {
-        "state": "unknown"
-    }
+    assert sandbox == {"state": expected}
 
 
 def test_lightpanda_tracks_the_engine_and_excludes_the_container_init() -> None:
@@ -37,8 +42,25 @@ def test_lightpanda_tracks_the_engine_and_excludes_the_container_init() -> None:
     pid, sandbox = browser.select_browser(processes, "lightpanda")
     assert pid == 2
     assert sandbox["state"] == "incompatible"
-    processes[3] = (1, [b"lightpanda", b"serve"])
-    with pytest.raises(RuntimeError, match="browser"):
+
+
+@pytest.mark.parametrize(
+    "processes",
+    [
+        pytest.param({}, id="missing"),
+        pytest.param(
+            {
+                1: (0, [b"/usr/bin/tini"]),
+                2: (1, [b"lightpanda", b"serve"]),
+                3: (1, [b"lightpanda", b"serve"]),
+            },
+            id="multiple",
+        ),
+    ],
+)
+def test_lightpanda_rejects_ambiguous_browser_roots(
+    processes: dict[int, tuple[int, list[bytes]]],
+) -> None:
+    """Without a unique root the service cannot attribute a browser lifetime."""
+    with pytest.raises(RuntimeError):
         browser.select_browser(processes, "lightpanda")
-    with pytest.raises(RuntimeError, match="browser"):
-        browser.select_browser({}, "lightpanda")

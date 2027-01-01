@@ -544,7 +544,7 @@ fn incompatible_http_controls_block_saved_claims_and_release(
             .iter()
             .any(|r| r.kind == "invalid_claims_manifest")
     );
-    assert!(decision.standings.is_empty());
+    assert_eq!(decision.standings, []);
 }
 
 /// Covers: story:2-20, story:2-22
@@ -2330,7 +2330,7 @@ fn descriptive_campaign(
     trials.retain(|row| row.key.arm == "collie");
     assert_eq!(trials.len(), 1);
     let row = &mut trials[0];
-    row.family = "auto".to_owned();
+    "auto".clone_into(&mut row.family);
     row.key.settings_profile = Some("descriptive/matched".to_owned());
     report.claims_manifest = None;
     report.total_trial_records = trials.len();
@@ -2346,7 +2346,7 @@ fn mixed_action_outcomes() -> goodfetch_bench::collie_actions::ActionTrialVerdic
 }
 
 fn record_descriptive_actions(row: &mut Layer3TrialRecord) {
-    row.family = "collie".to_owned();
+    "collie".clone_into(&mut row.family);
     row.oracle_ok = false;
     row.false_success_count = 1;
     row.action_witness = Some(mixed_action_outcomes());
@@ -2498,8 +2498,8 @@ fn campaign_with_diagnostic(run: &Path) -> (CompetitiveReport, Vec<Layer3TrialRe
         true,
     );
     let mut extra = trials[0].clone();
-    extra.key.attempt_id = "diagnostic".to_owned();
-    extra.family = "standalone".to_owned();
+    "diagnostic".clone_into(&mut extra.key.attempt_id);
+    "standalone".clone_into(&mut extra.family);
     extra.key.settings_profile = Some("descriptive/matched".to_owned());
     extra.provenance = None;
     extra.oracle_ok = false;

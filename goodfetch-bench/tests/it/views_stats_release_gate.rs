@@ -5283,7 +5283,7 @@ esac
         let profiles = spider
             .manifest
             .resolve_cell_profiles(compile, guarantee, true);
-        assert!(!profiles.is_empty());
+        assert_ne!(profiles, []);
         assert!(profiles.iter().all(|p| !p.env.contains_key(KEY)));
     }
 

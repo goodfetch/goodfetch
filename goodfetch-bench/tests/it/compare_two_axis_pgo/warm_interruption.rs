@@ -1,7 +1,7 @@
 //! Interrupt a persistent child only after a complete, verified warm exchange.
 use std::io::Write as _;
 use std::os::unix::fs::{PermissionsExt as _, symlink};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use goodfetch_bench::adapter::{AdapterTrialSpec, WarmMessageIn, WarmMessageOut};
 use goodfetch_bench::competitor::{CompileAxis, GuaranteeAxis, resolve_executable_on_path};
@@ -10,6 +10,7 @@ use goodfetch_protocol::connection::{HelloParams, HelloResult};
 use goodfetch_protocol::foxhound::crawl::{CrawlStartParams, CrawlStarted};
 use goodfetch_protocol::foxhound::outcomes::{CrawlRequestOutcomes, RunOutcomesParams};
 use goodfetch_protocol::run::{RunFinishParams, RunReport};
+use goodfetch_test_support::TestEnv;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
@@ -20,8 +21,9 @@ const ARTICLE: &str = "http://article.localhost:8080/sites/1/1";
 type Exchange = (&'static str, Value);
 
 fn rpc<T: DeserializeOwned>(method: &'static str, result: Value) -> Exchange {
-    serde_json::from_value::<T>(result.clone()).expect("reply must match the engine contract");
-    (method, json!({ "result": result }))
+    let reply = json!({ "result": result });
+    serde_json::from_value::<T>(result).expect("reply must match the engine contract");
+    (method, reply)
 }
 
 fn hello() -> Exchange {
@@ -148,14 +150,15 @@ fn assert_requests(script: &[Exchange], transcript: &str) {
 }
 
 fn warm_replies(scenario: &str, seed: &str, script: &[Exchange]) -> Vec<WarmMessageOut> {
-    let dir = tempfile::tempdir().expect("trial home");
-    let engine = dir.path().join("engine");
+    let env = TestEnv::new();
+    let dir = env.folder();
+    let engine = dir.join("engine");
     let python = resolve_executable_on_path("python3").expect("python3");
-    symlink(&python, dir.path().join("python3")).unwrap();
+    symlink(&python, dir.join("python3")).unwrap();
     std::fs::write(&engine, include_bytes!("../../fixtures/warm_session.py")).unwrap();
     std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::write(
-        dir.path().join("session.json"),
+        dir.join("session.json"),
         serde_json::to_vec(script).unwrap(),
     )
     .unwrap();
@@ -175,11 +178,11 @@ fn warm_replies(scenario: &str, seed: &str, script: &[Exchange]) -> Vec<WarmMess
         timeout_ms: 41_500,
         extra: [("shipped_bin".to_owned(), json!(engine))].into(),
     };
-    let mut driver = Command::new(crate::bench_bin());
-    driver.env_clear().env("PATH", dir.path());
+    let mut driver = env.process_command(crate::bench_bin());
+    driver.env("PATH", dir);
     if scenario == "handled" {
         // Supply a local, scripted consumer on Node's stdin/stdout boundary.
-        symlink(&python, dir.path().join("node")).expect("script runner");
+        symlink(&python, dir.join("node")).expect("script runner");
         driver.env("GOODFETCH_BENCH_HANDLED_SCRIPT", &engine);
     }
     let mut driver = driver
@@ -218,7 +221,7 @@ fn warm_replies(scenario: &str, seed: &str, script: &[Exchange]) -> Vec<WarmMess
         assert_eq!(result.items[0].fields.as_ref().unwrap().len(), 20);
         assert!(result.delivery_timing.is_some());
     }
-    let transcript = std::fs::read_to_string(dir.path().join("requests.ndjson"))
+    let transcript = std::fs::read_to_string(dir.join("requests.ndjson"))
         .expect("scripted process must attest the requests before injecting a fault");
     assert_requests(script, &transcript);
     replies

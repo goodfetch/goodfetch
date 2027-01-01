@@ -2225,206 +2225,117 @@ mod tests {
         }
     }
 
-    #[test]
-    fn extraction_oracle_rejects_title_only_main_text() {
-        let pg = fake_pg();
+    fn extracted_article() -> AdapterItem {
+        let answers = sample_article_answers();
+        AdapterItem {
+            url: "http://article.localhost:18080/sites/1/1".to_owned(),
+            status: 200,
+            title: Some("Oak Bench & Co.".to_owned()),
+            main_text: Some(format!(
+                "Oak Bench\n\n{}",
+                answers.pages[0].paragraphs.join("\n\n")
+            )),
+            format: Some("text".to_owned()),
+            fields: None,
+            script_marker: None,
+            rendered_page: None,
+            bytes: 512,
+        }
+    }
+
+    fn extraction_report(
+        competitor: &str,
+        exec: &AdapterTrialExecution,
+        guarantees: Vec<DeclaredGuarantee>,
+        requests: &[Value],
+    ) -> ValidateScenarioReport {
         let spec = build_smoke_spec(
             "extraction",
-            &pg,
+            &fake_pg(),
             1,
             CompileAxis::Base,
             GuaranteeAxis::Matched,
             Duration::from_secs(30),
         );
-        let answers = sample_article_answers();
-        let output = AdapterTrialOutput {
-            ok: true,
-            error: None,
-            pages_fetched: 1,
-            items: vec![AdapterItem {
-                url: spec.seed_url.clone(),
-                status: 200,
-                title: Some("Oak Bench & Co.".to_owned()),
-                main_text: Some("Oak Bench & Co.".to_owned()),
-                format: Some("text".to_owned()),
-                fields: None,
-                script_marker: None,
-                rendered_page: None,
-                bytes: 15,
-            }],
-            browser_launched: false,
-            elapsed_ms: 1.0,
-            collie_actions: None,
-            delivery_timing: None,
-            handler_calls: None,
-            handled_mode: None,
-            rendered_lifetime: None,
-            container_pod: None,
-            http_client: None,
-        };
-        let mut violations = Vec::new();
-        let ok = check_extraction_oracle(&spec, &output, &answers, &mut violations);
+        evaluate_smoke_trial_with_answers(
+            competitor,
+            "extraction",
+            &cap_with(guarantees),
+            &spec,
+            exec,
+            &serde_json::json!({"requests": requests, "unrecorded_requests": 0}),
+            Some(Ok(&sample_article_answers())),
+        )
+    }
+
+    fn validate_article(items: Vec<AdapterItem>) -> ValidateScenarioReport {
+        extraction_report(
+            "foxhound",
+            &dummy_http_exec(1, items),
+            vec![DeclaredGuarantee::ExtractsMainContent],
+            &[obs_req("article.localhost", "/sites/1/1", 200)],
+        )
+    }
+
+    fn assert_article_rejected(report: &ValidateScenarioReport, items: u64) {
         assert!(
-            !ok,
-            "title-only main_text must fail full reference body scoring"
+            !report.passed && !report.oracle_ok && !report.same_work_ok,
+            "{report:#?}"
         );
-        assert!(
-            violations.iter().any(|v| v.contains("recall=")),
-            "expected violation detailing body threshold failure, got {violations:?}"
-        );
+        assert!(!report.guarantees_ok && !report.violations.is_empty());
+        assert!(report.comparison_ineligible.is_empty());
+        assert_eq!((report.adapter_pages, report.observed_pages), (1, 1));
+        assert_eq!(report.jobs[0].adapter_reported_success, Some(true));
+        assert_eq!(report.jobs[0].adapter_items, Some(items));
+    }
+
+    #[test]
+    fn extraction_oracle_rejects_title_only_main_text() {
+        let mut item = extracted_article();
+        item.main_text = Some("Oak Bench & Co.".to_owned());
+        item.bytes = 15;
+        assert_article_rejected(&validate_article(vec![item]), 1);
     }
 
     #[test]
     fn extraction_oracle_accepts_full_reference_paragraphs() {
-        let pg = fake_pg();
-        let spec = build_smoke_spec(
-            "extraction",
-            &pg,
-            1,
-            CompileAxis::Base,
-            GuaranteeAxis::Matched,
-            Duration::from_secs(30),
-        );
-        let answers = sample_article_answers();
-        let full_body = format!(
-            "{}\n\n{}",
-            answers.pages[0].name,
-            answers.pages[0].paragraphs.join("\n\n")
-        );
-        let output = AdapterTrialOutput {
-            ok: true,
-            error: None,
-            pages_fetched: 1,
-            items: vec![AdapterItem {
-                url: spec.seed_url.clone(),
-                status: 200,
-                title: Some("Oak Bench & Co.".to_owned()),
-                main_text: Some(full_body.clone()),
-                format: Some("text".to_owned()),
-                fields: None,
-                script_marker: None,
-                rendered_page: None,
-                bytes: 512,
-            }],
-            browser_launched: false,
-            elapsed_ms: 1.0,
-            collie_actions: None,
-            delivery_timing: None,
-            handler_calls: None,
-            handled_mode: None,
-            rendered_lifetime: None,
-            container_pod: None,
-            http_client: None,
-        };
-        let mut violations = Vec::new();
+        let report = validate_article(vec![extracted_article()]);
         assert!(
-            check_extraction_oracle(&spec, &output, &answers, &mut violations),
-            "full article body must pass extraction oracle, violations={violations:?}"
+            report.passed && report.oracle_ok && report.same_work_ok,
+            "{report:#?}"
         );
-        assert_eq!(violations, Vec::<String>::new());
+        assert!(report.guarantees_ok && report.violations.is_empty());
+        assert_eq!((report.adapter_pages, report.observed_pages), (1, 1));
+    }
 
-        // Missing `format` must fail closed.
-        let mut missing_fmt = output.clone();
-        missing_fmt.items[0].format = None;
-        let mut fmt_violations = Vec::new();
-        assert!(!check_extraction_oracle(
-            &spec,
-            &missing_fmt,
-            &answers,
-            &mut fmt_violations
-        ));
-        assert!(
-            fmt_violations.iter().any(|v| v.contains("got `missing`")),
-            "expected missing format violation, got {fmt_violations:?}"
-        );
+    #[test]
+    fn extraction_oracle_rejects_a_missing_format() {
+        let mut item = extracted_article();
+        item.format = None;
+        assert_article_rejected(&validate_article(vec![item]), 1);
+    }
 
-        // Leaked boilerplate must fail closed.
-        let mut leaky = output.clone();
-        leaky.items[0].main_text = Some(format!(
-            "{full_body}\n\nSponsored offer from Harbourline Freight: extra ad line."
-        ));
-        let mut ads = Vec::new();
-        assert!(!check_extraction_oracle(&spec, &leaky, &answers, &mut ads));
-        assert!(ads.iter().any(|v| v.contains("leaked boilerplate")));
-        leaky.items[0].main_text = Some(format!("{full_body}\nTidewater Supply masthead"));
-        let mut leak_violations = Vec::new();
-        assert!(!check_extraction_oracle(
-            &spec,
-            &leaky,
-            &answers,
-            &mut leak_violations
-        ));
-        assert!(
-            leak_violations
-                .iter()
-                .any(|v| v.contains("leaked boilerplate")),
-            "expected boilerplate leak violation, got {leak_violations:?}"
-        );
+    #[rstest::rstest]
+    #[case::advertisement("\n\nSponsored offer from Harbourline Freight: extra ad line.")]
+    #[case::masthead("\nTidewater Supply masthead")]
+    fn extraction_oracle_rejects_leaked_boilerplate(#[case] leak: &str) {
+        let mut item = extracted_article();
+        item.main_text.as_mut().unwrap().push_str(leak);
+        assert_article_rejected(&validate_article(vec![item]), 1);
+    }
 
-        // Duplicate item must fail closed.
-        let mut dup = output;
-        dup.items.push(dup.items[0].clone());
-        let mut dup_violations = Vec::new();
-        assert!(!check_extraction_oracle(
-            &spec,
-            &dup,
-            &answers,
-            &mut dup_violations
-        ));
-        assert!(
-            dup_violations.iter().any(|v| v.contains("duplicates")),
-            "expected duplicate violation, got {dup_violations:?}"
-        );
+    #[test]
+    fn extraction_oracle_rejects_duplicate_delivery() {
+        let item = extracted_article();
+        assert_article_rejected(&validate_article(vec![item.clone(), item]), 2);
     }
 
     #[test]
     fn extraction_oracle_rejects_mismatched_title_even_with_full_body() {
-        let pg = fake_pg();
-        let spec = build_smoke_spec(
-            "extraction",
-            &pg,
-            1,
-            CompileAxis::Base,
-            GuaranteeAxis::Matched,
-            Duration::from_secs(30),
-        );
-        let answers = sample_article_answers();
-        let output = AdapterTrialOutput {
-            ok: true,
-            error: None,
-            pages_fetched: 1,
-            items: vec![AdapterItem {
-                url: spec.seed_url.clone(),
-                status: 200,
-                title: Some("Wrong Headline".to_owned()),
-                main_text: Some(answers.pages[0].paragraphs.join("\n\n")),
-                format: Some("text".to_owned()),
-                fields: None,
-                script_marker: None,
-                rendered_page: None,
-                bytes: 512,
-            }],
-            browser_launched: false,
-            elapsed_ms: 1.0,
-            collie_actions: None,
-            delivery_timing: None,
-            handler_calls: None,
-            handled_mode: None,
-            rendered_lifetime: None,
-            container_pod: None,
-            http_client: None,
-        };
-        let mut violations = Vec::new();
-        assert!(
-            !check_extraction_oracle(&spec, &output, &answers, &mut violations),
-            "mismatched title must still fail extraction oracle"
-        );
-        assert!(
-            violations
-                .iter()
-                .any(|v| v.contains("did not match expected")),
-            "expected title mismatch violation, got {violations:?}"
-        );
+        let mut item = extracted_article();
+        item.title = Some("Wrong Headline".to_owned());
+        item.main_text = Some(sample_article_answers().pages[0].paragraphs.join("\n\n"));
+        assert_article_rejected(&validate_article(vec![item]), 1);
     }
 
     #[test]
@@ -2455,18 +2366,8 @@ mod tests {
         let root = default_workspace_root();
         let comp =
             load_competitor_dir(&default_registry_dir(&root).join(name), &root).expect("registry");
-        let mut req = ValidateRequest::for_target(name);
-        req.guarantee_axis = GuaranteeAxis::Default;
-        let chrome = CanonicalChrome {
-            executable: std::path::PathBuf::from("chrome"),
-            browsers_path: None,
-            version_string: "159.0.8154.6".into(),
-        };
-        let spec =
-            build_validation_spec(&req, &comp, scenario, &fake_pg(), Some(&chrome)).expect("spec");
         assert_eq!(
-            spec.extra
-                .contains_key(crate::chrome::EXPECTED_CHROME_VERSION_SPEC_KEY),
+            uses_chrome(&comp, scenario, GuaranteeAxis::Default),
             should_pin
         );
     }
@@ -2551,27 +2452,27 @@ mod tests {
         }
     }
 
-    #[test]
-    fn only_matched_rendered_requests_one_shared_public_identity() {
-        let pg = fake_pg();
-        for (scenario, axis, required) in [
-            ("rendered", GuaranteeAxis::Matched, true),
-            ("rendered", GuaranteeAxis::Default, false),
-            ("browser", GuaranteeAxis::Matched, false),
-        ] {
-            let spec = build_smoke_spec(
-                scenario,
-                &pg,
-                5,
-                CompileAxis::Base,
-                axis,
-                Duration::from_secs(30),
-            );
-            assert_eq!(
-                spec.extra.get("identity_profile").and_then(Value::as_str),
-                required.then_some("shared_public_identity")
-            );
-        }
+    #[rstest::rstest]
+    #[case::matched_rendered("rendered", GuaranteeAxis::Matched, Some("shared_public_identity"))]
+    #[case::default_rendered("rendered", GuaranteeAxis::Default, None)]
+    #[case::matched_browser("browser", GuaranteeAxis::Matched, None)]
+    fn only_matched_rendered_requests_one_shared_public_identity(
+        #[case] scenario: &str,
+        #[case] axis: GuaranteeAxis,
+        #[case] expected: Option<&str>,
+    ) {
+        let spec = build_smoke_spec(
+            scenario,
+            &fake_pg(),
+            5,
+            CompileAxis::Base,
+            axis,
+            Duration::from_secs(30),
+        );
+        assert_eq!(
+            spec.extra.get("identity_profile"),
+            expected.map(Value::from).as_ref()
+        );
     }
 
     #[test]
@@ -2673,25 +2574,26 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::recent(1, true)]
-    #[case::expired(24, false)]
+    #[case::recent(1, true, Some(serde_json::json!(["polite-1.localhost"])))]
+    #[case::expired(24, false, None)]
     fn validation_reports_only_fresh_policy_reuse_from_the_previous_warm_job(
         #[case] hours: u64,
         #[case] authorized: bool,
+        #[case] origins: Option<Value>,
     ) {
-        let pg = fake_pg();
+        use crate::witness::raw_visit::{RawVisitTrialInput, evaluate_raw_visit_with_cache};
+        use crate::witness::traffic::site_traffic;
+
         let spec = build_smoke_spec(
             "polite",
-            &pg,
+            &fake_pg(),
             1,
             CompileAxis::Peak,
             GuaranteeAxis::Default,
             Duration::from_secs(30),
         );
         let mut items = realistic_items(1);
-        items[0].url.clone_from(&spec.seed_url);
-        let mut exec = dummy_exec(1, false, items);
-        exec.lifecycle = LifecycleKind::Warm;
+        items[0].url = "http://polite-1.localhost:18080/sites/1/1".into();
         let start = goodfetch_engine::clock::Clock::system().now().into_std();
         let mut cache = PoliteSession::default();
         cache.learn(
@@ -2701,33 +2603,30 @@ mod tests {
             ]}),
             start,
         );
-        let report = evaluate_smoke_trial(
-            SmokeArm {
-                name: "foxhound",
-                service: false,
-                allocator: "mimalloc",
-                primary_allocator: true,
-                prior: Some((&cache, start + Duration::from_hours(hours))),
-            },
-            "polite",
-            &cap_with(vec![DeclaredGuarantee::RespectsRobotsTxt]),
-            &spec,
-            &exec,
-            &serde_json::json!({"requests": [obs_req("polite-1.localhost", "/sites/1/1", 200)]}),
-            &pg,
-        );
-        assert_eq!(report.passed, authorized, "{report:#?}");
-        let traffic = report.jobs[0].traffic.as_ref().unwrap();
-        assert_eq!(traffic.prior_policy_origins.len(), usize::from(authorized));
-        let json = serde_json::to_value(traffic).unwrap();
-        assert_eq!(
-            json.get("prior_robots_lookups"),
-            json.get("prior_policy_origins")
-        );
-        assert_eq!(
-            traffic.prior_policy_origins.contains("polite-1.localhost"),
-            authorized
-        );
+        let prior = Some((&cache, start + Duration::from_hours(hours)));
+        let observations = serde_json::json!({
+            "requests": [obs_req("polite-1.localhost", "/sites/1/1", 200)]
+        });
+        let input = RawVisitTrialInput {
+            scenario: &spec.scenario,
+            seed_url: &spec.seed_url,
+            expected_pages: spec.expected_pages,
+            respect_robots: spec.respect_robots,
+            adapter_ok: true,
+            reported_pages: 1,
+            items: &items,
+            observations: Some(&observations),
+        };
+
+        let verdict = evaluate_raw_visit_with_cache(&input, prior);
+        let traffic = site_traffic(&observations, prior).unwrap();
+
+        assert_eq!(verdict.ok, authorized, "{verdict:#?}");
+        assert!(verdict.client.unwrap().ok);
+        assert_eq!(verdict.server.unwrap().ok, authorized);
+        let json = serde_json::to_value(&traffic).unwrap();
+        assert_eq!(json.get("prior_policy_origins"), origins.as_ref());
+        assert_eq!(json.get("prior_robots_lookups"), origins.as_ref());
     }
 
     #[test]
@@ -3208,14 +3107,8 @@ mod tests {
             }
         });
         exec.output = Some(serde_json::from_value(payload.clone()).unwrap());
-        let report = evaluate_smoke_trial(
-            SmokeArm {
-                name: "crawlee-js",
-                service: false,
-                allocator: "v8",
-                primary_allocator: true,
-                prior: None,
-            },
+        let report = evaluate_smoke_trial_with_answers(
+            "crawlee-js",
             "raw",
             &cap_with(vec![DeclaredGuarantee::NoBrowserOnHttp]),
             &spec,
@@ -3224,7 +3117,7 @@ mod tests {
                 "requests": [obs_req("realistic.localhost", "/sites/2/1", 200)],
                 "unrecorded_requests": 0
             }),
-            &pg,
+            None,
         );
         assert!(!report.passed);
         let job = serde_json::to_value(&report.jobs[0]).unwrap();

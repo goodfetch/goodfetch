@@ -49,6 +49,9 @@ def finish() -> None:
     sys.exit(quit_code)
 
 
+if (root / "record-args").exists():
+    (root / "client-args.json").write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
+
 if "--url" in sys.argv:
     [(command, payload)] = script
     if command != "read":

@@ -25,6 +25,7 @@ import {
   Foxhound,
   seed,
   type CrawlRunReport,
+  type FoxhoundConnectOptions,
   type FoxhoundSettings,
   type PageField,
 } from "../../../sdks/typescript/foxhound/src/index.ts";
@@ -32,9 +33,6 @@ import {
 const DATASET_PAGE_MAX_LIMIT = 1_000;
 const HANDLED_MODE_READ = "read";
 const HANDLED_MODE_GETTERS = "getters";
-// Match the other Foxhound trials. The working directory must not supply
-// another settings layer beneath the job's explicit crawl settings.
-const CONNECTION_OPTIONS = { project: null };
 
 interface HandledJobArgs {
   readonly url: string;
@@ -44,7 +42,12 @@ interface HandledJobArgs {
   readonly mode: typeof HANDLED_MODE_READ;
 }
 
-type CliMode = { readonly kind: "cold"; readonly args: HandledJobArgs } | { readonly kind: "warm" };
+type CliMode = (
+  | { readonly kind: "cold"; readonly args: HandledJobArgs }
+  | { readonly kind: "warm" }
+) & {
+  readonly connection: FoxhoundConnectOptions;
+};
 
 type HandledConnectionLike = Pick<Foxhound, "startCrawl" | "call">;
 
@@ -347,6 +350,7 @@ function parseCliArgs(argv: readonly string[]): CliMode {
     args: [...argv],
     options: {
       warm: { type: "boolean", default: false },
+      "connect-timeout-ms": { type: "string" },
       url: { type: "string" },
       settings: { type: "string" },
       run: { type: "string" },
@@ -355,8 +359,12 @@ function parseCliArgs(argv: readonly string[]): CliMode {
     },
     strict: true,
   });
+  // Bind the SDK's hello to the job that opens the engine. A working
+  // directory project must never supply another settings layer.
+  const limit = values["connect-timeout-ms"];
+  const connection = { project: null, timeout: limit === undefined ? undefined : Number(limit) };
   if (values.warm) {
-    return { kind: "warm" };
+    return { kind: "warm", connection };
   }
   const { url, settings, run: runId, dataset: datasetName, mode } = values;
   if (
@@ -366,7 +374,7 @@ function parseCliArgs(argv: readonly string[]): CliMode {
     datasetName === undefined
   ) {
     throw new Error(
-      "usage: node handled.ts --warm | --url <url> --settings <json> --run <run id> --dataset <name> [--mode read]",
+      "usage: node handled.ts [--connect-timeout-ms <ms>] (--warm | --url <url> --settings <json> --run <run id> --dataset <name> [--mode read])",
     );
   }
   const validatedMode = validateHandledMode(mode);
@@ -376,6 +384,7 @@ function parseCliArgs(argv: readonly string[]): CliMode {
   }
   return {
     kind: "cold",
+    connection,
     args: {
       url,
       settings: parsed,
@@ -581,9 +590,12 @@ async function finishHandledTrial({
   };
 }
 
-async function runHandledCrawl(args: HandledJobArgs): Promise<HandledTrialOutput> {
+async function runHandledCrawl(
+  args: HandledJobArgs,
+  connection: FoxhoundConnectOptions,
+): Promise<HandledTrialOutput> {
   const startedMs = performance.now();
-  const foxhound = await Foxhound.connect(CONNECTION_OPTIONS);
+  const foxhound = await Foxhound.connect(connection);
   let output: HandledTrialOutput;
   let closeError: string | undefined;
   try {
@@ -636,8 +648,8 @@ export async function runWarmHandledLoop(
   }
 }
 
-async function runWarmHandledMain(): Promise<void> {
-  const foxhound = await Foxhound.connect(CONNECTION_OPTIONS);
+async function runWarmHandledMain(connection: FoxhoundConnectOptions): Promise<void> {
+  const foxhound = await Foxhound.connect(connection);
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
   try {
     await runWarmHandledLoop(foxhound, rl, (line) => {
@@ -656,9 +668,9 @@ const isEntrypoint =
 if (isEntrypoint) {
   const cli = parseCliArgs(process.argv.slice(2));
   if (cli.kind === "warm") {
-    await runWarmHandledMain();
+    await runWarmHandledMain(cli.connection);
   } else {
-    const result = await runHandledCrawl(cli.args);
+    const result = await runHandledCrawl(cli.args, cli.connection);
     process.stdout.write(`${JSON.stringify(result)}\n`);
   }
 }

@@ -71,6 +71,48 @@ void test("a cold handled connection ignores the ambient project", async (t) => 
   assert.equal(error, "engine_not_found");
 });
 
+for (const { mode, args, timeout } of [
+  { mode: "warm", args: ["--warm"], timeout: 90_000 },
+  {
+    mode: "cold",
+    args: ["--url=http://article.localhost/a", "--settings={}", "--run=cold", "--dataset=pages"],
+    timeout: 300_000,
+  },
+]) {
+  void test(`a ${mode} handled job passes the matched deadline to the SDK hello`, async (t) => {
+    const { cwd, env } = await adapterTestEnv(t);
+    const sdk = new URL("../../../sdks/typescript/foxhound/src/index.ts", import.meta.url);
+    const probe = `
+      import { pathToFileURL } from "node:url";
+      import { mock } from "node:test";
+      import { Foxhound } from ${JSON.stringify(sdk.href)};
+      const stop = new Error("stop before connecting");
+      mock.method(Foxhound, "connect", (options) => {
+        process.stdout.write(JSON.stringify(options));
+        throw stop;
+      });
+      try {
+        await import(pathToFileURL(process.argv[1]));
+      } catch (error) {
+        if (error !== stop) throw error;
+      }
+    `;
+    const options = execFileSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        probe,
+        script,
+        ...args,
+        `--connect-timeout-ms=${String(timeout)}`,
+      ],
+      { cwd, env, encoding: "utf8" },
+    );
+    assert.deepEqual(JSON.parse(options), { project: null, timeout });
+  });
+}
+
 async function scriptedHandledClient(t) {
   const { cwd, env, description } = await adapterTestEnv(t);
   const attached = scriptedEngineEnv(

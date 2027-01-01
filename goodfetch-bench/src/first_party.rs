@@ -974,16 +974,16 @@ struct PersistentWarmHandledNode {
 impl PersistentWarmHandledNode {
     fn open(
         foxhound_bin: &Path,
-        browsers_path: Option<&Path>,
-        label: &str,
+        prep: &PreparedFoxhoundTrial,
+        spec: &AdapterTrialSpec,
     ) -> Result<Self, MicroError> {
+        let label = prep.label.as_str();
         let home = TempDir::new().map_err(|source| MicroError::Io {
             context: "creating persistent temp home for warm handled Node client".to_owned(),
             source,
         })?;
-        let mut cmd = handled::command(foxhound_bin, home.path(), browsers_path, label)?;
-        cmd.arg("--warm")
-            .stdin(std::process::Stdio::piped())
+        let mut cmd = handled::command(foxhound_bin, home.path(), prep, spec, LifecycleKind::Warm)?;
+        cmd.stdin(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null());
         let mut child = cmd.spawn().map_err(|source| MicroError::Io {
             context: format!("spawning warm TypeScript handled client for {label}"),
@@ -1002,7 +1002,7 @@ impl PersistentWarmHandledNode {
             })?;
         Ok(Self {
             foxhound_bin: foxhound_bin.to_path_buf(),
-            browsers_path: browsers_path.map(Path::to_path_buf),
+            browsers_path: prep.browsers_path.clone(),
             _home: home,
             child,
             stdin,
@@ -1310,12 +1310,8 @@ impl FoxhoundWarmRunner {
         if needs_reopen {
             shutdown::retire(&mut self.handled).map_err(WarmTrialError::Interrupted)?;
             self.handled = Some(
-                PersistentWarmHandledNode::open(
-                    &foxhound_bin,
-                    prep.browsers_path.as_deref(),
-                    &prep.label,
-                )
-                .map_err(WarmTrialError::Interrupted)?,
+                PersistentWarmHandledNode::open(&foxhound_bin, prep, spec)
+                    .map_err(WarmTrialError::Interrupted)?,
             );
         }
         let handled = self.handled.as_mut().expect("invariant: opened above");

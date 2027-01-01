@@ -326,6 +326,46 @@ fn a_stalled_browser_retains_its_reply_and_blocks_a_queued_job() {
     assert!(result.browser_launched);
 }
 
+#[rstest::rstest]
+#[case::cold_matched(false, GuaranteeAxis::Matched, Some("--connect-timeout-ms=41500"))]
+#[case::warm_matched(true, GuaranteeAxis::Matched, Some("--connect-timeout-ms=41500"))]
+#[case::cold_default(false, GuaranteeAxis::Default, None)]
+#[case::warm_default(true, GuaranteeAxis::Default, None)]
+fn a_handled_client_gets_the_connection_budget_only_for_matched_jobs(
+    #[case] persistent: bool,
+    #[case] axis: GuaranteeAxis,
+    #[case] expected: Option<&str>,
+) {
+    let env = TestEnv::new();
+    let (driver, mut spec) = browser_driver(&env, "handled", ARTICLE, &[handled()], false);
+    spec.guarantee_axis = axis;
+    if axis == GuaranteeAxis::Default {
+        spec.profile_name = "base-default".into();
+    }
+    fs::File::create_new(env.folder().join("record-args")).unwrap();
+
+    if persistent {
+        let (replies, status) = warm(driver, &spec, FOXHOUND, &["job"]);
+        assert!(status.success());
+        assert!(
+            matches!(&replies[..], [WarmMessageOut::Ready { .. }, WarmMessageOut::Done { result, .. }] if result.ok),
+            "{replies:?}"
+        );
+    } else {
+        let reply = cold(&env, driver, &spec, FOXHOUND);
+        assert!(reply.ok, "{reply:?}");
+    }
+
+    let args = fs::read_to_string(env.folder().join("client-args.json")).unwrap();
+    let args: Vec<String> = serde_json::from_str(&args).unwrap();
+    assert_eq!(
+        args.iter()
+            .find(|arg| arg.starts_with("--connect-timeout-ms"))
+            .map(String::as_str),
+        expected
+    );
+}
+
 #[test]
 fn an_active_handled_crawl_can_outlast_the_shutdown_grace() {
     let env = TestEnv::new();

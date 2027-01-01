@@ -20,18 +20,27 @@ use super::{
     write_cold_output,
 };
 use crate::adapter::MAX_REPLY_BYTES;
+use crate::competitor::{GuaranteeAxis, LifecycleKind};
 
 pub(super) fn command(
     engine: &Path,
     home: &Path,
-    browsers: Option<&Path>,
-    label: &str,
+    prep: &super::PreparedFoxhoundTrial,
+    spec: &AdapterTrialSpec,
+    lifecycle: LifecycleKind,
 ) -> Result<Command, MicroError> {
     let node = crate::competitor::resolve_executable_on_path("node")
         .unwrap_or_else(|| PathBuf::from("node"));
     let mut cmd = Command::new(node);
-    cmd.arg(resolve_handled_ts_script(label)?)
+    cmd.arg(resolve_handled_ts_script(&prep.label)?)
         .stdout(Stdio::piped());
+    match lifecycle {
+        LifecycleKind::Cold => cmd.arg("--url").arg(&spec.seed_url),
+        LifecycleKind::Warm => cmd.arg("--warm"),
+    };
+    if spec.guarantee_axis == GuaranteeAxis::Matched {
+        cmd.arg(format!("--connect-timeout-ms={}", spec.timeout_ms));
+    }
     for (key, _) in std::env::vars_os() {
         if is_goodfetch_env_key(&key) {
             cmd.env_remove(key);
@@ -41,7 +50,7 @@ pub(super) fn command(
     cmd.env(FOXHOUND_ENGINE_PATH_ENV, engine);
     cmd.env(
         BROWSERS_PATH_VARIABLE,
-        isolated_browsers_path(home, browsers),
+        isolated_browsers_path(home, prep.browsers_path.as_deref()),
     );
     Ok(cmd)
 }
@@ -57,17 +66,15 @@ struct ColdClient {
 impl ColdClient {
     fn start(spec: &AdapterTrialSpec) -> Result<Self, MicroError> {
         let prep = prepare_foxhound_trial(spec, &mut ChromeVersionCache::default())?;
-        let label = prep.label;
         let home = TempDir::new().map_err(|source| MicroError::Io {
             context: "creating temp home for Foxhound handled trial".to_owned(),
             source,
         })?;
-        let engine = resolve_foxhound_engine_bin(prep.shipped_bin.as_deref(), &label)?;
-        let mut cmd = command(&engine, home.path(), prep.browsers_path.as_deref(), &label)?;
+        let engine = resolve_foxhound_engine_bin(prep.shipped_bin.as_deref(), &prep.label)?;
+        let mut cmd = command(&engine, home.path(), &prep, spec, LifecycleKind::Cold)?;
+        let label = prep.label;
         let settings = prep.settings.crawl.settings_json;
-        cmd.arg("--url")
-            .arg(&spec.seed_url)
-            .arg("--settings")
+        cmd.arg("--settings")
             .arg(
                 serde_json::to_string(&settings).map_err(|source| MicroError::Json {
                     context: "serializing Foxhound handled settings".to_owned(),

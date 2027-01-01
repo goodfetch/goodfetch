@@ -20,6 +20,7 @@ struct FakeError {
 }
 
 struct FakeDialect {
+    reject_probe: bool,
     ensure_ready_calls: usize,
     load_schema_calls: usize,
     apply_batch_calls: usize,
@@ -33,6 +34,7 @@ struct FakeDialect {
 impl FakeDialect {
     fn with_outcomes(outcomes: Vec<ReplaceOutcome>) -> Self {
         Self {
+            reject_probe: false,
             ensure_ready_calls: 0,
             load_schema_calls: 0,
             apply_batch_calls: 0,
@@ -63,6 +65,12 @@ impl RowStoreDialect for FakeDialect {
         _config: &RowStoreConfig<'_>,
         _run: &RunCopy,
     ) -> Result<Probe, Self::Error> {
+        if self.reject_probe {
+            return Err(FakeError {
+                reason: "probe refused".to_owned(),
+                schema_drift: false,
+            });
+        }
         Ok(Probe {
             class: GuaranteeClass::Fenced,
             delivered: BTreeMap::new(),
@@ -210,6 +218,10 @@ fn probe_reloads_schema_reprobe_reports_supersession_and_write_reloads_once_on_d
         sink.reprobe(&ad_hoc).unwrap(),
         ProbeOutcome::Ready(GuaranteeClass::Fenced)
     );
+    sink.target_and_dialect_mut().1.reject_probe = true;
+    assert!(sink.probe(&ad_hoc).is_err());
+    assert!(sink.reprobe(&ad_hoc).is_err());
+    sink.target_and_dialect_mut().1.reject_probe = false;
     assert_eq!(sink.dialect().ensure_ready_calls, 0);
     assert_eq!(sink.dialect().load_schema_calls, 0);
 
@@ -354,7 +366,6 @@ fn row_store_primitives_return_failure_directly_after_schema_drift_retry_budget(
     use crate::contract::Delivered;
     use serde_json::json;
 
-    // 1. Keyless Record in Upsert mode fails directly with Failure(RejectedRecords).
     let mut keyed_sink = RowStoreSink::from_dialect(
         FakeDialect::with_outcomes(vec![]),
         "items".to_owned(),
@@ -379,8 +390,6 @@ fn row_store_primitives_return_failure_directly_after_schema_drift_retry_budget(
     let failure: Failure = keyed_sink.write(&keyless_batch).unwrap_err();
     assert_eq!(failure.kind(), FailureKind::RejectedRecords);
 
-    // 2. Two consecutive schema drifts exhaust the single reload-and-retry budget
-    //    and translate through `RowStoreDialect::map_failure` into `FailureKind::Transient`.
     let mut drifting_dialect = FakeDialect::with_outcomes(vec![]);
     drifting_dialect.drift_remaining = 2;
     let mut drifting_sink = RowStoreSink::from_dialect(

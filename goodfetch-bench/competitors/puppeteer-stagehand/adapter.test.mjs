@@ -174,12 +174,12 @@ function startFairnessServer({ shadowForm = false } = {}) {
   });
 }
 
-void test("puppeteer and stagehand wait for full load completion instead of domcontentloaded", async (t) => {
-  const { cwd, env } = await adapterTestEnv(t);
-  const chromeBin = findTestChromeBin();
-  const srv = await startFairnessServer();
-  try {
-    for (const arm of ["puppeteer", "stagehand"]) {
+for (const arm of ["puppeteer", "stagehand"]) {
+  void test(`${arm} waits for full load completion instead of domcontentloaded`, async (t) => {
+    const { cwd, env } = await adapterTestEnv(t);
+    const chromeBin = findTestChromeBin();
+    const srv = await startFairnessServer();
+    try {
       const specPath = path.join(cwd, `spec-${arm}.json`);
       const outPath = path.join(cwd, `out-${arm}.json`);
       fs.writeFileSync(
@@ -223,11 +223,11 @@ void test("puppeteer and stagehand wait for full load completion instead of domc
       }
       assert.equal(result.items[0]?.rendered_page?.viewport?.width, 1280);
       assert.equal(result.items[0]?.rendered_page?.viewport?.height, 720);
+    } finally {
+      await srv.close();
     }
-  } finally {
-    await srv.close();
-  }
-});
+  });
+}
 
 async function runSandboxedStagehand(t, timeoutMs) {
   const { cwd, env } = await adapterTestEnv(t);
@@ -358,10 +358,10 @@ void test("puppeteer collie fills, selects and clicks through an open shadow roo
   await checkPuppeteerForm(t, { shadowForm: true });
 });
 
-void test("puppeteer and stagehand warm startup fail closed on Chrome version mismatch", async (t) => {
-  const { cwd, env } = await adapterTestEnv(t);
-  const chromeBin = findTestChromeBin();
-  for (const arm of ["puppeteer", "stagehand"]) {
+for (const arm of ["puppeteer", "stagehand"]) {
+  void test(`${arm} warm startup fails closed on Chrome version mismatch`, async (t) => {
+    const { cwd, env } = await adapterTestEnv(t);
+    const chromeBin = findTestChromeBin();
     await assert.rejects(
       execFileAsync(process.execPath, [ADAPTER, "--arm", arm, "--warm"], {
         cwd,
@@ -376,8 +376,8 @@ void test("puppeteer and stagehand warm startup fail closed on Chrome version mi
       { killed: false, code: 1, stderr: /version/i },
       `${arm} warm startup must fail closed immediately`,
     );
-  }
-});
+  });
+}
 
 void test("separated puppeteer and stagehand manifests and licenses.toml exist", () => {
   for (const rel of [

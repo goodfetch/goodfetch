@@ -5,6 +5,7 @@ use std::process::Command;
 
 use goodfetch_bench::adapter::{AdapterTrialOutput, AdapterTrialSpec, WarmMessageOut};
 use goodfetch_bench::chrome::EXPECTED_CHROME_VERSION_SPEC_KEY;
+use goodfetch_bench::competitor::GuaranteeAxis;
 use goodfetch_engine::browser_cache::{BuildPlatform, INSTALLED_BROWSER_LINK, Platform};
 use goodfetch_protocol::settings::BROWSERS_PATH_VARIABLE;
 use goodfetch_test_support::{CHROME_FOR_TESTING_BUILD, TestEnv, lay_out_browser_entry};
@@ -40,8 +41,19 @@ fn extraction(env: &TestEnv, replace: bool) -> (Command, AdapterTrialSpec) {
         ),
         finish,
     ];
-    let (mut driver, mut spec) = scripted_driver(env, "extraction", ARTICLE, &script, 0);
+    let (driver, mut spec) = browser_driver(env, "extraction", ARTICLE, &script, replace);
     spec.extract_main_content = true;
+    (driver, spec)
+}
+
+fn browser_driver(
+    env: &TestEnv,
+    scenario: &str,
+    seed: &str,
+    script: &[Exchange],
+    replace: bool,
+) -> (Command, AdapterTrialSpec) {
+    let (mut driver, mut spec) = scripted_driver(env, scenario, seed, script, 0);
     let cache = env.folder().join("browsers");
     let entry = lay_out_browser_entry(&cache, CHROME_FOR_TESTING_BUILD, "2026-01-05T09:00:00Z");
     let chrome = match Platform::current()
@@ -65,6 +77,60 @@ fn extraction(env: &TestEnv, replace: bool) -> (Command, AdapterTrialSpec) {
     spec.extra
         .insert(EXPECTED_CHROME_VERSION_SPEC_KEY.into(), json!(version));
     (driver, spec)
+}
+
+#[rstest::rstest]
+#[case::browser("browser", "http://page-load.test:8080/", COLLIE, "run.start")]
+#[case::extraction("extraction", ARTICLE, COLLIE, "run.start")]
+#[case::rendered(
+    "rendered",
+    "http://rendered.localhost:8080/sites/1/1",
+    FOXHOUND,
+    "crawl.start"
+)]
+fn browser_job_deadlines_follow_the_guarantee_axis(
+    #[case] scenario: &str,
+    #[case] seed: &str,
+    #[case] adapter: &str,
+    #[case] method: &'static str,
+    #[values(GuaranteeAxis::Default, GuaranteeAxis::Matched)] axis: GuaranteeAxis,
+) {
+    let env = TestEnv::new();
+    let mut greeting = hello();
+    if adapter == COLLIE {
+        greeting.1["result"]["product"] = json!("collie");
+    }
+    let script = [
+        greeting,
+        (
+            method,
+            json!({"error":{"code":-32000, "message":"stop after settings"}}),
+        ),
+    ];
+    let (driver, mut spec) = browser_driver(&env, scenario, seed, &script, false);
+    spec.guarantee_axis = axis;
+    spec.profile_name = match axis {
+        GuaranteeAxis::Default => "base-default",
+        GuaranteeAxis::Matched => "base-matched",
+    }
+    .to_owned();
+    spec.timeout_ms = 90_000;
+    spec.render_js = scenario != "extraction";
+    spec.extract_main_content = scenario == "extraction";
+    let result = cold(&env, driver, &spec, adapter);
+    assert!(!result.ok);
+    let error = result.error.unwrap();
+    assert!(error.contains("stop after settings"), "{error}");
+    let log = fs::read_to_string(env.folder().join("requests.ndjson")).unwrap();
+    let start: serde_json::Value = serde_json::from_str(log.lines().nth(1).unwrap()).unwrap();
+    assert_eq!(start["method"], method);
+    let timeout = &start["params"]["settings"]["timeout"];
+    let expected = match axis {
+        GuaranteeAxis::Default => serde_json::Value::Null,
+        GuaranteeAxis::Matched => json!(90_000),
+    };
+    assert_eq!(timeout["launch"], expected);
+    assert_eq!(timeout["navigation"], expected);
 }
 
 fn assert_retained(env: &TestEnv, result: &AdapterTrialOutput, url: &str) {

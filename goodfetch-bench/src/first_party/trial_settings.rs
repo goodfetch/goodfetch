@@ -28,6 +28,15 @@ use crate::types::{
 };
 use crate::witness::rendered::{DEFAULT_RENDERED_VIEWPORT, build_rendered_identity_settings};
 
+/// Align adjustable browser deadlines without changing the per-action limit.
+/// The controller still bounds the entire job, including setup and shutdown.
+pub(super) fn apply_browser_timeouts(spec: &AdapterTrialSpec, settings: &mut Value) {
+    if spec.guarantee_axis == GuaranteeAxis::Matched {
+        settings["timeout"]["launch"] = json!(spec.timeout_ms);
+        settings["timeout"]["navigation"] = json!(spec.timeout_ms);
+    }
+}
+
 /// The witness discloses the full identity. Only run-scoped settings go to `crawl.start`.
 pub(super) struct TrialSettings {
     pub(super) crawl: FoxhoundScenarioSettings,
@@ -57,6 +66,7 @@ impl TrialSettings {
             crawl.settings_json["timeout"]["navigation"] = json!(spec.timeout_ms);
         }
         let rendered_identity = if spec.scenario == "rendered" {
+            apply_browser_timeouts(spec, &mut crawl.settings_json);
             Some(rendered_identity_from_spec(spec, &mut crawl.settings_json)?)
         } else {
             None

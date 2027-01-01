@@ -183,7 +183,8 @@ pub(super) fn execute_collie_actions_trial(
         let ip = super::resolve_scenario_site_ip(spec, host, pg_addr)?;
         host_ips.insert(host.clone(), ip);
     }
-    let settings = build_collie_actions_settings(ablation_row, &host_ips, action_timeout_ms);
+    let mut settings = build_collie_actions_settings(ablation_row, &host_ips, action_timeout_ms);
+    super::trial_settings::apply_browser_timeouts(spec, &mut settings);
 
     let home_dir = TempDir::new().map_err(|source| MicroError::Io {
         context: "creating temp home for Collie actions trial".to_owned(),

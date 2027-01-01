@@ -2915,6 +2915,7 @@ fn execute_collie_browser(
     let policy = BrowserHomeSettings::from_spec(spec)?;
     policy.write_to(home.path())?;
     let mut settings = row.run_settings_json(&site_ip);
+    trial_settings::apply_browser_timeouts(spec, &mut settings);
     settings["browser"]["viewport"] = json!(requested_viewport_from_spec(spec)?);
     let driver = current_driver_process_identity();
     let consume = |engine_pid| {
@@ -3082,7 +3083,8 @@ fn execute_collie_extraction(
     let (browsers_root, _) = verified_first_party_browser(spec, label, chrome)?;
     let (host, urls) = collie_extraction_urls(spec, pg_addr)?;
     let site_ip = resolve_scenario_site_ip(spec, &host, pg_addr)?;
-    let settings = ablation_row.run_settings_for_hosts([(host.as_str(), site_ip.as_str())]);
+    let mut settings = ablation_row.run_settings_for_hosts([(host.as_str(), site_ip.as_str())]);
+    trial_settings::apply_browser_timeouts(spec, &mut settings);
 
     let home_dir = TempDir::new().map_err(|source| MicroError::Io {
         context: "creating temp home for Collie extraction trial".to_owned(),
@@ -4756,6 +4758,9 @@ mod tests {
         assert!(identity.rotation.max_uses >= spec.expected_pages);
         let effective = &identity.resolved_settings;
         assert_eq!(effective["crawl"]["retry"]["max"], 0);
+        assert_eq!(effective["timeout"]["launch"], spec.timeout_ms);
+        assert_eq!(effective["timeout"]["navigation"], spec.timeout_ms);
+        assert_eq!(matched.crawl.settings_json["timeout"], effective["timeout"]);
         assert_eq!(effective["browser"]["viewport"]["width"], 1280);
         assert_eq!(effective["security"]["browser_sandbox"], true);
         assert_eq!(effective["browser_cache"]["verify"], "changed");

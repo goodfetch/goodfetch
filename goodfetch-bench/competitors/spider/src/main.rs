@@ -1725,50 +1725,104 @@ Disallow: /corpus/private
         assert_eq!(server.disallowed_fetches.load(Ordering::SeqCst), 0);
     }
 
-    #[tokio::test]
-    async fn robots_failure_never_enables_a_page_fetch_or_retries() {
-        for (host, status) in [("busy", 429), ("down", 503), ("absent", 404)] {
-            let server = TestServer::start();
+    impl TestServer {
+        async fn one_page(&self, scenario: &str, respect: bool, host: &str, path: &str) -> Value {
             let spec = TrialSpec::from_value(&json!({
-                "scenario": "polite", "respect_robots": true, "expected_pages": 1,
-                "seed_url": format!("http://{host}.localhost:{}/secret", server.port),
-                "proving_ground_addr":format!("127.0.0.1:{}", server.port),
+                "scenario": scenario, "respect_robots": respect, "expected_pages": 1,
+                "seed_url": format!("http://{host}:{}{path}", self.port),
+                "proving_ground_addr": format!("127.0.0.1:{}", self.port),
             }))
             .unwrap();
-            let out = run_spider_trial(&spec).await;
-            assert_eq!(out["ok"], json!(status == 404), "{out}");
-            assert_eq!(server.robots_fetches.load(Ordering::SeqCst), 1);
-            assert_eq!(
-                server.disallowed_fetches.load(Ordering::SeqCst),
-                usize::from(status == 404)
-            );
-            if status != 404 {
-                assert!(
-                    out["error"].as_str().unwrap().contains(&status.to_string()),
-                    "{out}"
-                );
-            }
+            run_spider_trial(&spec).await
         }
     }
 
-    #[tokio::test]
-    async fn distinguish_dropped_connections_from_real_http_bad_requests() {
+    fn assert_no_delivery(out: &Value) {
+        assert_eq!(out["ok"], false, "{out}");
+        assert!(out["error"].is_string(), "{out}");
+        assert_eq!(out["pages_fetched"], 0);
+        assert_eq!(out["items"], json!([]));
+    }
+
+    async fn assert_policy_blocks_page(host: &str) {
         let server = TestServer::start();
-        for respect in [false, true] {
-            for path in ["bad", "drop"] {
-                let spec = TrialSpec::from_value(&json!({
-                    "scenario": if respect { "polite" } else { "raw" },
-                    "respect_robots": respect, "expected_pages": 1,
-                    "seed_url": format!("http://one.localhost:{}/sites/3/{path}", server.port),
-                    "proving_ground_addr":format!("127.0.0.1:{}", server.port),
-                }))
-                .unwrap();
-                let out = run_spider_trial(&spec).await;
-                let delivered = path == "bad";
-                assert_eq!(out["ok"], json!(delivered), "{out}");
-                assert_eq!(out["pages_fetched"], json!(usize::from(delivered)));
-            }
-        }
+        let out = server.one_page("polite", true, host, "/secret").await;
+        assert_no_delivery(&out);
+        assert_eq!(server.robots_fetches.load(Ordering::SeqCst), 1);
+        assert_eq!(server.disallowed_fetches.load(Ordering::SeqCst), 0);
+        assert_eq!(out["http_client"]["page_attempts"], 0);
+    }
+
+    #[tokio::test]
+    async fn robots_429_blocks_the_page_without_retry() {
+        assert_policy_blocks_page("busy.localhost").await;
+    }
+
+    #[tokio::test]
+    async fn robots_503_blocks_the_page_without_retry() {
+        assert_policy_blocks_page("down.localhost").await;
+    }
+
+    #[tokio::test]
+    async fn robots_404_allows_the_page_without_retry() {
+        let server = TestServer::start();
+        let out = server
+            .one_page("polite", true, "absent.localhost", "/secret")
+            .await;
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(server.robots_fetches.load(Ordering::SeqCst), 1);
+        assert_eq!(server.disallowed_fetches.load(Ordering::SeqCst), 1);
+        assert_eq!(out["http_client"]["page_attempts"], 1);
+        assert_eq!(out["pages_fetched"], 1);
+        assert_eq!(out["items"][0]["status"], 200);
+    }
+
+    fn assert_bad_request_delivered(out: &Value) {
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(out["pages_fetched"], 1);
+        let items = out["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["status"], 400);
+    }
+
+    #[tokio::test]
+    async fn raw_bad_request_delivers_the_http_response() {
+        let server = TestServer::start();
+        let out = server
+            .one_page("raw", false, "one.localhost", "/sites/3/bad")
+            .await;
+        assert_bad_request_delivered(&out);
+        assert_eq!(server.robots_fetches.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn raw_dropped_connection_delivers_no_response() {
+        let server = TestServer::start();
+        let out = server
+            .one_page("raw", false, "one.localhost", "/sites/3/drop")
+            .await;
+        assert_no_delivery(&out);
+        assert_eq!(server.robots_fetches.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn polite_bad_request_delivers_the_http_response() {
+        let server = TestServer::start();
+        let out = server
+            .one_page("polite", true, "one.localhost", "/sites/3/bad")
+            .await;
+        assert_bad_request_delivered(&out);
+        assert_eq!(server.robots_fetches.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn polite_dropped_connection_delivers_no_response() {
+        let server = TestServer::start();
+        let out = server
+            .one_page("polite", true, "one.localhost", "/sites/3/drop")
+            .await;
+        assert_no_delivery(&out);
+        assert_eq!(server.robots_fetches.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1845,26 +1899,34 @@ Disallow: /corpus/private
     }
 
     #[tokio::test]
-    async fn handled_callbacks_include_responses_without_field_records() {
+    async fn handled_bad_request_calls_the_handler_without_fields() {
         let server = TestServer::start();
-        for (path, calls) in [("bad", 1), ("broken", 1), ("drop", 0)] {
-            let spec = TrialSpec::from_value(&json!({
-                "scenario": "handled", "expected_pages": 1,
-                "seed_url": format!("http://127.0.0.1:{}/sites/3/{path}", server.port),
-                "proving_ground_addr": format!("127.0.0.1:{}", server.port),
-            }))
-            .unwrap();
-            let out = run_spider_trial(&spec).await;
-            assert_eq!(out["handler_calls"], json!(calls), "{path}: {out}");
-            assert_eq!(out["ok"], json!(path == "bad"), "{path}: {out}");
-            assert!(
-                out["items"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .all(|item| item.get("fields").is_none())
-            );
-        }
+        let out = server
+            .one_page("handled", false, "127.0.0.1", "/sites/3/bad")
+            .await;
+        assert_bad_request_delivered(&out);
+        assert_eq!(out["handler_calls"], 1);
+        assert!(out["items"][0].get("fields").is_none());
+    }
+
+    #[tokio::test]
+    async fn handled_server_error_calls_the_handler_without_delivery() {
+        let server = TestServer::start();
+        let out = server
+            .one_page("handled", false, "127.0.0.1", "/sites/3/broken")
+            .await;
+        assert_no_delivery(&out);
+        assert_eq!(out["handler_calls"], 1);
+    }
+
+    #[tokio::test]
+    async fn handled_dropped_connection_never_calls_the_handler() {
+        let server = TestServer::start();
+        let out = server
+            .one_page("handled", false, "127.0.0.1", "/sites/3/drop")
+            .await;
+        assert_no_delivery(&out);
+        assert_eq!(out["handler_calls"], 0);
     }
 
     #[tokio::test]

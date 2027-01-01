@@ -468,6 +468,20 @@ impl LiveView {
         Ok(viewing)
     }
 
+    /// Waits for any active `Feed` of `session` to finish recording its
+    /// session-ended observation gap into `RunTrace` after the Session closes
+    /// (ADR 0151).
+    pub(crate) async fn flush_session(&self, session: &SessionId) {
+        let showing = {
+            let watches = self.0.watches();
+            watches.open.get(session).map(|watch| watch.showing.clone())
+        };
+        let Some(mut showing) = showing else {
+            return;
+        };
+        let _ = showing.wait_for(|state| state.ended.is_some()).await;
+    }
+
     /// Ends every feed and waits until each stopped its capture.
     pub(crate) async fn stop(&self) {
         self.0.owner.stop().await;

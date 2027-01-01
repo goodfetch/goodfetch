@@ -2567,3 +2567,909 @@ fn a_held_model_read_sends_zero_cdp_commands_until_control_is_released() {
         "{release}"
     );
 }
+
+mod attended_r2_regressions {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use goodfetch_counted_work::Row;
+    use goodfetch_engine::clock::Clock;
+    use goodfetch_engine::daemon::{DaemonEnd, DaemonOptions, Drain, Holds, NoHandover};
+    use goodfetch_engine::metrics::Metrics;
+    use goodfetch_engine::ops::Ops;
+    use goodfetch_engine::transport::{self, Network};
+    use goodfetch_protocol::daemon::DaemonEndpoint;
+    use goodfetch_test_support::{
+        CdpPipeAction, CertifiedFakeCdp, CertifiedFakeCdpWs, RecordedCdpCommand,
+    };
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio_util::sync::CancellationToken;
+
+    use super::session;
+
+    struct RawRpc {
+        lines: tokio::io::Lines<BufReader<transport::ConnectionReader>>,
+        writer: transport::ConnectionWriter,
+        next_id: u64,
+        ahead: BTreeMap<u64, Value>,
+    }
+
+    impl RawRpc {
+        async fn connect(dialer: &transport::InMemoryDialer, surface: &str, token: &str) -> Self {
+            let (reader, writer) = dialer.connect().await.expect("dial").split();
+            let mut client = Self {
+                lines: BufReader::new(reader).lines(),
+                writer,
+                next_id: 0,
+                ahead: BTreeMap::new(),
+            };
+            let hello = client
+                .call(
+                    "hello",
+                    &json!({
+                        "protocol_version": "0.1",
+                        "surface": surface,
+                        "needs": "collie",
+                        "product_version": "0.0.0",
+                        "token": token,
+                    }),
+                )
+                .await;
+            assert!(hello.get("result").is_some(), "hello ({surface}): {hello}");
+            client
+        }
+
+        async fn start(&mut self, method: &str, params: &Value) -> u64 {
+            self.next_id += 1;
+            let id = self.next_id;
+            let mut line = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params,
+            })
+            .to_string();
+            line.push('\n');
+            self.writer.write_all(line.as_bytes()).await.unwrap();
+            self.writer.flush().await.unwrap();
+            id
+        }
+
+        async fn answer(&mut self, id: u64) -> Value {
+            if let Some(found) = self.ahead.remove(&id) {
+                return found;
+            }
+            while let Some(line) = self.lines.next_line().await.unwrap() {
+                let message: Value = serde_json::from_str(&line).unwrap();
+                if let Some(got) = message.get("id").and_then(Value::as_u64) {
+                    if got == id {
+                        return message;
+                    }
+                    self.ahead.insert(got, message);
+                }
+            }
+            panic!("connection closed waiting for reply {id}");
+        }
+
+        async fn call(&mut self, method: &str, params: &Value) -> Value {
+            let id = self.start(method, params).await;
+            self.answer(id).await
+        }
+
+        async fn close(mut self) {
+            let _ = self.writer.shutdown().await;
+        }
+    }
+
+    /// While a person holds control of an Attended Session, held model waits
+    /// (`page.wait_for_request`, `page.wait_for_response`, `page.wait_for_url`,
+    /// `page.wait_for_load_state`, `page.wait_for_request_finished`) and bounded
+    /// locator questions (`locator.is_visible`, `locator.count`) expire under
+    /// their own timeouts with `deadline_exceeded` and send zero CDP commands
+    /// (ADR 0151; #1963 B2).
+    #[test]
+    fn held_model_waits_expire_under_short_timeout_with_zero_cdp_commands() {
+        const RUN: &str = "run_attended_b2_wait_timeout";
+        const TOK: &str = "tok-attended-b2";
+
+        let home = tempfile::tempdir().expect("tempdir");
+        let metrics = Metrics::none();
+        let work = metrics.counted_work().clone();
+        let fake = CertifiedFakeCdpWs::start_with_hook(
+            CertifiedFakeCdp::new(),
+            Box::new(
+                move |_cmd: &RecordedCdpCommand, _cdp: &mut CertifiedFakeCdp| {
+                    CdpPipeAction::Forward
+                },
+            ),
+        )
+        .expect("fake cdp starts");
+        let eng = session::engine(
+            metrics,
+            goodfetch_page::Launcher::cdp_endpoint(fake.url(), None),
+        );
+        let rt = goodfetch_runtime::current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+
+        rt.block_on(async {
+            let (network, dialer) = transport::in_memory();
+            let socket = home.path().join("daemon.sock");
+            let (listener, _) = Network::InMemory(network).listen(&socket).expect("listen");
+            let shutdown = CancellationToken::new();
+            let shutdown_driver = shutdown.clone();
+            let work_check = work.clone();
+
+            let driver = async {
+                let mut program = RawRpc::connect(&dialer, "rust", TOK).await;
+                let mut mcp = RawRpc::connect(&dialer, "mcp", TOK).await;
+
+                let started = program
+                    .call(
+                        "run.start",
+                        &json!({
+                            "run_id": RUN,
+                            "settings": {
+                                "browser": { "headless": false },
+                                "session": { "attended": { "enabled": true } },
+                                "timeout": { "action": 120, "wait": 120 },
+                            },
+                        }),
+                    )
+                    .await;
+                assert!(started.get("result").is_some(), "{started}");
+                let sid = program
+                    .call("run.new_session", &json!({ "run_id": RUN }))
+                    .await["result"]["session_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                let pid = program
+                    .call("session.new_page", &json!({ "session_id": sid }))
+                    .await["result"]["page_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+
+                let taken = program
+                    .call("session.take_control", &json!({ "session_id": sid }))
+                    .await;
+                assert_eq!(taken["result"], json!({ "status": "granted" }), "{taken}");
+
+                let cdp_before = work_check.read(Row::CdpSends);
+
+                let expect_timeout = |label: &str, reply: Value| {
+                    assert_eq!(
+                        reply["error"]["data"]["code"],
+                        json!("deadline_exceeded"),
+                        "{label} while held must expire with deadline_exceeded: {reply}"
+                    );
+                };
+
+                let req_reply = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    mcp.call(
+                        "page.wait_for_request",
+                        &json!({ "page_id": pid, "timeout": 80 }),
+                    ),
+                )
+                .await
+                .expect("page.wait_for_request must not hang while control is held");
+                expect_timeout("page.wait_for_request", req_reply);
+
+                let resp_reply = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    mcp.call(
+                        "page.wait_for_response",
+                        &json!({ "page_id": pid, "timeout": 80 }),
+                    ),
+                )
+                .await
+                .expect("page.wait_for_response must not hang while control is held");
+                expect_timeout("page.wait_for_response", resp_reply);
+
+                let url_reply = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    mcp.call(
+                        "page.wait_for_url",
+                        &json!({ "page_id": pid, "url": "https://never.test/*", "timeout": 80 }),
+                    ),
+                )
+                .await
+                .expect("page.wait_for_url must not hang while control is held");
+                expect_timeout("page.wait_for_url", url_reply);
+
+                let load_reply = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    mcp.call(
+                        "page.wait_for_load_state",
+                        &json!({ "page_id": pid, "state": "networkidle", "timeout": 80 }),
+                    ),
+                )
+                .await
+                .expect("page.wait_for_load_state must not hang while control is held");
+                expect_timeout("page.wait_for_load_state", load_reply);
+
+                let fin_reply = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    mcp.call(
+                        "page.wait_for_request_finished",
+                        &json!({ "page_id": pid, "timeout": 80 }),
+                    ),
+                )
+                .await
+                .expect("page.wait_for_request_finished must not hang while control is held");
+                expect_timeout("page.wait_for_request_finished", fin_reply);
+
+                let vis_reply = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    mcp.call(
+                        "locator.is_visible",
+                        &json!({ "locator": { "page_id": pid, "selector": "#x" } }),
+                    ),
+                )
+                .await
+                .expect("locator.is_visible must not hang while control is held");
+                expect_timeout("locator.is_visible", vis_reply);
+
+                let count_reply = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    mcp.call(
+                        "locator.count",
+                        &json!({ "locator": { "page_id": pid, "selector": "#x" } }),
+                    ),
+                )
+                .await
+                .expect("locator.count must not hang while control is held");
+                expect_timeout("locator.count", count_reply);
+
+                assert_eq!(
+                    work_check.read(Row::CdpSends),
+                    cdp_before,
+                    "held model waits that expire must send zero CDP commands"
+                );
+
+                let _ = program
+                    .call("session.hand_back", &json!({ "session_id": sid }))
+                    .await;
+                let _ = program.call("run.finish", &json!({ "run_id": RUN })).await;
+                mcp.close().await;
+                program.close().await;
+                shutdown_driver.cancel();
+            };
+
+            let deps = goodfetch_engine::Dependencies {
+                clock: Clock::system(),
+                ..session::dependencies(home.path())
+            };
+            let options = DaemonOptions {
+                token: TOK.to_owned(),
+                endpoint: DaemonEndpoint::Unix(socket),
+                pid: 1,
+                idle_timeout: Duration::from_secs(60),
+                keep_alive: false,
+                holds: Holds::new(),
+                succession: Arc::new(NoHandover),
+                drain: Drain {
+                    asked: Some(shutdown),
+                    grace: Duration::from_secs(5),
+                },
+                install: None,
+                ops: Ops::default(),
+                websocket: None,
+                accounts: None,
+                live_view: None,
+                http_listener: None,
+            };
+            let (ended, ()) = tokio::join!(eng.run_daemon(listener, deps, options), driver);
+            assert!(
+                matches!(ended, DaemonEnd::Drained | DaemonEnd::Idle),
+                "{ended:?}"
+            );
+        });
+        fake.shutdown();
+    }
+
+    /// While a person holds control of an Attended Session, `page.on("console")`
+    /// and `page.on("file_chooser")` from model Clients wait before arming CDP
+    /// domains (`Runtime.enable` / `Page.setInterceptFileChooserDialog`), sending
+    /// zero CDP commands until control is released (ADR 0151; #1963 B3).
+    #[test]
+    fn held_model_page_on_console_and_file_chooser_send_zero_cdp_commands() {
+        const RUN: &str = "run_attended_b3_page_on";
+        const TOK: &str = "tok-attended-b3";
+
+        let home = tempfile::tempdir().expect("tempdir");
+        let metrics = Metrics::none();
+        let work = metrics.counted_work().clone();
+        let methods: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let hook_methods = Arc::clone(&methods);
+        let fake = CertifiedFakeCdpWs::start_with_hook(
+            CertifiedFakeCdp::new(),
+            Box::new(
+                move |cmd: &RecordedCdpCommand, _cdp: &mut CertifiedFakeCdp| {
+                    hook_methods.lock().unwrap().push(cmd.method.clone());
+                    CdpPipeAction::Forward
+                },
+            ),
+        )
+        .expect("fake cdp starts");
+        let eng = session::engine(
+            metrics,
+            goodfetch_page::Launcher::cdp_endpoint(fake.url(), None),
+        );
+        let rt = goodfetch_runtime::current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+
+        rt.block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let socket = home.path().join("daemon.sock");
+        let (listener, _) = Network::InMemory(network).listen(&socket).expect("listen");
+        let shutdown = CancellationToken::new();
+        let shutdown_driver = shutdown.clone();
+        let work_check = work.clone();
+        let check_methods = Arc::clone(&methods);
+
+        let driver = async {
+            let mut program = RawRpc::connect(&dialer, "rust", TOK).await;
+            let mut mcp = RawRpc::connect(&dialer, "mcp", TOK).await;
+            let mut worker = RawRpc::connect(&dialer, "worker", TOK).await;
+
+            let started = program
+                .call(
+                    "run.start",
+                    &json!({
+                        "run_id": RUN,
+                        "settings": {
+                            "browser": { "headless": false },
+                            "session": { "attended": { "enabled": true } },
+                        },
+                    }),
+                )
+                .await;
+            assert!(started.get("result").is_some(), "{started}");
+            let sid = program
+                .call("run.new_session", &json!({ "run_id": RUN }))
+                .await["result"]["session_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let pid = program
+                .call("session.new_page", &json!({ "session_id": sid }))
+                .await["result"]["page_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+
+            let taken = program
+                .call("session.take_control", &json!({ "session_id": sid }))
+                .await;
+            assert_eq!(taken["result"], json!({ "status": "granted" }), "{taken}");
+
+            check_methods.lock().unwrap().clear();
+            let cdp_before = work_check.read(Row::CdpSends);
+
+            let _console_id = mcp
+                .start("page.on", &json!({ "page_id": pid, "event": "console" }))
+                .await;
+            let _chooser_id = worker
+                .start(
+                    "page.on",
+                    &json!({ "page_id": pid, "event": "file_chooser" }),
+                )
+                .await;
+
+            // Barrier RPCs + brief pause so any eager CDP arming task would run.
+            let _ = mcp
+                .call("session.control", &json!({ "session_id": sid }))
+                .await;
+            let _ = worker
+                .call("session.control", &json!({ "session_id": sid }))
+                .await;
+            tokio::time::sleep(Duration::from_millis(40)).await;
+
+            let sent_while_held = check_methods.lock().unwrap().clone();
+            assert!(
+                sent_while_held.is_empty(),
+                "held model page.on(console|file_chooser) must send zero CDP commands while held, saw: {sent_while_held:?}"
+            );
+            assert_eq!(
+                work_check.read(Row::CdpSends),
+                cdp_before,
+                "Row::CdpSends must stay unchanged while model page.on waits under held control"
+            );
+
+            // Releasing control arms both domains now.
+            let hb = program
+                .call("session.hand_back", &json!({ "session_id": sid }))
+                .await;
+            assert!(hb.get("result").is_some(), "{hb}");
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let seen = check_methods.lock().unwrap().clone();
+                if seen.iter().any(|m| m == "Runtime.enable")
+                    && seen
+                        .iter()
+                        .any(|m| m == "Page.setInterceptFileChooserDialog")
+                {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "expected Runtime.enable and Page.setInterceptFileChooserDialog after release, saw: {seen:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+
+            let _ = program.call("run.finish", &json!({ "run_id": RUN })).await;
+            worker.close().await;
+            mcp.close().await;
+            program.close().await;
+            shutdown_driver.cancel();
+        };
+
+        let deps = goodfetch_engine::Dependencies {
+            clock: Clock::system(),
+            ..session::dependencies(home.path())
+        };
+        let options = DaemonOptions {
+            token: TOK.to_owned(),
+            endpoint: DaemonEndpoint::Unix(socket),
+            pid: 1,
+            idle_timeout: Duration::from_secs(60),
+            keep_alive: false,
+            holds: Holds::new(),
+            succession: Arc::new(NoHandover),
+            drain: Drain {
+                asked: Some(shutdown),
+                grace: Duration::from_secs(5),
+            },
+            install: None,
+            ops: Ops::default(),
+            websocket: None,
+            accounts: None,
+            live_view: None,
+            http_listener: None,
+        };
+        let (ended, ()) = tokio::join!(eng.run_daemon(listener, deps, options), driver);
+        assert!(
+            matches!(ended, DaemonEnd::Drained | DaemonEnd::Idle),
+            "{ended:?}"
+        );
+    });
+        fake.shutdown();
+    }
+
+    /// An in-flight model `page.wait_for_function` pauses polling with zero CDP
+    /// commands as soon as a person takes control, does not leak a Secret value
+    /// present on the page while control is held, and resumes polling only after
+    /// control is handed back (ADR 0151; #1963 B4).
+    #[test]
+    fn in_flight_model_wait_for_function_pauses_polling_when_control_taken_and_leaks_no_secret() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        const RUN: &str = "run_attended_b4_poll_pause";
+        const TOK: &str = "tok-attended-b4";
+        const SECRET_CANARY: &str = "GF_TEST_CANARY_TYPED_SECRET_1963_B4";
+
+        let home = tempfile::tempdir().expect("tempdir");
+        let metrics = Metrics::none();
+        let work = metrics.counted_work().clone();
+        let eval_count = Arc::new(AtomicUsize::new(0));
+        let secret_on_page = Arc::new(AtomicBool::new(false));
+        let post_release_ready = Arc::new(AtomicBool::new(false));
+
+        let hook_evals = Arc::clone(&eval_count);
+        let hook_secret = Arc::clone(&secret_on_page);
+        let hook_ready = Arc::clone(&post_release_ready);
+        let fake = CertifiedFakeCdpWs::start_with_hook(
+            CertifiedFakeCdp::new(),
+            Box::new(
+                move |cmd: &RecordedCdpCommand, _cdp: &mut CertifiedFakeCdp| {
+                    let Some(id) = cmd.id else {
+                        return CdpPipeAction::Forward;
+                    };
+                    if cmd.method == "Runtime.evaluate" {
+                        let expr = cmd.params["expression"].as_str().unwrap_or_default();
+                        if expr.contains("__gf_b4_watch") {
+                            hook_evals.fetch_add(1, Ordering::AcqRel);
+                            let value = if hook_secret.load(Ordering::Acquire) {
+                                json!({ "type": "object", "value": { "value": SECRET_CANARY } })
+                            } else if hook_ready.load(Ordering::Acquire) {
+                                json!({ "type": "object", "value": { "value": "post-release-ok" } })
+                            } else {
+                                json!({ "type": "object", "value": { "value": null } })
+                            };
+                            let mut msg = json!({
+                                "id": id,
+                                "result": { "result": value }
+                            });
+                            if let Some(sid) = &cmd.session_id {
+                                msg["sessionId"] = json!(sid);
+                            }
+                            return CdpPipeAction::Respond {
+                                messages: vec![msg],
+                                close_transport: false,
+                            };
+                        }
+                    }
+                    CdpPipeAction::Forward
+                },
+            ),
+        )
+        .expect("fake cdp starts");
+        let eng = session::engine(
+            metrics,
+            goodfetch_page::Launcher::cdp_endpoint(fake.url(), None),
+        );
+        let rt = goodfetch_runtime::current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+
+        rt.block_on(async {
+            let (network, dialer) = transport::in_memory();
+            let socket = home.path().join("daemon.sock");
+            let (listener, _) = Network::InMemory(network).listen(&socket).expect("listen");
+            let shutdown = CancellationToken::new();
+            let shutdown_driver = shutdown.clone();
+            let work_check = work.clone();
+
+            let driver = async {
+                let mut program = RawRpc::connect(&dialer, "rust", TOK).await;
+                let mut mcp = RawRpc::connect(&dialer, "mcp", TOK).await;
+
+                let started = program
+                    .call(
+                        "run.start",
+                        &json!({
+                            "run_id": RUN,
+                            "settings": {
+                                "browser": { "headless": false },
+                                "session": { "attended": { "enabled": true } },
+                            },
+                        }),
+                    )
+                    .await;
+                assert!(started.get("result").is_some(), "{started}");
+                let sid = program
+                    .call("run.new_session", &json!({ "run_id": RUN }))
+                    .await["result"]["session_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                let pid = program
+                    .call("session.new_page", &json!({ "session_id": sid }))
+                    .await["result"]["page_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+
+                // Start an in-flight model polling wait BEFORE control is taken.
+                let wait_id = mcp
+                    .start(
+                        "page.wait_for_function",
+                        &json!({
+                            "page_id": pid,
+                            "function": "() => window.__gf_b4_watch",
+                            "polling_interval": 15,
+                            "timeout": 5000,
+                        }),
+                    )
+                    .await;
+
+                // Confirm polling is actively running before control is taken.
+                let spin_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                while eval_count.load(Ordering::Acquire) < 2 {
+                    assert!(
+                        tokio::time::Instant::now() < spin_deadline,
+                        "expected wait_for_function to start polling"
+                    );
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+
+                // Person takes control mid-wait.
+                let taken = program
+                    .call("session.take_control", &json!({ "session_id": sid }))
+                    .await;
+                assert_eq!(taken["result"], json!({ "status": "granted" }), "{taken}");
+
+                // Let any pre-grant poll reply settle, then place the Secret on the page.
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                secret_on_page.store(true, Ordering::Release);
+                let evals_when_held = eval_count.load(Ordering::Acquire);
+                let cdp_when_held = work_check.read(Row::CdpSends);
+
+                // Wait across ~8 polling intervals: polling must stay suspended with 0 CDP commands.
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                assert_eq!(
+                    eval_count.load(Ordering::Acquire),
+                    evals_when_held,
+                    "in-flight wait_for_function must stop polling while control is held"
+                );
+                assert_eq!(
+                    work_check.read(Row::CdpSends),
+                    cdp_when_held,
+                    "in-flight wait_for_function must send zero CDP commands while held"
+                );
+                let _ = mcp
+                    .call("session.control", &json!({ "session_id": sid }))
+                    .await;
+                assert!(
+                    !mcp.ahead.contains_key(&wait_id),
+                    "wait_for_function must not answer or leak Secret while control is held: {:?}",
+                    mcp.ahead
+                );
+
+                // Person finishes typing/submitting (Secret gone), hands back control.
+                secret_on_page.store(false, Ordering::Release);
+                post_release_ready.store(true, Ordering::Release);
+                let hb = program
+                    .call("session.hand_back", &json!({ "session_id": sid }))
+                    .await;
+                assert!(hb.get("result").is_some(), "{hb}");
+
+                let answer = tokio::time::timeout(Duration::from_secs(2), mcp.answer(wait_id))
+                    .await
+                    .expect("wait_for_function resumes and completes after release");
+                let encoded = answer.to_string();
+                assert!(
+                    !encoded.contains(SECRET_CANARY),
+                    "Secret canary leaked to model wait_for_function: {encoded}"
+                );
+                assert_eq!(
+                    answer["result"]["value"],
+                    json!("post-release-ok"),
+                    "{answer}"
+                );
+
+                let _ = program.call("run.finish", &json!({ "run_id": RUN })).await;
+                mcp.close().await;
+                program.close().await;
+                shutdown_driver.cancel();
+            };
+
+            let deps = goodfetch_engine::Dependencies {
+                clock: Clock::system(),
+                ..session::dependencies(home.path())
+            };
+            let options = DaemonOptions {
+                token: TOK.to_owned(),
+                endpoint: DaemonEndpoint::Unix(socket),
+                pid: 1,
+                idle_timeout: Duration::from_secs(60),
+                keep_alive: false,
+                holds: Holds::new(),
+                succession: Arc::new(NoHandover),
+                drain: Drain {
+                    asked: Some(shutdown),
+                    grace: Duration::from_secs(5),
+                },
+                install: None,
+                ops: Ops::default(),
+                websocket: None,
+                accounts: None,
+                live_view: None,
+                http_listener: None,
+            };
+            let (ended, ()) = tokio::join!(eng.run_daemon(listener, deps, options), driver);
+            assert!(
+                matches!(ended, DaemonEnd::Drained | DaemonEnd::Idle),
+                "{ended:?}"
+            );
+        });
+        fake.shutdown();
+    }
+
+    /// Hand-sent model RPC calls (`mcp` and `worker`) to SDK-only / control-bypass
+    /// operations (`session.cookies`, `page.new_cdp_session`, `page.route`,
+    /// `session.route`, `page.on_dialog`, `session.grant_live_view`,
+    /// `session.revoke_live_view`, `session.focus_window`) are refused with
+    /// `permission_denied` while sending zero CDP commands; SDK (`rust`) callers
+    /// stay unaffected (ADR 0151; #1963 B5).
+    #[test]
+    fn hand_sent_model_rpc_bypasses_are_refused_with_permission_denied() {
+        const RUN: &str = "run_attended_b5_rpc_bypasses";
+        const TOK: &str = "tok-attended-b5";
+
+        let home = tempfile::tempdir().expect("tempdir");
+        let metrics = Metrics::none();
+        let work = metrics.counted_work().clone();
+        let fake = CertifiedFakeCdpWs::start_with_hook(
+            CertifiedFakeCdp::new(),
+            Box::new(
+                move |cmd: &RecordedCdpCommand, _cdp: &mut CertifiedFakeCdp| {
+                    let Some(id) = cmd.id else {
+                        return CdpPipeAction::Forward;
+                    };
+                    if matches!(
+                        cmd.method.as_str(),
+                        "Network.getCookies" | "Storage.getCookies"
+                    ) {
+                        let mut msg = json!({
+                            "id": id,
+                            "result": { "cookies": [] }
+                        });
+                        if let Some(sid) = &cmd.session_id {
+                            msg["sessionId"] = json!(sid);
+                        }
+                        return CdpPipeAction::Respond {
+                            messages: vec![msg],
+                            close_transport: false,
+                        };
+                    }
+                    CdpPipeAction::Forward
+                },
+            ),
+        )
+        .expect("fake cdp starts");
+        let eng = session::engine(
+            metrics,
+            goodfetch_page::Launcher::cdp_endpoint(fake.url(), None),
+        );
+        let rt = goodfetch_runtime::current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+
+        rt.block_on(async {
+            let (network, dialer) = transport::in_memory();
+            let socket = home.path().join("daemon.sock");
+            let (listener, _) = Network::InMemory(network).listen(&socket).expect("listen");
+            let shutdown = CancellationToken::new();
+            let shutdown_driver = shutdown.clone();
+            let work_check = work.clone();
+
+            async fn assert_refused(client: &mut RawRpc, surface: &str, op: &str, params: &Value) {
+                let reply = tokio::time::timeout(Duration::from_secs(2), client.call(op, params))
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!("{surface} hand-sent {op} timed out instead of refusing")
+                    });
+                assert_eq!(
+                    reply["error"]["data"]["code"],
+                    json!("permission_denied"),
+                    "{surface} hand-sent {op} must return permission_denied: {reply}"
+                );
+            }
+
+            let driver = async {
+                let mut program = RawRpc::connect(&dialer, "rust", TOK).await;
+                let mut mcp = RawRpc::connect(&dialer, "mcp", TOK).await;
+                let mut worker = RawRpc::connect(&dialer, "worker", TOK).await;
+
+                let started = program
+                    .call(
+                        "run.start",
+                        &json!({
+                            "run_id": RUN,
+                            "settings": {
+                                "browser": { "headless": false },
+                                "session": { "attended": { "enabled": true } },
+                            },
+                        }),
+                    )
+                    .await;
+                assert!(started.get("result").is_some(), "{started}");
+                let sid = program
+                    .call("run.new_session", &json!({ "run_id": RUN }))
+                    .await["result"]["session_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                let pid = program
+                    .call("session.new_page", &json!({ "session_id": sid }))
+                    .await["result"]["page_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+
+                let cdp_before = work_check.read(Row::CdpSends);
+
+                let sid_params = json!({ "session_id": sid });
+                let pid_params = json!({ "page_id": pid });
+                let page_route_params = json!({ "page_id": pid, "url": "**/*" });
+                let session_route_params = json!({ "session_id": sid, "url": "**/*" });
+                let grant_params = json!({
+                    "session_id": sid,
+                    "mode": "control",
+                    "ttl": 60_000,
+                    "origins": ["https://example.test"],
+                });
+                let revoke_params = json!({ "session_id": sid, "grant_id": "lvg-test-1" });
+
+                assert_refused(&mut mcp, "mcp", "session.cookies", &sid_params).await;
+                assert_refused(&mut worker, "worker", "session.cookies", &sid_params).await;
+                assert_refused(&mut mcp, "mcp", "page.new_cdp_session", &pid_params).await;
+                assert_refused(&mut worker, "worker", "page.new_cdp_session", &pid_params).await;
+                assert_refused(&mut mcp, "mcp", "page.route", &page_route_params).await;
+                assert_refused(&mut worker, "worker", "page.route", &page_route_params).await;
+                assert_refused(&mut mcp, "mcp", "session.route", &session_route_params).await;
+                assert_refused(
+                    &mut worker,
+                    "worker",
+                    "session.route",
+                    &session_route_params,
+                )
+                .await;
+                assert_refused(&mut mcp, "mcp", "page.on_dialog", &pid_params).await;
+                assert_refused(&mut worker, "worker", "page.on_dialog", &pid_params).await;
+                assert_refused(&mut mcp, "mcp", "session.grant_live_view", &grant_params).await;
+                assert_refused(
+                    &mut worker,
+                    "worker",
+                    "session.grant_live_view",
+                    &grant_params,
+                )
+                .await;
+                assert_refused(&mut mcp, "mcp", "session.revoke_live_view", &revoke_params).await;
+                assert_refused(
+                    &mut worker,
+                    "worker",
+                    "session.revoke_live_view",
+                    &revoke_params,
+                )
+                .await;
+                assert_refused(&mut mcp, "mcp", "session.focus_window", &sid_params).await;
+                assert_refused(&mut worker, "worker", "session.focus_window", &sid_params).await;
+
+                assert_eq!(
+                    work_check.read(Row::CdpSends),
+                    cdp_before,
+                    "refused hand-sent model RPCs must send zero CDP commands"
+                );
+
+                // Positive control: SDK (`rust`) caller can still read cookies normally.
+                let prog_cookies = program.call("session.cookies", &sid_params).await;
+                assert_eq!(
+                    prog_cookies["result"]["cookies"],
+                    json!([]),
+                    "SDK session.cookies must stay unaffected: {prog_cookies}"
+                );
+
+                let _ = program.call("run.finish", &json!({ "run_id": RUN })).await;
+                worker.close().await;
+                mcp.close().await;
+                program.close().await;
+                shutdown_driver.cancel();
+            };
+
+            let deps = goodfetch_engine::Dependencies {
+                clock: Clock::system(),
+                ..session::dependencies(home.path())
+            };
+            let options = DaemonOptions {
+                token: TOK.to_owned(),
+                endpoint: DaemonEndpoint::Unix(socket),
+                pid: 1,
+                idle_timeout: Duration::from_secs(60),
+                keep_alive: false,
+                holds: Holds::new(),
+                succession: Arc::new(NoHandover),
+                drain: Drain {
+                    asked: Some(shutdown),
+                    grace: Duration::from_secs(5),
+                },
+                install: None,
+                ops: Ops::default(),
+                websocket: None,
+                accounts: None,
+                live_view: None,
+                http_listener: None,
+            };
+            let (ended, ()) = tokio::join!(eng.run_daemon(listener, deps, options), driver);
+            assert!(
+                matches!(ended, DaemonEnd::Drained | DaemonEnd::Idle),
+                "{ended:?}"
+            );
+        });
+        fake.shutdown();
+    }
+}

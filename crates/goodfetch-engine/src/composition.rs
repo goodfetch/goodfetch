@@ -529,6 +529,27 @@ impl CallContext {
             .await
     }
 
+    /// Refuses this call with `permission_denied` when it acts for a model
+    /// (`mcp`, `worker`, `http_listener`, or `_meta.acting_for_model`;
+    /// ADRs 0092, 0151).
+    ///
+    /// # Errors
+    ///
+    /// Returns `permission_denied` requiring a person surface when
+    /// [`Self::acts_for_model`] is `true`.
+    pub fn require_not_model(&self, operation: &str) -> Result<(), CallError> {
+        if self.acts_for_model() {
+            return Err(CallError::new(
+                &goodfetch_protocol::accounts::PERMISSION_DENIED,
+                format!("`{operation}` is not available on model surfaces"),
+                &goodfetch_protocol::accounts::PermissionDeniedDetails {
+                    required: "person surface".to_owned(),
+                },
+            ));
+        }
+        Ok(())
+    }
+
     /// The surface the Connection's `hello` named, in whose language the
     /// engine renders the names and targets its errors show (ADRs 0079 and
     /// 0099).

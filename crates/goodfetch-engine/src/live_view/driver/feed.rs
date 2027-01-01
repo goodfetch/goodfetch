@@ -2,6 +2,8 @@
 
 mod control;
 
+use control::ReleaseTraceMode;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -97,8 +99,14 @@ impl Feed {
                 _ => "viewer_left",
             };
             let prev_surface = self.holder_surface;
-            self.record_release(&holder, reason, true, prev_surface, true)
-                .await;
+            self.record_release(
+                &holder,
+                reason,
+                true,
+                prev_surface,
+                ReleaseTraceMode::Always,
+            )
+            .await;
             self.control_lock = ControlLockState::Ended;
             self.holder_since = None;
             self.holder_surface = None;
@@ -146,9 +154,13 @@ impl Feed {
                 if wanted != self.capturing {
                     self.stop_capture().await;
                     if let Some((page, size)) = wanted {
+                        let mut tabs_closed = self.tabs.clone();
                         let started = tokio::select! {
                             biased;
                             () = stopping.cancelled() => return Some(LiveViewEnd::DaemonStopping),
+                            () = async {
+                                while tabs_closed.changed().await.is_ok() {}
+                            } => return Some(LiveViewEnd::SessionClosed),
                             started = self.start(&page, size) => started,
                         };
                         if let Err(failure) = started {
@@ -239,11 +251,17 @@ impl Feed {
         };
         let current = pause.borrow_and_update().clone();
         let mut pause_resolved = false;
+        let mut resolved_pause_page = None;
         self.showing.send_if_modified(|showing| {
             if showing.pause == current {
                 false
             } else {
-                pause_resolved = showing.pause.is_some() && current.is_none();
+                if let Some(prev) = &showing.pause
+                    && current.is_none()
+                {
+                    pause_resolved = true;
+                    resolved_pause_page = Some(prev.page.clone());
+                }
                 showing.pause = current;
                 true
             }
@@ -251,7 +269,7 @@ impl Feed {
         if pause_resolved {
             let was_free = self.control_lock.holder().is_none();
             let _ = self
-                .apply_lock_event(ControlLockEvent::PauseResolved, None, None)
+                .apply_lock_event_for_pause_resolved(resolved_pause_page.as_ref())
                 .await;
             if was_free {
                 self.waiting_after_release = false;
@@ -418,8 +436,24 @@ impl Feed {
         reason: &str,
         close_input: bool,
         surface: Option<Surface>,
-        write_trace: bool,
+        trace_mode: ReleaseTraceMode<'_>,
     ) {
+        // Atomically snapshot and reset withheld counts before awaiting audit
+        // I/O so direct holder transfers attribute events strictly to the
+        // departing holder and never double-count into the next holder.
+        let trace_withheld = match trace_mode {
+            ReleaseTraceMode::Always => {
+                Some(self.control_observer.as_ref().map_or(0, |observer| {
+                    observer.take_events_withheld_from_models(None)
+                }))
+            }
+            ReleaseTraceMode::PauseResolved { paused_page } => {
+                let count = self.control_observer.as_ref().map_or(0, |observer| {
+                    observer.take_events_withheld_from_models(paused_page)
+                });
+                (count > 0).then_some(count)
+            }
+        };
         if close_input && self.input_started {
             self.record_input_ended(holder, reason, surface).await;
         }
@@ -432,11 +466,7 @@ impl Feed {
             details.clone(),
         )
         .await;
-        if write_trace {
-            let events_withheld = self
-                .control_observer
-                .as_ref()
-                .map_or(0, |observer| observer.events_withheld_from_models());
+        if let Some(events_withheld) = trace_withheld {
             self.record_control_trace(
                 &LIVE_VIEW_CONTROL_HANDED_BACK,
                 &holder.principal,

@@ -249,10 +249,14 @@ pub trait LiveViewControlObserver: Send + Sync {
     /// holder disconnect, pause resolved, or Session end).
     fn control_released(&self);
 
-    /// Returns how many page and Session events have been withheld from model
-    /// Clients during the current held-control interval, read before control
-    /// is released so the Run trace marks the observation gap (ADR 0151).
-    fn events_withheld_from_models(&self) -> u64 {
+    /// Atomically takes and resets how many page and Session events were
+    /// withheld from model Clients during the current held-control interval,
+    /// read before control transfers or releases so the Run trace marks each
+    /// holder's observation gap without double-counting (ADR 0151). When
+    /// `exclude_page` is `Some(page)`, omits events already attributed to
+    /// `page`'s own Human pause record while still counting non-paused sibling
+    /// tabs, closed tabs, and Session-level events.
+    fn take_events_withheld_from_models(&self, _exclude_page: Option<&PageId>) -> u64 {
         0
     }
 

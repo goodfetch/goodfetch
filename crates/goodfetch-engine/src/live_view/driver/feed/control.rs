@@ -5,6 +5,7 @@ use goodfetch_protocol::live_view::{
     LIVE_VIEW_CONTROL_TAKEN, LiveViewControlAct, LiveViewControlRequestEnd, LiveViewEngineMessage,
     LiveViewInput, LiveViewReleaseReason,
 };
+use goodfetch_protocol::page::PageId;
 use goodfetch_protocol::page::attended::TakeControlOutcome;
 use serde_json::json;
 
@@ -19,6 +20,11 @@ use super::super::{FeedCommand, permission_denied, protocol_take_outcome, releas
 use super::Feed;
 use crate::call_error::CallError;
 use crate::waits::saturating_deadline;
+
+pub(super) enum ReleaseTraceMode<'a> {
+    Always,
+    PauseResolved { paused_page: Option<&'a PageId> },
+}
 
 impl Feed {
     pub(super) async fn handle_command(&mut self, command: FeedCommand) {
@@ -111,6 +117,7 @@ impl Feed {
                         None,
                         surface,
                         require_condition_or_page_check,
+                        None,
                     )
                     .await
                     .0
@@ -188,6 +195,7 @@ impl Feed {
                     None,
                     Some(surface),
                     false,
+                    None,
                 )
                 .await;
             match error {
@@ -224,8 +232,22 @@ impl Feed {
         input: Option<LiveViewInput>,
         surface: Option<Surface>,
     ) -> (Option<CallError>, Option<TakeOutcome>) {
-        self.apply_lock_event_with_options(event, input, surface, false)
+        self.apply_lock_event_with_options(event, input, surface, false, None)
             .await
+    }
+
+    pub(super) async fn apply_lock_event_for_pause_resolved(
+        &mut self,
+        resolved_pause_page: Option<&PageId>,
+    ) -> (Option<CallError>, Option<TakeOutcome>) {
+        self.apply_lock_event_with_options(
+            ControlLockEvent::PauseResolved,
+            None,
+            None,
+            false,
+            resolved_pause_page,
+        )
+        .await
     }
 
     async fn apply_lock_event_with_options(
@@ -234,6 +256,7 @@ impl Feed {
         mut input: Option<LiveViewInput>,
         surface: Option<Surface>,
         require_condition_or_page_check: bool,
+        resolved_pause_page: Option<&PageId>,
     ) -> (Option<CallError>, Option<TakeOutcome>) {
         let prev_holder = self.control_lock.holder().cloned();
         let prev_requester = self.control_lock.requester().cloned();
@@ -270,6 +293,7 @@ impl Feed {
             prev_requester_surface,
             event_surface: surface,
             require_condition_or_page_check,
+            resolved_pause_page,
         };
         let mut take_reply: Option<TakeOutcome> = None;
         let mut recorded_release_for_prev = false;
@@ -344,10 +368,9 @@ impl Feed {
                 .await;
         }
         if !recorded_release_for_prev {
-            let events_withheld = self
-                .control_observer
-                .as_ref()
-                .map_or(0, |observer| observer.events_withheld_from_models());
+            let events_withheld = self.control_observer.as_ref().map_or(0, |observer| {
+                observer.take_events_withheld_from_models(None)
+            });
             let details = json!({
                 "session_id": self.kept.session.0,
                 "reason": "session_ended",
@@ -480,8 +503,14 @@ impl Feed {
             ControlEffect::ReturnToWaiting => {
                 self.waiting_after_release = true;
                 if !*recorded_release_for_prev && let Some(prev) = ctx.prev_holder {
-                    self.record_release(prev, "viewer_left", true, ctx.prev_surface, true)
-                        .await;
+                    self.record_release(
+                        prev,
+                        "viewer_left",
+                        true,
+                        ctx.prev_surface,
+                        ReleaseTraceMode::Always,
+                    )
+                    .await;
                     *recorded_release_for_prev = true;
                 }
             }
@@ -507,14 +536,15 @@ impl Feed {
         } else {
             ctx.event_surface
         };
-        self.record_release(
-            to,
-            reason_str,
-            is_prev,
-            release_surface,
-            !matches!(reason, LiveViewReleaseReason::PauseResolved),
-        )
-        .await;
+        let trace_mode = if matches!(reason, LiveViewReleaseReason::PauseResolved) {
+            ReleaseTraceMode::PauseResolved {
+                paused_page: ctx.resolved_pause_page,
+            }
+        } else {
+            ReleaseTraceMode::Always
+        };
+        self.record_release(to, reason_str, is_prev, release_surface, trace_mode)
+            .await;
         *recorded_release_for_prev = true;
     }
 
@@ -547,7 +577,7 @@ impl Feed {
                     "hand_back",
                     true,
                     ctx.event_surface.or(ctx.prev_surface),
-                    true,
+                    ReleaseTraceMode::Always,
                 )
                 .await;
             }
@@ -568,7 +598,7 @@ impl Feed {
             && prev != holder
         {
             let reason = if forced { "forced" } else { "granted" };
-            self.record_release(prev, reason, true, prev_surface, true)
+            self.record_release(prev, reason, true, prev_surface, ReleaseTraceMode::Always)
                 .await;
         }
         self.waiting_after_release = false;
@@ -599,4 +629,5 @@ struct EffectContext<'a> {
     prev_requester_surface: Option<Surface>,
     event_surface: Option<Surface>,
     require_condition_or_page_check: bool,
+    resolved_pause_page: Option<&'a PageId>,
 }

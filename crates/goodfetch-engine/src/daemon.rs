@@ -1969,6 +1969,7 @@ async fn grant_live_view(
         CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, SettingsLayer,
     };
 
+    context.require_not_model(SESSION_GRANT_LIVE_VIEW.name)?;
     let daemon = daemon_of(&context, SESSION_GRANT_LIVE_VIEW.name)?;
     let machine = context.engine().settings().snapshot().await;
     let resolved = machine.resolved().map_err(|error| {
@@ -2070,6 +2071,7 @@ async fn revoke_live_view(
     use goodfetch_protocol::audit::Actor;
     use goodfetch_protocol::live_view::{LiveViewGrantRevoked, SESSION_REVOKE_LIVE_VIEW};
 
+    context.require_not_model(SESSION_REVOKE_LIVE_VIEW.name)?;
     let daemon = daemon_of(&context, SESSION_REVOKE_LIVE_VIEW.name)?;
     let actor = crate::audit::Origin {
         actor: Actor::ClientSurface {

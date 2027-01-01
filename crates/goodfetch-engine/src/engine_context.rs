@@ -1792,6 +1792,15 @@ impl EngineContext {
             .and_then(|held| Arc::clone(held).downcast::<T>().ok())
     }
 
+    /// Waits for any active Live view `Feed` of `session` to finish recording
+    /// its session-ended control gap entry into `RunTrace` before the Run trace
+    /// stops (ADR 0151).
+    pub async fn flush_live_view_session(&self, session: &goodfetch_protocol::page::SessionId) {
+        if let Some(live_view) = self.live_view_handle::<crate::live_view::LiveView>() {
+            live_view.flush_session(session).await;
+        }
+    }
+
     /// Allocates a unique JSON-RPC connection ID within this engine (ADR 0151).
     pub(crate) fn next_connection_id(&self) -> u64 {
         self.held.next_connection_id.fetch_add(1, Ordering::Relaxed)

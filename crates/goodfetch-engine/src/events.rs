@@ -80,12 +80,13 @@ struct HeldScopes {
 }
 
 impl HeldScopes {
-    fn hold(&self, scope: Arc<str>) {
+    fn hold(&self, scope: Arc<str>) -> u64 {
         let mut scopes = self.scopes.lock();
         scopes
             .entry(scope)
             .and_modify(|(depth, _)| *depth += 1)
-            .or_insert((1, 0));
+            .or_insert((1, 0))
+            .1
     }
 
     fn is_held(&self, scope: &str) -> bool {
@@ -99,11 +100,11 @@ impl HeldScopes {
         }
     }
 
-    fn withheld(&self, scope: &str) -> u64 {
+    fn total(&self, scope: &str) -> u64 {
         self.scopes
-            .lock_on_drop()
-            .and_then(|scopes| scopes.get(scope).map(|(_, withheld)| *withheld))
-            .unwrap_or(0)
+            .lock()
+            .get(scope)
+            .map_or(0, |(_, withheld)| *withheld)
     }
 
     fn release(&self, scope: &str) -> u64 {
@@ -128,26 +129,44 @@ impl HeldScopes {
 pub struct ModelScopeHold {
     held: Arc<HeldScopes>,
     scope: Arc<str>,
+    since_count: crate::sync::AtomicU64,
     released: bool,
 }
 
 impl ModelScopeHold {
     /// Returns how many events on this scope have been withheld from model
-    /// Clients so far while this hold is active (ADR 0151).
+    /// Clients since this hold started or was last taken (ADR 0151).
     #[must_use]
     pub fn withheld(&self) -> u64 {
         if self.released {
             0
         } else {
-            self.held.withheld(&self.scope)
+            self.held
+                .total(&self.scope)
+                .saturating_sub(self.since_count.load(crate::sync::Ordering::Acquire))
         }
     }
 
+    /// Atomically returns and resets how many events on this scope were
+    /// withheld from model Clients since this hold started or was last taken,
+    /// keeping the hold active without affecting concurrent holds on the same
+    /// scope (ADR 0151).
+    #[must_use]
+    pub fn take_withheld(&self) -> u64 {
+        if self.released {
+            return 0;
+        }
+        let now = self.held.total(&self.scope);
+        let prev = self.since_count.swap(now, crate::sync::Ordering::AcqRel);
+        now.saturating_sub(prev)
+    }
+
     /// Releases the hold and returns how many events on this scope were
-    /// withheld from model Clients while it was active.
+    /// withheld from model Clients while it was active (since last taken).
     pub fn finish(mut self) -> u64 {
         self.released = true;
-        self.held.release(&self.scope)
+        let total = self.held.release(&self.scope);
+        total.saturating_sub(self.since_count.load(crate::sync::Ordering::Acquire))
     }
 }
 
@@ -435,10 +454,11 @@ impl Events {
     /// acting for a model until the returned hold finishes or drops (ADR 0092).
     pub fn hold_scope_from_models(&self, scope: &str) -> ModelScopeHold {
         let scope: Arc<str> = Arc::from(scope);
-        self.held_from_models.hold(Arc::clone(&scope));
+        let start = self.held_from_models.hold(Arc::clone(&scope));
         ModelScopeHold {
             held: Arc::clone(&self.held_from_models),
             scope,
+            since_count: crate::sync::AtomicU64::new(start),
             released: false,
         }
     }

@@ -952,3 +952,31 @@ fn is_fatal_lifecycle_error(error: &CallError) -> bool {
     let code = error.code();
     code == CALL_CANCELLED.name || code == PAGE_CRASHED.name || code == CLOSED.name
 }
+
+#[cfg(test)]
+mod tests {
+    use goodfetch_engine::CallError;
+    use goodfetch_protocol::connection::DEADLINE_EXCEEDED;
+    use goodfetch_protocol::page::pause::HUMAN_PAUSE_DECLINED;
+    use goodfetch_protocol::usage::{LIMIT_NOT_UNDERSTOOD, LIMIT_REACHED};
+    use serde_json::json;
+
+    use super::is_fatal_lifecycle_error;
+
+    /// Usage Limit stop errors (`limit_reached`, `limit_not_understood`) are
+    /// fatal in the challenge ladder so a post-pause reload stopped by a Limit
+    /// cancels the ladder with the Limit error instead of downgrading to
+    /// `NotCleared` (ADRs 0031, 0041; issue #1009).
+    #[test]
+    fn limit_errors_are_fatal_in_challenge_ladder() {
+        let limit_reached = CallError::new(&LIMIT_REACHED, "limit reached", &json!({}));
+        let limit_unknown = CallError::new(&LIMIT_NOT_UNDERSTOOD, "unknown limit", &json!({}));
+        let deadline = CallError::new(&DEADLINE_EXCEEDED, "timed out", &json!({}));
+        let declined = CallError::new(&HUMAN_PAUSE_DECLINED, "declined", &json!({}));
+
+        assert!(is_fatal_lifecycle_error(&limit_reached));
+        assert!(is_fatal_lifecycle_error(&limit_unknown));
+        assert!(!is_fatal_lifecycle_error(&deadline));
+        assert!(!is_fatal_lifecycle_error(&declined));
+    }
+}

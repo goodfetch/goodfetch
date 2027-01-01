@@ -582,9 +582,12 @@ fn resuming_a_timed_out_crawl_uses_a_fresh_timeout_clock() {
 /// `left == 0`, and "Needs you" replaces `human_pause` with
 /// `run_stopped_by_limit` (ADRs 0031, 0041, 0092; issue #1009).
 ///
-/// Covers: `story:12-58`
-#[test]
-fn a_foxhound_crawl_waiting_in_human_pause_stops_cleanly_when_browser_time_limit_is_reached() {
+/// Shared driver for Foxhound crawl waiting-pause `browser_time` Limit tests:
+/// opens a browser page and enters a long `page.pause` inside either
+/// `crawl_request.handle` or `crawl_hook.handle`, propagates the resulting
+/// `limit_reached` error back to the crawl, and verifies clean `stopped`
+/// completion with all seeds returned to `pending` (ADRs 0031, 0041; issue #1009).
+fn run_foxhound_pause_limit_scenario(run_id: &str, hooks: Value, pause_method: &str) {
     use std::collections::BTreeMap;
     use std::ffi::OsString;
     use std::sync::Arc;
@@ -726,22 +729,20 @@ fn a_foxhound_crawl_waiting_in_human_pause_stops_cleanly_when_browser_time_limit
             let set = next_json(&mut lines).await;
             assert!(set["id"] == json!(id) && set.get("result").is_some(), "{set}");
 
-            let (id, msg) = send_req(
-                "crawl.start",
-                super::as_sent(
-                    "crawl.start",
-                    json!({
-                        "run_id": "crawl-pause-bt",
-                        "seeds": seeds(2),
-                        "labels": { "page": {} },
-                        "settings": {
-                            "browser": { "headless": false },
-                            "timeout": { "handler": 60_000 },
-                            "crawl": { "handler": { "concurrency": 1 } },
-                        },
-                    }),
-                ),
-            );
+            let mut start_params = json!({
+                "run_id": run_id,
+                "seeds": seeds(2),
+                "labels": { "page": {} },
+                "settings": {
+                    "browser": { "headless": false },
+                    "timeout": { "handler": 60_000 },
+                    "crawl": { "handler": { "concurrency": 1 } },
+                },
+            });
+            if !hooks.is_null() {
+                start_params["hooks"] = hooks;
+            }
+            let (id, msg) = send_req("crawl.start", super::as_sent("crawl.start", start_params));
             send_json(&mut writer, &msg).await;
             let started = loop {
                 let m = next_json(&mut lines).await;
@@ -751,17 +752,10 @@ fn a_foxhound_crawl_waiting_in_human_pause_stops_cleanly_when_browser_time_limit
             };
             assert!(started.get("result").is_some(), "{started}");
 
-            // Start `run.finish` concurrently while driving the crawl handler.
-            let (finish_id, finish_msg) = send_req(
-                "run.finish",
-                json!({ "run_id": "crawl-pause-bt" }),
-            );
+            let (finish_id, finish_msg) = send_req("run.finish", json!({ "run_id": run_id }));
             send_json(&mut writer, &finish_msg).await;
 
-            // Wait for `crawl_request.handle`, open a page on the crawl Run,
-            // enter a long `page.pause`, verify `human_pause` appears, and
-            // propagate `page.pause`'s `limit_reached` error back to the crawl.
-            let mut handle_req_id: Option<Value> = None;
+            let mut callback_req_id: Option<Value> = None;
             let mut new_page_id: Option<u64> = None;
             let mut pause_req_id: Option<u64> = None;
             let mut pause_reply: Option<Value> = None;
@@ -770,12 +764,9 @@ fn a_foxhound_crawl_waiting_in_human_pause_stops_cleanly_when_browser_time_limit
             let report = tokio::time::timeout(Duration::from_secs(8), async {
                 loop {
                     let msg = next_json(&mut lines).await;
-                    if msg.get("method").and_then(Value::as_str) == Some("crawl_request.handle") {
-                        handle_req_id = Some(msg["id"].clone());
-                        let (req_id, req) = send_req(
-                            "run.new_page",
-                            json!({ "run_id": "crawl-pause-bt" }),
-                        );
+                    if msg.get("method").and_then(Value::as_str) == Some(pause_method) {
+                        callback_req_id = Some(msg["id"].clone());
+                        let (req_id, req) = send_req("run.new_page", json!({ "run_id": run_id }));
                         new_page_id = Some(req_id);
                         send_json(&mut writer, &req).await;
                     } else if new_page_id.is_some_and(|id| msg["id"] == json!(id)) {
@@ -798,20 +789,20 @@ fn a_foxhound_crawl_waiting_in_human_pause_stops_cleanly_when_browser_time_limit
                         send_json(&mut writer, &list_req).await;
                     } else if pause_req_id.is_some_and(|id| msg["id"] == json!(id)) {
                         pause_reply = Some(msg.clone());
-                        let hid = handle_req_id.take().expect("handler request in flight");
+                        let cid = callback_req_id.take().expect("callback request in flight");
                         let err = msg["error"].clone();
                         send_json(
                             &mut writer,
-                            &json!({ "jsonrpc": "2.0", "id": hid, "error": err }),
+                            &json!({ "jsonrpc": "2.0", "id": cid, "error": err }),
                         )
                         .await;
                     } else if msg["id"] == json!(finish_id) {
                         break msg;
                     } else if let Some(items) = msg["result"]["items"].as_array() {
-                        if items.iter().any(|i| {
-                            i["kind"] == json!("human_pause")
-                                && i["run"] == json!("crawl-pause-bt")
-                        }) {
+                        if items
+                            .iter()
+                            .any(|i| i["kind"] == json!("human_pause") && i["run"] == json!(run_id))
+                        {
                             seen_human_pause = true;
                         } else if pause_reply.is_none() {
                             clock.sleep(Duration::from_millis(20)).await;
@@ -858,7 +849,7 @@ fn a_foxhound_crawl_waiting_in_human_pause_stops_cleanly_when_browser_time_limit
             );
 
             // Both seeds remain pending (released, not failed) so resume can finish them.
-            let states: Vec<String> = work_items(&run_file(&env, "crawl-pause-bt"))
+            let states: Vec<String> = work_items(&run_file(&env, run_id))
                 .into_iter()
                 .map(|(_, state, _, _)| state)
                 .collect();
@@ -887,8 +878,7 @@ fn a_foxhound_crawl_waiting_in_human_pause_stops_cleanly_when_browser_time_limit
             );
             assert!(
                 items.iter().any(|i| {
-                    i["kind"] == json!("run_stopped_by_limit")
-                        && i["run"] == json!("crawl-pause-bt")
+                    i["kind"] == json!("run_stopped_by_limit") && i["run"] == json!(run_id)
                 }),
                 "run_stopped_by_limit must be listed: {listed}"
             );
@@ -930,4 +920,25 @@ fn a_foxhound_crawl_waiting_in_human_pause_stops_cleanly_when_browser_time_limit
         ended.expect("Foxhound engine ended cleanly");
     });
     fake.shutdown();
+}
+
+/// Covers: `story:12-58`
+#[test]
+fn a_foxhound_crawl_waiting_in_human_pause_stops_cleanly_when_browser_time_limit_is_reached() {
+    run_foxhound_pause_limit_scenario("crawl-pause-bt", Value::Null, "crawl_request.handle");
+}
+
+/// A Foxhound crawl Hook waiting in a Human pause whose `page.pause` ends with
+/// `limit_reached` releases its work item back to `pending` (not `failed`) so
+/// `crawl.resume` can finish it once the Limit is raised (ADRs 0031, 0041;
+/// issue #1009).
+///
+/// Covers: `story:12-58`
+#[test]
+fn a_foxhound_crawl_hook_waiting_in_human_pause_releases_work_item_to_pending_when_limit_hits() {
+    run_foxhound_pause_limit_scenario(
+        "crawl-hook-pause-bt",
+        json!([{ "name": "pause_hook", "stage": "before_request" }]),
+        "crawl_hook.handle",
+    );
 }

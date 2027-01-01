@@ -2689,6 +2689,40 @@ mod live_view_usage_tests {
         TaskOwner,
         Arc<Mutex<Vec<crate::ledger::ThresholdCrossing>>>,
     ) {
+        let recorded_crossings = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&recorded_crossings);
+        let (ledger, state, identity, run_charging, writer) = make_run_charging_with_crossings(
+            env,
+            run_id,
+            clock,
+            owner,
+            limits,
+            Arc::new(move |crossed| {
+                let sink = Arc::clone(&sink);
+                Box::pin(async move {
+                    sink.lock().unwrap().extend(crossed);
+                })
+            }),
+        )
+        .await;
+        (
+            ledger,
+            state,
+            identity,
+            run_charging,
+            writer,
+            recorded_crossings,
+        )
+    }
+
+    async fn make_run_charging_with_crossings(
+        env: &TestEnv,
+        run_id: &str,
+        clock: Clock,
+        owner: &Arc<TaskOwner>,
+        limits: &[Limit],
+        on_crossings: crate::ledger::CrossingsNotifier,
+    ) -> (Ledger, RunState, RunIdentity, RunCharging, TaskOwner) {
         let ledger = Ledger::at(env.home().join("usage-ledger.sqlite"), None);
         let now = clock.timestamp();
         for lim in limits {
@@ -2750,8 +2784,6 @@ mod live_view_usage_tests {
             SliceSizing::default(),
         );
         charging.may_start(now).unwrap();
-        let recorded_crossings = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&recorded_crossings);
         let run_charging = RunCharging::new(ChargingParts {
             charging,
             identity: identity.clone(),
@@ -2759,21 +2791,9 @@ mod live_view_usage_tests {
             stop,
             journal: test_journal,
             storage_failed: Box::new(|_| Box::pin(async {})),
-            on_crossings: Arc::new(move |crossed| {
-                let sink = Arc::clone(&sink);
-                Box::pin(async move {
-                    sink.lock().unwrap().extend(crossed);
-                })
-            }),
+            on_crossings,
         });
-        (
-            ledger,
-            state,
-            identity,
-            run_charging,
-            writer,
-            recorded_crossings,
-        )
+        (ledger, state, identity, run_charging, writer)
     }
 
     fn live_view_limit(scope_kind: &str, scope_id: &str, amount: u64) -> Limit {
@@ -3234,6 +3254,233 @@ mod live_view_usage_tests {
                     }
                 )),
                 "feed must end fail-closed on non-Limit ChargeError: {ended_news:?}"
+            );
+        });
+    }
+
+    /// When a looser Limit is stored before a tighter Limit across multiple
+    /// scopes, `RunCharging::charge_elapsed` drains the tightest Limit to
+    /// `left == 0` and blames that tightest Limit in both the returned
+    /// `Refusal::Reached` and `StopReason::Limit` — including when the tighter
+    /// Limit was already at `left == 0` (ADR 0041; issue #1009).
+    ///
+    /// Covers: `story:12-58`
+    #[test]
+    fn multi_scope_charge_elapsed_blames_the_tightest_limit_with_zero_left() {
+        for (run_name, install_cap, person_cap, pre_charge, charge_amount, expected_install_left) in [
+            ("lv-multi-drain", 3_u64, 1_u64, 0_u64, 4_u64, 2_u64),
+            ("lv-multi-zero", 2_u64, 1_u64, 1_u64, 3_u64, 1_u64),
+        ] {
+            goodfetch_test_support::runtime().block_on(async {
+                let env = TestEnv::new();
+                let clock =
+                    Clock::paused(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+                let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+                // Looser INSTALL Limit is inserted BEFORE tighter PERSON Limit.
+                let limits = [
+                    live_view_limit(INSTALL, "", install_cap),
+                    live_view_limit(PERSON, "tester", person_cap),
+                ];
+                let (ledger, _state, identity, run_charging, writer, _crossings) =
+                    make_run_charging(&env, run_name, clock, &owner, &limits).await;
+
+                if pre_charge > 0 {
+                    run_charging
+                        .charge_elapsed(LIVE_VIEW, pre_charge)
+                        .await
+                        .expect("pre-charge fits within tighter limit");
+                }
+
+                let err = run_charging
+                    .charge_elapsed(LIVE_VIEW, charge_amount)
+                    .await
+                    .expect_err("charge exceeding limits must be refused");
+                let stop = identity.stopping().await;
+                let _ = run_charging.give_back(&writer).await;
+                let usage = ledger.usage(Product::Collie, clock.timestamp()).unwrap();
+                writer.stop().await;
+                owner.stop().await;
+
+                match err {
+                    crate::ledger::ChargeError::Refused(crate::ledger::Refusal::Reached(
+                        reached,
+                    )) => {
+                        assert_eq!(
+                            (reached.scope.kind.as_str(), reached.amount),
+                            (PERSON, person_cap),
+                            "case {run_name}: Refusal::Reached must blame tightest Limit, got {reached:?}"
+                        );
+                    }
+                    other => panic!("case {run_name}: expected Refusal::Reached, got {other:?}"),
+                }
+                match stop {
+                    StopReason::Limit(reached) => {
+                        assert_eq!(
+                            (reached.scope.kind.as_str(), reached.amount),
+                            (PERSON, person_cap),
+                            "case {run_name}: StopReason::Limit must blame tightest Limit, got {reached:?}"
+                        );
+                    }
+                    other => panic!("case {run_name}: expected StopReason::Limit, got {other:?}"),
+                }
+                let by_scope: Vec<(&str, u64, u64)> = usage
+                    .iter()
+                    .map(|u| (u.limit.scope.kind.as_str(), u.charged, u.left))
+                    .collect();
+                assert_eq!(
+                    by_scope,
+                    vec![
+                        (INSTALL, person_cap, expected_install_left),
+                        (PERSON, person_cap, 0),
+                    ],
+                    "case {run_name}: tighter Limit must reach left==0 while looser retains room"
+                );
+            });
+        }
+    }
+
+    /// When viewer V1 leaves and viewer V2 joins while the Feed is awaiting
+    /// a billing charge on a static source (no frames/commands), unified
+    /// `sync_viewers` does not lose V2's join notification, so V2 is billed
+    /// and hits the `live_view` Limit (ADRs 0031, 0041; issue #1009).
+    ///
+    /// Covers: `story:12-58`
+    #[test]
+    fn viewer_joining_while_previous_viewer_leaves_during_charge_await_is_billed_and_hits_limit() {
+        goodfetch_test_support::runtime().block_on(async {
+            let env = TestEnv::new();
+            let clock = Clock::paused(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+            let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+            let limits = [live_view_limit(PERSON, "tester", 5)];
+
+            let crossing_entered = Arc::new(tokio::sync::Notify::new());
+            let crossing_release = Arc::new(tokio::sync::Notify::new());
+            let entered_clone = Arc::clone(&crossing_entered);
+            let release_clone = Arc::clone(&crossing_release);
+            let paused_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let paused_clone = Arc::clone(&paused_once);
+
+            let (ledger, _state, identity, run_charging, writer) =
+                make_run_charging_with_crossings(
+                    &env,
+                    "lv-handoff",
+                    clock,
+                    &owner,
+                    &limits,
+                    Arc::new(move |crossed| {
+                        let entered = Arc::clone(&entered_clone);
+                        let release = Arc::clone(&release_clone);
+                        let paused = Arc::clone(&paused_clone);
+                        Box::pin(async move {
+                            if crossed.iter().any(|c| c.threshold == 80)
+                                && !paused.swap(true, std::sync::atomic::Ordering::SeqCst)
+                            {
+                                entered.notify_one();
+                                release.notified().await;
+                            }
+                        })
+                    }),
+                )
+                .await;
+
+            let (tabs_tx, _) = watch::channel(vec![page("p1")]);
+            let (pause_tx, _) = watch::channel(None);
+            let provider: Arc<dyn WatchedSessions> = Arc::new(ChargedSessions {
+                tabs: tabs_tx,
+                pause: pause_tx,
+                charging: run_charging.clone(),
+                run_id: RunId::parse("lv-handoff").unwrap(),
+                start: Start::Delayed(Duration::from_secs(4), clock),
+                frame_senders: Mutex::new(Vec::new()),
+            });
+            let live_view = LiveView::with_settings(Arc::from([provider]), &owner, clock, None);
+
+            // V1 connects; Feed awaits the 4s capture start.
+            let v1 = live_view
+                .watch(
+                    &session(),
+                    screen(800, 600, 1.0),
+                    10,
+                    Tiers::Any,
+                    "tester".to_owned(),
+                    ControlTimings::default(),
+                )
+                .unwrap();
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            // V0 joins & leaves briefly during capture start so `viewers` watch
+            // is dirty when `ensure_capture` finishes, sending the loop directly
+            // to the top-of-loop `charge_due_viewer_seconds().await` (4s -> 80%).
+            clock.sleep(Duration::from_millis(200)).await;
+            let v0 = live_view
+                .watch(
+                    &session(),
+                    screen(800, 600, 1.0),
+                    10,
+                    Tiers::Any,
+                    "transient".to_owned(),
+                    ControlTimings::default(),
+                )
+                .unwrap();
+            drop(v0);
+
+            // Advance past the 4s start until the 4s charge suspends inside `on_crossings`.
+            let wait_for_charge = async {
+                tokio::select! {
+                    () = crossing_entered.notified() => {}
+                    () = async {
+                        clock.sleep(Duration::from_secs(4)).await;
+                        crossing_entered.notified().await;
+                    } => {}
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(5), wait_for_charge)
+                .await
+                .expect("expected 80% crossing during top-of-loop charge");
+
+            // While Feed is suspended in `charge_due_viewer_seconds().await`,
+            // V1 leaves and V2 joins on the static source (zero frames emitted).
+            drop(v1);
+            let mut v2 = live_view
+                .watch(
+                    &session(),
+                    screen(800, 600, 1.0),
+                    10,
+                    Tiers::Any,
+                    "second".to_owned(),
+                    ControlTimings::default(),
+                )
+                .unwrap();
+            let _ = v2.news();
+            crossing_release.notify_one();
+
+            // V2 watches for 3 seconds: the 1 remaining second must be billed
+            // and stop the Run at the 5-second Limit.
+            tick_seconds(clock, 3).await;
+            let stop_reason = identity.stop_reason();
+            let v2_news = v2.news();
+
+            drop(v2);
+            live_view.stop().await;
+            let _ = run_charging.give_back(&writer).await;
+            let usage = ledger.usage(Product::Collie, clock.timestamp()).unwrap();
+            writer.stop().await;
+            owner.stop().await;
+
+            assert!(
+                matches!(stop_reason, Some(StopReason::Limit(ref r)) if r.usage_kind == LIVE_VIEW),
+                "V2 joining during charge await must be billed and trigger live_view Limit stop; got stop_reason={stop_reason:?}, usage={usage:?}"
+            );
+            assert_eq!((usage[0].charged, usage[0].left), (5, 0));
+            assert!(
+                v2_news.iter().any(|m| matches!(
+                    m,
+                    LiveViewEngineMessage::Ended {
+                        reason: LiveViewEnd::SessionClosed
+                    }
+                )),
+                "V2 feed should end when Limit is reached: {v2_news:?}"
             );
         });
     }

@@ -1053,4 +1053,185 @@ mod tests {
             );
         }
     }
+
+    /// When a Run stops on a Limit or owner cancellation racing a person's
+    /// approval answer, `Approvals::answer` rejects the answer without
+    /// delivering it and `await_approval_decision` prefers the Limit/Run stop
+    /// over a simultaneously ready approval decision (ADRs 0031, 0041, 0056;
+    /// issue #1009).
+    #[test]
+    fn limit_stop_and_run_cancellation_take_precedence_over_racing_approval_answer() {
+        use goodfetch_engine::ledger::Ledger;
+        use goodfetch_protocol::run::{LimitScope, LimitSetter};
+        use goodfetch_protocol::usage::{LIMIT_REACHED, Limit};
+        use goodfetch_test_support::{TestEnv, runtime};
+        use tokio_util::sync::CancellationToken;
+
+        use super::{ApprovalDecision, await_approval_decision};
+        use crate::live_run::LiveRun;
+
+        runtime().block_on(async {
+            // 1. Limit stop on an `EndedBy::Driver` Run (owner NOT yet cancelled).
+            let env = TestEnv::new();
+            let ledger = Ledger::at(env.home().join("usage-ledger.sqlite"), None);
+            ledger
+                .add_limit(
+                    &Limit {
+                        scope: LimitScope {
+                            kind: "install".to_owned(),
+                            id: String::new(),
+                        },
+                        usage_kind: "browser_time".to_owned(),
+                        currency: None,
+                        period: None,
+                        amount: 1,
+                        must_understand: true,
+                        set_by: LimitSetter::Person,
+                    },
+                    jiff::Timestamp::UNIX_EPOCH,
+                )
+                .unwrap();
+            let (live, served) = LiveRun::start(&env).await;
+            tokio::join!(served, async {
+                let charge = live.run.charging.charge_elapsed("browser_time", 2).await;
+                assert!(charge.is_err(), "charge must trigger browser_time Limit");
+                assert!(
+                    crate::errors::is_limit_stopping(&live.run.identity),
+                    "Run must be in Limit-stopping state"
+                );
+                assert!(
+                    !live.run.identity.owner().is_cancelled(),
+                    "EndedBy::Driver Run owner stays uncancelled until driver ends"
+                );
+
+                // `Approvals::answer` rejects without sending on `tx`.
+                let approvals = Approvals::default();
+                let (tx, mut rx) = oneshot::channel();
+                let item = goodfetch_protocol::needs_you::NeedsYouItem {
+                    id: "approval-limit-race".to_owned(),
+                    kind: HUMAN_PAUSE_KIND.to_owned(),
+                    since: std::time::SystemTime::UNIX_EPOCH,
+                    run: Some(live.run.identity.id().clone()),
+                    schedule: None,
+                    summary: "Approve save".to_owned(),
+                    actions: vec![HUMAN_PAUSE_ANSWER.name.to_owned()],
+                    details: serde_json::json!({}),
+                };
+                approvals.0.pending.lock().insert(
+                    "approval-limit-race".to_owned(),
+                    PendingApproval {
+                        item,
+                        page_id: None,
+                        expected: ApprovalAnswerKind::Approve,
+                        run: Some(live.run.identity.clone()),
+                        tx: Some(tx),
+                    },
+                );
+                let answered =
+                    approvals.answer("approval-limit-race", true, "alice".to_owned(), None);
+                assert!(
+                    !answered.accepted,
+                    "answer must be rejected on Limit-stopping Run: {answered:?}"
+                );
+                assert_eq!(
+                    answered.reason.as_deref(),
+                    Some("the waiting approval already ended")
+                );
+                assert!(
+                    rx.try_recv().is_err(),
+                    "rejected answer must not send a decision on tx"
+                );
+
+                // `await_approval_decision` prefers `run_limit_stopped` over a
+                // simultaneously ready `rx`.
+                let (race_tx, race_rx) = oneshot::channel();
+                race_tx
+                    .send(ApprovalDecision {
+                        approved: true,
+                        person: "alice".to_owned(),
+                        note: None,
+                    })
+                    .unwrap();
+                let outcome = await_approval_decision(
+                    race_rx,
+                    Some(&live.run),
+                    &CancellationToken::new(),
+                    None,
+                    &live.run.engine,
+                    live.run.engine.clock().now(),
+                )
+                .await;
+                let err = outcome.expect_err("Limit stop must beat racing approval decision");
+                assert_eq!(err.code(), LIMIT_REACHED.name, "{err:?}");
+
+                drop(live);
+            });
+
+            // 2. Owner cancellation racing a simultaneously ready `rx` and `answer`.
+            let env2 = TestEnv::new();
+            let (live2, served2) = LiveRun::start(&env2).await;
+            tokio::join!(served2, async {
+                live2.run.identity.owner().stop().await;
+                assert!(live2.run.identity.owner().is_cancelled());
+
+                let approvals = Approvals::default();
+                let (tx, mut rx) = oneshot::channel();
+                let item = goodfetch_protocol::needs_you::NeedsYouItem {
+                    id: "approval-cancel-race".to_owned(),
+                    kind: HUMAN_PAUSE_KIND.to_owned(),
+                    since: std::time::SystemTime::UNIX_EPOCH,
+                    run: Some(live2.run.identity.id().clone()),
+                    schedule: None,
+                    summary: "Approve save".to_owned(),
+                    actions: vec![HUMAN_PAUSE_ANSWER.name.to_owned()],
+                    details: serde_json::json!({}),
+                };
+                approvals.0.pending.lock().insert(
+                    "approval-cancel-race".to_owned(),
+                    PendingApproval {
+                        item,
+                        page_id: None,
+                        expected: ApprovalAnswerKind::Approve,
+                        run: Some(live2.run.identity.clone()),
+                        tx: Some(tx),
+                    },
+                );
+                let answered =
+                    approvals.answer("approval-cancel-race", true, "alice".to_owned(), None);
+                assert!(
+                    !answered.accepted,
+                    "answer must be rejected on cancelled Run: {answered:?}"
+                );
+                assert_eq!(
+                    answered.reason.as_deref(),
+                    Some("the waiting approval already ended")
+                );
+                assert!(rx.try_recv().is_err());
+
+                let (race_tx, race_rx) = oneshot::channel();
+                race_tx
+                    .send(ApprovalDecision {
+                        approved: true,
+                        person: "alice".to_owned(),
+                        note: None,
+                    })
+                    .unwrap();
+                let outcome = await_approval_decision(
+                    race_rx,
+                    Some(&live2.run),
+                    &CancellationToken::new(),
+                    None,
+                    &live2.run.engine,
+                    live2.run.engine.clock().now(),
+                )
+                .await;
+                assert!(
+                    outcome.is_err(),
+                    "owner cancellation must beat racing approval decision: {outcome:?}"
+                );
+
+                drop(live2);
+            });
+        });
+    }
 }

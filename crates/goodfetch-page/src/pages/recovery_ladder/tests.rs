@@ -125,3 +125,24 @@ fn current_page_for_rejudge_maps_empty_loader_id_to_none() {
 
     assert_eq!(loader, None);
 }
+
+/// Usage Limit stop errors (`limit_reached`, `limit_not_understood`) are fatal
+/// in the recovery ladder so re-import / reload steps never downgrade them to
+/// `StepFailed` / `logged_out` (ADRs 0031, 0041; issue #1009).
+#[test]
+fn limit_errors_are_fatal_in_recovery_ladder() {
+    use goodfetch_engine::CallError;
+    use goodfetch_protocol::connection::DEADLINE_EXCEEDED;
+    use goodfetch_protocol::page::pause::HUMAN_PAUSE_DECLINED;
+    use goodfetch_protocol::usage::{LIMIT_NOT_UNDERSTOOD, LIMIT_REACHED};
+
+    let limit_reached = CallError::new(&LIMIT_REACHED, "limit reached", &json!({}));
+    let limit_unknown = CallError::new(&LIMIT_NOT_UNDERSTOOD, "unknown limit", &json!({}));
+    let deadline = CallError::new(&DEADLINE_EXCEEDED, "timed out", &json!({}));
+    let declined = CallError::new(&HUMAN_PAUSE_DECLINED, "declined", &json!({}));
+
+    assert!(super::is_fatal_lifecycle_error(&limit_reached));
+    assert!(super::is_fatal_lifecycle_error(&limit_unknown));
+    assert!(!super::is_fatal_lifecycle_error(&deadline));
+    assert!(!super::is_fatal_lifecycle_error(&declined));
+}

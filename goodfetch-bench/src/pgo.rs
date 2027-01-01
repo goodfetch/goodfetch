@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::competitor::{CompileAxis, PgoPolicy, ProfileMapping, default_workspace_root};
-use crate::types::{OptimizationFlag, PgoDisclosure};
+use crate::types::{OptimizationFlag, PgoDisclosure, is_lower_hex_256};
 use crate::workloads::layer3_exclusions;
 
 /// Reserved seed namespace (`"PGO\0..."`) for held-out PGO training workloads.
@@ -339,7 +339,7 @@ pub fn load_and_verify_pgo_manifest(pgo_dir: &Path) -> Result<PgoTrainingManifes
             manifest.profdata_file
         ));
     }
-    if !is_sha256_hex(&manifest.profdata_sha256) {
+    if !is_lower_hex_256(&manifest.profdata_sha256) {
         violations.push(format!(
             "PGO manifest profdata_sha256 `{}` must be a 64-character lowercase hex SHA-256 digest",
             manifest.profdata_sha256
@@ -546,13 +546,6 @@ fn hash_reader(reader: &mut impl std::io::Read, path: &Path) -> Result<(String, 
         total = total.saturating_add(u64::try_from(read).unwrap_or(0));
     }
     Ok((format!("{:x}", hasher.finalize()), total))
-}
-
-pub(crate) fn is_sha256_hex(digest: &str) -> bool {
-    digest.len() == 64
-        && digest
-            .bytes()
-            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
 }
 
 fn match_host_pattern(host: &str, pattern: &str, allow_substring: bool) -> bool {

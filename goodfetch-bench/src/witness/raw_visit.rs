@@ -27,7 +27,7 @@ use thiserror::Error;
 use url::Url;
 
 use crate::adapter::AdapterItem;
-use crate::types::{DeliveryTiming, WitnessEligibility};
+use crate::types::{DeliveryTiming, WitnessEligibility, is_lower_hex_256};
 
 /// Wire mode tag emitted by `goodfetch-proving-ground --benchmark-observations`.
 const OBSERVATIONS_MODE_BENCHMARK_COUNTERS: &str = "benchmark_counters";
@@ -943,8 +943,7 @@ impl FullRequestCounts {
 // digest cannot establish a client failure, even on an unrelated host.
 fn visit_digest<'de, D: serde::Deserializer<'de>>(input: D) -> Result<&'de str, D::Error> {
     let value = <&str>::deserialize(input)?;
-    // Four 16-digit lanes use the same wire format, including all zeros.
-    if crate::pgo::is_sha256_hex(value) {
+    if is_lower_hex_256(value) {
         Ok(value)
     } else {
         Err(serde::de::Error::custom(

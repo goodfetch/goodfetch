@@ -1173,6 +1173,15 @@ pub fn compute_steady_rate_per_sec(
     Some(((verified_results - 1) as f64) / span_secs)
 }
 
+/// Wire shape shared by visit counters, build profiles and executable digests.
+/// A zero value is valid syntax. Each reader decides what it means.
+pub(crate) fn is_lower_hex_256(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
 /// Witness eligibility status separating an unsupported witness from a passing
 /// or failing verified run (`#4776`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

@@ -22,7 +22,7 @@ use crate::competitor::{
 use crate::identity::HostIdentity;
 use crate::stats::ClaimsManifest;
 use crate::trial_schema::{Layer3TrialRecord, RedoInvalidationReason, parse_ndjson};
-use crate::types::ProvenanceAudit;
+use crate::types::{ProvenanceAudit, is_lower_hex_256};
 use crate::views::{CellThreePlusOneViews, ComputeRateCard, audit_trials_provenance};
 
 pub(super) fn load_run_artifacts(
@@ -367,7 +367,7 @@ impl<'a> ProductBuildAudit<'a> {
             .binary_sha256
             .as_deref()
             .and_then(|s| s.strip_prefix("sha256:"))
-            .filter(|s| crate::pgo::is_sha256_hex(s) && s.bytes().any(|b| b != b'0'))
+            .filter(|s| is_lower_hex_256(s) && s.bytes().any(|b| b != b'0'))
             .ok_or_else(|| invalid("missing or invalid executable digest"))?;
         let owner = (key.arm.as_str(), key.compile_axis);
         if self

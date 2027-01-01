@@ -129,7 +129,6 @@ publish = [
     "competitor",
     "identity",
     "open_loop",
-    "pgo",
     "publication_inputs",
     "stats",
     "trial_schema",

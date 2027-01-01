@@ -6837,9 +6837,13 @@ mod report_and_release_gate_reconciliation {
     }
 
     fn build_offline_five_workload_fixture() -> OfflineFixture {
+        offline_fixture_with_blocks(12)
+    }
+
+    fn offline_fixture_with_blocks(blocks: u32) -> OfflineFixture {
         let mut trials = Vec::new();
         let mut planned_blocks = Vec::new();
-        for b in 0..12_u32 {
+        for b in 0..blocks {
             push_offline_http_and_scale_block(b, &mut trials, &mut planned_blocks);
             push_offline_rendered_and_recovery_block(b, &mut trials, &mut planned_blocks);
         }
@@ -7243,6 +7247,119 @@ mod report_and_release_gate_reconciliation {
             publish_run_with_git(&publish_req(&run_dir, &repo_root), &fx.git),
             Err(PublishError::InvalidClaimsEvidence { .. })
         ));
+    }
+
+    fn duplicate_delivery_bundle(arm: &str) -> (TempDir, FakeGitInspector) {
+        use goodfetch_bench::adapter::AdapterItem;
+        use goodfetch_bench::witness::raw_visit::{RawVisitTrialInput, evaluate_raw_visit_trial};
+        use serde_json::json;
+
+        let mut fx = offline_fixture_with_blocks(20);
+        let row = fx
+            .trials
+            .iter_mut()
+            .find(|row| row.family == "raw" && row.key.arm == arm)
+            .unwrap();
+        let mut requests = Vec::new();
+        let mut observe = |target: &str, status: u16| {
+            let seq = requests.len();
+            requests.push(json!({
+                "sequence": seq, "connection": 0, "host": "realistic.localhost",
+                "protocol": "http/1.1", "kind": "request", "method": "GET",
+                "target": target, "status": status, "headers": [], "cookies": [],
+                "timing": {"arrived_microseconds": seq * 10, "answered_microseconds": seq * 10 + 1},
+                "bytes": {}, "body": {}
+            }));
+        };
+        let mut items: Vec<AdapterItem> = Vec::new();
+        for page in 1..=100 {
+            if page % 10 == 7 {
+                observe(&format!("/sites/100/moved/{page}"), 301);
+            }
+            let target = format!("/sites/100/{page}");
+            observe(&target, 200);
+            items.push(
+                serde_json::from_value(json!({
+                    "url": format!("http://realistic.localhost:8080{target}"), "status": 200
+                }))
+                .unwrap(),
+            );
+        }
+        items.push(items[0].clone());
+        let verdict = evaluate_raw_visit_trial(&RawVisitTrialInput {
+            scenario: &row.family,
+            seed_url: &items[0].url,
+            expected_pages: row.key.workload_size.unwrap(),
+            respect_robots: false,
+            adapter_ok: true,
+            reported_pages: 101,
+            items: &items,
+            observations: Some(&json!({"requests": requests, "unrecorded_requests": 0})),
+        });
+        row.witness_eligibility = verdict.eligibility;
+        row.same_work_ok = verdict.ok;
+        row.oracle_ok = verdict.ok;
+        row.failed_reason = verdict.failure_reason;
+        row.verified_results = verdict.verified_pages;
+        row.false_success_count = verdict.false_success_count;
+        row.delivery_timing = None;
+
+        let tmp = TempDir::new().unwrap();
+        write_offline_bundle(
+            &tmp.path().join("run"),
+            &tmp.path().join("repo"),
+            &fx.git,
+            &fx.trials,
+            &fx.manifest,
+            &calibrated_config(12),
+        );
+        (tmp, fx.git)
+    }
+
+    #[test]
+    fn an_extra_client_delivery_excludes_only_the_contradicted_rival() {
+        let (tmp, git) = duplicate_delivery_bundle("crawlee-js");
+        let req = publish_req(&tmp.path().join("run"), &tmp.path().join("repo"));
+
+        let published = publish_run_with_git(&req, &git).unwrap().summary;
+
+        let raw = published
+            .best_rival_conclusions
+            .iter()
+            .find(|c| c.family == "raw")
+            .unwrap();
+        assert_eq!(raw.status, DependentConclusionStatus::Published);
+        assert_eq!(raw.ineligible_rivals, ["crawlee-js[v8]"]);
+        assert_eq!(raw.eligible_rivals, Vec::<String>::new());
+        let peak = published
+            .best_rival_conclusions
+            .iter()
+            .find(|c| c.family == "realistic" && c.compile_axis == CompileAxis::Peak)
+            .unwrap();
+        assert_eq!(peak.status, DependentConclusionStatus::Published);
+        assert_eq!(peak.eligible_rivals, ["spider[jemalloc]"]);
+        let rival = published
+            .cells
+            .iter()
+            .find(|c| c.family == "raw" && c.arm == "crawlee-js")
+            .unwrap()
+            .views
+            .as_ref()
+            .unwrap();
+        assert_eq!(rival.view1_raw.false_success_count, 1);
+        assert_eq!(rival.view1_raw.verified_results, 1_900);
+        assert_eq!((rival.blocks_completed, rival.blocks_total), (19, 20));
+        assert_eq!(rival.feasibility, FeasibilityStatus::MeetsFloor);
+    }
+
+    #[test]
+    fn an_extra_client_delivery_by_the_product_blocks_publication() {
+        let (tmp, git) = duplicate_delivery_bundle("foxhound");
+        let req = publish_req(&tmp.path().join("run"), &tmp.path().join("repo"));
+
+        let result = publish_run_with_git(&req, &git);
+
+        assert!(matches!(result, Err(PublishError::FailedSameWork { .. })));
     }
 
     #[test]

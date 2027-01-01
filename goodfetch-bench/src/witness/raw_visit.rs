@@ -1148,9 +1148,9 @@ pub struct RawVisitTrialVerdict {
     pub eligibility: WitnessEligibility,
     /// Whether BOTH client and server witnesses independently passed.
     pub ok: bool,
-    /// Verified page count (`expected_pages` only when both sides pass).
+    /// Whole-job delivery credit. Distinct visits remain in the client verdict.
     pub verified_pages: u64,
-    /// Adapter-reported count minus verified pages when the trial failed.
+    /// Unconfirmed reported pages, at least one for a contradicted success.
     pub false_success_count: u64,
     /// Optional client-side verdict (present when the graph was supported).
     pub client: Option<RawClientVerdict>,
@@ -1293,20 +1293,11 @@ pub(crate) fn evaluate_raw_visit_with_cache(
 
     let client = verify_raw_client_items(&graph, input.items, input.reported_pages, server.ok);
     let ok = input.adapter_ok && client.ok && server.ok;
-    let verified_pages = if ok {
-        graph.expected_pages
-    } else if input.adapter_ok {
-        client.verified_distinct_pages.min(server.verified_pages)
-    } else {
-        0
-    };
     let false_success_count = if input.adapter_ok && !ok {
-        input
-            .reported_pages
-            .saturating_sub(verified_pages)
-            .max(u64::from(
-                client.duplicate_visits > 0 || !server.ok || !client.ok,
-            ))
+        // An extra result contradicts the job even when every expected
+        // identity was delivered and the adapter reported the distinct count.
+        let distinct = client.verified_distinct_pages.min(server.verified_pages);
+        input.reported_pages.saturating_sub(distinct).max(1)
     } else {
         0
     };
@@ -1320,7 +1311,7 @@ pub(crate) fn evaluate_raw_visit_with_cache(
     RawVisitTrialVerdict {
         eligibility: WitnessEligibility::Eligible,
         ok,
-        verified_pages,
+        verified_pages: if ok { graph.expected_pages } else { 0 },
         false_success_count,
         client: Some(client),
         server: Some(server),
@@ -2142,6 +2133,36 @@ pub(crate) mod tests {
             assert_eq!(verdict.verified_pages, pages);
             assert_eq!(verdict.false_success_count, 0);
         }
+    }
+
+    #[rstest::rstest]
+    #[case::reports_distinct_count(3)]
+    #[case::reports_all_items(4)]
+    fn an_extra_duplicate_contradicts_success_without_erasing_distinct_visits(
+        #[case] reported_pages: u64,
+    ) {
+        let mut items = realistic_client_items(3, false, false);
+        items.push(items[0].clone());
+        let log = full_realistic_observations(3, false);
+
+        let verdict = evaluate_raw_visit_trial(&RawVisitTrialInput {
+            scenario: "raw",
+            seed_url: "http://realistic.localhost:8080/sites/3/1",
+            expected_pages: 3,
+            respect_robots: false,
+            adapter_ok: true,
+            reported_pages,
+            items: &items,
+            observations: Some(&log),
+        });
+
+        let client = verdict.client.expect("client evidence");
+        assert_eq!(client.verified_distinct_pages, 3);
+        assert_eq!(client.duplicate_visits, 1);
+        assert!(verdict.server.expect("independent site evidence").ok);
+        assert!(!verdict.ok);
+        assert_eq!(verdict.false_success_count, 1);
+        assert_eq!(verdict.verified_pages, 0);
     }
 
     #[test]

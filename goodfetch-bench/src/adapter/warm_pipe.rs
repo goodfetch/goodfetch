@@ -28,9 +28,40 @@ struct Reply {
     line: Result<String, String>,
 }
 
+#[derive(Debug)]
 pub(super) enum Failure {
     Timeout,
     Pipe(String),
+}
+
+/// One monotonic origin for the deadline, sampling and the full wall charge.
+/// A completed write never starts another window.
+#[derive(Clone, Copy)]
+pub(super) struct ReplyWindow {
+    started: Instant,
+    timeout: Duration,
+}
+
+impl ReplyWindow {
+    pub(super) fn new(started: Instant, timeout: Duration) -> Self {
+        Self { started, timeout }
+    }
+
+    pub(super) fn elapsed_at(self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.started)
+    }
+
+    pub(super) fn completed_at(self, finished: Instant) -> Result<Duration, Failure> {
+        let elapsed = finished
+            .checked_duration_since(self.started)
+            .ok_or_else(|| {
+                Failure::Pipe("warm adapter replied before the command was sent".to_owned())
+            })?;
+        if elapsed > self.timeout {
+            return Err(Failure::Timeout);
+        }
+        Ok(elapsed)
+    }
 }
 
 impl PipeWorkers {
@@ -131,18 +162,17 @@ impl WarmChannel {
     pub(super) fn wait_for_ready(
         &self,
         workers: &PipeWorkers,
-        started: Instant,
-        timeout: Duration,
+        window: ReplyWindow,
     ) -> Result<(), String> {
-        let (_, line) =
-            self.receive(workers, started, timeout, |_| {})
-                .map_err(|error| match error {
-                    Failure::Timeout => format!(
-                        "timed out after {}ms awaiting warm handshake",
-                        timeout.as_millis()
-                    ),
-                    Failure::Pipe(detail) => detail,
-                })?;
+        let (_, line) = self
+            .receive(workers, window, |_| {})
+            .map_err(|error| match error {
+                Failure::Timeout => format!(
+                    "timed out after {}ms awaiting warm handshake",
+                    window.timeout.as_millis()
+                ),
+                Failure::Pipe(detail) => detail,
+            })?;
         match serde_json::from_str::<WarmMessageOut>(&line) {
             Ok(WarmMessageOut::Ready {
                 protocol: WARM_PROTOCOL_VERSION,
@@ -155,13 +185,13 @@ impl WarmChannel {
         }
     }
 
-    pub(super) fn send(&self, command: Vec<u8>) -> Result<(), Failure> {
-        self.commands.try_send(command).map_err(|error| {
-            Failure::Pipe(match error {
+    pub(super) fn send(&self, command: Vec<u8>) -> Result<(), String> {
+        self.commands
+            .try_send(command)
+            .map_err(|error| match error {
                 TrySendError::Disconnected(_) => "warm adapter stdin closed".to_owned(),
                 TrySendError::Full(_) => "warm adapter command already queued".to_owned(),
             })
-        })
     }
 
     /// The reader timestamps the complete line before parsing or controller
@@ -169,12 +199,13 @@ impl WarmChannel {
     pub(super) fn receive(
         &self,
         workers: &PipeWorkers,
-        started: Instant,
-        timeout: Duration,
-        mut tick: impl FnMut(Instant),
-    ) -> Result<(Instant, String), Failure> {
+        window: ReplyWindow,
+        mut tick: impl FnMut(Duration),
+    ) -> Result<(Duration, String), Failure> {
         loop {
-            let remaining = timeout.saturating_sub(started.elapsed());
+            let remaining = window
+                .timeout
+                .saturating_sub(window.elapsed_at(Instant::now()));
             let interval = remaining.min(Duration::from_millis(15));
             let reply = self.replies.recv_timeout(interval);
             if workers.has_panicked() {
@@ -182,13 +213,8 @@ impl WarmChannel {
             }
             match reply {
                 Ok(Reply { finished, line }) => {
-                    let elapsed = finished.checked_duration_since(started).ok_or_else(|| {
-                        Failure::Pipe("warm adapter replied before the command was sent".to_owned())
-                    })?;
-                    if elapsed > timeout {
-                        return Err(Failure::Timeout);
-                    }
-                    return line.map(|line| (finished, line)).map_err(Failure::Pipe);
+                    let elapsed = window.completed_at(finished)?;
+                    return line.map(|line| (elapsed, line)).map_err(Failure::Pipe);
                 }
                 Err(RecvTimeoutError::Disconnected) => {
                     return Err(Failure::Pipe("warm adapter output closed".to_owned()));
@@ -196,7 +222,7 @@ impl WarmChannel {
                 Err(RecvTimeoutError::Timeout) if interval == remaining => {
                     return Err(Failure::Timeout);
                 }
-                Err(RecvTimeoutError::Timeout) => tick(Instant::now()),
+                Err(RecvTimeoutError::Timeout) => tick(window.elapsed_at(Instant::now())),
             }
         }
     }
@@ -237,7 +263,55 @@ mod tests {
     use std::io;
     use std::time::{Duration, Instant};
 
-    use super::{AdapterError, Failure, PipeWorkers};
+    use super::{AdapterError, Failure, PipeWorkers, ReplyWindow};
+
+    #[test]
+    fn warm_wall_time_includes_the_blocked_command_write() {
+        let dispatch = Instant::now();
+        let window = ReplyWindow::new(dispatch, Duration::from_secs(1));
+        let write_completed = dispatch + Duration::from_millis(200);
+        let reply = write_completed + Duration::from_millis(12);
+
+        assert_eq!(
+            window.completed_at(reply).unwrap(),
+            Duration::from_millis(212)
+        );
+    }
+
+    #[test]
+    fn warm_timeout_charges_the_full_blocked_write() {
+        let dispatch = Instant::now();
+        let window = ReplyWindow::new(dispatch, Duration::from_millis(50));
+        let write_completed = dispatch + Duration::from_millis(55);
+
+        assert_eq!(
+            window.elapsed_at(write_completed),
+            Duration::from_millis(55)
+        );
+        assert!(matches!(
+            window.completed_at(write_completed),
+            Err(Failure::Timeout)
+        ));
+    }
+
+    #[test]
+    fn a_warm_reply_completed_at_the_deadline_is_on_time() {
+        let dispatch = Instant::now();
+        let window = ReplyWindow::new(dispatch, Duration::from_millis(50));
+        let reply = dispatch + Duration::from_millis(50);
+        assert_eq!(
+            window.completed_at(reply).unwrap(),
+            Duration::from_millis(50)
+        );
+    }
+
+    #[test]
+    fn a_reply_from_before_warm_dispatch_fails_the_pipe() {
+        let reply = Instant::now();
+        let dispatch = reply + Duration::from_millis(1);
+        let window = ReplyWindow::new(dispatch, Duration::from_millis(50));
+        assert!(matches!(window.completed_at(reply), Err(Failure::Pipe(_))));
+    }
 
     struct CrashingPipe;
 
@@ -278,7 +352,8 @@ mod tests {
             .unwrap();
         // The writer is still listening. Only the owner's panic notification
         // can interrupt the wait while its reply sender is live.
-        let reply = channel.receive(&pipes, Instant::now(), Duration::MAX, |_| {});
+        let window = ReplyWindow::new(Instant::now(), Duration::MAX);
+        let reply = channel.receive(&pipes, window, |_| {});
         drop(channel);
         let result = pipes.join();
         assert!(matches!(reply, Err(Failure::Pipe(_))));

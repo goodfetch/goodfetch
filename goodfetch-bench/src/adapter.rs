@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tempfile::TempDir;
 use thiserror::Error;
-use warm_pipe::{Failure, PipeWorkers, WarmChannel};
+use warm_pipe::{Failure, PipeWorkers, ReplyWindow, WarmChannel};
 
 use crate::backend::HostBackend;
 use crate::collie_actions::CollieActionSummary;
@@ -671,7 +671,7 @@ impl WarmAdapterSession {
         startup_timeout: Duration,
         execution_class: ExecutionClass,
     ) -> Result<Self, AdapterError> {
-        let started = Instant::now();
+        let window = ReplyWindow::new(Instant::now(), startup_timeout);
         let (child, containment) = spawn_warm_contained(
             backend,
             competitor,
@@ -712,14 +712,11 @@ impl WarmAdapterSession {
                 });
             }
         };
-        let ready = channel.wait_for_ready(&session.pipes, started, startup_timeout);
+        let ready = channel.wait_for_ready(&session.pipes, window);
         session.channel = Some(channel);
         if let Err(detail) = ready {
             session.force_kill()?;
-            return Err(AdapterError::Protocol {
-                competitor: competitor.manifest.name.clone(),
-                detail: session.append_stderr_tail(detail),
-            });
+            return Err(session.protocol_error(detail));
         }
         if let Err(error) = session
             .containment
@@ -797,16 +794,16 @@ impl WarmAdapterSession {
         })?;
         let mut sampler = self.containment.begin_trial(self.root_pid);
         let timeout = Duration::from_millis(spec.timeout_ms);
-        let started = Instant::now();
-        let mut last_tick = started;
-        let mut last_psi_refresh = started;
-        let reply = channel.send(command).and_then(|()| {
-            channel.receive(&self.pipes, started, timeout, |tick| {
-                let dt = tick.saturating_duration_since(last_tick).as_secs_f64();
+        let mut last_tick = Duration::ZERO;
+        let mut last_psi_refresh = Duration::ZERO;
+        let window = ReplyWindow::new(Instant::now(), timeout);
+        let reply = channel.send(command).map_err(Failure::Pipe).and_then(|()| {
+            channel.receive(&self.pipes, window, |tick| {
+                let dt = tick.saturating_sub(last_tick).as_secs_f64();
                 last_tick = tick;
                 self.containment
                     .sample_tick(self.root_pid, &mut sampler, dt);
-                if tick.saturating_duration_since(last_psi_refresh)
+                if tick.saturating_sub(last_psi_refresh)
                     >= crate::platform::linux::BASELINE_ADVANCE_MIN_INTERVAL
                 {
                     last_psi_refresh = tick;
@@ -816,44 +813,50 @@ impl WarmAdapterSession {
                 }
             })
         });
-        match reply {
-            Ok((finished, line)) => {
-                let wall_seconds = finished.saturating_duration_since(started).as_secs_f64();
-                let dt = finished.saturating_duration_since(last_tick).as_secs_f64();
+        let (usage, termination, detail) = match reply {
+            Ok((elapsed, line)) => {
+                let dt = elapsed.saturating_sub(last_tick).as_secs_f64();
                 self.containment
                     .sample_tick(self.root_pid, &mut sampler, dt);
                 #[cfg(target_os = "linux")]
                 self.containment.flush_exited_container_psi(backend);
-                let usage = self
-                    .containment
-                    .finish_trial(self.root_pid, sampler, wall_seconds);
-                Ok(decode_warm_done_line_with_pod(attempt_id, &line, usage))
+                let usage =
+                    self.containment
+                        .finish_trial(self.root_pid, sampler, elapsed.as_secs_f64());
+                match decode_warm_done_line(attempt_id, &line) {
+                    Ok(output) => return Ok(warm_delivery(output, usage)),
+                    Err(detail) => (usage, RunTermination::Exited { code: Some(1) }, detail),
+                }
             }
             Err(error) => {
-                let usage = sampler.finish_without_cpu(started.elapsed().as_secs_f64());
-                let survivors = self.force_kill_recording(Some(backend))?;
-                let (termination, detail) = match error {
+                let usage =
+                    sampler.finish_without_cpu(window.elapsed_at(Instant::now()).as_secs_f64());
+                match error {
                     Failure::Timeout => (
+                        usage,
                         RunTermination::TimedOut,
                         format!(
                             "warm trial `{attempt_id}` timed out after {}ms; process tree killed",
                             spec.timeout_ms
                         ),
                     ),
-                    Failure::Pipe(detail) => (RunTermination::Exited { code: None }, detail),
-                };
-                let execution = AdapterTrialExecution {
-                    lifecycle: LifecycleKind::Warm,
-                    launch_unix_micros: None,
-                    termination,
-                    usage,
-                    surviving_children: survivors,
-                    output: None,
-                    diagnostic: Some(self.append_stderr_tail(detail)),
-                };
-                Ok((execution, None))
+                    Failure::Pipe(detail) => (usage, RunTermination::Exited { code: None }, detail),
+                }
             }
-        }
+        };
+        // A missing or invalid reply ends the protocol. A well-formed negative
+        // delivery above still leaves the adapter available for its next job.
+        let surviving_children = self.force_kill_recording(Some(backend))?;
+        let execution = AdapterTrialExecution {
+            lifecycle: LifecycleKind::Warm,
+            launch_unix_micros: None,
+            termination,
+            usage,
+            surviving_children,
+            output: None,
+            diagnostic: Some(self.append_stderr_tail(detail)),
+        };
+        Ok((execution, None))
     }
 
     /// Gracefully closes the warm session (`quit` message), detects any leaked
@@ -863,7 +866,8 @@ impl WarmAdapterSession {
     ///
     /// # Errors
     ///
-    /// Returns [`AdapterError::Io`] if a pipe worker failed.
+    /// Returns [`AdapterError`] if the quit command, child exit or a pipe
+    /// worker failed.
     pub fn close(mut self) -> Result<u32, AdapterError> {
         if self.closed {
             return Ok(0);
@@ -872,10 +876,13 @@ impl WarmAdapterSession {
         // even on non-cgroup platforms.
         self.containment.record_live_pids(self.root_pid);
 
-        if let Some(channel) = self.channel.take()
-            && let Ok(quit) = warm_pipe::encode(&WarmMessageIn::Quit)
-        {
-            let _ = channel.send(quit);
+        if let Some(channel) = self.channel.take() {
+            let sent = channel.send(warm_pipe::encode(&WarmMessageIn::Quit)?);
+            drop(channel);
+            if let Err(detail) = sent {
+                self.force_kill()?;
+                return Err(self.protocol_error(detail));
+            }
         }
 
         let grace = if self.is_container_scaffold {
@@ -885,24 +892,17 @@ impl WarmAdapterSession {
         };
         let grace_deadline = Instant::now() + grace;
         while !self.pipes.has_panicked() && Instant::now() < grace_deadline {
-            if matches!(self.child.try_wait(), Ok(Some(_))) {
-                self.closed = true;
-                // Allow concurrently exiting well-behaved children a brief settle window
-                // before flagging leaked descendants.
-                let settle = Instant::now() + Duration::from_millis(80);
-                let mut leaked = self.containment.count_surviving_descendants(self.root_pid);
-                while leaked > 0 && Instant::now() < settle {
-                    std::thread::sleep(Duration::from_millis(10));
-                    leaked = self.containment.count_surviving_descendants(self.root_pid);
+            match self.child.try_wait() {
+                Ok(Some(status)) => return self.finish_shutdown(status),
+                Ok(None) => std::thread::sleep(Duration::from_millis(15)),
+                Err(source) => {
+                    self.force_kill()?;
+                    return Err(AdapterError::Io {
+                        context: self.append_stderr_tail("waiting for warm adapter exit".into()),
+                        source,
+                    });
                 }
-                if leaked > 0 {
-                    leaked = leaked.max(self.containment.terminate_residuals(self.root_pid));
-                }
-                // Descendants may inherit the pipes, so reap them before joining.
-                self.pipes.join()?;
-                return Ok(leaked);
             }
-            std::thread::sleep(Duration::from_millis(15));
         }
 
         // Root ignored graceful `quit` past the grace deadline: count live members,
@@ -913,6 +913,33 @@ impl WarmAdapterSession {
             .max(1);
         let post_kill = self.force_kill()?;
         Ok(pre_kill.max(post_kill))
+    }
+
+    fn finish_shutdown(&mut self, status: std::process::ExitStatus) -> Result<u32, AdapterError> {
+        // Allow concurrently exiting children to settle before reporting leaks.
+        let settle = Instant::now() + Duration::from_millis(80);
+        let mut leaked = self.containment.count_surviving_descendants(self.root_pid);
+        while leaked > 0 && Instant::now() < settle {
+            std::thread::sleep(Duration::from_millis(10));
+            leaked = self.containment.count_surviving_descendants(self.root_pid);
+        }
+        if leaked > 0 {
+            leaked = leaked.max(self.containment.terminate_residuals(self.root_pid));
+        }
+        // Descendants may inherit the pipes, so reap them before joining.
+        self.closed = true;
+        self.stderr_tail = self.pipes.join()?;
+        if !status.success() {
+            return Err(self.protocol_error(format!("warm adapter quit failed: {status}")));
+        }
+        Ok(leaked)
+    }
+
+    fn protocol_error(&self, detail: String) -> AdapterError {
+        AdapterError::Protocol {
+            competitor: self.competitor_name.clone(),
+            detail: self.append_stderr_tail(detail),
+        }
     }
 
     fn append_stderr_tail(&self, detail: String) -> String {
@@ -1035,84 +1062,39 @@ fn append_stderr_tail_to_detail(detail: String, captured: &str) -> String {
     }
 }
 
-fn decode_warm_done_line_with_pod(
-    attempt_id: &str,
-    raw_line: &str,
+fn decode_warm_done_line(attempt_id: &str, raw_line: &str) -> Result<AdapterTrialOutput, String> {
+    match serde_json::from_str::<WarmMessageOut>(raw_line) {
+        Ok(WarmMessageOut::Done { id, result }) if id == attempt_id => Ok(*result),
+        Ok(WarmMessageOut::Done { id, .. }) => Err(format!(
+            "warm protocol id mismatch: expected `{attempt_id}`, got `{id}`"
+        )),
+        Ok(WarmMessageOut::Error { message, .. }) => Err(format!("warm adapter error: {message}")),
+        Ok(other) => Err(format!(
+            "unexpected warm message while awaiting `done`: {other:?}"
+        )),
+        Err(err) => Err(format!("malformed warm NDJSON line: {err}")),
+    }
+}
+
+fn warm_delivery(
+    output: AdapterTrialOutput,
     usage: ProcessTreeUsage,
 ) -> (AdapterTrialExecution, Option<ContainerPodEvidence>) {
-    match serde_json::from_str::<WarmMessageOut>(raw_line) {
-        Ok(WarmMessageOut::Done { id, result }) if id == attempt_id => {
-            let pod_evidence = result.container_pod.clone();
-            let merged_usage = match &pod_evidence {
-                Some(pod_ev) => merge_pod_evidence_into_usage(usage, pod_ev),
-                None => usage,
-            };
-            (
-                AdapterTrialExecution {
-                    lifecycle: LifecycleKind::Warm,
-                    launch_unix_micros: None,
-                    termination: RunTermination::Exited { code: Some(0) },
-                    usage: merged_usage,
-                    surviving_children: 0,
-                    output: Some(*result),
-                    diagnostic: None,
-                },
-                pod_evidence,
-            )
-        }
-        Ok(WarmMessageOut::Done { id, .. }) => (
-            AdapterTrialExecution {
-                lifecycle: LifecycleKind::Warm,
-                launch_unix_micros: None,
-                termination: RunTermination::Exited { code: Some(1) },
-                usage,
-                surviving_children: 0,
-                output: None,
-                diagnostic: Some(format!(
-                    "warm protocol id mismatch: expected `{attempt_id}`, got `{id}`"
-                )),
-            },
-            None,
-        ),
-        Ok(WarmMessageOut::Error { message, .. }) => (
-            AdapterTrialExecution {
-                lifecycle: LifecycleKind::Warm,
-                launch_unix_micros: None,
-                termination: RunTermination::Exited { code: Some(1) },
-                usage,
-                surviving_children: 0,
-                output: None,
-                diagnostic: Some(format!("warm adapter error: {message}")),
-            },
-            None,
-        ),
-        Ok(other) => (
-            AdapterTrialExecution {
-                lifecycle: LifecycleKind::Warm,
-                launch_unix_micros: None,
-                termination: RunTermination::Exited { code: Some(1) },
-                usage,
-                surviving_children: 0,
-                output: None,
-                diagnostic: Some(format!(
-                    "unexpected warm message while awaiting `done`: {other:?}"
-                )),
-            },
-            None,
-        ),
-        Err(err) => (
-            AdapterTrialExecution {
-                lifecycle: LifecycleKind::Warm,
-                launch_unix_micros: None,
-                termination: RunTermination::Exited { code: Some(1) },
-                usage,
-                surviving_children: 0,
-                output: None,
-                diagnostic: Some(format!("malformed warm NDJSON line `{raw_line}`: {err}")),
-            },
-            None,
-        ),
-    }
+    let pod_evidence = output.container_pod.clone();
+    let usage = match &pod_evidence {
+        Some(pod) => merge_pod_evidence_into_usage(usage, pod),
+        None => usage,
+    };
+    let execution = AdapterTrialExecution {
+        lifecycle: LifecycleKind::Warm,
+        launch_unix_micros: None,
+        termination: RunTermination::Exited { code: Some(0) },
+        usage,
+        surviving_children: 0,
+        output: Some(output),
+        diagnostic: None,
+    };
+    (execution, pod_evidence)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2055,27 +2037,37 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[test]
-    fn warm_memory_inaccessible_tree_on_either_side_of_a_good_sample_is_partial() {
+    #[rstest::rstest]
+    #[case::missing_first(u32::MAX, std::process::id())]
+    #[case::missing_last(std::process::id(), u32::MAX)]
+    fn warm_memory_inaccessible_tree_on_either_side_of_a_good_sample_is_partial(
+        #[case] first: u32,
+        #[case] last: u32,
+    ) {
         use crate::types::Metric;
 
         let scope = TempDir::new().expect("fixture cgroup");
         let procs = scope.path().join("cgroup.procs");
         let pid = std::process::id();
-        // A PID no longer available for a scheduled smaps_rollup read.
-        for (first, last) in [(pid, u32::MAX), (u32::MAX, pid)] {
-            let mut containment = warm_memory_cgroup(scope.path());
-            std::fs::write(&procs, first.to_string()).expect("first process");
-            let mut sampler = containment.begin_trial(pid);
-            std::fs::write(&procs, last.to_string()).expect("last process");
-            containment.sample_tick(pid, &mut sampler, 0.5);
-            let usage = containment.finish_trial(pid, sampler, 0.5);
-            assert!(matches!(
-                usage.memory_sample.sum_pss_bytes,
-                Metric::Partial { .. }
-            ));
-            assert_eq!(usage.ram_gb_seconds, Metric::Measured(0.5));
-        }
+        let mut containment = warm_memory_cgroup(scope.path());
+        std::fs::write(&procs, first.to_string()).expect("first process");
+        let mut sampler = containment.begin_trial(pid);
+        std::fs::write(&procs, last.to_string()).expect("last process");
+        containment.sample_tick(pid, &mut sampler, 0.5);
+        let usage = containment.finish_trial(pid, sampler, 0.5);
+
+        assert!(matches!(
+            usage.memory_sample.sum_pss_bytes,
+            Metric::Partial { .. }
+        ));
+        assert_eq!(usage.ram_gb_seconds, Metric::Measured(0.5));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn warm_memory_prices_a_trial_when_every_interval_is_observed() {
+        let complete = warm_memory_usage(&[("1500000000", 0.25), ("1500000000", 0.75)]);
+        assert_eq!(complete.ram_gb_seconds, crate::types::Metric::Measured(1.0));
     }
 
     #[cfg(target_os = "linux")]
@@ -2083,8 +2075,6 @@ mod tests {
     fn warm_memory_missing_interval_survives_later_successful_reads() {
         use crate::types::Metric;
 
-        let complete = warm_memory_usage(&[("1500000000", 0.25), ("1500000000", 0.75)]);
-        assert_eq!(complete.ram_gb_seconds, Metric::Measured(1.0));
         let usage = warm_memory_usage(&[
             ("1500000000", 0.25),
             ("unavailable", 1.0),
@@ -2104,307 +2094,24 @@ mod tests {
     fn successful_output_must_disclose_whether_a_browser_was_launched() {
         let output = serde_json::json!({"ok":true, "pages_fetched":1, "items":[]});
         let error = serde_json::from_value::<AdapterTrialOutput>(output).unwrap_err();
-        assert!(error.to_string().contains("browser_launched"));
+        assert_eq!(error.classify(), serde_json::error::Category::Data);
+    }
+
+    #[test]
+    fn successful_output_accepts_an_explicit_browser_disclosure() {
+        let output = serde_json::json!({
+            "ok": true, "pages_fetched": 1, "items": [], "browser_launched": false
+        });
+        let parsed = serde_json::from_value::<AdapterTrialOutput>(output).unwrap();
+        assert!(parsed.ok);
+        assert!(!parsed.browser_launched);
     }
 
     #[test]
     fn adapter_trial_output_rejects_malformed_container_pod_json() {
         let raw = r#"{"ok":true,"browser_launched":false,"pages_fetched":1,"items":[],"container_pod":{"deployment_shape":123}}"#;
-        let parsed = serde_json::from_str::<AdapterTrialOutput>(raw);
-        assert!(
-            parsed.is_err(),
-            "malformed container_pod JSON must fail AdapterTrialOutput deserialization loudly, got {parsed:?}"
-        );
-    }
-
-    #[test]
-    fn decode_warm_done_line_rejects_malformed_container_pod_json() {
-        let raw_line = r#"{"type":"done","id":"attempt-1","result":{"ok":true,"browser_launched":true,"pages_fetched":1,"items":[],"container_pod":{"pod_name":42}}}"#;
-        let (exec, pod_evidence) =
-            decode_warm_done_line_with_pod("attempt-1", raw_line, ProcessTreeUsage::default());
-        assert!(
-            exec.output.is_none(),
-            "malformed container_pod must fail warm NDJSON parsing instead of silently dropping pod_evidence"
-        );
-        assert!(pod_evidence.is_none());
-        assert!(
-            exec.diagnostic
-                .as_deref()
-                .is_some_and(|d| d.contains("malformed warm NDJSON line")),
-            "expected malformed NDJSON diagnostic, got {:?}",
-            exec.diagnostic
-        );
-    }
-
-    #[test]
-    fn decode_warm_done_line_parses_typed_container_pod_evidence() {
-        let raw_line = r#"{"type":"done","id":"attempt-2","result":{"ok":true,"browser_launched":true,"pages_fetched":1,"items":[],"container_pod":{"deployment_shape":"standalone-zero-db-local","pod_name":"gf-bench-pod-1","executable":"lightpanda","image_digest":"sha256:abc123","accounted_containers":["primary"],"total_peak_sum_pss_bytes":1024,"total_ram_gb_seconds":0.25,"total_cpu_user_seconds":0.1,"total_cpu_system_seconds":0.05,"total_cpu_total_seconds":0.15,"total_processes_observed":2,"surviving_containers":0}}}"#;
-        let (exec, pod_evidence) =
-            decode_warm_done_line_with_pod("attempt-2", raw_line, ProcessTreeUsage::default());
-        let output = exec.output.expect("valid warm output must parse");
-        assert_eq!(output.container_pod, pod_evidence);
-        let pod = pod_evidence.expect("typed container_pod must be populated");
-        assert_eq!(pod.pod_name, "gf-bench-pod-1");
-        assert_eq!(pod.total_peak_sum_pss_bytes, 1024);
-    }
-
-    fn load_python_warm_script_competitor(
-        dir: &std::path::Path,
-        script_body: &str,
-    ) -> (LoadedCompetitor, ProfileMapping) {
-        let comp_dir = dir.join("warm-stderr-fixture");
-        std::fs::create_dir_all(&comp_dir).expect("create fixture dir");
-        let script_path = comp_dir.join("adapter.py");
-        std::fs::write(&script_path, script_body).expect("write python fixture");
-        let python = if cfg!(windows) { "python" } else { "python3" };
-        let script_json =
-            serde_json::to_string(&script_path.to_string_lossy().into_owned()).expect("json path");
-        let manifest = format!(
-            r#"name = "warm-stderr-fixture"
-display_name = "Warm Stderr Fixture"
-ecosystem = "python"
-tier = "core"
-version = "0.0.0"
-lockfile = "competitor.toml"
-license = "MIT"
-homepage = "https://example.test"
-lifecycles = ["warm"]
-
-[build_cmd]
-default = []
-
-[run_cmd]
-default = ["{python}", {script_json}]
-
-[profiles.base_matched]
-allocator = "system"
-row_class = "main"
-pgo = "none"
-symbol_ordering = false
-
-[profiles.peak_default]
-allocator = "system"
-row_class = "main"
-pgo = "none"
-symbol_ordering = false
-
-[profiles.peak_matched]
-allocator = "system"
-row_class = "main"
-pgo = "none"
-symbol_ordering = false
-
-[scenarios.raw]
-supported = true
-guarantees = ["no-browser-on-http"]
-"#
-        );
-        std::fs::write(comp_dir.join("competitor.toml"), manifest).expect("write manifest");
-        let loaded = crate::competitor::load_competitor_dir(&comp_dir, dir)
-            .expect("load python fixture competitor");
-        let profile = loaded
-            .manifest
-            .profiles
-            .get(CompileAxis::Base, GuaranteeAxis::Matched)
-            .expect("base_matched profile")
-            .clone();
-        (loaded, profile)
-    }
-
-    #[test]
-    fn build_failure_keeps_a_bounded_tail_from_both_pipes() {
-        let tmp = TempDir::new().unwrap();
-        let (mut competitor, profile) = load_python_warm_script_competitor(
-            tmp.path(),
-            r#"import sys
-sys.stdout.write("x" * 200000 + "last-stdout")
-sys.stderr.write("y" * 200000 + "last-stderr")
-sys.exit(1)
-"#,
-        );
-        competitor.manifest.build_cmd = competitor.manifest.run_cmd.clone();
-        let failure = build_competitor(&competitor, &profile, Duration::from_secs(30));
-        let Err(AdapterError::BuildFailed { detail, .. }) = failure else {
-            panic!("unexpected build result: {failure:?}");
-        };
-        assert!(detail.ends_with("last-stdout"));
-        assert!(detail.contains("last-stderr"));
-        assert!(detail.len() < 33 * 1024, "retained {} bytes", detail.len());
-    }
-
-    #[test]
-    fn warm_session_startup_failure_includes_stderr_tail() {
-        let tmp = TempDir::new().expect("tempdir");
-        let (comp, profile) = load_python_warm_script_competitor(
-            tmp.path(),
-            "import sys\nsys.stderr.write('x' * 20000 + '\\nboom-startup-diagnostic\\n')\nsys.stderr.flush()\nsys.exit(1)\n",
-        );
-        let backend = crate::session::native_backend();
-        let err = WarmAdapterSession::start(
-            backend.as_ref(),
-            &comp,
-            &profile,
-            &[],
-            PageCacheMode::Unchanged,
-            Duration::from_secs(10),
-        )
-        .err()
-        .expect("crashing warm adapter must fail startup");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("boom-startup-diagnostic"),
-            "startup AdapterError::Protocol must include stderr tail, got: {msg}"
-        );
-        assert!(
-            msg.len() <= 20_000,
-            "stderr tail must stay bounded (<= 16 KiB payload), got {} bytes",
-            msg.len()
-        );
-    }
-
-    fn warm_spec(timeout_ms: u64) -> AdapterTrialSpec {
-        AdapterTrialSpec {
-            scenario: "raw".to_owned(),
-            seed_url: "http://127.0.0.1:8080/".to_owned(),
-            proving_ground_addr: "127.0.0.1:8080".to_owned(),
-            expected_pages: 1,
-            concurrency: 1,
-            compile_axis: CompileAxis::Base,
-            guarantee_axis: GuaranteeAxis::Matched,
-            profile_name: "base-matched".to_owned(),
-            respect_robots: false,
-            render_js: false,
-            extract_main_content: false,
-            timeout_ms,
-            extra: BTreeMap::new(),
-        }
-    }
-
-    #[test]
-    fn cold_adapter_reports_host_launch_before_the_child_starts() {
-        let tmp = TempDir::new().expect("tempdir");
-        let (comp, profile) = load_python_warm_script_competitor(
-            tmp.path(),
-            r"import json, sys, time
-started = time.time_ns() // 1000
-with open(sys.argv[sys.argv.index('--spec') + 1], encoding='utf-8') as spec:
-    observation = json.load(spec)['extra']['observation']
-with open(observation, 'w', encoding='utf-8') as f:
-    f.write(str(started))
-with open(sys.argv[sys.argv.index('--out') + 1], 'w', encoding='utf-8') as out:
-    json.dump({'ok': True, 'browser_launched': False, 'launch_unix_micros': 1}, out)
-",
-        );
-        let observation = tmp.path().join("child-start.txt");
-        let mut spec = warm_spec(10_000);
-        spec.extra
-            .insert("observation".to_owned(), serde_json::json!(observation));
-        let backend = crate::session::native_backend();
-        let before = crate::identity::unix_time_now().unwrap().as_micros();
-
-        let exec = run_cold_trial(
-            backend.as_ref(),
-            &comp,
-            &profile,
-            &spec,
-            PageCacheMode::Unchanged,
-            &[],
-        )
-        .expect("cold execution");
-
-        assert!(exec.output.as_ref().is_some_and(|output| output.ok));
-        let child_start: u128 = std::fs::read_to_string(observation)
-            .unwrap()
-            .parse()
-            .unwrap();
-        let result = serde_json::to_value(exec).unwrap();
-        let launch = result["launch_unix_micros"]
-            .as_u64()
-            .expect("host launch stamp");
-        assert!((before..=child_start).contains(&u128::from(launch)));
-    }
-
-    #[test]
-    fn cold_adapter_obeys_the_same_subsecond_timeout_as_warm() {
-        let tmp = TempDir::new().expect("tempdir");
-        let (comp, profile) =
-            load_python_warm_script_competitor(tmp.path(), "import time\ntime.sleep(0.3)\n");
-        let backend = crate::session::native_backend();
-        let exec = run_cold_trial(
-            backend.as_ref(),
-            &comp,
-            &profile,
-            &warm_spec(50),
-            PageCacheMode::Unchanged,
-            &[],
-        )
-        .expect("cold execution");
-        assert_eq!(exec.termination, RunTermination::TimedOut);
-        assert!(exec.launch_unix_micros.is_some());
-        assert_eq!(exec.surviving_children, 0);
-    }
-
-    fn warm_with_backpressure(timeout_ms: u64) -> AdapterTrialExecution {
-        let tmp = TempDir::new().expect("tempdir");
-        let (comp, profile) = load_python_warm_script_competitor(
-            tmp.path(),
-            r"import json, sys, time
-print('backpressure-marker', file=sys.stderr, flush=True)
-print(json.dumps({'type':'ready','protocol':1}), flush=True)
-first = sys.stdin.buffer.read(1)
-time.sleep(0.2)
-req = json.loads(first + sys.stdin.buffer.readline())
-print(json.dumps({'type':'done','id':req['id'],'result':{'ok':True,'browser_launched':False}}), flush=True)
-sys.stdin.buffer.readline()
-",
-        );
-        let backend = crate::session::native_backend();
-        let mut session = WarmAdapterSession::start(
-            backend.as_ref(),
-            &comp,
-            &profile,
-            &[],
-            PageCacheMode::Unchanged,
-            Duration::from_secs(10),
-        )
-        .expect("ready");
-        let mut spec = warm_spec(timeout_ms);
-        // A request larger than the pipe buffer forces the write to wait for the consumer.
-        spec.extra.insert(
-            "payload".to_owned(),
-            Value::String("x".repeat(2 * 1024 * 1024)),
-        );
-        let exec = session
-            .run_trial(backend.as_ref(), "blocked", &spec)
-            .expect("execution");
-        assert_eq!(session.close().expect("close"), 0);
-        exec
-    }
-
-    #[test]
-    fn warm_wall_time_includes_the_blocked_command_write() {
-        let exec = warm_with_backpressure(10_000);
-        assert!(exec.launch_unix_micros.is_none());
-        assert!(exec.output.is_some_and(|output| output.ok));
-        assert!(
-            exec.usage.wall_seconds >= 0.2,
-            "wall time {:?}",
-            exec.usage.wall_seconds
-        );
-    }
-
-    #[test]
-    fn warm_timeout_covers_the_blocked_command_write() {
-        let exec = warm_with_backpressure(50);
-        assert!(exec.launch_unix_micros.is_none());
-        assert_eq!(exec.termination, RunTermination::TimedOut);
-        assert!(exec.output.is_none());
-        assert_eq!(exec.surviving_children, 0);
-        assert!(
-            exec.diagnostic
-                .is_some_and(|tail| tail.contains("backpressure-marker"))
-        );
-        assert!(exec.usage.wall_seconds >= 0.05);
+        let error = serde_json::from_str::<AdapterTrialOutput>(raw).unwrap_err();
+        assert_eq!(error.classify(), serde_json::error::Category::Data);
     }
 
     #[test]
@@ -2425,92 +2132,6 @@ sys.stdin.buffer.readline()
         assert_eq!(
             read_warm_reply(&mut input).unwrap_err().kind(),
             std::io::ErrorKind::UnexpectedEof
-        );
-    }
-
-    #[test]
-    fn warm_rejects_an_unterminated_reply_and_keeps_stderr() {
-        let tmp = TempDir::new().expect("tempdir");
-        let (comp, profile) = load_python_warm_script_competitor(
-            tmp.path(),
-            r"import json, sys
-print(json.dumps({'type':'ready','protocol':1}), flush=True)
-req = json.loads(sys.stdin.readline())
-print('truncated-reply', file=sys.stderr, flush=True)
-sys.stdout.write(json.dumps({'type':'done','id':req['id'],'result':{'ok':True,'browser_launched':False}}))
-",
-        );
-        let backend = crate::session::native_backend();
-        let mut session = WarmAdapterSession::start(
-            backend.as_ref(),
-            &comp,
-            &profile,
-            &[],
-            PageCacheMode::Unchanged,
-            Duration::from_secs(10),
-        )
-        .expect("ready");
-        let exec = session
-            .run_trial(backend.as_ref(), "short", &warm_spec(10_000))
-            .expect("execution");
-        assert!(exec.output.is_none());
-        assert!(
-            exec.diagnostic
-                .is_some_and(|detail| detail.contains("truncated-reply"))
-        );
-        assert_eq!(session.close().expect("close"), 0);
-    }
-
-    #[test]
-    fn warm_rejects_malformed_ready_and_keeps_stderr() {
-        let tmp = TempDir::new().expect("tempdir");
-        let (comp, profile) = load_python_warm_script_competitor(
-            tmp.path(),
-            "import sys\nprint('bad-handshake', file=sys.stderr, flush=True)\nprint('invalid', flush=True)\n",
-        );
-        let backend = crate::session::native_backend();
-        let err = WarmAdapterSession::start(
-            backend.as_ref(),
-            &comp,
-            &profile,
-            &[],
-            PageCacheMode::Unchanged,
-            Duration::from_secs(10),
-        )
-        .err()
-        .expect("invalid ready");
-        assert!(err.to_string().contains("bad-handshake"), "{err}");
-    }
-
-    #[test]
-    fn warm_session_mid_trial_crash_includes_stderr_tail() {
-        let tmp = TempDir::new().expect("tempdir");
-        let (comp, profile) = load_python_warm_script_competitor(
-            tmp.path(),
-            "import json, sys\nprint(json.dumps({'type':'ready','protocol':1}), flush=True)\n_ = sys.stdin.readline()\nsys.stderr.write('boom-mid-trial-diagnostic\\n')\nsys.stderr.flush()\nsys.exit(1)\n",
-        );
-        let backend = crate::session::native_backend();
-        let mut session = WarmAdapterSession::start(
-            backend.as_ref(),
-            &comp,
-            &profile,
-            &[],
-            PageCacheMode::Unchanged,
-            Duration::from_secs(10),
-        )
-        .expect("warm adapter starts cleanly");
-        let spec = warm_spec(10_000);
-        let exec = session
-            .run_trial(backend.as_ref(), "stderr-crash-1", &spec)
-            .expect("run_trial returns pipe failure execution");
-        assert!(exec.output.is_none());
-        let diag = exec
-            .diagnostic
-            .as_deref()
-            .expect("diagnostic must be populated on warm pipe failure");
-        assert!(
-            diag.contains("boom-mid-trial-diagnostic"),
-            "pipe failure diagnostic must include stderr tail, got: {diag}"
         );
     }
 

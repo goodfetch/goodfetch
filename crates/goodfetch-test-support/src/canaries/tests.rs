@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::io::{Error, ErrorKind};
 
 use rstest::rstest;
 use serde::Deserialize;
@@ -357,7 +358,7 @@ fn unlocked_range_reader_skips_locked_region_without_missing_surrounding_bytes()
         let start = usize::try_from(offset).unwrap();
         let end = (start + buf.len()).min(data.len());
         if start < 128 && end > 120 {
-            return Err(std::io::Error::from_raw_os_error(33));
+            return Err(Error::from_raw_os_error(33));
         }
         let n = end - start;
         buf[..n].copy_from_slice(&data[start..end]);
@@ -368,44 +369,41 @@ fn unlocked_range_reader_skips_locked_region_without_missing_surrounding_bytes()
     assert!(scanned.windows(before.len()).any(|w| w == before));
     assert!(scanned.windows(after.len()).any(|w| w == after));
 
-    let whole_locked =
-        read_unlocked_ranges(512, |_, _| Err(std::io::Error::from_raw_os_error(33))).unwrap();
+    let whole_locked = read_unlocked_ranges(512, |_, _| Err(Error::from_raw_os_error(33))).unwrap();
     assert_eq!(whole_locked, Vec::<u8>::new());
 
-    let err = read_unlocked_ranges(512, |_, _| {
-        Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
-    })
-    .unwrap_err();
-    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    let err = read_unlocked_ranges(512, |_, _| Err(Error::from(ErrorKind::PermissionDenied)))
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::PermissionDenied);
 }
 
-#[test]
-fn windows_lock_error_and_lock_metadata_file_classification() {
-    use std::io::{Error, ErrorKind};
-    use std::path::Path;
-
-    // Win32 sharing and byte-range violations may hide lock metadata only.
-    for code in [32, 33] {
-        let error = Error::from_raw_os_error(code);
-        for name in ["daemon.lock", "run.lock", "lock", "LOCK", "runs.sqlite-shm"] {
-            assert!(
-                can_skip_locked_file(Path::new(name), &error),
-                "{name}, {code}"
-            );
-        }
-        for name in ["run.sqlite", "run.sqlite-wal", "engine.log"] {
-            assert!(
-                !can_skip_locked_file(Path::new(name), &error),
-                "{name}, {code}"
-            );
-        }
-    }
-    assert!(!can_skip_locked_file(
-        Path::new("run.lock"),
-        &Error::from(ErrorKind::NotFound)
-    ));
-    assert!(!can_skip_locked_file(
-        Path::new("run.lock"),
-        &Error::from(ErrorKind::PermissionDenied)
-    ));
+// Win32 sharing and byte-range violations may hide lock metadata only.
+#[rstest]
+#[case::sharing_daemon_lock("daemon.lock", Error::from_raw_os_error(32), true)]
+#[case::locked_daemon_lock("daemon.lock", Error::from_raw_os_error(33), true)]
+#[case::sharing_run_lock("run.lock", Error::from_raw_os_error(32), true)]
+#[case::locked_run_lock("run.lock", Error::from_raw_os_error(33), true)]
+#[case::sharing_bare_lock("lock", Error::from_raw_os_error(32), true)]
+#[case::locked_bare_lock("lock", Error::from_raw_os_error(33), true)]
+#[case::sharing_uppercase_lock("LOCK", Error::from_raw_os_error(32), true)]
+#[case::locked_uppercase_lock("LOCK", Error::from_raw_os_error(33), true)]
+#[case::sharing_shared_memory("runs.sqlite-shm", Error::from_raw_os_error(32), true)]
+#[case::locked_shared_memory("runs.sqlite-shm", Error::from_raw_os_error(33), true)]
+#[case::sharing_database("run.sqlite", Error::from_raw_os_error(32), false)]
+#[case::locked_database("run.sqlite", Error::from_raw_os_error(33), false)]
+#[case::sharing_write_ahead_log("run.sqlite-wal", Error::from_raw_os_error(32), false)]
+#[case::locked_write_ahead_log("run.sqlite-wal", Error::from_raw_os_error(33), false)]
+#[case::sharing_engine_log("engine.log", Error::from_raw_os_error(32), false)]
+#[case::locked_engine_log("engine.log", Error::from_raw_os_error(33), false)]
+#[case::missing_file("run.lock", Error::from(ErrorKind::NotFound), false)]
+#[case::permission_denied("run.lock", Error::from(ErrorKind::PermissionDenied), false)]
+fn windows_lock_error_and_lock_metadata_file_classification(
+    #[case] name: &str,
+    #[case] error: Error,
+    #[case] skippable: bool,
+) {
+    assert_eq!(
+        can_skip_locked_file(std::path::Path::new(name), &error),
+        skippable
+    );
 }

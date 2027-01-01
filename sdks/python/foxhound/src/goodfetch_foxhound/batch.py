@@ -17,15 +17,12 @@ from goodfetch_collie_client.caller import result_of
 from goodfetch_collie_client.generated.models import (
     Lifecycle,
     Product,
-    RunFinishParams,
     RunId,
-    RunInstance,
     RunParams,
     RunStarted,
-    RunStopParams,
     StartedAs,
 )
-from goodfetch_collie_client.handle import NotGiven, not_given, timeout_of
+from goodfetch_collie_client.handle import NotGiven, not_given
 from goodfetch_collie_client.markers import (
     warn_deprecated_settings,
     warn_entry,
@@ -36,7 +33,11 @@ from goodfetch_collie_client.run import AsyncRun, Run
 from goodfetch_collie_client.run_view import AsyncRunView, RunView
 from goodfetch_collie_client.settings import settings_on_wire
 
-from goodfetch_foxhound._run_inputs import async_prepare_run_inputs
+from goodfetch_foxhound._run_inputs import (
+    async_prepare_run_inputs,
+    finish_params,
+    stop_params,
+)
 from goodfetch_foxhound.generated.models import (
     BatchAppended,
     BatchAppendParams,
@@ -206,31 +207,6 @@ async def _read_snapshot(
         max_bytes=max_bytes,
     )
     return result_of(BatchSnapshotPage, await send("batch.snapshot", params))
-
-
-def _finish_params(
-    run_id: RunId, timeout: timedelta | NotGiven | None
-) -> RunFinishParams:
-    params = RunFinishParams(run_id=run_id)
-    if not isinstance(timeout, NotGiven):
-        params.timeout = timeout_of(timeout, "timeout.run")
-    return params
-
-
-def _stop_params(
-    run_id: RunId,
-    timeout: timedelta | NotGiven | None,
-    *,
-    expected_instance: str | NotGiven | None = not_given,
-) -> RunStopParams:
-    params = RunStopParams(run_id=run_id)
-    if not isinstance(timeout, NotGiven):
-        params.timeout = timeout_of(timeout, "timeout.close")
-    if not isinstance(expected_instance, NotGiven):
-        params.expected_instance = (
-            None if expected_instance is None else RunInstance(expected_instance)
-        )
-    return params
 
 
 async def async_start_batch(
@@ -456,7 +432,7 @@ class AsyncBatchRun(AsyncRun):
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_experimental("run.finish")
-        params = _finish_params(self._host.id, timeout)
+        params = finish_params(self._host.id, timeout)
         answer = await self._host.call(
             "run.finish", params, timeout_setting="timeout.run"
         )
@@ -483,7 +459,7 @@ class AsyncBatchRun(AsyncRun):
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_experimental("run.stop")
-        params = _stop_params(
+        params = stop_params(
             self._host.id, timeout, expected_instance=expected_instance
         )
         answer = await self._host.call(

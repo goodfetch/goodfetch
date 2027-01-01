@@ -37,14 +37,12 @@ from goodfetch_collie_client.generated.errors import (
 from goodfetch_collie_client.generated.models import (
     Lifecycle,
     Product,
-    RunFinishParams,
     RunParams,
     RunStarted,
-    RunStopParams,
     StartedAs,
 )
 from goodfetch_collie_client.goodfetch_error import mark_local_validation
-from goodfetch_collie_client.handle import NotGiven, not_given, timeout_of
+from goodfetch_collie_client.handle import NotGiven, not_given
 from goodfetch_collie_client.listeners import spawner
 from goodfetch_collie_client.markers import warn_entry, warn_experimental
 from goodfetch_collie_client.portal import call_sync, open_sequence
@@ -75,14 +73,18 @@ from goodfetch_foxhound._crawl_reads import (
     read_crawl_outcomes,
     read_crawl_records,
     read_crawl_rejected_records,
-    record_of,
 )
 from goodfetch_foxhound._internal import (
     CrawlRunInternals,
     crawl_run_internals,
     register_crawl_run,
 )
-from goodfetch_foxhound._run_inputs import async_prepare_run_inputs
+from goodfetch_foxhound._run_inputs import (
+    async_prepare_run_inputs,
+    finish_params,
+    stop_params,
+    wire_model,
+)
 from goodfetch_foxhound.crawl import (
     Crawl,
     DatasetRecord,
@@ -90,7 +92,6 @@ from goodfetch_foxhound.crawl import (
     check_startable,
     crawl_declaration,
     crawl_hooks,
-    read_record,
 )
 from goodfetch_foxhound.export import (
     AsyncExport,
@@ -392,9 +393,12 @@ class AsyncCrawlRun(AsyncRun):
         attempt: SeedAttempt | None,
     ) -> Enqueued:
         warn_entry("run.add_seed", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
-        fields: dict[str, object] = {"run_id": self._host.id, "seed": _wire(candidate)}
+        fields: dict[str, object] = {
+            "run_id": self._host.id,
+            "seed": wire_model(candidate),
+        }
         if attempt is not None:
-            fields["attempt"] = _wire(attempt)
+            fields["attempt"] = wire_model(attempt)
         params = RunAddSeedParams.model_validate(fields)
         answer = await self._host.call("run.add_seed", params)
         return result_of(Enqueued, answer)
@@ -409,7 +413,7 @@ class AsyncCrawlRun(AsyncRun):
         warn_entry("run.add_seeds", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
         fields: dict[str, object] = {"run_id": self._host.id}
         if attempt is not None:
-            fields["attempt"] = _wire(attempt)
+            fields["attempt"] = wire_model(attempt)
         params = RunAddSeedsParams.model_validate(fields)
         crawl = self._crawl
         return self._open_sequence(
@@ -624,37 +628,12 @@ class AsyncCrawlRun(AsyncRun):
     def _committed_records(
         self, dataset: Dataset[R], after: int | None, *, fresh: bool = False
     ) -> AsyncSequence[DatasetRecord[R]]:
-        """`ctx.run.records`: the Records of `dataset` committed when it is sent.
-
-        Snaps `dataset.page`'s `through` (empty columns, limit 1), then streams
-        `run.records` bounded to `page.through` under credits through the Run's
-        sequence ordering seam so unread erased or expired Records raise
-        `dataset_gap` and reconnects continue via `resumed_records` (ADR 0103).
-        """
+        """Snapshot the Dataset before reading the records committed at this call."""
         warn_entry("run.records", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
-        page_params: dict[str, object] = {
-            "run_id": self.id,
-            "dataset": dataset.name,
-            "columns": [],
-            "limit": 1,
-        }
-        record_params: dict[str, object] = {
-            "run_id": self.id,
-            "dataset": dataset.name,
-        }
-        if after is not None:
-            record_params["after"] = after
-        if fresh:
-            record_params["fresh"] = True
-
-        def item_of(method: str, notified: object) -> DatasetRecord[R] | None:
-            record = record_of(method, notified)
-            return None if record is None else read_record(dataset, record)
-
         return self._open_sequence(
             "run.records",
             lambda connection, order: CommittedRecordsReading(
-                connection, page_params, record_params, item_of, order
+                connection, order, self.id, dataset, after=after, fresh=fresh
             ),
         )
 
@@ -693,7 +672,7 @@ class AsyncCrawlRun(AsyncRun):
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_experimental("run.finish")
-        params = _finish_params(self._host.id, timeout)
+        params = finish_params(self._host.id, timeout)
         answer = await self._host.call(
             "run.finish", params, timeout_setting="timeout.run"
         )
@@ -724,8 +703,10 @@ class AsyncCrawlRun(AsyncRun):
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_experimental("run.stop")
-        params = _stop_params(
-            self._host.id, timeout, expected_instance=expected_instance
+        params = stop_params(
+            self._host.id,
+            timeout,
+            expected_instance=_crawl_instance(expected_instance),
         )
         answer = await self._host.call(
             "run.stop", params, timeout_setting="timeout.close"
@@ -1279,7 +1260,7 @@ class CrawlRun(Run):
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_experimental("run.finish")
-        params = _finish_params(self._host.id, timeout)
+        params = finish_params(self._host.id, timeout)
         answer = self._host.call("run.finish", params, timeout_setting="timeout.run")
         return result_of(CrawlRunReport, answer)
 
@@ -1305,8 +1286,10 @@ class CrawlRun(Run):
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_experimental("run.stop")
-        params = _stop_params(
-            self._host.id, timeout, expected_instance=expected_instance
+        params = stop_params(
+            self._host.id,
+            timeout,
+            expected_instance=_crawl_instance(expected_instance),
         )
         answer = self._host.call("run.stop", params, timeout_setting="timeout.close")
         return result_of(CrawlRunReport, answer)
@@ -1604,7 +1587,7 @@ class CrawlRuns:
             )
         sent_seeds = list(seeds)
         fields = _crawl_shape(crawl, sent_seeds)
-        fields["seeds"] = [_wire(sent) for sent in sent_seeds]
+        fields["seeds"] = [wire_model(sent) for sent in sent_seeds]
         prepared = await async_prepare_run_inputs(
             self._connection,
             run_id=run_id,
@@ -1850,31 +1833,9 @@ class CrawlRuns:
         )
 
 
-def _finish_params(
-    run_id: RunId, timeout: timedelta | NotGiven | None
-) -> RunFinishParams:
-    """`run.finish`'s params, its `timeout` off the wire when not given."""
-    params = RunFinishParams(run_id=run_id)
-    if not isinstance(timeout, NotGiven):
-        params.timeout = timeout_of(timeout, "timeout.run")
-    return params
-
-
-def _stop_params(
-    run_id: RunId,
-    timeout: timedelta | NotGiven | None,
-    *,
-    expected_instance: str | NotGiven | None = not_given,
-) -> RunStopParams:
-    """`run.stop`'s params, its `timeout` off the wire when not given."""
-    params = RunStopParams(run_id=run_id)
-    if not isinstance(timeout, NotGiven):
-        params.timeout = timeout_of(timeout, "timeout.close")
-    if isinstance(expected_instance, str):
-        from goodfetch_collie_client.generated.models import RunInstance
-
-        params.expected_instance = RunInstance(expected_instance)
-    return params
+def _crawl_instance(value: str | NotGiven | None) -> str | NotGiven:
+    """A null instance is omitted for a crawl. A batch sends an explicit null."""
+    return value if isinstance(value, str) else not_given
 
 
 def _crawl_shape(
@@ -1891,24 +1852,17 @@ def _crawl_shape(
             declare.
     """
     if isinstance(crawl, CrawlDeclaration):
-        return {"declaration": _wire(crawl)}
+        return {"declaration": wire_model(crawl)}
     if isinstance(crawl, CrawlExtraction):
-        return {"extraction": _wire(crawl)}
+        return {"extraction": wire_model(crawl)}
     check_startable(crawl, seeds)
     labels, datasets = crawl_declaration(crawl)
     hooks = crawl_hooks(crawl)
     fields: dict[str, object] = {
-        "labels": {name: _wire(label) for name, label in labels.items()}
+        "labels": {name: wire_model(label) for name, label in labels.items()}
     }
     if datasets:
-        fields["datasets"] = [_wire(dataset) for dataset in datasets]
+        fields["datasets"] = [wire_model(dataset) for dataset in datasets]
     if hooks:
-        fields["hooks"] = [_wire(hook) for hook in hooks]
+        fields["hooks"] = [wire_model(hook) for hook in hooks]
     return fields
-
-
-def _wire(model: BaseModel) -> dict[str, object]:
-    """`model` as the wire spells it, a field left unset left out."""
-    return model.model_dump(
-        mode="json", by_alias=True, exclude_unset=True, warnings=False
-    )

@@ -132,7 +132,64 @@ mod shutdown {
     use rstest::rstest;
 
     use super::{LifecycleKind, resolve_executable_on_path};
-    use crate::common::shutdown::Inspection;
+    use crate::common::shutdown::{CLEANUP, DECLINED, Inspection, install_at};
+
+    #[rstest]
+    #[case::warm_success(LifecycleKind::Warm, "cleanup", true, "warm\n")]
+    #[case::warm_negative(LifecycleKind::Warm, "negative_cleanup", false, "warm\n")]
+    #[case::cold_success(LifecycleKind::Cold, "cleanup", true, "cold\n")]
+    #[case::cold_negative(LifecycleKind::Cold, "negative_cleanup", false, "cold\n")]
+    #[case::warm_null(LifecycleKind::Warm, "negative_null", false, "warm\nwarm\ncold\n")]
+    #[case::cold_null(LifecycleKind::Cold, "negative_null", false, "cold\nwarm\nwarm\n")]
+    fn job_cleanup_controls_validation_dispatch(
+        #[case] first: LifecycleKind,
+        #[case] reply: &str,
+        #[case] success: bool,
+        #[case] dispatches: &str,
+    ) {
+        let env = TestEnv::new();
+        let dir = env.folder();
+        let python = resolve_executable_on_path("python3").expect("Python for the adapter");
+        install_at(dir, &python, first, reply, 1);
+
+        let report = crate::common::driver::validate(
+            &env,
+            "shutdown",
+            dir,
+            &["--scenario", "raw", "--smoke-pages", "7"],
+        );
+
+        assert_eq!(fs::read_to_string(dir.join("jobs")).unwrap(), dispatches);
+        assert!(!report.passed);
+        let cell = &report.scenarios[0];
+        assert_eq!(cell.lifecycle, first);
+        assert!(!cell.passed);
+        assert!(!cell.functional_smoke_ok);
+        assert_eq!(cell.surviving_children, 0);
+        let job = &cell.jobs[0];
+        assert_eq!(job.adapter_reported_success, Some(success));
+        assert_eq!(job.adapter_reported_pages, Some(7));
+        assert_eq!(job.adapter_items, Some(7));
+        assert_eq!(job.observed_pages, 7);
+        assert_eq!(job.traffic.as_ref().unwrap().case_requests, 8);
+        if !success {
+            assert!(cell.violations.iter().any(|v| v.contains(DECLINED)));
+        }
+        if reply == "negative_null" {
+            assert!(cell.teardown_error.is_none());
+            assert_eq!(report.scenarios.len(), 2);
+            assert!(report.scenarios[1].passed);
+        } else {
+            let starts = fs::read_to_string(dir.join("starts")).unwrap();
+            assert_eq!(starts.lines().count(), 1);
+            assert_eq!(report.scenarios.len(), 1);
+            assert_eq!(cell.jobs_checked, 1);
+            assert_eq!(cell.jobs.len(), 1);
+            let error = cell.teardown_error.as_ref().unwrap();
+            assert!(error.contains(CLEANUP), "{error}");
+            assert!(cell.violations.contains(error));
+        }
+    }
 
     #[rstest]
     #[case::lost_first("missing", &[None], "warm\n")]

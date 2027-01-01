@@ -1760,6 +1760,8 @@ enum ExtractionCompareMockBackend {
     FullBody,
     AfterCleanup(u32),
     #[cfg(target_os = "linux")]
+    NativeDriver,
+    #[cfg(target_os = "linux")]
     LostProbe,
     #[cfg(target_os = "linux")]
     WithReadOnlyScratch(std::sync::OnceLock<LockedScratch>),
@@ -1883,6 +1885,13 @@ impl goodfetch_bench::HostBackend for ExtractionCompareMockBackend {
         &self,
         cmd: &goodfetch_bench::types::CommandSpec,
     ) -> Result<goodfetch_bench::types::WorkloadRun, goodfetch_bench::types::HostError> {
+        #[cfg(target_os = "linux")]
+        if matches!(self, Self::NativeDriver) {
+            // The test host's simulated cores have no physical affinity.
+            let mut launch = cmd.clone();
+            launch.pinned_cores.clear();
+            return goodfetch_bench::LinuxHostBackend::new().run_workload(&launch);
+        }
         let spec_path = cmd
             .args
             .iter()

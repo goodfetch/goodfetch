@@ -5,6 +5,8 @@ use std::path::Path;
 
 use goodfetch_bench::MicroError;
 use goodfetch_bench::compare::run_competitive_campaign_with_backend;
+#[cfg(target_os = "linux")]
+use goodfetch_bench::competitor::LifecycleKind;
 use goodfetch_bench::trial_schema::{Layer3TrialRecord, parse_ndjson};
 use rstest::rstest;
 
@@ -67,6 +69,112 @@ fn cold_survivor_count_after_cleanup_controls_dispatch(#[case] remaining: u32) {
 }
 
 #[cfg(target_os = "linux")]
+fn shutdown_request(tmp: &Path) -> goodfetch_bench::compare::CompareRequest {
+    let mut req = make_stub_compare_request(
+        &tmp.join("registry"),
+        tmp,
+        vec!["shutdown".to_owned()],
+        vec!["raw".to_owned()],
+        Some("trial.ndjson"),
+        "trial.lock",
+    );
+    req.proving_ground_bin = goodfetch_test_support::tools().unwrap().proving_ground;
+    req.blocks = 2;
+    req.pages = 7;
+    req
+}
+
+#[cfg(target_os = "linux")]
+#[rstest]
+#[case::cold_success(LifecycleKind::Cold, 0, "cleanup", true, 1)]
+#[case::cold_negative(LifecycleKind::Cold, 0, "negative_cleanup", false, 1)]
+#[case::warm_success(LifecycleKind::Warm, 1, "cleanup", true, 2)]
+#[case::warm_negative(LifecycleKind::Warm, 1, "negative_cleanup", false, 2)]
+#[case::cold_null(LifecycleKind::Cold, 0, "negative_null", false, 4)]
+#[case::warm_null(LifecycleKind::Warm, 1, "negative_null", false, 6)]
+#[case::cold_delivered(LifecycleKind::Cold, 0, "success_null", true, 4)]
+#[case::warm_delivered(LifecycleKind::Warm, 1, "success_null", true, 6)]
+fn job_cleanup_controls_campaign_dispatch(
+    #[case] lifecycle: LifecycleKind,
+    #[case] warmups: u32,
+    #[case] reply: &str,
+    #[case] success: bool,
+    #[case] dispatches: usize,
+) {
+    use std::path::PathBuf;
+
+    use crate::common::driver::{PYTHON, python_controller};
+    use crate::common::shutdown::{CLEANUP, DECLINED, install_at};
+
+    python_controller(|| {
+        let tmp = std::env::current_dir().unwrap();
+        let arm = tmp.join("registry/shutdown");
+        let python = PathBuf::from(std::env::var_os(PYTHON).unwrap());
+        install_at(&arm, &python, lifecycle, reply, warmups + 1);
+        let mut req = shutdown_request(&tmp);
+        req.lifecycle = lifecycle;
+        req.warmup_iterations = warmups;
+
+        let result = run_competitive_campaign_with_backend(&req, &Backend::NativeDriver);
+
+        let out = req.ndjson_out.unwrap();
+        let jobs = fs::read_to_string(arm.join("jobs")).unwrap();
+        assert_eq!(jobs.lines().count(), dispatches, "{jobs}");
+        assert!(jobs.lines().all(|job| job == lifecycle.label()));
+        let rows = if matches!(reply, "negative_null" | "success_null") {
+            result.unwrap();
+            assert!(!out.with_extension("partial.ndjson").exists());
+            let rows = parse_ndjson(&fs::read_to_string(out).unwrap()).unwrap();
+            assert_eq!(rows.len(), 4);
+            assert!(rows[1..].iter().all(|row| row.verified_results == 7));
+            rows
+        } else {
+            let Err(MicroError::WorkerFailed { detail, .. }) = result else {
+                panic!(
+                    "expected job cleanup failure, got {:?}",
+                    result.as_ref().err()
+                )
+            };
+            let starts = fs::read_to_string(arm.join("starts")).unwrap();
+            assert_eq!(starts.lines().count(), 1);
+            assert!(detail.contains(CLEANUP), "{detail}");
+            let rows = retained(&out);
+            assert_eq!(rows.len(), 1);
+            let reason = rows[0].failed_reason.as_ref().unwrap();
+            assert!(reason.contains(CLEANUP), "{reason}");
+            rows
+        };
+        let row = &rows[0];
+        assert_eq!(row.lifecycle, lifecycle);
+        assert_eq!(row.surviving_children, 0);
+        assert!(!row.timed_out);
+        assert!(row.usage.wall_seconds > 0.0);
+        assert!(row.usage.processes_observed > 0);
+        let workload = row.provenance.as_ref().unwrap().workload.as_ref().unwrap();
+        assert_eq!(workload.verified_warmups, warmups);
+        assert_eq!(workload.adapter_reported_success, Some(success));
+        assert_eq!(workload.adapter_reported_browser_launch, Some(false));
+        let client = workload.http_client.as_ref().unwrap();
+        assert_eq!(client.page_attempts, Some(7));
+        assert_eq!(workload.traffic.as_ref().unwrap().case_requests, 8);
+        if !success {
+            let reason = row.failed_reason.as_ref().unwrap();
+            assert!(reason.contains(DECLINED), "{reason}");
+        }
+        let timing = row.delivery_timing.unwrap();
+        assert_eq!(timing.first_result_ms, Some(1.0));
+        assert_eq!(timing.last_consumed_ms, Some(7.0));
+        if reply == "success_null" {
+            assert_eq!(row.verified_results, 7);
+            assert_eq!(timing.steady_rate_per_sec, Some(1000.0));
+        } else {
+            assert_eq!(row.verified_results, 0);
+            assert_eq!(timing.steady_rate_per_sec, None);
+        }
+    });
+}
+
+#[cfg(target_os = "linux")]
 mod warm {
     use std::fs;
     use std::path::PathBuf;
@@ -75,8 +183,8 @@ mod warm {
     use rstest::rstest;
 
     use super::{
-        Backend, MicroError, make_stub_compare_request, parse_ndjson, retained,
-        run_competitive_campaign_with_backend,
+        Backend, MicroError, parse_ndjson, retained, run_competitive_campaign_with_backend,
+        shutdown_request,
     };
     use crate::common::driver::{PYTHON, python_controller};
     use crate::common::shutdown::{Inspection, assert_inspection, install, service};
@@ -107,19 +215,9 @@ mod warm {
             if let Some(outcome) = inspection {
                 service(&arm, &bin, LifecycleKind::Warm, outcome);
             }
-            let mut req = make_stub_compare_request(
-                &registry,
-                &tmp,
-                vec!["shutdown".to_owned()],
-                vec!["raw".to_owned()],
-                Some("trial.ndjson"),
-                "trial.lock",
-            );
-            req.proving_ground_bin = goodfetch_test_support::tools().unwrap().proving_ground;
+            let mut req = shutdown_request(&tmp);
             req.lifecycle = LifecycleKind::Warm;
             req.warmup_iterations = 1;
-            req.blocks = 2;
-            req.pages = 7;
 
             let result = run_competitive_campaign_with_backend(&req, &backend);
             let host_failed = matches!(backend, Backend::LostProbe);

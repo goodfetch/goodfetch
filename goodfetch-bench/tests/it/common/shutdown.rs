@@ -1,4 +1,4 @@
-//! Real Python crawl with a configurable driver exit after the final reply.
+//! Real Python crawl with a configurable job reply or driver exit.
 use std::fs;
 use std::path::Path;
 
@@ -8,12 +8,25 @@ use goodfetch_bench::competitor::{
 };
 
 pub(crate) fn install(dir: &Path, python: &Path, shutdown: &str) {
+    install_at(dir, python, LifecycleKind::Warm, shutdown, 1);
+}
+
+pub(crate) fn install_at(
+    dir: &Path,
+    python: &Path,
+    first: LifecycleKind,
+    shutdown: &str,
+    job: u32,
+) {
     let ws = default_workspace_root();
     let source = default_scaffolds_dir(&ws).join("python");
     let mut manifest = load_competitor_dir(&source, &ws).unwrap().manifest;
     manifest.name = "shutdown".into();
     manifest.tier = CompetitorTier::Core;
-    manifest.lifecycles = vec![LifecycleKind::Warm, LifecycleKind::Cold];
+    manifest.lifecycles = match first {
+        LifecycleKind::Cold => vec![first, LifecycleKind::Warm],
+        LifecycleKind::Warm => vec![first, LifecycleKind::Cold],
+    };
     manifest.run_cmd.default = vec![
         python.to_str().unwrap().to_owned(),
         "-I".into(),
@@ -21,6 +34,7 @@ pub(crate) fn install(dir: &Path, python: &Path, shutdown: &str) {
         "{dir}/driver.py".into(),
         source.join("adapter.py").to_str().unwrap().to_owned(),
         shutdown.to_owned(),
+        job.to_string(),
     ];
     fs::create_dir_all(dir).unwrap();
     fs::write(
@@ -34,6 +48,9 @@ pub(crate) fn install(dir: &Path, python: &Path, shutdown: &str) {
     )
     .unwrap();
 }
+
+pub(crate) const CLEANUP: &str = "job worker exited 17";
+pub(crate) const DECLINED: &str = "driver declined the completed work";
 
 /// A runtime seen only by this test's controller and its driver.
 #[derive(Clone, Copy, Debug)]

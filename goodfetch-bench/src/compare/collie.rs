@@ -470,13 +470,6 @@ fn arm_display_rank(arm: &str) -> (u8, String) {
     (rank, arm.to_owned())
 }
 
-fn expected_guard_mode(arm: &str) -> CollieGuardMode {
-    collie_scenario_rows()
-        .iter()
-        .find(|row| row.arm == arm)
-        .map_or(CollieGuardMode::GuardOff, |row| row.guard_mode)
-}
-
 fn recorded_plan(rec: &Layer3TrialRecord) -> Option<Vec<ActionabilityTaskPlan>> {
     let controls = &rec.provenance.as_ref()?.workload.as_ref()?.inputs.controls;
     serde_json::from_value(controls.get("plan")?.clone()).ok()
@@ -492,7 +485,7 @@ fn resolve_trial_action_witness(arm: &str, rec: &Layer3TrialRecord) -> ActionTri
     });
     crate::witness::action::evaluate_action_trial(&crate::witness::action::ActionTrialInput {
         arm: arm.to_owned(),
-        expected_mode: expected_guard_mode(arm),
+        expected_mode: CollieGuardMode::for_arm(arm),
         planned_tasks: crate::witness::action::ActionTrialInput::planned_tasks_from_plan(&plan),
         adapter_ok: rec.failed_reason.is_none() && !rec.timed_out,
         summary: rec.collie_actions.clone(),
@@ -656,7 +649,7 @@ fn consistent_trials(recs: &[&Layer3TrialRecord]) -> bool {
 }
 
 fn summarize_arm(arm: &str, recs: &[&Layer3TrialRecord]) -> CollieRowSummary {
-    let guard_mode = expected_guard_mode(arm);
+    let guard_mode = CollieGuardMode::for_arm(arm);
     let mut acc = CollieArmActionAcc::default();
     let consistent = consistent_trials(recs);
     let mut same_work_ok = consistent;

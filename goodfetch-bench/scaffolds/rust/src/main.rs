@@ -3,7 +3,7 @@
 // macOS, and Windows with zero external crate downloads.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -77,9 +77,7 @@ fn main() {
 }
 
 fn arg_value(args: &[String], flag: &str) -> Option<String> {
-    args.windows(2)
-        .find(|w| w[0] == flag)
-        .map(|w| w[1].clone())
+    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
 }
 
 fn parse_spec(json: &str) -> Spec {
@@ -88,7 +86,9 @@ fn parse_spec(json: &str) -> Spec {
         pg_addr: extract_json_string(json, "proving_ground_addr").unwrap_or_default(),
         expected_pages: extract_json_u64(json, "expected_pages").unwrap_or(1).max(1),
         respect_robots: extract_json_bool(json, "respect_robots").unwrap_or(false),
-        timeout_ms: extract_json_u64(json, "timeout_ms").unwrap_or(30_000).max(1_000),
+        timeout_ms: extract_json_u64(json, "timeout_ms")
+            .unwrap_or(30_000)
+            .max(1),
     }
 }
 
@@ -100,6 +100,7 @@ fn run_trial_json(spec: &Spec) -> String {
     let mut visited = BTreeSet::new();
     let mut robots_cache: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut items: Vec<Item> = Vec::new();
+    let mut page_attempts = 0_u64;
 
     while let Some(url) = queue.pop_front() {
         if items.len() as u64 >= spec.expected_pages {
@@ -115,7 +116,8 @@ fn run_trial_json(spec: &Spec) -> String {
             if !robots_cache.contains_key(&authority) {
                 let rules = match http_get(&spec.pg_addr, &authority, "/robots.txt", timeout) {
                     Ok((200, body)) => parse_disallow_rules(&body),
-                    _ => Vec::new(),
+                    Ok((404, _)) => Vec::new(),
+                    _ => break,
                 };
                 robots_cache.insert(authority.clone(), rules);
             }
@@ -125,17 +127,20 @@ fn run_trial_json(spec: &Spec) -> String {
                 continue;
             }
         }
-        if let Ok((status, body)) = http_get(&spec.pg_addr, &authority, &path, timeout)
-            && status == 200
-        {
-            let bytes = body.len();
-            for next in extract_links(&body, &scheme, &authority, &path) {
-                if !visited.contains(&next) {
-                    queue.push_back(next);
-                }
-            }
-            items.push(Item { url, status, bytes });
+        page_attempts += 1;
+        let Ok((status, body)) = http_get(&spec.pg_addr, &authority, &path, timeout) else {
+            break;
+        };
+        if status == 404 {
+            continue;
         }
+        let bytes = body.len();
+        for next in extract_links(&body, &scheme, &authority, &path) {
+            if !visited.contains(&next) {
+                queue.push_back(next);
+            }
+        }
+        items.push(Item { url, status, bytes });
     }
 
     let ok = items.len() as u64 >= spec.expected_pages;
@@ -143,11 +148,7 @@ fn run_trial_json(spec: &Spec) -> String {
     let error_field = if ok {
         "null".to_owned()
     } else {
-        format!(
-            "\"fetched {}/{} pages\"",
-            items.len(),
-            spec.expected_pages
-        )
+        format!("\"fetched {}/{} pages\"", items.len(), spec.expected_pages)
     };
     let items_json: Vec<String> = items
         .iter()
@@ -160,8 +161,22 @@ fn run_trial_json(spec: &Spec) -> String {
             )
         })
         .collect();
+    let policy_scope = if spec.respect_robots {
+        "job"
+    } else {
+        "disabled"
+    };
+    // expected_pages caps deliveries, so attempts have no separate budget.
+    let http_client = format!(
+        "{{\"page_attempts\":{page_attempts},\"budget_rejections\":null,\
+         \"settings\":{{\"worker_limit\":1,\"page_budget\":null,\"request_timeout_ms\":{},\
+         \"retry_limit\":0,\"transport_retry_limit\":0,\"client_scope\":\"request\",\
+         \"policy_scope\":\"{policy_scope}\",\"document_cache\":\"bypassed\"}}}}",
+        timeout.as_millis()
+    );
     format!(
-        "{{\"ok\":{ok},\"error\":{error_field},\"pages_fetched\":{},\"items\":[{}],\"browser_launched\":false,\"elapsed_ms\":{elapsed_ms:.3}}}",
+        "{{\"ok\":{ok},\"error\":{error_field},\"pages_fetched\":{},\"items\":[{}],\
+         \"browser_launched\":false,\"elapsed_ms\":{elapsed_ms:.3},\"http_client\":{http_client}}}",
         items.len(),
         items_json.join(",")
     )
@@ -176,66 +191,126 @@ fn split_url(url: &str) -> Option<(String, String, String)> {
     Some((scheme.to_owned(), authority.to_owned(), path.to_owned()))
 }
 
-fn http_get(pg_addr: &str, host_header: &str, path: &str, timeout: Duration) -> Result<(u16, String), std::io::Error> {
-    let mut stream = TcpStream::connect(pg_addr)?;
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
-    let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n\r\n"
-    );
-    stream.write_all(req.as_bytes())?;
-    stream.flush()?;
-
-    let mut reader = BufReader::new(stream);
-    let mut status_line = String::new();
-    reader.read_line(&mut status_line)?;
-    let status = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
-
-    let mut chunked = false;
-    loop {
-        let mut header = String::new();
-        let n = reader.read_line(&mut header)?;
-        if n == 0 || header == "\r\n" || header == "\n" {
-            break;
-        }
-        if header.to_ascii_lowercase().starts_with("transfer-encoding:")
-            && header.to_ascii_lowercase().contains("chunked")
-        {
-            chunked = true;
-        }
+fn remaining(deadline: Instant) -> io::Result<Duration> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(io::ErrorKind::TimedOut.into());
     }
-
-    let body_bytes = if chunked {
-        read_chunked(&mut reader)?
-    } else {
-        let mut buf = Vec::new();
-        reader.read_to_end(&mut buf)?;
-        buf
-    };
-    Ok((status, String::from_utf8_lossy(&body_bytes).into_owned()))
+    Ok(remaining)
 }
 
-fn read_chunked<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, std::io::Error> {
+// Socket timeouts apply to each read. A slow body must not restart the deadline.
+struct ResponseReader {
+    stream: TcpStream,
+    deadline: Instant,
+}
+
+impl Read for ResponseReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.stream
+            .set_read_timeout(Some(remaining(self.deadline)?))?;
+        self.stream.read(buf)
+    }
+}
+
+fn http_get(
+    pg_addr: &str,
+    host_header: &str,
+    path: &str,
+    timeout: Duration,
+) -> io::Result<(u16, String)> {
+    let addr = pg_addr.parse().map_err(|_| io::ErrorKind::InvalidInput)?;
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    let mut target = path.to_owned();
+    // The raw site has at most one same-origin 301 per page dispatch.
+    for _ in 0..=1 {
+        let mut stream = TcpStream::connect_timeout(&addr, remaining(deadline)?)?;
+        stream.set_write_timeout(Some(remaining(deadline)?))?;
+        let req =
+            format!("GET {target} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n\r\n");
+        stream.write_all(req.as_bytes())?;
+        let mut reader = BufReader::new(ResponseReader { stream, deadline });
+        let mut status_line = String::new();
+        reader.read_line(&mut status_line)?;
+        let status = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .ok_or(io::ErrorKind::InvalidData)?;
+
+        let mut location = None;
+        let mut chunked = false;
+        let mut content_length = None;
+        while let Some(header) = read_header(&mut reader)? {
+            let (name, value) = header.split_once(':').ok_or(io::ErrorKind::InvalidData)?;
+            let value = value.trim();
+            if name.eq_ignore_ascii_case("location") && value.starts_with('/') {
+                location = Some(value.to_owned());
+            } else if name.eq_ignore_ascii_case("transfer-encoding") {
+                chunked = value.eq_ignore_ascii_case("chunked");
+            } else if name.eq_ignore_ascii_case("content-length") {
+                content_length = Some(
+                    value
+                        .parse::<usize>()
+                        .map_err(|_| io::ErrorKind::InvalidData)?,
+                );
+            }
+        }
+        if status == 301 {
+            target = location.ok_or(io::ErrorKind::InvalidData)?;
+            continue;
+        }
+        if !matches!(status, 200 | 404) {
+            return Err(io::Error::other(format!("HTTP status {status}")));
+        }
+
+        let body = if chunked {
+            read_chunked(&mut reader)?
+        } else {
+            let mut buf = Vec::new();
+            reader.read_to_end(&mut buf)?;
+            if content_length.is_some_and(|len| buf.len() != len) {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            buf
+        };
+        return Ok((status, String::from_utf8_lossy(&body).into_owned()));
+    }
+    Err(io::ErrorKind::InvalidData.into())
+}
+
+fn read_header(reader: &mut impl BufRead) -> io::Result<Option<String>> {
+    let mut header = String::new();
+    if reader.read_line(&mut header)? == 0 {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok((header != "\r\n" && header != "\n").then_some(header))
+}
+
+fn read_chunked(reader: &mut impl BufRead) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
     loop {
         let mut size_line = String::new();
         if reader.read_line(&mut size_line)? == 0 {
-            break;
+            return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        let hex = size_line.trim().split(';').next().unwrap_or("0");
-        let len = usize::from_str_radix(hex, 16).unwrap_or(0);
+        let hex = size_line.trim().split(';').next().unwrap_or_default();
+        let len = u64::from_str_radix(hex, 16).map_err(|_| io::ErrorKind::InvalidData)?;
         if len == 0 {
+            // The final chunk still has a trailer section terminated by a blank line.
+            while read_header(reader)?.is_some() {}
             break;
         }
-        let mut chunk = vec![0u8; len];
-        reader.read_exact(&mut chunk)?;
-        out.extend_from_slice(&chunk);
+        if reader.by_ref().take(len).read_to_end(&mut out)? as u64 != len {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
         let mut crlf = String::new();
-        let _ = reader.read_line(&mut crlf);
+        reader.read_line(&mut crlf)?;
+        if crlf != "\r\n" {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
     }
     Ok(out)
 }

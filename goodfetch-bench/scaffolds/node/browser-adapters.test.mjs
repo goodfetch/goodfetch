@@ -16,6 +16,78 @@ import { adapterTestEnv } from "../../tests/adapter-test-env.mjs";
 const execFileAsync = promisify(execFile);
 const competitors = fileURLToPath(new URL("../../competitors/", import.meta.url));
 
+for (const { driver, launcher, expected } of [
+  {
+    driver: "playwright",
+    launcher: 'require("playwright").chromium',
+    expected: [{ timeout: 375 }, { timeout: 300_000 }, { timeout: 875 }, {}],
+  },
+  {
+    driver: "puppeteer-stagehand",
+    launcher: 'require("puppeteer-core").ChromeLauncher.prototype',
+    expected: [
+      { timeout: 375, protocolTimeout: 375 },
+      { timeout: 300_000, protocolTimeout: 300_000 },
+      { timeout: 875, protocolTimeout: 875 },
+      {},
+    ],
+  },
+]) {
+  void test(`${driver} assigns launch timeouts per Matched job and keeps Default native`, async (t) => {
+    const { cwd, env } = await adapterTestEnv(t);
+    const server = http.createServer((_req, res) => res.end('{"tasks":[]}'));
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    t.after(() => new Promise((resolve) => server.close(resolve)));
+    const address = `127.0.0.1:${server.address().port}`;
+    // Stop at the installed SDK boundary. No real launch races the subsecond limit.
+    const preload = `
+      import { appendFileSync } from "node:fs";
+      import { createRequire } from "node:module";
+      const require = createRequire(process.argv[1]);
+      ${launcher}.launch = async ({ timeout, protocolTimeout }) => {
+        appendFileSync("launches.jsonl", JSON.stringify({ timeout, protocolTimeout }) + "\\n");
+        throw new Error("launch interrupted");
+      };
+    `;
+    const jobs = [
+      { scenario: "browser", guarantee_axis: "matched", timeout_ms: 375 },
+      { scenario: "rendered", guarantee_axis: "matched", timeout_ms: 300_000 },
+      { scenario: "collie", guarantee_axis: "matched", timeout_ms: 875 },
+      { scenario: "browser", guarantee_axis: "default", timeout_ms: 375 },
+    ].map((spec, id) => ({
+      type: "run",
+      id,
+      spec: {
+        ...spec,
+        seed_url: `http://${address}/plain`,
+        proving_ground_addr: address,
+        extra: { action_timeout_ms: 125 },
+      },
+    }));
+    const adapter = path.join(competitors, driver, "adapter.mjs");
+    const run = execFileAsync(
+      process.execPath,
+      ["--import", `data:text/javascript,${encodeURIComponent(preload)}`, adapter, "--warm"],
+      { cwd, env: { ...env, CHROME_BIN: process.env.CHROME_BIN }, timeout: 20000 },
+    );
+    run.child.stdin.end(
+      [...jobs, { type: "quit" }].map((job) => JSON.stringify(job)).join("\n") + "\n",
+    );
+    const { stdout } = await run;
+    const replies = stdout.trim().split("\n");
+    assert.deepEqual(
+      replies.map((line) => JSON.parse(line).type),
+      ["ready", "error", "error", "error", "error"],
+    );
+    const launches = fs.readFileSync(path.join(cwd, "launches.jsonl"), "utf8");
+    const attempts = launches.trim().split("\n");
+    assert.deepEqual(
+      attempts.map((line) => JSON.parse(line)),
+      expected,
+    );
+  });
+}
+
 function servePage(req, res) {
   if (req.url === "/delay.js") {
     setTimeout(() => {

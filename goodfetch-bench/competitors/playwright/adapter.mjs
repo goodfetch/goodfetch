@@ -34,6 +34,17 @@ function resolvePlaywrightChrome(spec) {
   });
 }
 
+function launchJobBrowser(spec, chromeInfo, args, timeout) {
+  const matched = (spec.guarantee_axis ?? "matched") === "matched";
+  return chromium.launch({
+    headless: true,
+    chromiumSandbox: spec.extra?.require_sandbox !== false,
+    executablePath: chromeInfo.executablePath,
+    args,
+    ...(matched ? { timeout } : {}),
+  });
+}
+
 // Symmetric collie-scenario lifecycle across Collie, Playwright, and Puppeteer:
 // keep the adapter process warm across `--warm` trials, but launch and close a
 // fresh Chromium instance per trial so no adapter skips browser launch cost.
@@ -43,16 +54,13 @@ async function runCollieActionabilityTrial(spec, started) {
   const hostIp = extractHostIp(pgAddr);
   const force = Boolean(spec.extra?.force);
   const guardMode = force ? "guard-off" : "guard-on";
+  const timeout = Number(spec.timeout_ms || 30000);
   const actionTimeout = Number(spec.extra?.action_timeout_ms || 1000);
   const plan = Array.isArray(spec.extra?.plan) ? spec.extra.plan : [];
   const taskUrls = await fetchProvingGroundTaskUrls(pgAddr);
 
-  const browser = await chromium.launch({
-    headless: true,
-    chromiumSandbox: spec.extra?.require_sandbox !== false,
-    executablePath: chromeInfo.executablePath,
-    args: buildChromeHostResolverArgs(hostIp),
-  });
+  const launchArgs = buildChromeHostResolverArgs(hostIp);
+  const browser = await launchJobBrowser(spec, chromeInfo, launchArgs, timeout);
 
   let outcome;
   try {
@@ -67,7 +75,7 @@ async function runCollieActionabilityTrial(spec, started) {
       taskUrls,
       plan,
       page,
-      timeoutMs: spec.timeout_ms || 30000,
+      timeoutMs: timeout,
       executeStep: async (targetPage, step) => {
         if (step.action === "click") {
           await targetPage.locator(step.selector).click({ force, timeout: actionTimeout });
@@ -221,12 +229,7 @@ async function runTrial(spec, warmEngineInstanceId = null) {
   });
   const viewport = requestedViewportForSpec(spec);
 
-  const browser = await chromium.launch({
-    headless: true,
-    chromiumSandbox: spec.extra?.require_sandbox !== false,
-    executablePath: chromeInfo.executablePath,
-    args: launchArgs,
-  });
+  const browser = await launchJobBrowser(spec, chromeInfo, launchArgs, timeout);
   const observed = observeChrome(chromeInfo);
   let openElapsedMs;
   const engineInstanceId = warmEngineInstanceId ?? nextInstanceId("playwright-cold");

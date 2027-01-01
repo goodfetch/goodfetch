@@ -20,6 +20,9 @@ from pathlib import Path
 from runpy import run_path
 from typing import TYPE_CHECKING, ClassVar
 
+from scrapy.settings import Settings
+from scrapy_playwright.handler import Config
+
 if TYPE_CHECKING:
     from types import ModuleType
 
@@ -257,6 +260,36 @@ class ScrapyAdapterTests(unittest.TestCase):
             "--host-resolver-rules=MAP *.test 127.0.0.1,MAP *.localhost 127.0.0.1",
             settings_rendered["PLAYWRIGHT_LAUNCH_OPTIONS"]["args"],
         )
+
+    def _browser_config(self, axis: str, timeout_ms: int) -> Config:
+        settings = adapter.build_scrapy_settings(
+            {"render_js": True, "guarantee_axis": axis, "timeout_ms": timeout_ms},
+            chrome_info=adapter.ChromeBinaryInfo(
+                "chrome", "159.0.8154.6", "159.0.8154.6"
+            ),
+        )
+        return Config.from_settings(Settings(settings))
+
+    def test_matched_browser_preserves_subsecond_timeouts(self) -> None:
+        """Use the precise job budget for Playwright launch and navigation."""
+        config = self._browser_config("matched", 375)
+        self.assertEqual(config.launch_options["timeout"], 375)
+        self.assertEqual(config.navigation_timeout_ms, 375)
+        self.assertEqual(config.download_timeout_secs, 0.375)
+
+    def test_matched_browser_allows_the_full_long_job_timeout(self) -> None:
+        """A longer job can exceed Playwright's native launch limit."""
+        config = self._browser_config("matched", 300_000)
+        self.assertEqual(config.launch_options["timeout"], 300_000)
+        self.assertEqual(config.navigation_timeout_ms, 300_000)
+        self.assertEqual(config.download_timeout_secs, 300)
+
+    def test_default_browser_keeps_the_native_launch_timeout(self) -> None:
+        """The Default axis still only assigns the navigation and download limits."""
+        config = self._browser_config("default", 375)
+        self.assertNotIn("timeout", config.launch_options)
+        self.assertEqual(config.navigation_timeout_ms, 375)
+        self.assertEqual(config.download_timeout_secs, 0.375)
 
     def test_http_settings_omit_playwright_launch_options(self) -> None:
         """Raw crawls need only the HTTP download handler."""

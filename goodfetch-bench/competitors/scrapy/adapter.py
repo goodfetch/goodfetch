@@ -125,6 +125,7 @@ def build_scrapy_settings(
     respect_robots = bool(spec.get("respect_robots", False))
     render_js = bool(spec.get("render_js", False))
     timeout_ms = max(1, int(spec.get("timeout_ms", 30000)))
+    matched = spec.get("guarantee_axis", "matched") == "matched"
     extra = spec.get("extra")
     if not isinstance(extra, Mapping):
         extra = {}
@@ -176,6 +177,8 @@ def build_scrapy_settings(
             "chromium_sandbox": extra.get("require_sandbox") is not False,
             "args": launch_args,
         }
+        if matched:
+            launch_options["timeout"] = timeout_ms
         viewport = rt.requested_viewport(spec)
         # Each scheme instantiates its own handler and startup context.
         scheme = urlparse(str(spec.get("seed_url", ""))).scheme or "http"
@@ -192,8 +195,6 @@ def build_scrapy_settings(
         }
     else:
         from scrapy.core.downloader.handlers.http11 import HTTP11DownloadHandler
-
-        matched = spec.get("guarantee_axis", "matched") == "matched"
 
         class TrialHTTPHandler(HTTP11DownloadHandler):
             def __init__(self, crawler: Crawler) -> None:

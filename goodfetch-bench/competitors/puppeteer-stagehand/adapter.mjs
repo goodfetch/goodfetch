@@ -44,6 +44,18 @@ async function launch(options) {
   return puppeteer.launch(options);
 }
 
+function launchJobBrowser(spec, chromeInfo, timeout) {
+  const matched = (spec.guarantee_axis ?? "matched") === "matched";
+  return launch({
+    executablePath: chromeInfo.executablePath,
+    headless: true,
+    defaultViewport: requestedViewportForSpec(spec),
+    args: resolverArgsForSpec(spec),
+    // A long navigation can outlive the SDK's separate CDP command deadline.
+    ...(matched ? { timeout, protocolTimeout: timeout } : {}),
+  });
+}
+
 function readPinnedChromeBuild() {
   const pinsPath = path.resolve(
     ADAPTER_DIR,
@@ -193,17 +205,13 @@ async function performAction(page, step, timeout) {
 // close a fresh Chromium instance per trial.
 async function runCollieActionabilityTrial(spec, started) {
   const pgAddr = spec.proving_ground_addr;
+  const timeout = Number(spec.timeout_ms || 30000);
   const actionTimeout = Number(spec.extra?.action_timeout_ms || 1000);
   const plan = Array.isArray(spec.extra?.plan) ? spec.extra.plan : [];
   const taskUrls = await fetchProvingGroundTaskUrls(pgAddr);
 
   const chromeInfo = resolvePuppeteerChrome(spec);
-  const browser = await launch({
-    executablePath: chromeInfo.executablePath,
-    headless: true,
-    defaultViewport: requestedViewportForSpec(spec),
-    args: resolverArgsForSpec(spec),
-  });
+  const browser = await launchJobBrowser(spec, chromeInfo, timeout);
 
   let outcome;
   try {
@@ -216,7 +224,7 @@ async function runCollieActionabilityTrial(spec, started) {
         taskUrls,
         plan,
         page,
-        timeoutMs: Number(spec.timeout_ms || 30000),
+        timeoutMs: timeout,
         executeStep: (targetPage, step) => performAction(targetPage, step, actionTimeout),
         classifyError: (err) => (err.name === "TimeoutError" ? "timeout" : err.name),
       });
@@ -488,14 +496,7 @@ async function runTrial(spec, warmEngineInstanceId, arm) {
   const seedUrl = String(spec.seed_url);
   const seedOrigin = new URL(seedUrl).origin;
   const chromeInfo = resolvePuppeteerChrome(spec);
-  const launchArgs = resolverArgsForSpec(spec);
-  const viewport = requestedViewportForSpec(spec);
-  const browser = await launch({
-    executablePath: chromeInfo.executablePath,
-    headless: true,
-    defaultViewport: viewport,
-    args: launchArgs,
-  });
+  const browser = await launchJobBrowser(spec, chromeInfo, timeout);
   const browserProcess = readProcessIdentity(browser.process()?.pid);
   const sandbox = sandboxFromLaunchArgs(browser.process()?.spawnargs);
   let openElapsedMs;

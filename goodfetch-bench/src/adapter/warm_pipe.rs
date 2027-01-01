@@ -297,6 +297,14 @@ mod tests {
 
     use super::{AdapterError, Command, Failure, PipeWorkers, ReplyWindow, WarmMessageIn, encode};
 
+    fn receive(window: ReplyWindow, reply: super::Reply) -> Result<(Duration, String), Failure> {
+        let (commands, _) = mpsc::sync_channel(1);
+        let (events, replies) = mpsc::sync_channel(1);
+        let pipe = super::WarmChannel { commands, replies };
+        events.send(reply).unwrap();
+        pipe.receive(&PipeWorkers::default(), window, |_| {})
+    }
+
     fn frame(finished: Instant) -> super::Reply {
         super::Reply {
             finished,
@@ -312,7 +320,7 @@ mod tests {
         let reply = write_completed + Duration::from_millis(12);
 
         assert_eq!(
-            window.complete(frame(reply)).unwrap().0,
+            receive(window, frame(reply)).unwrap().0,
             Duration::from_millis(212)
         );
     }
@@ -328,7 +336,7 @@ mod tests {
             Duration::from_millis(55)
         );
         assert!(matches!(
-            window.complete(frame(write_completed)),
+            receive(window, frame(write_completed)),
             Err(Failure::Timeout)
         ));
     }
@@ -339,7 +347,7 @@ mod tests {
         let window = ReplyWindow::new(dispatch, Duration::from_millis(50));
         let reply = dispatch + Duration::from_millis(50);
         assert_eq!(
-            window.complete(frame(reply)).unwrap().0,
+            receive(window, frame(reply)).unwrap().0,
             Duration::from_millis(50)
         );
     }
@@ -350,7 +358,7 @@ mod tests {
         let dispatch = reply + Duration::from_millis(1);
         let window = ReplyWindow::new(dispatch, Duration::from_millis(50));
         assert!(matches!(
-            window.complete(frame(reply)),
+            receive(window, frame(reply)),
             Err(Failure::Pipe(_))
         ));
     }
@@ -366,19 +374,14 @@ mod tests {
         let start = Instant::now();
         let dispatch = start + Duration::from_millis(1);
         let window = ReplyWindow::new(dispatch, Duration::from_millis(50));
-        let (commands, _) = mpsc::sync_channel(1);
-        let (events, replies) = mpsc::sync_channel(1);
-        let pipe = super::WarmChannel { commands, replies };
-        events
-            .send(super::Reply {
+        let error = receive(
+            window,
+            super::Reply {
                 finished: start + Duration::from_millis(finished_ms),
                 line: Err("warm stdout read error: EOF".into()),
-            })
-            .unwrap();
-
-        let error = pipe
-            .receive(&PipeWorkers::default(), window, |_| {})
-            .unwrap_err();
+            },
+        )
+        .unwrap_err();
 
         if timed_out {
             assert!(matches!(error, Failure::Timeout));

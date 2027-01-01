@@ -337,7 +337,9 @@ mod tests {
                 brick: "rejected".to_owned(),
                 detail: "run.finish refused".to_owned(),
             }),
-            exit: Budget::session_end().join(&mut server, "linked test").await,
+            exit: Budget::new(Instant::now(), 500)
+                .join(&mut server, "linked test")
+                .await,
         };
         let Err(MicroError::WorkerFailed { detail, .. }) = reply.record(&mut failure) else {
             panic!("expected the job rejection");
@@ -357,7 +359,9 @@ mod tests {
         server.spawn(async { Err(goodfetch_engine::AttachedFailure::Panicked) });
         let reply = Reply {
             result: Ok("article"),
-            exit: Budget::session_end().join(&mut server, "linked test").await,
+            exit: Budget::new(Instant::now(), 500)
+                .join(&mut server, "linked test")
+                .await,
         };
         let mut failure = None;
         assert_eq!(reply.record(&mut failure).unwrap(), "article");

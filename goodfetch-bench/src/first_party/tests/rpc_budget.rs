@@ -7,9 +7,8 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
 use super::rendered_spec_with_mismatched_expectations;
-use crate::ablation::rpc_call;
+use crate::ablation::{rpc_call, with_rpc_budget};
 use crate::competitor::GuaranteeAxis;
-use crate::first_party::drive_trial;
 use crate::schema::MicroError;
 
 async fn exchange(method: &str, seconds: u64, progress: bool) -> Result<Value, MicroError> {
@@ -57,7 +56,7 @@ fn a_job_shares_one_reply_deadline(
     let run = || runtime.block_on(exchange(method, delay, progress));
 
     let started = runtime.block_on(async { tokio::time::Instant::now().into_std() });
-    let result = drive_trial(&spec, started, run);
+    let result = with_rpc_budget(&spec, started, run);
 
     assert_deadline(result, accepted);
 }
@@ -84,17 +83,17 @@ fn a_reused_client_scopes_its_deadline_to_one_job(#[case] scope: Scope, #[case] 
     let second = || runtime.block_on(exchange("run.outcomes", 61, false));
 
     let result = match scope {
-        Scope::SameJob => drive_trial(&spec, now(), || {
+        Scope::SameJob => with_rpc_budget(&spec, now(), || {
             first().unwrap();
             second()
         }),
         Scope::NextJob(axis) => {
-            drive_trial(&spec, now(), first).unwrap();
+            with_rpc_budget(&spec, now(), first).unwrap();
             spec.guarantee_axis = axis;
-            drive_trial(&spec, now(), second)
+            with_rpc_budget(&spec, now(), second)
         }
         Scope::Ablation => {
-            drive_trial(&spec, now(), first).unwrap();
+            with_rpc_budget(&spec, now(), first).unwrap();
             second()
         }
     };

@@ -1448,11 +1448,18 @@ tokio::task_local! {
 /// Scope the clock to this job, including the first handshake on a warm
 /// connection. Neither the engine's tasks nor the next job inherit it.
 pub(crate) fn with_rpc_budget<T>(
+    spec: &crate::adapter::AdapterTrialSpec,
     started: std::time::Instant,
-    limit: Duration,
     job: impl FnOnce() -> T,
 ) -> T {
-    RPC_BUDGET.sync_scope((started.into(), limit), job)
+    if spec.guarantee_axis == crate::competitor::GuaranteeAxis::Matched
+        && !crate::antibot_w8::is_w8_scenario(&spec.scenario)
+    {
+        let limit = Duration::from_millis(spec.timeout_ms);
+        RPC_BUDGET.sync_scope((started.into(), limit), job)
+    } else {
+        job()
+    }
 }
 
 fn reply_timeout() -> Duration {

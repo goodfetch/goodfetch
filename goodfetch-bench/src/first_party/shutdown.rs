@@ -443,7 +443,7 @@ mod tests {
             panic!("expected a worker failure, got {error:?}");
         };
         assert_eq!(brick, label);
-        assert!(!detail.is_empty());
+        assert_ne!(detail, "");
         detail
     }
 

@@ -953,7 +953,8 @@ fn validate_extraction_rejects_title_only_and_accepts_full_proving_ground_body()
         title_only.scenarios
     );
     let sc = &title_only.scenarios[0];
-    assert!(sc.same_work_ok && sc.oracle_ok);
+    assert_eq!(sc.adapter_pages, sc.observed_pages);
+    assert!(!sc.same_work_ok && !sc.oracle_ok);
     assert!(!sc.guarantees_ok);
     assert!(
         sc.violations.iter().any(|v| {
@@ -1019,6 +1020,8 @@ fn validate_raw_rejects_robots_txt_when_respect_robots_is_false() {
     let raw_robots =
         run_synthetic_validate("raw", &["no-browser-on-http"], "raw-with-robots", 5).expect("py");
     assert!(!raw_robots.passed);
+    assert!(!raw_robots.scenarios[0].same_work_ok);
+    assert!(!raw_robots.scenarios[0].oracle_ok);
     assert!(!raw_robots.scenarios[0].guarantees_ok);
     assert!(
         raw_robots.scenarios[0]
@@ -1057,7 +1060,9 @@ fn validate_realistic_requires_moved_301_redirect_resolution() {
     )
     .expect("py");
     assert!(!realistic_bypass.passed);
-    assert!(realistic_bypass.scenarios[0].oracle_ok);
+    assert_eq!(realistic_bypass.scenarios[0].observed_pages, 7);
+    assert!(!realistic_bypass.scenarios[0].same_work_ok);
+    assert!(!realistic_bypass.scenarios[0].oracle_ok);
     assert!(!realistic_bypass.scenarios[0].guarantees_ok);
     assert!(
         realistic_bypass.scenarios[0]
@@ -1140,6 +1145,8 @@ fn validate_handled_rejects_errors_false_success_and_browser_launch() {
     )
     .expect("py");
     assert!(!handled_altered.passed);
+    assert!(!handled_altered.scenarios[0].same_work_ok);
+    assert!(!handled_altered.scenarios[0].oracle_ok);
     assert!(
         handled_altered.scenarios[0]
             .violations

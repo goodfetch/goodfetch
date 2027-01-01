@@ -87,8 +87,11 @@ seed in `settings`. Each scenario lists its checked `jobs`, effective task
 size, worker ceiling, timeout and independent site traffic. Peaks describe
 overlapping requests globally and per origin. They cannot establish DNS
 latency, connection reuse or attempts that never reached the site.
-`functional_smoke_ok` checks
-delivery. `comparison_ineligible` lists incompatible browser settings such as
+`adapter_pages` and `observed_pages` retain the counts even when a task
+fails. `same_work_ok` and `oracle_ok` also require the scenario evidence.
+For example, a title alone cannot verify article text, even when the site
+served every page. `functional_smoke_ok` checks delivery and teardown.
+`comparison_ineligible` lists incompatible browser settings such as
 a different engine, viewport or sandbox. These cause `passed` to be false
 even when the driver delivered the work. Passing validation alone confers no
 Standing. Pairing also requires the same workload and process lifecycle.

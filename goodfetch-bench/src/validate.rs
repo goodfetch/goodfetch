@@ -1372,19 +1372,14 @@ fn evaluate_smoke_trial_with_answers_and_w8(
         &mut comparison_ineligible,
     );
 
-    // A count of one /plain document alone cannot attest its 150 required
-    // resource requests. The browser witnesses also verify the delivered DOM.
-    let browser_work_ok = !matches!(
-        known_scenario,
-        Some(KnownScenario::Browser | KnownScenario::Rendered)
-    ) || functional_guarantees;
-    let same_work_ok = same_work_ok && browser_work_ok;
-    let oracle_ok = oracle_ok && browser_work_ok;
-    let functional_smoke_ok = violations.is_empty()
-        && same_work_ok
-        && oracle_ok
-        && functional_guarantees
-        && exec.surviving_children == 0;
+    // Keep the two page counts for diagnosis. The scenario witness must
+    // also confirm the task, including redirects, callbacks or article text.
+    // A browser profile difference is recorded separately from delivery.
+    let same_work_ok =
+        same_work_ok && functional_guarantees && exec.output.as_ref().is_some_and(|o| o.ok);
+    let oracle_ok = oracle_ok && functional_guarantees;
+    let functional_smoke_ok =
+        violations.is_empty() && same_work_ok && oracle_ok && exec.surviving_children == 0;
     let guarantees_ok = functional_guarantees && comparison_ineligible.is_empty();
     violations.extend(comparison_ineligible.iter().cloned());
 
@@ -3277,6 +3272,7 @@ mod tests {
 
         let count_only = eval(&dummy_exec(1, false, Vec::new()), &clean_obs);
         assert!(!count_only.passed && !count_only.guarantees_ok);
+        assert!(!count_only.same_work_ok && !count_only.oracle_ok);
 
         let mut altered_item = valid_item.clone();
         altered_item
@@ -3286,6 +3282,7 @@ mod tests {
             .insert("paragraph_2".to_owned(), serde_json::json!("tampered"));
         let altered = eval(&dummy_exec(1, false, vec![altered_item]), &clean_obs);
         assert!(!altered.passed);
+        assert!(!altered.same_work_ok && !altered.oracle_ok);
         assert!(altered.violations.iter().any(|v| v.contains("paragraph_2")));
 
         let false_success = eval(&dummy_exec(2, false, vec![valid_item.clone()]), &clean_obs);

@@ -8,6 +8,7 @@ use goodfetch_bench::competitor::{
     CompetitorTier, LifecycleKind, default_scaffolds_dir, default_workspace_root,
     load_competitor_dir,
 };
+use goodfetch_bench::container_pod::ContainerRuntime;
 
 pub(crate) fn install(dir: &Path, python: &Path, shutdown: &str) {
     install_at(dir, python, LifecycleKind::Warm, shutdown, 1);
@@ -81,7 +82,7 @@ pub(crate) fn service(dir: &Path, bin: &Path, first: LifecycleKind, outcome: Ins
     let responses = match outcome {
         Inspection::Unavailable => None,
         Inspection::Failed => Some(serde_json::json!({"containers": "inspection-failed"})),
-        Inspection::Leaked => Some(serde_json::json!({"containers": ["leaked-cid"]})),
+        Inspection::Leaked => Some(serde_json::json!({"containers": ["aaaaaaaaaaaa"]})),
         Inspection::Clean => Some(serde_json::json!({})),
     };
     service_with_responses(dir, bin, first, responses);
@@ -93,8 +94,6 @@ fn service_with_responses(
     first: LifecycleKind,
     responses: Option<serde_json::Value>,
 ) {
-    use std::os::unix::fs::PermissionsExt as _;
-
     use goodfetch_bench::competitor::default_registry_dir;
 
     let ws = default_workspace_root();
@@ -117,9 +116,25 @@ fn service_with_responses(
     let Some(responses) = responses else {
         return;
     };
-    std::os::unix::fs::symlink(&manifest.run_cmd.default[0], bin.join("python3")).unwrap();
-    let runtime = bin.join("podman");
-    fs::write(bin.join("podman.json"), responses.to_string()).unwrap();
+    install_runtime(
+        bin,
+        Path::new(&manifest.run_cmd.default[0]),
+        ContainerRuntime::Podman,
+        &responses,
+    );
+}
+
+fn install_runtime(
+    bin: &Path,
+    python: &Path,
+    runtime: ContainerRuntime,
+    responses: &serde_json::Value,
+) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    std::os::unix::fs::symlink(python, bin.join("python3")).unwrap();
+    let runtime = bin.join(runtime.binary());
+    fs::write(runtime.with_extension("json"), responses.to_string()).unwrap();
     fs::write(
         &runtime,
         r#"#!/usr/bin/env python3
@@ -131,15 +146,27 @@ runtime = Path(__file__)
 args = sys.argv[1:]
 with runtime.with_suffix(".log").open("a", encoding="utf-8") as log:
     print(*args, file=log)
+responses = json.loads(runtime.with_suffix(".json").read_text(encoding="utf-8"))
 if "--filter" in args:
     key = args[args.index("--filter") + 1]
     if key.startswith("label=goodfetch.bench.run="):
-        key = "pods" if args[0] == "pod" else "containers"
-    response = json.loads(runtime.with_suffix(".json").read_text(encoding="utf-8")).get(key, [])
+        key = {"ps": "containers", "pod": "pods", "network": "networks"}[args[0]]
+    response = responses.get(key, [])
     if isinstance(response, str):
         sys.exit(response)
+    if isinstance(response, dict):
+        sys.stdout.buffer.write(response["stdout"].encode() + bytes(response.get("tail", [])))
+        print(response["stderr"], file=sys.stderr)
+        sys.exit(19)
     for member in response:
         print(member)
+elif args[1] == "inspect":
+    response = responses.get(" ".join(args), [])
+    if isinstance(response, str):
+        sys.exit(response)
+    print(json.dumps(response))
+elif "rm" in args:
+    sys.exit(responses.get(" ".join(args), 0))
 "#,
     )
     .unwrap();
@@ -165,7 +192,7 @@ pub(crate) fn assert_inspection(bin: &Path, outcome: Inspection, detail: Option<
             assert_eq!(scans, 1, "{log}");
             assert_eq!(
                 log.lines()
-                    .filter(|line| line.contains("leaked-cid"))
+                    .filter(|line| line.contains("aaaaaaaaaaaa"))
                     .count(),
                 1
             );

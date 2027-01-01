@@ -3683,17 +3683,19 @@ mod tests {
         let calls = run_test_with_fake_podman_on_path(
             "validate::tests::verify_no_surviving_containers_cleans_up_leaked_containers_and_records_violation",
             (CHILD_ENV, "1"),
-            &["cid-val-1", "cid-val-2"],
-            "pod-val-1",
+            &["aaaaaaaaaaaa", "bbbbbbbbbbbb"],
+            "111111111111",
         );
         assert!(
             calls
                 .iter()
-                .any(|line| line == "rm -f --volumes -t 0 cid-val-1 cid-val-2"),
+                .any(|line| line == "rm -f --volumes -t 0 aaaaaaaaaaaa bbbbbbbbbbbb"),
             "validate must force-remove leaked containers with --volumes; calls={calls:?}"
         );
         assert!(
-            calls.iter().any(|line| line == "pod rm -f -t 0 pod-val-1"),
+            calls
+                .iter()
+                .any(|line| line == "pod rm -f -t 0 111111111111"),
             "validate must force-remove leaked pods; calls={calls:?}"
         );
     }

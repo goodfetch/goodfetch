@@ -32,6 +32,9 @@ use crate::competitor::{
 pub use crate::platform::linux::proc_metrics::parse_proc_stat_cpu_and_starttime;
 use crate::types::{CpuUsage, MemorySample, Metric, ProcessTreeUsage};
 
+mod discovery;
+use discovery::Discovery;
+
 /// Label key stamped on every benchmark container pod so the harness can
 /// independently verify zero surviving containers after teardown.
 pub const BENCH_POD_RUN_LABEL: &str = "goodfetch.bench.run";
@@ -246,12 +249,12 @@ pub enum ContainerPodError {
     /// No supported container runtime (`podman` or `docker`) is installed.
     #[error("no container runtime (`podman` or `docker`) found on PATH")]
     RuntimeUnavailable,
-    /// Some run-label queries failed. Known members still received a removal attempt.
+    /// Run-label inspection or cleanup failed. Every known member received a removal attempt.
     #[error("incomplete inspection with {survivors} known survivor(s): {detail}")]
     InspectionFailed {
         /// Lower bound observed before cleanup.
         survivors: u32,
-        /// Failed runtime queries in discovery order.
+        /// Failed runtime operations in order.
         detail: String,
     },
     /// Container runtime CLI invocation failed.
@@ -621,14 +624,13 @@ pub fn count_surviving_containers_by_label(
     label_key: &str,
     label_value: &str,
 ) -> Result<u32, ContainerPodError> {
-    let filter = format!("label={label_key}={label_value}");
-    let cids = list_ids_checked(
+    let discovery = Discovery::new(
         runtime,
         std::ffi::OsStr::new(runtime.binary()),
-        &["ps", "-a"],
-        &filter,
-    )?;
-    Ok(u32::try_from(cids.len()).unwrap_or(u32::MAX))
+        label_key,
+        label_value,
+    );
+    discovery.count_containers()
 }
 
 /// Counts containers (and on Podman, pods) matching `label_key=label_value`,
@@ -641,7 +643,7 @@ pub fn count_surviving_containers_by_label(
 /// # Errors
 ///
 /// Returns [`ContainerPodError::InspectionFailed`] with the known count if
-/// any query fails. Every discovered member still receives a removal attempt.
+/// any query or removal fails. Only verified members receive a removal attempt.
 pub fn count_and_cleanup_surviving_containers_by_label(
     runtime: ContainerRuntime,
     label_key: &str,
@@ -655,82 +657,13 @@ pub fn count_and_cleanup_surviving_containers_by_label(
     )
 }
 
-fn list_ids_checked(
-    runtime: ContainerRuntime,
-    binary: &std::ffi::OsStr,
-    command: &[&str],
-    filter: &str,
-) -> Result<BTreeSet<String>, ContainerPodError> {
-    let failure = |detail| ContainerPodError::CommandFailed {
-        runtime: runtime.binary().to_owned(),
-        action: format!("{} --filter {filter}", command.join(" ")),
-        detail,
-    };
-    let out = Command::new(binary)
-        .args(command)
-        .args(["--filter", filter, "--format", "{{.ID}}"])
-        .output()
-        .map_err(|err| failure(err.to_string()))?;
-    if !out.status.success() {
-        let detail = String::from_utf8_lossy(&out.stderr);
-        return Err(failure(format!("{}: {}", out.status, detail.trim())));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(str::to_owned)
-        .collect())
-}
-
 fn count_and_cleanup_surviving_containers_by_label_with_binary(
     runtime: ContainerRuntime,
     binary: &std::ffi::OsStr,
     label_key: &str,
     label_value: &str,
 ) -> Result<u32, ContainerPodError> {
-    let filter = format!("label={label_key}={label_value}");
-    let mut failures = Vec::new();
-    // A failed filter tells us nothing about the other filters. Finish discovery
-    // and remove every known member before reporting an incomplete inspection.
-    let mut discover = |command: &[&str], filter: &str| {
-        list_ids_checked(runtime, binary, command, filter).unwrap_or_else(|error| {
-            failures.push(error.to_string());
-            BTreeSet::new()
-        })
-    };
-    let remove = |command: &[&str], ids: &BTreeSet<String>| {
-        if !ids.is_empty() {
-            let _ = Command::new(binary).args(command).args(ids).output();
-        }
-    };
-    let mut containers = discover(&["ps", "-a"], &filter);
-    let known = match runtime {
-        ContainerRuntime::Podman => {
-            let pods = discover(&["pod", "ps"], &filter);
-            for pod in &pods {
-                containers.extend(discover(&["ps", "-a"], &format!("pod={pod}")));
-            }
-            remove(&["rm", "-f", "--volumes", "-t", "0"], &containers);
-            remove(&["pod", "rm", "-f", "-t", "0"], &pods);
-            containers.len().max(pods.len())
-        }
-        ContainerRuntime::Docker => {
-            let networks = discover(&["network", "ls"], &filter);
-            remove(&["rm", "-f", "--volumes"], &containers);
-            remove(&["network", "rm"], &networks);
-            containers.len()
-        }
-    };
-    let survivors = u32::try_from(known).unwrap_or(u32::MAX);
-    if failures.is_empty() {
-        Ok(survivors)
-    } else {
-        Err(ContainerPodError::InspectionFailed {
-            survivors,
-            detail: failures.join("; "),
-        })
-    }
+    Discovery::new(runtime, binary, label_key, label_value).cleanup()
 }
 
 /// RAII teardown guard for containers/pods stamped with
@@ -2074,14 +2007,14 @@ Private_Dirty:      1024 kB
                 "p_removed = any(line.startswith('pod rm -f -t 0 ') for line in lines)\n",
                 "if args[:2] == ['ps', '-a']:\n",
                 "    if not c_removed:\n",
-                "        if any('pod=pod-leaked' in a for a in args):\n",
-                "            print('cid-1\\ncid-sidecar')\n",
+                "        if any('pod=111111111111' in a for a in args):\n",
+                "            print('aaaaaaaaaaaa\\nbbbbbbbbbbbb')\n",
                 "        else:\n",
-                "            print('cid-1')\n",
+                "            print('aaaaaaaaaaaa')\n",
                 "    sys.exit(0)\n",
                 "if args[:2] == ['pod', 'ps']:\n",
                 "    if not p_removed:\n",
-                "        print('pod-leaked')\n",
+                "        print('111111111111')\n",
                 "    sys.exit(0)\n",
                 "sys.exit(0)\n",
             ),
@@ -2110,11 +2043,11 @@ Private_Dirty:      1024 kB
             .collect();
         let rm_idx = calls
             .iter()
-            .position(|line| line == "rm -f --volumes -t 0 cid-1 cid-sidecar")
+            .position(|line| line == "rm -f --volumes -t 0 aaaaaaaaaaaa bbbbbbbbbbbb")
             .unwrap_or_else(|| panic!("expected container rm with --volumes; calls={calls:?}"));
         let pod_rm_idx = calls
             .iter()
-            .position(|line| line == "pod rm -f -t 0 pod-leaked")
+            .position(|line| line == "pod rm -f -t 0 111111111111")
             .unwrap_or_else(|| panic!("expected pod rm; calls={calls:?}"));
         assert!(rm_idx < pod_rm_idx, "calls={calls:?}");
 
@@ -2149,11 +2082,11 @@ Private_Dirty:      1024 kB
                 "removed = any(line.startswith('rm -f --volumes ') for line in lines)\n",
                 "if args[:2] == ['ps', '-a']:\n",
                 "    if not removed:\n",
-                "        print('cid-a\\ncid-b')\n",
+                "        print('aaaaaaaaaaaa\\nbbbbbbbbbbbb')\n",
                 "    sys.exit(0)\n",
                 "if args[:2] == ['network', 'ls']:\n",
                 "    if not any(line.startswith('network rm ') for line in lines):\n",
-                "        print('net-leaked')\n",
+                "        print('dddddddddddd')\n",
                 "    sys.exit(0)\n",
                 "sys.exit(0)\n",
             ),
@@ -2180,11 +2113,11 @@ Private_Dirty:      1024 kB
         assert!(
             calls
                 .iter()
-                .any(|line| line == "rm -f --volumes cid-a cid-b"),
+                .any(|line| line == "rm -f --volumes aaaaaaaaaaaa bbbbbbbbbbbb"),
             "docker cleanup must remove containers with --volumes (no -t 0); calls={calls:?}"
         );
         assert!(
-            calls.iter().any(|line| line == "network rm net-leaked"),
+            calls.iter().any(|line| line == "network rm dddddddddddd"),
             "docker cleanup must remove labeled networks; calls={calls:?}"
         );
 
@@ -2296,19 +2229,19 @@ Private_Dirty:      1024 kB
         let drop_calls = run_test_with_fake_podman_on_path(
             test_name,
             (CHILD_MODE_ENV, "early"),
-            &["cid-early"],
-            "pod-early",
+            &["aaaaaaaaaaaa"],
+            "111111111111",
         );
         assert!(
             drop_calls
                 .iter()
-                .any(|line| line == "rm -f --volumes -t 0 cid-early"),
+                .any(|line| line == "rm -f --volumes -t 0 aaaaaaaaaaaa"),
             "Drop must force-remove leaked containers; calls={drop_calls:?}"
         );
         assert!(
             drop_calls
                 .iter()
-                .any(|line| line == "pod rm -f -t 0 pod-early"),
+                .any(|line| line == "pod rm -f -t 0 111111111111"),
             "Drop must force-remove leaked pods; calls={drop_calls:?}"
         );
 
@@ -2316,8 +2249,8 @@ Private_Dirty:      1024 kB
         let explicit_calls = run_test_with_fake_podman_on_path(
             test_name,
             (CHILD_MODE_ENV, "explicit"),
-            &["cid-early"],
-            "pod-early",
+            &["aaaaaaaaaaaa"],
+            "111111111111",
         );
         let rm_count = explicit_calls
             .iter()

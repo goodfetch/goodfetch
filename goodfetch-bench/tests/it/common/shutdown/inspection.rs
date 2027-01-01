@@ -5,12 +5,13 @@ use std::path::{Path, PathBuf};
 
 use goodfetch_bench::MicroError;
 use goodfetch_bench::competitor::{LifecycleKind, resolve_executable_on_path};
+use goodfetch_bench::container_pod::{ContainerPodError, ContainerRunLabelGuard, ContainerRuntime};
 use goodfetch_bench::validate::ValidateReport;
 use goodfetch_test_support::TestEnv;
 use rstest::rstest;
 use serde_json::{Value, json};
 
-use super::{install, install_driver, service_with_responses};
+use super::{install, install_driver, install_runtime, service_with_responses};
 use crate::common::driver::{PYTHON, python_controller, validate};
 use crate::compare_two_axis_pgo::teardown::{retained, run_shutdown_campaign};
 
@@ -23,33 +24,270 @@ fn validate_service(env: &TestEnv) -> ValidateReport {
     )
 }
 
+const CONTAINER: &str = "123456abcdef0000000000000000000000000000000000000000000000000000";
+const POD: &str = "1111111111110000000000000000000000000000000000000000000000000000";
+const NETWORK: &str = "dddddddddddd0000000000000000000000000000000000000000000000000000";
+
+#[rstest]
+#[case::confirmed_container(
+    ContainerRuntime::Podman,
+    json!({
+        "containers": {"stdout": "123456abcdef\n", "stderr": "list interrupted"},
+        "container inspect 123456abcdef": [{
+            "Id": CONTAINER, "Config": {"Labels": {"goodfetch.bench.run": "this-run"}}
+        }]
+    }),
+    1, &["list interrupted", "19"],
+    &[
+        "container inspect 123456abcdef",
+        "rm -f --volumes -t 0 123456abcdef0000000000000000000000000000000000000000000000000000"
+    ]
+)]
+#[case::confirmed_pod_and_interrupted_members(
+    ContainerRuntime::Podman,
+    json!({
+        "pods": {"stdout": "111111111111\n", "stderr": "pods interrupted"},
+        "pod inspect 111111111111": [{
+            "Id": POD, "State": "Running", "Labels": {"goodfetch.bench.run": "this-run"}
+        }],
+        (format!("pod={POD}")): {"stdout": "123456abcdef\n", "stderr": "members interrupted"},
+        "container inspect 123456abcdef": [{"Id": CONTAINER, "Pod": POD, "Config": {"Labels": null}}]
+    }),
+    1, &["pods interrupted", "members interrupted"],
+    &[
+        "pod inspect 111111111111",
+        "container inspect 123456abcdef",
+        "rm -f --volumes -t 0 123456abcdef0000000000000000000000000000000000000000000000000000",
+        "pod rm -f -t 0 1111111111110000000000000000000000000000000000000000000000000000"
+    ]
+)]
+#[case::confirmed_network_is_not_a_container(
+    ContainerRuntime::Docker,
+    json!({
+        "networks": {"stdout": "dddddddddddd\ndddddddddddd\n", "tail": [255], "stderr": "network interrupted"},
+        "network inspect dddddddddddd": [{
+            "Id": NETWORK, "Driver": "bridge", "Labels": {"goodfetch.bench.run": "this-run"}
+        }]
+    }),
+    0, &["network interrupted"],
+    &[
+        "network inspect dddddddddddd",
+        "network rm dddddddddddd0000000000000000000000000000000000000000000000000000"
+    ]
+)]
+#[case::empty_failure(
+    ContainerRuntime::Podman,
+    json!({"containers": {"stdout": "", "stderr": "list interrupted"}}),
+    0, &["list interrupted"], &[]
+)]
+#[case::no_arguments_from_text_or_fragments(
+    ContainerRuntime::Podman,
+    json!({
+        "containers": {
+            "stdout": "--all\n123456abcdef note\n123456abcde\n123456abcdef0\n 123456abcdef\n123456abcdef",
+            "stderr": "list interrupted"
+        },
+        "pods": {"stdout": "111111111111", "tail": [255, 10], "stderr": "pods interrupted"}
+    }),
+    0, &["list interrupted", "pods interrupted"], &[]
+)]
+#[case::failed_proof_and_failed_sibling(
+    ContainerRuntime::Podman,
+    json!({
+        "containers": {"stdout": "123456abcdef\n", "stderr": "list interrupted"},
+        "container inspect 123456abcdef": "lookup unavailable",
+        "pods": "pods interrupted"
+    }),
+    0, &["list interrupted", "lookup unavailable", "pods interrupted"],
+    &["container inspect 123456abcdef"]
+)]
+#[case::wrong_run_and_missing_label(
+    ContainerRuntime::Podman,
+    json!({
+        "containers": {"stdout": "123456abcdef\n", "stderr": "list interrupted"},
+        "container inspect 123456abcdef": [{
+            "Id": CONTAINER, "Config": {"Labels": {"goodfetch.bench.run": "this-run-extra"}}
+        }],
+        "pods": {"stdout": "111111111111\n", "stderr": "pods interrupted"},
+        "pod inspect 111111111111": [{"Id": POD, "State": "Running"}]
+    }),
+    0, &["list interrupted", "pods interrupted"],
+    &["pod inspect 111111111111", "container inspect 123456abcdef"]
+)]
+#[case::unrelated_identity(
+    ContainerRuntime::Docker,
+    json!({
+        "containers": {"stdout": "aaaaaaaaaaaa\n", "stderr": "list interrupted"},
+        "container inspect aaaaaaaaaaaa": [{
+            "Id": CONTAINER, "Config": {"Labels": {"goodfetch.bench.run": "this-run"}}
+        }]
+    }),
+    0, &["list interrupted"], &["container inspect aaaaaaaaaaaa"]
+)]
+#[case::wrong_kind_does_not_hide_healthy_sibling(
+    ContainerRuntime::Podman,
+    json!({
+        "containers": ["aaaaaaaaaaaa"],
+        "pods": {"stdout": "111111111111\n", "stderr": "pods interrupted"},
+        "pod inspect 111111111111": [{
+            "Id": POD, "Driver": "bridge", "Labels": {"goodfetch.bench.run": "this-run"}
+        }]
+    }),
+    1, &["pods interrupted"],
+    &["pod inspect 111111111111", "rm -f --volumes -t 0 aaaaaaaaaaaa"]
+)]
+#[case::conflicting_label_on_a_pod_member(
+    ContainerRuntime::Podman,
+    json!({
+        "containers": {"stdout": "123456abcdef\n", "stderr": "list interrupted"},
+        "pods": [POD],
+        "container inspect 123456abcdef": [{
+            "Id": CONTAINER, "Pod": POD, "Config": {"Labels": {"goodfetch.bench.run": "other-run"}}
+        }]
+    }),
+    1, &["list interrupted"],
+    &[
+        "container inspect 123456abcdef",
+        "pod rm -f -t 0 1111111111110000000000000000000000000000000000000000000000000000"
+    ]
+)]
+#[case::ambiguous_confirmation(
+    ContainerRuntime::Docker,
+    json!({
+        "containers": {"stdout": "123456abcdef\n", "stderr": "list interrupted"},
+        "container inspect 123456abcdef": [
+            {"Id": CONTAINER, "Config": {"Labels": {"goodfetch.bench.run": "this-run"}}},
+            {"Id": CONTAINER, "Config": {"Labels": {"goodfetch.bench.run": "other-run"}}}
+        ]
+    }),
+    0, &["list interrupted"], &["container inspect 123456abcdef"]
+)]
+#[case::removal_errors_retain_listing_failure(
+    ContainerRuntime::Podman,
+    json!({
+        "containers": {"stdout": "123456abcdef\n", "stderr": "list interrupted"},
+        "pods": ["111111111111"],
+        "pod=111111111111": ["123456abcdef"],
+        "rm -f --volumes -t 0 123456abcdef": "container removal failed",
+        "pod rm -f -t 0 111111111111": "pod removal failed"
+    }),
+    1, &["list interrupted", "container removal failed", "pod removal failed"],
+    &["rm -f --volumes -t 0 123456abcdef", "pod rm -f -t 0 111111111111"]
+)]
+#[case::healthy_overlap(
+    ContainerRuntime::Podman,
+    json!({
+        "containers": ["123456abcdef"],
+        "pods": ["111111111111"],
+        "pod=111111111111": [CONTAINER, CONTAINER]
+    }),
+    1, &[],
+    &[
+        "rm -f --volumes -t 0 123456abcdef0000000000000000000000000000000000000000000000000000",
+        "pod rm -f -t 0 111111111111"
+    ]
+)]
+fn guard_removes_only_confirmed_members(
+    #[case] runtime: ContainerRuntime,
+    #[case] responses: Value,
+    #[case] survivors: u32,
+    #[case] diagnostics: &[&str],
+    #[case] expected_actions: &[&str],
+) {
+    python_controller(|| {
+        let bin = std::env::current_dir().unwrap().join("bin");
+        assert_eq!(std::env::var_os("PATH").unwrap(), bin.as_os_str());
+        let python = PathBuf::from(std::env::var_os(PYTHON).unwrap());
+        install_runtime(&bin, &python, runtime, &responses);
+
+        let result = ContainerRunLabelGuard::new("this-run").verify_and_cleanup();
+
+        match result {
+            Ok(observed) if diagnostics.is_empty() => assert_eq!(observed, survivors),
+            Err(ContainerPodError::InspectionFailed {
+                survivors: observed,
+                detail,
+            }) if !diagnostics.is_empty() => {
+                assert_eq!(observed, survivors, "{detail}");
+                for diagnostic in diagnostics {
+                    assert!(detail.contains(diagnostic), "{detail}");
+                }
+            }
+            other => panic!("unexpected inspection result: {other:?}"),
+        }
+        let log = fs::read_to_string(bin.join(runtime.binary()).with_extension("log")).unwrap();
+        assert_eq!(
+            log.matches("--filter label=goodfetch.bench.run=this-run")
+                .count(),
+            2,
+            "{log}"
+        );
+        let actions = log
+            .lines()
+            .filter(|line| !line.contains(" --filter "))
+            .collect::<Vec<_>>();
+        assert_eq!(actions, expected_actions, "{log}");
+    });
+}
+
 #[rstest]
 #[case::containers(
     LifecycleKind::Cold, 1,
-    json!({"containers": "inspect-containers", "pods": ["one", "two", "two"],
-           "pod=one": ["a", "b"], "pod=two": ["b", "c"]}),
-    &["inspect-containers"], 3, &["rm -f --volumes -t 0 a b c", "pod rm -f -t 0 one two"]
+    json!({
+        "containers": "inspect-containers",
+        "pods": ["111111111111", "222222222222", "222222222222"],
+        "pod=111111111111": ["aaaaaaaaaaaa", "bbbbbbbbbbbb"],
+        "pod=222222222222": ["bbbbbbbbbbbb", "cccccccccccc"]
+    }),
+    &["inspect-containers"], 3, &[
+        "rm -f --volumes -t 0 aaaaaaaaaaaa bbbbbbbbbbbb cccccccccccc",
+        "pod rm -f -t 0 111111111111 222222222222"
+    ]
 )]
 #[case::pods(
     LifecycleKind::Warm, 2,
-    json!({"containers": ["a", "a"], "pods": "inspect-pods"}),
-    &["inspect-pods"], 1, &["rm -f --volumes -t 0 a"]
+    json!({"containers": ["aaaaaaaaaaaa", "aaaaaaaaaaaa"], "pods": "inspect-pods"}),
+    &["inspect-pods"], 1, &["rm -f --volumes -t 0 aaaaaaaaaaaa"]
 )]
 #[case::second_member(
     LifecycleKind::Cold, 1,
-    json!({"containers": ["a"], "pods": ["one", "two"],
-           "pod=one": ["a", "b"], "pod=two": "inspect-member"}),
-    &["inspect-member"], 2, &["rm -f --volumes -t 0 a b", "pod rm -f -t 0 one two"]
+    json!({
+        "containers": ["aaaaaaaaaaaa"], "pods": ["111111111111", "222222222222"],
+        "pod=111111111111": ["aaaaaaaaaaaa", "bbbbbbbbbbbb"], "pod=222222222222": "inspect-member"
+    }),
+    &["inspect-member"], 2, &[
+        "rm -f --volumes -t 0 aaaaaaaaaaaa bbbbbbbbbbbb",
+        "pod rm -f -t 0 111111111111 222222222222"
+    ]
 )]
 #[case::first_member(
     LifecycleKind::Warm, 2,
-    json!({"pods": ["one", "two"], "pod=one": "inspect-member", "pod=two": ["c"]}),
-    &["inspect-member"], 2, &["rm -f --volumes -t 0 c", "pod rm -f -t 0 one two"]
+    json!({
+        "pods": ["111111111111", "222222222222"],
+        "pod=111111111111": "inspect-member", "pod=222222222222": ["cccccccccccc"]
+    }),
+    &["inspect-member"], 2, &[
+        "rm -f --volumes -t 0 cccccccccccc", "pod rm -f -t 0 111111111111 222222222222"
+    ]
 )]
 #[case::both_lists(
     LifecycleKind::Cold, 1,
     json!({"containers": "inspect-containers", "pods": "inspect-pods"}),
     &["inspect-containers", "inspect-pods"], 0, &[]
+)]
+#[case::partial_list_overlaps_pod_members(
+    LifecycleKind::Cold, 1,
+    json!({
+        "containers": {"stdout": "123456abcdef\n", "stderr": "list interrupted"},
+        "container inspect 123456abcdef": [{"Id": CONTAINER, "Pod": POD, "Config": {"Labels": null}}],
+        "pods": [POD],
+        (format!("pod={POD}")): [CONTAINER, "123456abcdef"]
+    }),
+    &["list interrupted", "19"], 1,
+    &[
+        "rm -f --volumes -t 0 123456abcdef0000000000000000000000000000000000000000000000000000",
+        "pod rm -f -t 0 1111111111110000000000000000000000000000000000000000000000000000"
+    ]
 )]
 fn partial_inspection_stops_dispatch_and_removes_known_members(
     #[case] first: LifecycleKind,
@@ -122,9 +360,11 @@ fn labelled_service(
         Scan::Unlabelled => return,
         Scan::Unavailable => None,
         Scan::Clean => Some(json!({})),
-        Scan::One => Some(json!({"containers": ["a"]})),
-        Scan::Two => Some(json!({"containers": ["a", "b"]})),
-        Scan::Partial => Some(json!({"containers": ["a", "b"], "pods": "inspect-pods"})),
+        Scan::One => Some(json!({"containers": ["aaaaaaaaaaaa"]})),
+        Scan::Two => Some(json!({"containers": ["aaaaaaaaaaaa", "bbbbbbbbbbbb"]})),
+        Scan::Partial => {
+            Some(json!({"containers": ["aaaaaaaaaaaa", "bbbbbbbbbbbb"], "pods": "inspect-pods"}))
+        }
     };
     service_with_responses(dir, bin, first, responses);
 }

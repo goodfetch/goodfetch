@@ -10080,17 +10080,19 @@ done\n",
         let calls = run_test_with_fake_podman_on_path(
             "compare::tests::compare_container_guard_cleans_up_leaked_containers_and_fails_records",
             (CHILD_ENV, "1"),
-            &["cid-cmp-1"],
-            "pod-cmp-1",
+            &["aaaaaaaaaaaa"],
+            "111111111111",
         );
         assert!(
             calls
                 .iter()
-                .any(|line| line == "rm -f --volumes -t 0 cid-cmp-1"),
+                .any(|line| line == "rm -f --volumes -t 0 aaaaaaaaaaaa"),
             "compare must force-remove leaked containers with --volumes; calls={calls:?}"
         );
         assert!(
-            calls.iter().any(|line| line == "pod rm -f -t 0 pod-cmp-1"),
+            calls
+                .iter()
+                .any(|line| line == "pod rm -f -t 0 111111111111"),
             "compare must force-remove leaked pods; calls={calls:?}"
         );
     }

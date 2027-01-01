@@ -591,6 +591,20 @@ pub fn run_collie_competitor_cli(
     write_cold_output(output, &execute_collie_trial(&spec, &mut chrome))
 }
 
+fn drive_trial<T>(spec: &AdapterTrialSpec, started: Instant, work: impl FnOnce() -> T) -> T {
+    if spec.guarantee_axis == GuaranteeAxis::Matched
+        && !crate::antibot_w8::is_w8_scenario(&spec.scenario)
+    {
+        crate::ablation::with_rpc_budget(
+            started,
+            std::time::Duration::from_millis(spec.timeout_ms),
+            work,
+        )
+    } else {
+        work()
+    }
+}
+
 fn run_warm_loop(
     mut executor: impl FnMut(&AdapterTrialSpec) -> Result<AdapterTrialOutput, MicroError>,
 ) -> Result<(), MicroError> {
@@ -1169,7 +1183,10 @@ impl FoxhoundWarmRunner {
     /// A lost transport ends the session. A failed job still returns a trial output.
     pub fn run_trial(&mut self, spec: &AdapterTrialSpec) -> Result<AdapterTrialOutput, MicroError> {
         let mut trial = FoxhoundTrial::start(&spec.scenario, spec.timeout_ms);
-        let result = match self.execute_inner(spec, &mut trial) {
+        let reply = drive_trial(spec, trial.budget.started, || {
+            self.execute_inner(spec, &mut trial)
+        });
+        let result = match reply {
             Ok(output) => Ok(output),
             Err(WarmTrialError::Job(error)) => Err(error),
             Err(WarmTrialError::Interrupted(source)) => return Err(source),
@@ -1525,7 +1542,9 @@ fn execute_foxhound_trial(spec: &AdapterTrialSpec, output: &Path) -> Result<(), 
     if spec.scenario == "handled" {
         return handled::run_cold(spec, trial, output);
     }
-    let result = execute_foxhound_inner(spec, &mut trial);
+    let result = drive_trial(spec, trial.budget.started, || {
+        execute_foxhound_inner(spec, &mut trial)
+    });
     write_cold_output(output, &trial.finish(result))
 }
 
@@ -2719,7 +2738,10 @@ fn execute_collie_trial(
 ) -> AdapterTrialOutput {
     let started = Instant::now();
     let mut teardown = None;
-    let mut output = match execute_collie_inner(spec, started, chrome, &mut teardown) {
+    let reply = drive_trial(spec, started, || {
+        execute_collie_inner(spec, started, chrome, &mut teardown)
+    });
+    let mut output = match reply {
         Ok(mut out) => {
             out.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
             if let Some(timing) = out.delivery_timing.as_mut() {
@@ -3243,6 +3265,8 @@ pub const fn collie_ad_hosts() -> &'static [&'static str; 6] {
 
 #[cfg(test)]
 mod tests {
+    mod rpc_budget;
+
     use tokio::io::AsyncWriteExt as _;
 
     use super::*;

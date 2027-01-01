@@ -1440,6 +1440,27 @@ pub(crate) fn diff_settings(
     diffs
 }
 
+tokio::task_local! {
+    static RPC_BUDGET: (tokio::time::Instant, Duration);
+}
+
+/// The competitive driver runs all client calls inline under `block_on`.
+/// Scope the clock to this job, including the first handshake on a warm
+/// connection. Neither the engine's tasks nor the next job inherit it.
+pub(crate) fn with_rpc_budget<T>(
+    started: std::time::Instant,
+    limit: Duration,
+    job: impl FnOnce() -> T,
+) -> T {
+    RPC_BUDGET.sync_scope((started.into(), limit), job)
+}
+
+fn reply_timeout() -> Duration {
+    RPC_BUDGET
+        .try_with(|(started, limit)| limit.saturating_sub(started.elapsed()))
+        .unwrap_or(Duration::from_secs(60))
+}
+
 pub(crate) async fn rpc_call<R, W>(
     lines: &mut tokio::io::Lines<BufReader<R>>,
     writer: &mut W,
@@ -1471,7 +1492,7 @@ where
     })?;
 
     loop {
-        let next = tokio::time::timeout(Duration::from_secs(60), lines.next_line())
+        let next = tokio::time::timeout(reply_timeout(), lines.next_line())
             .await
             .map_err(|_| MicroError::Io {
                 context: format!("{label}: waiting for `{method}` reply"),

@@ -147,7 +147,6 @@ fn finish_replacement_is_a_noop_outside_replace_mode(#[case] mode: WriteMode) {
     );
     let run = copy("run-noop", 1);
 
-    assert_eq!(sink.finish_replacement(&run).unwrap(), Written::Delivered);
     assert_eq!(sink.finish(&run).unwrap(), Written::Delivered);
     assert_eq!(sink.published_records(), None);
     assert_eq!(sink.dialect().ensure_ready_calls, 0);
@@ -170,11 +169,8 @@ fn finish_routes_through_single_finish_replacement_seam_for_swap_and_supersessio
     assert_eq!(swapped_sink.published_records(), Some(0));
     assert_eq!(swapped_sink.finish(&run).unwrap(), Written::Delivered);
     assert_eq!(swapped_sink.published_records(), Some(7));
-    // Idempotent retry reporting 0 newly copied rows preserves published count.
-    assert_eq!(
-        swapped_sink.finish_replacement(&run).unwrap(),
-        Written::Delivered
-    );
+    // A retry can copy zero rows after the first swap committed.
+    assert_eq!(swapped_sink.finish(&run).unwrap(), Written::Delivered);
     assert_eq!(swapped_sink.published_records(), Some(7));
     assert_eq!(swapped_sink.dialect().ensure_ready_calls, 2);
     assert_eq!(swapped_sink.dialect().finish_replace_calls, 2);
@@ -208,16 +204,21 @@ fn probe_reloads_schema_reprobe_reports_supersession_and_write_reloads_once_on_d
         WriteMode::Append,
         SinkSchema::default(),
     );
-    let run = copy("run-drift", 1);
+    let ad_hoc = copy("", 0);
+    assert_eq!(sink.probe(&ad_hoc).unwrap().class, GuaranteeClass::Fenced);
+    assert_eq!(
+        sink.reprobe(&ad_hoc).unwrap(),
+        ProbeOutcome::Ready(GuaranteeClass::Fenced)
+    );
+    assert_eq!(sink.dialect().ensure_ready_calls, 0);
+    assert_eq!(sink.dialect().load_schema_calls, 0);
 
-    // 1. Repeated `probe` reloads schema from the dialect when not superseded.
+    let run = copy("run-drift", 1);
     assert!(sink.probe(&run).unwrap().superseded_by.is_none());
     assert_eq!(sink.dialect().load_schema_calls, 1);
     assert!(sink.probe(&run).unwrap().superseded_by.is_none());
     assert_eq!(sink.dialect().load_schema_calls, 2);
 
-    // 2. Healthy `reprobe` preserves in-memory schema without reloading, and
-    //    superseded `reprobe` returns `ProbeOutcome::Superseded`.
     assert_eq!(
         sink.reprobe(&run).unwrap(),
         ProbeOutcome::Ready(GuaranteeClass::Fenced)
@@ -225,13 +226,14 @@ fn probe_reloads_schema_reprobe_reports_supersession_and_write_reloads_once_on_d
     assert_eq!(sink.dialect().load_schema_calls, 2);
 
     sink.target_and_dialect_mut().1.superseded_by = Some(4);
+    assert_eq!(sink.probe(&run).unwrap().superseded_by, Some(4));
     assert_eq!(
         sink.reprobe(&run).unwrap(),
         ProbeOutcome::Superseded { run_epoch: 4 }
     );
+    assert_eq!(sink.dialect().load_schema_calls, 2);
     sink.target_and_dialect_mut().1.superseded_by = None;
 
-    // 3. `write` reloads schema once when the dialect reports schema drift.
     sink.target_and_dialect_mut().1.loaded_columns =
         vec![("metric".to_owned(), ColumnType::Integer)];
     let batch = Batch {

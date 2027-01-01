@@ -2527,7 +2527,6 @@ fn stalled_small_pipe_enforces_overload_unblocks_actor_and_closes_cleanly() {
         );
         pump(16).await;
 
-        // Call 3 pushes unwritten bytes past 500 -> immediate `connection_overloaded`.
         assert_queued_bytes_overloaded(
             &link,
             "overflow-payload-past-500-bytes-xxxxxxxxxxxxxxxxxxxx",
@@ -2535,7 +2534,6 @@ fn stalled_small_pipe_enforces_overload_unblocks_actor_and_closes_cleanly() {
         )
         .await;
 
-        // While writer stays stalled, actor timer expires call2 and inbound reply completes call0.
         tokio::time::advance(Duration::from_millis(500)).await;
         let call2_err = await_handle(&mut call2, "queued timer while writer stalled")
             .await

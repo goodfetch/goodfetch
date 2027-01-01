@@ -500,7 +500,6 @@ mod tests {
                         assert_eq!(req.id, RequestId::Number(HELLO_ID));
                         assert_eq!(req.method, "hello");
 
-                        // Write hello response AND a pipelined post-hello notification in one write.
                         let mut combined = wire::encode_line(&Response {
                             jsonrpc: Version,
                             id: req.id,

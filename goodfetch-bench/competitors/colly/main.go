@@ -61,15 +61,35 @@ type AdapterItem struct {
 	Bytes    int                `json:"bytes"`
 }
 
+// A setup failure leaves unapplied settings null. The item target never
+// caps page dispatches, so the page budget and rejection count stay null.
+type HTTPClientSettings struct {
+	WorkerLimit         *int    `json:"worker_limit"`
+	PageBudget          *uint64 `json:"page_budget"`
+	RequestTimeoutMs    *int64  `json:"request_timeout_ms"`
+	RetryLimit          *int    `json:"retry_limit"`
+	TransportRetryLimit *int    `json:"transport_retry_limit"`
+	ClientScope         *string `json:"client_scope"`
+	PolicyScope         *string `json:"policy_scope"`
+	DocumentCache       *string `json:"document_cache"`
+}
+
+type HTTPClientEvidence struct {
+	PageAttempts     uint64             `json:"page_attempts"`
+	BudgetRejections *uint64            `json:"budget_rejections"`
+	Settings         HTTPClientSettings `json:"settings"`
+}
+
 type TrialOutput struct {
-	OK              bool            `json:"ok"`
-	Error           *string         `json:"error,omitempty"`
-	PagesFetched    int             `json:"pages_fetched"`
-	Items           []AdapterItem   `json:"items"`
-	BrowserLaunched bool            `json:"browser_launched"`
-	ElapsedMs       float64         `json:"elapsed_ms"`
-	DeliveryTiming  *DeliveryTiming `json:"delivery_timing,omitempty"`
-	HandlerCalls    *int            `json:"handler_calls,omitempty"`
+	OK              bool               `json:"ok"`
+	Error           *string            `json:"error,omitempty"`
+	PagesFetched    int                `json:"pages_fetched"`
+	Items           []AdapterItem      `json:"items"`
+	BrowserLaunched bool               `json:"browser_launched"`
+	ElapsedMs       float64            `json:"elapsed_ms"`
+	DeliveryTiming  *DeliveryTiming    `json:"delivery_timing,omitempty"`
+	HandlerCalls    *int               `json:"handler_calls,omitempty"`
+	HTTPClient      HTTPClientEvidence `json:"http_client"`
 }
 
 type WarmIn struct {
@@ -325,6 +345,11 @@ func runTrial(spec TrialSpec) TrialOutput {
 	var lastConsumedMs *float64
 	handlerCalls := 0
 
+	// Colly calls this after its LimitRule admits the page, immediately
+	// before Client.Do. Redirects stay inside Do and robots bypass the hook.
+	var attempts atomic.Uint64
+	c.OnRequestHeaders(func(_ *colly.Request) { attempts.Add(1) })
+
 	// Visit checks robots synchronously, then schedules the page asynchronously.
 	// Colly's cache does not coalesce simultaneous misses on a new origin.
 	var originLocks sync.Map
@@ -466,6 +491,23 @@ func runTrial(spec TrialSpec) TrialOutput {
 	if spec.Scenario == "handled" {
 		hc = &handlerCalls
 	}
+	timeoutMs := timeout.Milliseconds()
+	noRetries := 0
+	clientScope, policyScope := "job", "disabled"
+	if !c.IgnoreRobotsTxt {
+		policyScope = "job"
+	}
+	settings := HTTPClientSettings{
+		WorkerLimit: &concurrency, RequestTimeoutMs: &timeoutMs, RetryLimit: &noRetries,
+		ClientScope: &clientScope, PolicyScope: &policyScope,
+	}
+	if transport.singleAttempt {
+		settings.TransportRetryLimit = &noRetries
+	}
+	if c.CacheDir == "" {
+		bypassed := "bypassed"
+		settings.DocumentCache = &bypassed
+	}
 	return TrialOutput{
 		OK:              ok,
 		Error:           errMsg,
@@ -480,6 +522,7 @@ func runTrial(spec TrialSpec) TrialOutput {
 			SteadyRatePerSec: steadyRate,
 		},
 		HandlerCalls: hc,
+		HTTPClient:   HTTPClientEvidence{PageAttempts: attempts.Load(), Settings: settings},
 	}
 }
 

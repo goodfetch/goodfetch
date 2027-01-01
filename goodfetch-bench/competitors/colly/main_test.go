@@ -1,15 +1,66 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 )
+
+func TestPoliteCountsOnlyAdmittedPagesAcrossRedirects(t *testing.T) {
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		switch r.URL.Path {
+		case "/robots.txt":
+			fmt.Fprintln(w, "User-agent: *\nDisallow: /private")
+		case "/":
+			fmt.Fprint(w, `<a href="/private">private</a><a href="/moved">leaf</a>`)
+		case "/moved":
+			http.Redirect(w, r, "/leaf", http.StatusFound)
+		case "/leaf":
+			fmt.Fprint(w, "done")
+		default:
+			t.Errorf("unexpected request %q", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	got := runTrial(TrialSpec{
+		Scenario: "polite", ExpectedPages: 2, RespectRobots: true, Concurrency: 4, TimeoutMs: 1500,
+		SeedURL:           strings.Replace(server.URL, "127.0.0.1", "one.localhost", 1) + "/",
+		ProvingGroundAddr: server.Listener.Addr().String(),
+	})
+	if !got.OK || got.PagesFetched != 2 || hits.Load() != 4 {
+		t.Fatalf("got %+v and %d requests", got, hits.Load())
+	}
+	encoded, err := json.Marshal(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result struct {
+		Client map[string]any `json:"http_client"`
+	}
+	if err := json.Unmarshal(encoded, &result); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{
+		"page_attempts": 2.0, "budget_rejections": nil,
+		"settings": map[string]any{
+			"worker_limit": 4.0, "page_budget": nil, "request_timeout_ms": 1500.0,
+			"retry_limit": 0.0, "transport_retry_limit": nil,
+			"client_scope": "job", "policy_scope": "job", "document_cache": "bypassed",
+		},
+	}
+	if !reflect.DeepEqual(result.Client, want) {
+		t.Fatalf("got HTTP evidence %v, want %v", result.Client, want)
+	}
+}
 
 func TestHostSettingsCannotReplaceTheTrialPolicy(t *testing.T) {
 	for key, value := range map[string]string{
@@ -113,6 +164,9 @@ func TestPoliteStatusAndAttemptBudget(t *testing.T) {
 				if got.OK != wantOK || rules.Load() != 1 || pages.Load() != wantPages {
 					t.Fatalf("got %+v and %d rule, %d page requests", got, rules.Load(), pages.Load())
 				}
+				if got.HTTPClient.PageAttempts != uint64(wantPages) {
+					t.Fatalf("got %d page attempts, want %d", got.HTTPClient.PageAttempts, wantPages)
+				}
 				if !wantOK && (got.Error == nil || !strings.Contains(*got.Error, fmt.Sprint(status))) {
 					t.Fatalf("expected failure identifying HTTP %d, got %+v", status, got)
 				}
@@ -149,6 +203,11 @@ func TestMatchedDoesNotReplayDroppedKeepAliveRequests(t *testing.T) {
 	if got.OK || got.PagesFetched != 1 || attempts.Load() != 1 {
 		t.Fatalf("got %+v and %d attempts", got, attempts.Load())
 	}
+	settings := got.HTTPClient.Settings
+	if got.HTTPClient.PageAttempts != 2 || settings.TransportRetryLimit == nil || *settings.TransportRetryLimit != 0 ||
+		settings.WorkerLimit == nil || *settings.WorkerLimit != 1 || settings.PolicyScope == nil || *settings.PolicyScope != "disabled" {
+		t.Fatalf("missing matched controls or failed dispatch in %+v", got.HTTPClient)
+	}
 }
 
 func TestHandledCountsResponsesBeforeFieldExtractionAndFiltering(t *testing.T) {
@@ -167,6 +226,9 @@ func TestHandledCountsResponsesBeforeFieldExtractionAndFiltering(t *testing.T) {
 	got := runTrial(spec)
 	if len(got.Items) != 2 || got.HandlerCalls == nil || *got.HandlerCalls != int(responses.Load()) {
 		t.Fatalf("want %d callbacks even with two delivered items, got %+v", responses.Load(), got)
+	}
+	if got.HTTPClient.PageAttempts != 3 || got.HTTPClient.Settings.PageBudget != nil || got.HTTPClient.BudgetRejections != nil {
+		t.Fatalf("the delivery cap allows both discovered pages, got %+v", got.HTTPClient)
 	}
 }
 

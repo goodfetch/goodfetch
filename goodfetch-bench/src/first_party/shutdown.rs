@@ -343,12 +343,36 @@ impl Drop for FoxhoundWarmRunner {
 #[cfg(test)]
 mod tests {
     use goodfetch_engine::AttachedFailure;
+    use serde_json::json;
 
     use super::*;
+    use crate::first_party::{
+        FoxhoundCrawlDrainMode, FoxhoundCrawlOutcome, FoxhoundTrial, foxhound_rpc,
+    };
 
     const TIMED_OUT: &str = "engine did not exit after shutdown";
     const FAILED: &str =
         "linked engine failed to stop cleanly: it stopped on a panic in a part every Run shares";
+
+    async fn refused_finish() -> Result<FoxhoundCrawlOutcome, MicroError> {
+        // hello and crawl.start succeed. An unrelated success must not
+        // mask the following run.finish rejection on the same connection.
+        let replies = br#"{"jsonrpc":"2.0","id":1,"result":{}}
+{"jsonrpc":"2.0","id":2,"result":{}}
+{"jsonrpc":"2.0","id":77,"result":{"lifecycle":"finished"}}
+{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"job declined"}}
+"#;
+        foxhound_rpc::cold(
+            replies.as_slice(),
+            tokio::io::sink(),
+            "http://realistic.localhost:8080/sites/5/1",
+            &json!({}),
+            FoxhoundCrawlDrainMode::RawOutcomes,
+            &mut FoxhoundTrial::start("raw", 500),
+            "linked test",
+        )
+        .await
+    }
 
     #[rstest::rstest]
     #[case::before(199, Ok(()), None)]
@@ -376,7 +400,8 @@ mod tests {
             finished.send(()).unwrap();
             outcome
         });
-        let result = {
+        let result = refused_finish().await;
+        let exit = {
             let exit = budget.join(&mut server, "linked test");
             tokio::pin!(exit);
             assert!(futures_util::poll!(&mut exit).is_pending());
@@ -399,23 +424,19 @@ mod tests {
         };
         assert_eq!(start.elapsed(), Duration::from_millis(100 + exit_ms));
         assert!(server.is_empty());
-        assert_refusal_and_exit(result, expected_error);
+        assert_refusal_and_exit(Reply { result, exit }, expected_error);
     }
 
-    fn assert_refusal_and_exit(exit: Result<(), MicroError>, expected_error: Option<&str>) {
+    fn assert_refusal_and_exit(reply: Reply<FoxhoundCrawlOutcome>, expected_error: Option<&str>) {
         let mut failure = None;
-        let reply = Reply {
-            result: Err::<(), _>(MicroError::WorkerFailed {
-                brick: "rejected".to_owned(),
-                detail: "run.finish refused".to_owned(),
-            }),
-            exit,
-        };
         let Err(MicroError::WorkerFailed { brick, detail }) = reply.record(&mut failure) else {
             panic!("expected the job rejection");
         };
-        assert_eq!(brick, "rejected");
-        assert_eq!(detail, "run.finish refused");
+        assert_eq!(brick, "linked test");
+        assert_eq!(
+            detail,
+            r#"JSON-RPC `run.finish` returned error: {"code":-32000,"message":"job declined"}"#
+        );
         match failure {
             None => assert_eq!(expected_error, None),
             Some(MicroError::WorkerFailed { brick, detail }) => {
@@ -451,10 +472,11 @@ mod tests {
     async fn a_linked_rejection_and_failed_join_preserve_both_causes() {
         let mut server = LinkedServer::new();
         server.spawn(async { Err(AttachedFailure::Panicked) });
+        let result = refused_finish().await;
         let exit = Budget::new(tokio::time::Instant::now().into_std(), 500)
             .join(&mut server, "linked test")
             .await;
-        assert_refusal_and_exit(exit, Some(FAILED));
+        assert_refusal_and_exit(Reply { result, exit }, Some(FAILED));
         assert!(server.is_empty());
     }
 

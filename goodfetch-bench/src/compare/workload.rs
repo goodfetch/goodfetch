@@ -1,6 +1,5 @@
 //! Canonical comparison inputs and independently observed site activity.
 
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::{AdapterTrialExecution, AdapterTrialSpec, CompareRequest, LifecycleKind};
@@ -132,54 +131,21 @@ pub(super) fn capture(
     }
 }
 
-/// Check the actual workload against the digest paired with the pre-run plan.
+/// Confirmatory direct crawls and targets use the shipped Linux host.
+/// Replaying them on another OS must enforce the same cache assignment.
 pub(crate) fn verify_recorded(
     trial: &crate::trial_schema::Layer3TrialRecord,
 ) -> Result<&TrialWorkload, String> {
-    let proof = trial
-        .provenance
-        .as_ref()
-        .ok_or_else(|| format!("trial {} lacks provenance", trial.key.attempt_id))?;
-    let workload = proof
-        .workload
-        .as_ref()
-        .ok_or_else(|| format!("trial {} lacks workload evidence", trial.key.attempt_id))?;
-    let size = trial
-        .key
-        .workload_size
-        .ok_or_else(|| format!("trial {} lacks a workload size", trial.key.attempt_id))?;
-    let digest = workload.inputs.comparison_digest(
-        &trial.family,
-        size,
-        trial.key.concurrency,
-        trial.network_profile,
-        trial.lifecycle,
-        trial.key.guarantee_axis,
-    );
-    if digest != trial.key.workload_digest {
+    let workload = trial.recorded_workload()?;
+    if trial.family == "raw"
+        && trial.lifecycle == LifecycleKind::Cold
+        && !workload
+            .inputs
+            .controls
+            .contains_key(crate::types::EXECUTABLE_PAGE_CACHE)
+    {
         return Err(format!(
-            "trial {} workload differs from its pairing digest",
-            trial.key.attempt_id
-        ));
-    }
-    // Confirmatory direct crawls and targets use the shipped Linux host.
-    // Replaying them on another OS must enforce the same cache contract.
-    let control = workload
-        .inputs
-        .controls
-        .get(crate::types::EXECUTABLE_PAGE_CACHE);
-    if trial.family == "raw" && trial.lifecycle == LifecycleKind::Cold {
-        if control.and_then(Value::as_str) != Some(crate::types::PageCacheMode::Cold.label())
-            || !proof.verified_cold_executable_cache()
-        {
-            return Err(format!(
-                "trial {} lacks direct cold executable cache evidence",
-                trial.key.attempt_id
-            ));
-        }
-    } else if control.is_some() {
-        return Err(format!(
-            "trial {} unexpectedly requests executable conditioning",
+            "trial {} lacks direct cold executable cache evidence",
             trial.key.attempt_id
         ));
     }

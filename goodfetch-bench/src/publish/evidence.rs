@@ -11,11 +11,6 @@ use crate::witness::rendered::{expected_lifetime_condition, verify_lifecycle_seq
 use crate::witness::traffic::{HttpJob, confirms_job};
 
 pub(super) fn validate_task(row: &Layer3TrialRecord, work: &TrialWorkload) -> Result<(), String> {
-    if work.inputs.warmup_iterations != work.verified_warmups
-        || (row.lifecycle == crate::competitor::LifecycleKind::Cold && work.verified_warmups != 0)
-    {
-        return Err("unverified or incompatible warmup jobs".to_owned());
-    }
     let (url, size, robots, render, extract) =
         crate::validate::smoke_spec_defaults(&row.family, 80, work.inputs.requested_pages, 0);
     let target = NormalizedIdentity::parse_url(&url)?.display_key();
@@ -59,6 +54,7 @@ pub(super) fn validate_task(row: &Layer3TrialRecord, work: &TrialWorkload) -> Re
     if render && !row.failed_before_browser_launch() {
         verify_browser(row, work)?;
     }
+    let verified = row.is_verified_delivery();
     if crate::types::is_http_scenario(&row.family) {
         let client = work.http_client.as_deref();
         let job = HttpJob {
@@ -74,7 +70,7 @@ pub(super) fn validate_task(row: &Layer3TrialRecord, work: &TrialWorkload) -> Re
             return Err("HTTP response cache disclosures disagree".into());
         }
         if (row.witness_eligibility.is_eligible() || row.verified_results > 0)
-            && let Some(reason) = job.discrepancy(client, row.is_verified_delivery())
+            && let Some(reason) = job.discrepancy(client, verified)
         {
             return Err(reason.to_owned());
         }
@@ -83,7 +79,7 @@ pub(super) fn validate_task(row: &Layer3TrialRecord, work: &TrialWorkload) -> Re
     }
     // A genuine failed attempt counts against reliability even when no
     // response reached the adapter. It cannot contribute verified results.
-    if !row.is_verified_delivery() {
+    if !verified {
         return Ok(());
     }
     if work.adapter_reported_success != Some(true) {

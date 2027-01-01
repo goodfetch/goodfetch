@@ -1,20 +1,24 @@
 //! Browser deliveries and comparable results in whole-run reports.
 
 use super::{
-    ExecutionClass, FakeGitInspector, IsoDate, PublishRequest, VERSION_COMMIT, build_synthetic_run,
-    make_trial, publish_run_with_git, sample_host, setup_repo_competitors,
+    ExecutionClass, FakeGitInspector, IsoDate, Layer3TrialRecord, PublishRequest, VERSION_COMMIT,
+    build_synthetic_run, make_trial, publish_run_with_git, sample_host, setup_repo_competitors,
     write_campaign_with_selection,
 };
 use crate::common::{capture_fixture_workload, write_review_windows};
 use goodfetch_bench::types::{SandboxCondition, WitnessEligibility};
 use goodfetch_bench::views::FeasibilityStatus;
 
-/// Covers: story:2-20, story:2-22
-#[test]
-fn published_browser_delivery_has_no_comparison_credit() {
-    let tmp = tempfile::tempdir().unwrap();
-    let run = tmp.path().join("run");
-    let root = tmp.path().join("repo");
+fn browser_campaign(
+    tmp: &std::path::Path,
+) -> (
+    PublishRequest,
+    FakeGitInspector,
+    super::CompetitiveReport,
+    Layer3TrialRecord,
+) {
+    let run = tmp.join("run");
+    let root = tmp.join("repo");
     let registry = FakeGitInspector::standard().with_competitor(
         VERSION_COMMIT,
         "camoufox",
@@ -63,12 +67,20 @@ fn published_browser_delivery_has_no_comparison_credit() {
         row.lifecycle,
         row.key.guarantee_axis,
     );
-    let trials = [row];
-    let selection = git.selection(VERSION_COMMIT, &trials);
-    write_campaign_with_selection(&run, &report, &trials, &selection);
     let mut request = PublishRequest::new(run, root);
     request.version = Some("0.2.0".into());
     request.publish_date = Some(IsoDate::parse("2026-12-20").unwrap());
+    (request, git, report, row)
+}
+
+/// Covers: story:2-20, story:2-22
+#[test]
+fn published_browser_delivery_has_no_comparison_credit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (request, git, report, row) = browser_campaign(tmp.path());
+    let trials = [row];
+    let selection = git.selection(VERSION_COMMIT, &trials);
+    write_campaign_with_selection(&request.run_dir, &report, &trials, &selection);
 
     let published = publish_run_with_git(&request, &git).unwrap();
 
@@ -95,6 +107,59 @@ fn published_browser_delivery_has_no_comparison_credit() {
     let arm = &summary.nutrition_label.as_ref().unwrap().arm_summaries[0];
     assert_eq!(arm.min_completion_rate, None);
     assert_eq!(arm.worst_feasibility, None);
+}
+
+/// Covers: story:2-20, story:2-22
+#[rstest::rstest]
+#[case::missing_job(|row: &mut Layer3TrialRecord| row.provenance.as_mut().unwrap().workload = None)]
+#[case::missing_provenance(|row: &mut Layer3TrialRecord| row.provenance = None)]
+fn published_mixed_browser_delivery_retains_only_observed_counts(
+    #[case] change: fn(&mut Layer3TrialRecord),
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    let (request, git, mut report, row) = browser_campaign(tmp.path());
+    let mut trials = [row.clone(), row];
+    trials[1].key.block = 1;
+    trials[1].key.attempt_id = "next-browser".into();
+    report.total_trial_records = 2;
+    let selection = git.selection(VERSION_COMMIT, &trials);
+    change(&mut trials[0]);
+    write_campaign_with_selection(&request.run_dir, &report, &trials, &selection);
+
+    let published = publish_run_with_git(&request, &git).unwrap();
+
+    let cell = &published.summary.cells[0];
+    assert!(cell.completion_ci95.is_none());
+    let view = cell.views.as_ref().unwrap();
+    assert_eq!(view.feasibility, FeasibilityStatus::Unavailable);
+    assert_eq!(view.blocks_total, 2);
+    assert_eq!(view.view1_raw.verified_results, 0);
+    assert!((view.view1_raw.true_window_seconds - 1.0).abs() < 1e-10);
+    let delivery = view.descriptive_delivery.as_ref().unwrap();
+    assert_eq!(delivery.blocks_completed, 1);
+    assert_eq!(delivery.delivered_results, 1);
+    let wire = serde_json::to_value(view).unwrap();
+    assert!(wire.get("completion_rate").is_none());
+    assert!(
+        wire["view1_raw"]
+            .get("throughput_verified_per_sec")
+            .is_none()
+    );
+    assert!(
+        wire["view1_raw"]
+            .get("harmonic_mean_rate_per_sec")
+            .is_none()
+    );
+    assert!(
+        wire["descriptive_delivery"]
+            .get("completion_rate")
+            .is_none()
+    );
+    assert!(
+        wire["descriptive_delivery"]
+            .get("delivered_per_sec")
+            .is_none()
+    );
 }
 
 /// Covers: story:2-20, story:2-22

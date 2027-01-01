@@ -193,19 +193,12 @@ impl InvalidationState {
         }
     }
 
-    /// Recheck warmup evidence on replay even if the stored invalidation
-    /// was lost. Keep the first cause when the host already rejected a job.
+    /// Record the assigned job's warmups without replacing an earlier breach.
     pub(crate) fn with_preparation(&self, job: Option<&TrialWorkload>) -> Self {
         if self.is_valid()
-            && let Some(job) = job
-            && job.verified_warmups != job.inputs.warmup_iterations
+            && let Err(reason) = checked_warmups(job)
         {
-            return Self::InvalidatedOracle {
-                reason: format!(
-                    "verified {} of {} warmup jobs",
-                    job.verified_warmups, job.inputs.warmup_iterations
-                ),
-            };
+            return Self::InvalidatedOracle { reason };
         }
         self.clone()
     }
@@ -231,6 +224,17 @@ impl InvalidationState {
             | Self::InvalidatedOracle { reason } => Some(reason.as_str()),
         }
     }
+}
+
+fn checked_warmups(job: Option<&TrialWorkload>) -> Result<&TrialWorkload, String> {
+    let job = job.ok_or_else(|| "lacks workload evidence".to_owned())?;
+    if job.verified_warmups != job.inputs.warmup_iterations {
+        return Err(format!(
+            "verified {} of {} warmup jobs",
+            job.verified_warmups, job.inputs.warmup_iterations
+        ));
+    }
+    Ok(job)
 }
 
 /// Optional coordinated-omission-free open-loop timestamps attached to a trial.

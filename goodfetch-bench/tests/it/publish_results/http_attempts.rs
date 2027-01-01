@@ -9,7 +9,8 @@ use super::{
 };
 use crate::common::{capture_fixture_workload, fixture_warmups, plan_fixture_workloads};
 use goodfetch_bench::publish::PublishedTrialSummary;
-use goodfetch_bench::types::SiteTraffic;
+use goodfetch_bench::trial_schema::OpenLoopTimestamps;
+use goodfetch_bench::types::{ExecutableCacheEvidence, Metric, PageCacheMode, SiteTraffic};
 use goodfetch_bench::views::{ComputeRateCard, FeasibilityStatus, build_views};
 
 fn no_reply(row: &mut Layer3TrialRecord) {
@@ -102,6 +103,37 @@ fn cold_timeout(row: &mut Layer3TrialRecord) {
 
 fn unreported_warmup(row: &mut Layer3TrialRecord) {
     recorded_workload(row.provenance.as_mut().unwrap()).verified_warmups = 0;
+}
+
+fn missing_job(row: &mut Layer3TrialRecord) {
+    row.provenance.as_mut().unwrap().workload = None;
+}
+
+fn missing_provenance(row: &mut Layer3TrialRecord) {
+    row.provenance = None;
+}
+
+fn stale_warmup_count(row: &mut Layer3TrialRecord) {
+    let job = recorded_workload(row.provenance.as_mut().unwrap());
+    job.inputs.warmup_iterations = 0;
+    job.verified_warmups = 0;
+}
+
+fn bind_inputs(row: &mut Layer3TrialRecord) {
+    let job = recorded_workload(row.provenance.as_mut().unwrap());
+    row.key.workload_digest = job.inputs.comparison_digest(
+        &row.family,
+        row.key.workload_size.unwrap(),
+        row.key.concurrency,
+        row.network_profile,
+        row.lifecycle,
+        row.key.guarantee_axis,
+    );
+}
+
+fn unprimed(row: &mut Layer3TrialRecord) {
+    stale_warmup_count(row);
+    bind_inputs(row);
 }
 
 fn unchanged(_: &mut Layer3TrialRecord) {}
@@ -201,6 +233,24 @@ fn assert_estimates(
     Some(1.0),
     FeasibilityStatus::MeetsFloor
 )]
+#[case::missing_job(
+    GuaranteeAxis::Default,
+    missing_job,
+    0,
+    0,
+    0.5,
+    None,
+    FeasibilityStatus::Unavailable
+)]
+#[case::missing_provenance(
+    GuaranteeAxis::Default,
+    missing_provenance,
+    0,
+    0,
+    0.5,
+    None,
+    FeasibilityStatus::Unavailable
+)]
 fn publication_preserves_http_attempts_and_charges_the_full_window(
     #[case] axis: GuaranteeAxis,
     #[case] outcome: fn(&mut Layer3TrialRecord),
@@ -264,8 +314,8 @@ fn publication_preserves_http_attempts_and_charges_the_full_window(
     assert_eq!(kept.same_work_ok, changed.same_work_ok);
     assert_eq!(kept.oracle_ok, changed.oracle_ok);
     assert_eq!(
-        kept.provenance.as_ref().unwrap().workload,
-        changed.provenance.as_ref().unwrap().workload
+        kept.provenance.as_ref().map(|p| &p.workload),
+        changed.provenance.as_ref().map(|p| &p.workload)
     );
     if completion.is_none() {
         let markdown = std::fs::read_to_string(published.compare_dir.join("report.md")).unwrap();
@@ -329,6 +379,20 @@ fn release_distinguishes_unanswered_http_attempts_from_preparation(
 }, None, None, FeasibilityStatus::Unavailable)]
 #[case::measured_failure(measured_failure, Some(0.0), Some(0.0), FeasibilityStatus::BelowFloor)]
 #[case::valid(unchanged, Some(1.0), Some(2_000.0), FeasibilityStatus::MeetsFloor)]
+#[case::missing_job(missing_job, None, None, FeasibilityStatus::Unavailable)]
+#[case::missing_provenance(missing_provenance, None, None, FeasibilityStatus::Unavailable)]
+#[case::stale_equal_counts(stale_warmup_count, None, None, FeasibilityStatus::Unavailable)]
+#[case::unprimed(unprimed, Some(1.0), Some(2_000.0), FeasibilityStatus::MeetsFloor)]
+#[case::reason_only(|row: &mut Layer3TrialRecord| {
+    row.key.settings_profile = Some("default".into());
+    row.provenance.as_mut().unwrap().descriptive_reason = Some("supplementary build".into());
+    missing_job(row);
+}, None, None, FeasibilityStatus::Unavailable)]
+#[case::scheduled_primary(|row: &mut Layer3TrialRecord| {
+    row.key.task = "primary".into();
+    row.key.settings_profile = Some("default".into());
+    missing_provenance(row);
+}, None, None, FeasibilityStatus::Unavailable)]
 fn direct_http_estimates_distinguish_invalid_preparation_from_failure(
     #[case] outcome: fn(&mut Layer3TrialRecord),
     #[case] completion: Option<f64>,
@@ -360,17 +424,158 @@ fn direct_http_estimates_distinguish_invalid_preparation_from_failure(
 }
 
 /// Covers: story:2-20, story:2-22
+#[test]
+fn published_unprimed_job_uses_a_frozen_zero_warmup_plan() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut request, git, mut report, mut trials) = http_campaign(tmp.path());
+    let row = http_attempt(&mut trials, GuaranteeAxis::Default, unprimed);
+    report.claims_manifest = None;
+    report.total_trial_records = 1;
+    report.warmup_iterations_configured = 0;
+    report.warmup_iterations_discarded = 0;
+    let rows = std::slice::from_ref(row);
+    let selection = git.selection(VERSION_COMMIT, rows);
+    write_campaign_with_selection(&request.run_dir, &report, rows, &selection);
+    request.version = Some("0.2.0".into());
+    request.publish_date = Some(IsoDate::parse("2026-12-20").unwrap());
+
+    let published = publish_run_with_git(&request, &git).unwrap();
+
+    assert!(published.summary.standings.is_empty());
+    let cell = &published.summary.cells[0];
+    assert!(cell.completion_ci95.is_some());
+    let view = cell.views.as_ref().unwrap();
+    assert_eq!(view.view1_raw.verified_results, 1_000);
+    assert_estimates(
+        &serde_json::to_value(view).unwrap(),
+        Some(1.0),
+        Some(2_000.0),
+        FeasibilityStatus::MeetsFloor,
+    );
+}
+
+/// Covers: story:2-20, story:2-22
 #[rstest::rstest]
-#[case::invalid_first(0)]
-#[case::invalid_last(1)]
-fn invalid_mixed_cell_keeps_counts_and_windows_without_estimates(#[case] invalid: usize) {
+#[case::configured_warmup(stale_warmup_count)]
+#[case::changed_slot(|row: &mut Layer3TrialRecord| {
+    recorded_workload(row.provenance.as_mut().unwrap()).inputs.timeout_ms += 1;
+    bind_inputs(row);
+})]
+fn published_diagnostics_keep_the_assigned_inputs(#[case] change: fn(&mut Layer3TrialRecord)) {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut request, git, report, mut trials) = http_campaign(tmp.path());
+    let selection = git.selection(VERSION_COMMIT, &trials);
+    http_attempt(&mut trials, GuaranteeAxis::Default, change);
+    write_campaign_with_selection(&request.run_dir, &report, &trials, &selection);
+    request.version = Some("0.2.0".into());
+    request.publish_date = Some(IsoDate::parse("2026-12-20").unwrap());
+
+    let result = publish_run_with_git(&request, &git);
+
+    assert!(matches!(
+        result,
+        Err(super::PublishError::InvalidRunData { .. })
+    ));
+}
+
+/// Covers: story:2-20, story:2-22
+#[rstest::rstest]
+#[case::assigned(unchanged, Some(2_000.0))]
+#[case::unassigned(|row: &mut Layer3TrialRecord| {
+    let proof = row.provenance.as_mut().unwrap();
+    proof.requested_executable_cache = None;
+    proof.executable_cache_evidence = ExecutableCacheEvidence::NotRequired;
+    recorded_workload(proof).inputs.controls.remove("executable_page_cache");
+}, Some(2_000.0))]
+#[case::unverified(|row: &mut Layer3TrialRecord| {
+    row.provenance.as_mut().unwrap().executable_cache_evidence = ExecutableCacheEvidence::NotRequired;
+}, None)]
+#[case::wrong_method(|row: &mut Layer3TrialRecord| {
+    row.provenance.as_mut().unwrap().executable_cache_evidence = ExecutableCacheEvidence::Verified {
+        applied: PageCacheMode::Cold,
+        method: "rendered_lifetime_probe".into(),
+    };
+}, None)]
+#[case::wrong_mode(|row: &mut Layer3TrialRecord| {
+    row.provenance.as_mut().unwrap().requested_executable_cache = Some(PageCacheMode::Warm);
+}, None)]
+#[case::primed_cold(|row: &mut Layer3TrialRecord| {
+    let job = recorded_workload(row.provenance.as_mut().unwrap());
+    job.inputs.warmup_iterations = 1;
+    job.verified_warmups = 1;
+}, None)]
+fn cold_diagnostics_require_only_the_assigned_conditioning(
+    #[case] prepare: fn(&mut Layer3TrialRecord),
+    #[case] rate: Option<f64>,
+) {
+    let mut row = super::make_trial(
+        VERSION_COMMIT,
+        "raw",
+        "spider",
+        "2.53.9",
+        0,
+        500.0,
+        1_000,
+        true,
+    );
+    row.lifecycle = LifecycleKind::Cold;
+    row.key.settings_profile = Some("descriptive/matched".into());
+    assert!(capture_fixture_workload(&mut row));
+    prepare(&mut row);
+    bind_inputs(&mut row);
+
+    let views = build_views(&[row], &ComputeRateCard::default_public()).unwrap();
+
+    assert_eq!(views[0].invalidation.is_valid(), rate.is_some());
+    assert_eq!(views[0].view1_raw.throughput_verified_per_sec, rate);
+}
+
+#[rstest::rstest]
+#[case::component("ipc-runtime", "descriptive/matched", None)]
+#[case::independent_open_loop("raw", "matched", Some(OpenLoopTimestamps {
+    scheduled_at_ns: 0,
+    started_at_ns: 0,
+    finished_at_ns: 500_000_000,
+    queue_depth: 0,
+}))]
+fn observations_outside_an_adapter_schedule_keep_their_rates(
+    #[case] family: &str,
+    #[case] profile: &str,
+    #[case] timestamps: Option<OpenLoopTimestamps>,
+) {
+    let mut row = super::TrialBuilder::new(family, "foxhound", "foxhound", 0)
+        .task("primary")
+        .settings_profile(profile)
+        .window_and_wall_ms(500.0, 500.0)
+        .verified(1)
+        .build();
+    row.open_loop = timestamps;
+
+    let views = build_views(&[row], &ComputeRateCard::default_public()).unwrap();
+
+    assert_eq!(views[0].invalidation, InvalidationState::Valid);
+    assert_eq!(views[0].view1_raw.throughput_verified_per_sec, Some(2.0));
+}
+
+/// Covers: story:2-20, story:2-22
+#[rstest::rstest]
+#[case::invalid_first(0, unreported_warmup)]
+#[case::invalid_last(1, unreported_warmup)]
+#[case::missing_job(0, missing_job)]
+#[case::missing_provenance(1, missing_provenance)]
+fn invalid_mixed_cell_keeps_counts_and_windows_without_estimates(
+    #[case] invalid: usize,
+    #[case] corrupt: fn(&mut Layer3TrialRecord),
+) {
     let tmp = tempfile::tempdir().unwrap();
     let (_, _, _, mut trials) = http_campaign(tmp.path());
     let row = http_attempt(&mut trials, GuaranteeAxis::Default, unchanged);
     let mut rows = [row.clone(), row.clone()];
+    rows[0].external_service_charge_usd = Some(Metric::Measured(0.25));
+    rows[1].external_service_charge_usd = Some(Metric::Measured(0.5));
     rows[1].key.block = rows[0].key.block + 1;
     rows[1].key.attempt_id = "next-block".into();
-    unreported_warmup(&mut rows[invalid]);
+    corrupt(&mut rows[invalid]);
 
     let views = build_views(&rows, &ComputeRateCard::default_public()).unwrap();
 
@@ -391,6 +596,20 @@ fn invalid_mixed_cell_keeps_counts_and_windows_without_estimates(#[case] invalid
         FeasibilityStatus::Unavailable,
     );
     assert_eq!(view.view2_per_verified.wall_ms_per_verified, None);
+    assert_eq!(view.external_service_charges.total_usd.as_usd(), Some(0.75));
+    assert_eq!(view.view2_per_verified.cpu_seconds_per_verified, None);
+    assert_eq!(view.view2_per_verified.ram_gb_seconds_per_verified, None);
+    assert_eq!(view.view4_compute_density.cpu_seconds_per_1k_verified, None);
+    assert_eq!(
+        view.view4_compute_density.ram_gb_seconds_per_1k_verified,
+        None
+    );
+    assert!(
+        view.external_service_charges
+            .usd_per_1k_verified
+            .as_usd()
+            .is_none()
+    );
     assert!(
         view.view3_dedicated_host
             .usd_per_1k_verified

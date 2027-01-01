@@ -1166,6 +1166,18 @@ struct FixedRateTotals {
     invalidation: InvalidationState,
 }
 
+/// Evaluate each assignment once, retaining the first invalidation and
+/// distinguishing an unavailable observation from a measured zero.
+fn observed_delivery(row: &Layer3TrialRecord, invalidation: &mut InvalidationState) -> Option<u64> {
+    match row.delivered_results() {
+        Ok(count) => Some(count),
+        Err(cause) => {
+            *invalidation = invalidation.combine(&cause);
+            None
+        }
+    }
+}
+
 fn fixed_rate_totals(
     trials: &[Layer3TrialRecord],
     dispatch_verified: u64,
@@ -1181,10 +1193,8 @@ fn fixed_rate_totals(
             let window = windows.entry(rec.key.block).or_insert(0.0_f64);
             *window = (*window).max(rec.window_ms);
             totals.trial_count += 1;
-            totals.invalidation = totals.invalidation.combine(&rec.delivery_invalidation());
-            if rec.is_verified_delivery() {
-                totals.verified_results =
-                    totals.verified_results.saturating_add(rec.verified_results);
+            if let Some(count) = observed_delivery(rec, &mut totals.invalidation) {
+                totals.verified_results = totals.verified_results.saturating_add(count);
             }
             totals.resources.record_trial(rec);
         }
@@ -1317,7 +1327,7 @@ pub fn evaluate_fixed_rate_work(
 
 /// The delivery oracle can pass under an incompatible profile. Replay still
 /// requires the job's process and site observations, including every resource.
-fn descriptive_browser_results(row: &Layer3TrialRecord) -> Option<u64> {
+fn descriptive_browser_results(row: &Layer3TrialRecord, verified: u64) -> Option<u64> {
     use crate::witness::browser::{known_profile_difference, verify_browser_lifetime};
     use crate::witness::traffic::confirms_job;
 
@@ -1332,14 +1342,13 @@ fn descriptive_browser_results(row: &Layer3TrialRecord) -> Option<u64> {
         && !row.witness_eligibility.is_eligible()
         && row.verified_results == 0
         && known_profile_difference(&row.key.arm, &row.family, &life.sandbox);
-    let matched = row.is_verified_delivery() && row.verified_results == size;
+    let matched = verified == size;
     ((matched || incompatible)
         && row.oracle_ok
         && !row.timed_out
         && row.failed_reason.is_none()
         && row.false_success_count == 0
         && row.surviving_children == 0
-        && row.delivery_invalidation().is_valid()
         && !row.has_action_witness_failure()
         && job.adapter_reported_success == Some(true)
         && job.adapter_reported_browser_launch == Some(true)
@@ -1415,17 +1424,17 @@ impl<'a> CellBlockRollup<'a> {
             let mut delivered = true;
 
             for &rec in block_recs {
-                out.invalidation = out.invalidation.combine(&rec.delivery_invalidation());
+                let credit = observed_delivery(rec, &mut out.invalidation);
                 if rec.window_ms.is_finite() && rec.window_ms > block_window_ms {
                     block_window_ms = rec.window_ms;
                 }
-                if rec.is_verified_delivery() {
-                    block_verified = block_verified.saturating_add(rec.verified_results);
+                if let Some(count) = credit.filter(|&count| count > 0) {
+                    block_verified = block_verified.saturating_add(count);
                 } else {
                     block_failed = true;
                 }
                 if let Some(summary) = &mut out.descriptive_delivery {
-                    if let Some(pages) = descriptive_browser_results(rec) {
+                    if let Some(pages) = credit.and_then(|n| descriptive_browser_results(rec, n)) {
                         summary.delivered_results = summary.delivered_results.saturating_add(pages);
                     } else {
                         delivered = false;

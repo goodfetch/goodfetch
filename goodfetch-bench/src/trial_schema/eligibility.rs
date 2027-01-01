@@ -2,7 +2,7 @@
 
 use super::{InvalidationState, Layer3TrialRecord};
 use crate::competitor::LifecycleKind;
-use crate::types::TrialWorkload;
+use crate::types::{EXECUTABLE_PAGE_CACHE, PageCacheMode, TrialWorkload, is_known_scenario};
 
 impl Layer3TrialRecord {
     /// An isolated diagnostic oracle failure stays on its own row. Host and
@@ -146,9 +146,69 @@ impl Layer3TrialRecord {
         })
     }
 
+    /// The schedule survives a missing job. Components and independent
+    /// open-loop observations can have a measured window without an adapter.
+    fn scheduled_adapter(&self) -> bool {
+        is_known_scenario(&self.family)
+            && (self.is_descriptive()
+                || (self.open_loop.is_none()
+                    && self.key.task == "primary"
+                    && self.key.settings_profile.as_deref()
+                        == Some(self.key.guarantee_axis.label())))
+    }
+
+    /// Bind observed inputs to the assigned task. A descriptive cold job
+    /// needs executable evidence only if the plan assigned that control.
+    pub(crate) fn recorded_workload(&self) -> Result<&TrialWorkload, String> {
+        let attempt = &self.key.attempt_id;
+        let proof = self
+            .provenance
+            .as_ref()
+            .ok_or_else(|| format!("trial {attempt} lacks provenance"))?;
+        let job = super::checked_warmups(proof.workload.as_ref())
+            .map_err(|detail| format!("trial {attempt} {detail}"))?;
+        let size = self
+            .key
+            .workload_size
+            .ok_or_else(|| format!("trial {attempt} lacks a workload size"))?;
+        let digest = job.inputs.comparison_digest(
+            &self.family,
+            size,
+            self.key.concurrency,
+            self.network_profile,
+            self.lifecycle,
+            self.key.guarantee_axis,
+        );
+        if digest != self.key.workload_digest {
+            return Err(format!(
+                "trial {attempt} workload differs from its pairing digest"
+            ));
+        }
+        if self.lifecycle == LifecycleKind::Cold && job.inputs.warmup_iterations != 0 {
+            return Err(format!("trial {attempt} assigns warmups to a cold job"));
+        }
+        if let Some(control) = job.inputs.controls.get(EXECUTABLE_PAGE_CACHE)
+            && (self.family != "raw"
+                || self.lifecycle != LifecycleKind::Cold
+                || control.as_str() != Some(PageCacheMode::Cold.label())
+                || !proof.verified_cold_executable_cache())
+        {
+            return Err(format!(
+                "trial {attempt} has invalid executable cache evidence"
+            ));
+        }
+        Ok(job)
+    }
+
     pub(crate) fn delivery_invalidation(&self) -> InvalidationState {
-        self.invalidation
-            .with_preparation(self.provenance.as_ref().and_then(|p| p.workload.as_ref()))
+        let job = self.provenance.as_ref().and_then(|p| p.workload.as_ref());
+        if self.invalidation.is_valid()
+            && (job.is_some() || self.scheduled_adapter())
+            && let Err(reason) = self.recorded_workload()
+        {
+            return InvalidationState::InvalidatedOracle { reason };
+        }
+        self.invalidation.clone()
     }
 
     /// Returns `true` when this trial passed preparation, correctness, witness, and teardown
@@ -156,8 +216,17 @@ impl Layer3TrialRecord {
     /// the verified delivery divisor (`#4789`).
     #[must_use]
     pub fn is_verified_delivery(&self) -> bool {
-        !self.timed_out
-            && self.delivery_invalidation().is_valid()
+        self.delivered_results().is_ok_and(|count| count > 0)
+    }
+
+    /// A measured failure has zero credit. A preparation or host failure
+    /// invalidates the window even when other attempts delivered results.
+    pub(crate) fn delivered_results(&self) -> Result<u64, InvalidationState> {
+        let state = self.delivery_invalidation();
+        if !state.is_valid() {
+            return Err(state);
+        }
+        if !self.timed_out
             && self.same_work_ok
             && self.oracle_ok
             && self.witness_eligibility.is_eligible()
@@ -165,7 +234,11 @@ impl Layer3TrialRecord {
             && self.failed_reason.is_none()
             && self.false_success_count == 0
             && self.surviving_children == 0
-            && self.verified_results > 0
+        {
+            Ok(self.verified_results)
+        } else {
+            Ok(0)
+        }
     }
 
     /// Returns `true` when the trial failed, timed out, violated `same_work`,

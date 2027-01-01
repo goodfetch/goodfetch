@@ -177,9 +177,14 @@ pairs prevent confirmation.
 - The compared unit is an end-to-end job. Cold jobs include process startup.
   A warm driver may recreate the engine or browser on each job. Browser
   comparisons require compatible boundaries and process start identities.
-  An interrupted warm session stops the campaign. If any attempts were recorded,
-  `compare` writes them to an invalidated `.partial.ndjson` file beside the
-  ledger or, without a ledger, beside the report. Ordinary failed results count
+  An interrupted warm session or a cleanup failure stops the campaign.
+  `compare` saves measured attempts in an invalidated `.partial.ndjson` file
+  beside the ledger or, without a ledger, beside the report. If teardown
+  fails after dispatch, the file includes that attempt, any response, site
+  traffic and resource usage. It earns no delivery credit. A discarded
+  warmup never creates a measured attempt. `validate` keeps the checked
+  jobs, reports `teardown_error` and stops before the next dispatch.
+  Ordinary failed results count
   against completion and consume their measured windows. A cold timeout
   without output, launch or site traffic earns zero delivery credit and
   counts as a missed block. HTTP requires a complete, empty site log.

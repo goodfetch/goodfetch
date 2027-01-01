@@ -5,7 +5,14 @@ use crate::competitor::LifecycleKind;
 use crate::schema::MicroError;
 
 impl ValidateScenarioReport {
-    pub(super) fn fail_warm_session(&mut self, reason: String) {
+    pub(super) fn fail_teardown(&mut self, reason: String) {
+        self.functional_smoke_ok = false;
+        self.passed = false;
+        self.teardown_error = Some(reason.clone());
+        self.violations.push(reason);
+    }
+
+    fn fail_warm_session(&mut self, reason: String) {
         self.guarantees_ok = false;
         self.same_work_ok = false;
         self.functional_smoke_ok = false;
@@ -22,7 +29,7 @@ pub(super) fn check_jobs(
     let mut report = run(&format!("validate-{scenario}-warm-1"))?;
     // Access checks have their own task budget. Workload validation must
     // also verify the next job in the same process, after a site reset.
-    if scenario == "w8-antibot" || report.jobs_checked == 0 {
+    if scenario == "w8-antibot" || report.jobs_checked == 0 || report.teardown_error.is_some() {
         return Ok(report);
     }
     // A missing or malformed reply closes the warm session. A complete
@@ -40,6 +47,7 @@ pub(super) fn check_jobs(
     let next = run(&format!("validate-{scenario}-warm-2"))?;
     report.jobs_checked += next.jobs_checked;
     report.jobs.extend(next.jobs);
+    report.teardown_error = next.teardown_error;
     if next.jobs_checked > 0 {
         report.adapter_pages = report.adapter_pages.min(next.adapter_pages);
         report.observed_pages = report.observed_pages.min(next.observed_pages);

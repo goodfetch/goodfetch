@@ -50,6 +50,26 @@ pub(crate) fn skip_or_fail_missing_tool(context: &str, detail: &str) {
     }
 }
 
+/// A privileged or non-POSIX runner may bypass ordinary directory modes.
+#[cfg(target_os = "linux")]
+pub(crate) fn can_lock_trial_directory() -> bool {
+    use goodfetch_test_support::ReadOnlyBrowserCache;
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("Preferences");
+    std::fs::write(&file, "{}").unwrap();
+    let _locked = ReadOnlyBrowserCache::new(dir.path()).unwrap();
+    match std::fs::remove_file(file) {
+        Ok(()) => {
+            skip_or_fail_missing_tool("profile cleanup", "directory permissions are bypassed");
+            false
+        }
+        Err(error) => {
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+            true
+        }
+    }
+}
+
 pub(crate) fn bench_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_goodfetch-bench"))
 }

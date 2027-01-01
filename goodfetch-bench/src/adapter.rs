@@ -276,6 +276,15 @@ pub enum AdapterError {
     /// Warm NDJSON protocol handshake or framing violation.
     #[error("warm protocol error for `{competitor}`: {detail}")]
     Protocol { competitor: String, detail: String },
+    /// A measured job ended with a cleanup failure. Its result cannot earn credit.
+    #[error("adapter teardown failed after measurement: {source}")]
+    Teardown {
+        /// Measured usage, termination and any reply from the dispatched job.
+        execution: Box<AdapterTrialExecution>,
+        /// Failure while joining workers or disposing of the profile.
+        #[source]
+        source: Box<AdapterError>,
+    },
     /// I/O error preparing spec files or pipes.
     #[error("{context}: {source}")]
     Io {
@@ -290,6 +299,53 @@ pub enum AdapterError {
         #[source]
         source: serde_json::Error,
     },
+}
+
+/// A dispatched job may have usable evidence even when its driver could not
+/// shut down cleanly. The caller must record the job and abort further work.
+pub(crate) struct MeasuredTrial {
+    pub execution: AdapterTrialExecution,
+    pub teardown_error: Option<String>,
+}
+
+impl MeasuredTrial {
+    pub(crate) fn retain(
+        trial: Result<AdapterTrialExecution, AdapterError>,
+    ) -> Result<Self, AdapterError> {
+        match trial {
+            Ok(execution) => Ok(Self {
+                execution,
+                teardown_error: None,
+            }),
+            Err(AdapterError::Teardown { execution, source }) => Ok(Self {
+                execution: *execution,
+                teardown_error: Some(source.to_string()),
+            }),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+impl AdapterTrialExecution {
+    fn finish(
+        mut self,
+        container: bool,
+        cleanup: Result<(), AdapterError>,
+    ) -> Result<(Self, Option<ContainerPodEvidence>), AdapterError> {
+        let pod = self.output.as_ref().and_then(|o| o.container_pod.clone());
+        self.usage = match &pod {
+            Some(evidence) => merge_pod_evidence_into_usage(self.usage, evidence),
+            None if container => mark_unobserved_pod_usage(self.usage),
+            None => self.usage,
+        };
+        match cleanup {
+            Ok(()) => Ok((self, pod)),
+            Err(source) => Err(AdapterError::Teardown {
+                execution: Box::new(self),
+                source: Box::new(source),
+            }),
+        }
+    }
 }
 
 /// Runs `competitor.manifest.build_cmd` for the active OS if non-empty.
@@ -461,7 +517,8 @@ fn diagnostic_tail(mut pipe: impl std::io::Read) -> std::io::Result<String> {
 /// # Errors
 ///
 /// Returns [`AdapterError`] if staging files, resolving the executable, or invoking
-/// `HostBackend::run_workload` fails.
+/// `HostBackend::run_workload` fails. [`AdapterError::Teardown`] retains a measured
+/// job when its scratch directory could not be removed.
 pub fn run_cold_trial(
     backend: &dyn HostBackend,
     competitor: &LoadedCompetitor,
@@ -490,7 +547,8 @@ pub fn run_cold_trial(
 /// # Errors
 ///
 /// Returns [`AdapterError`] if staging files, resolving the executable, or invoking
-/// `HostBackend::run_workload` fails.
+/// `HostBackend::run_workload` fails. [`AdapterError::Teardown`] retains a measured
+/// job when its scratch directory could not be removed.
 pub fn run_cold_trial_with_pod_evidence(
     backend: &dyn HostBackend,
     competitor: &LoadedCompetitor,
@@ -534,28 +592,22 @@ pub fn run_cold_trial_with_pod_evidence(
 
     let run = backend.run_workload(&cmd_spec)?;
 
-    let (output, pod_evidence, diagnostic) = if out_path.is_file() {
+    let (output, diagnostic) = if out_path.is_file() {
         match std::fs::read_to_string(&out_path) {
             Ok(raw) => match serde_json::from_str::<AdapterTrialOutput>(&raw) {
-                Ok(parsed) => {
-                    let pod_ev = parsed.container_pod.clone();
-                    (Some(parsed), pod_ev, None)
-                }
+                Ok(parsed) => (Some(parsed), None),
                 Err(err) => (
-                    None,
                     None,
                     Some(format!("invalid JSON in cold adapter output: {err}")),
                 ),
             },
             Err(err) => (
                 None,
-                None,
                 Some(format!("failed reading cold output file: {err}")),
             ),
         }
     } else {
         (
-            None,
             None,
             Some(format!(
                 "cold adapter did not write `--out` file (termination={:?})",
@@ -564,25 +616,19 @@ pub fn run_cold_trial_with_pod_evidence(
         )
     };
 
-    remove_trial_directory(scratch)?;
-    let usage = match &pod_evidence {
-        Some(pod_ev) => merge_pod_evidence_into_usage(run.usage, pod_ev),
-        None if competitor.manifest.container.is_some() => mark_unobserved_pod_usage(run.usage),
-        None => run.usage,
-    };
-
-    Ok((
-        AdapterTrialExecution {
-            lifecycle: LifecycleKind::Cold,
-            launch_unix_micros: run.launch_unix_micros,
-            termination: run.termination,
-            usage,
-            surviving_children: run.surviving_children,
-            output,
-            diagnostic,
-        },
-        pod_evidence,
-    ))
+    AdapterTrialExecution {
+        lifecycle: LifecycleKind::Cold,
+        launch_unix_micros: run.launch_unix_micros,
+        termination: run.termination,
+        usage: run.usage,
+        surviving_children: run.surviving_children,
+        output,
+        diagnostic,
+    }
+    .finish(
+        competitor.manifest.container.is_some(),
+        remove_trial_directory(scratch),
+    )
 }
 
 /// Persistent symmetric `warm` NDJSON session (`run_cmd --warm`) with OS-native
@@ -730,7 +776,8 @@ impl WarmAdapterSession {
     /// # Errors
     ///
     /// Returns [`AdapterError`] for a closed session, an invalid request or
-    /// a failed pipe worker.
+    /// a failed pipe worker. [`AdapterError::Teardown`] retains a measured job
+    /// if cleanup after an interrupted command failed.
     pub fn run_trial(
         &mut self,
         backend: &dyn HostBackend,
@@ -748,22 +795,9 @@ impl WarmAdapterSession {
     /// # Errors
     ///
     /// Returns [`AdapterError`] for a closed session, an invalid request or
-    /// a failed pipe worker.
+    /// a failed pipe worker. [`AdapterError::Teardown`] retains a measured job
+    /// if cleanup after an interrupted command failed.
     pub fn run_trial_with_pod_evidence(
-        &mut self,
-        backend: &dyn HostBackend,
-        attempt_id: &str,
-        spec: &AdapterTrialSpec,
-    ) -> Result<(AdapterTrialExecution, Option<ContainerPodEvidence>), AdapterError> {
-        let (mut execution, evidence) = self.run_warm_command(backend, attempt_id, spec)?;
-        // Include timeout, broken pipe, malformed replies and adapter-reported failures.
-        if self.is_container_scaffold && evidence.is_none() {
-            execution.usage = mark_unobserved_pod_usage(execution.usage);
-        }
-        Ok((execution, evidence))
-    }
-
-    fn run_warm_command(
         &mut self,
         backend: &dyn HostBackend,
         attempt_id: &str,
@@ -812,7 +846,10 @@ impl WarmAdapterSession {
                     self.containment
                         .finish_trial(self.root_pid, sampler, elapsed.as_secs_f64());
                 match decode_warm_done_line(attempt_id, &line) {
-                    Ok(output) => return Ok(warm_delivery(output, usage)),
+                    Ok(output) => {
+                        return warm_delivery(output, usage)
+                            .finish(self.is_container_scaffold, Ok(()));
+                    }
                     Err(detail) => (usage, RunTermination::Exited { code: Some(1) }, detail),
                 }
             }
@@ -834,7 +871,7 @@ impl WarmAdapterSession {
         };
         // A missing or invalid reply ends the protocol. A well-formed negative
         // delivery above still leaves the adapter available for its next job.
-        let surviving_children = self.force_kill_recording(Some(backend))?;
+        let (surviving_children, cleanup) = self.force_kill_recording(Some(backend));
         let execution = AdapterTrialExecution {
             lifecycle: LifecycleKind::Warm,
             launch_unix_micros: None,
@@ -844,7 +881,7 @@ impl WarmAdapterSession {
             output: None,
             diagnostic: Some(self.append_stderr_tail(detail)),
         };
-        Ok((execution, None))
+        execution.finish(self.is_container_scaffold, cleanup)
     }
 
     /// Gracefully closes the warm session (`quit` message), detects any leaked
@@ -924,11 +961,10 @@ impl WarmAdapterSession {
 
     fn finish_driver(&mut self) -> Result<(), AdapterError> {
         self.closed = true;
-        self.stderr_tail = self.pipes.join()?;
-        if let Some(scratch) = self.scratch.take() {
-            remove_trial_directory(scratch)?;
-        }
-        Ok(())
+        let pipes = self.pipes.join();
+        let cleanup = self.scratch.take().map_or(Ok(()), remove_trial_directory);
+        self.stderr_tail = pipes?;
+        cleanup
     }
 
     fn protocol_error(&self, detail: String) -> AdapterError {
@@ -943,15 +979,16 @@ impl WarmAdapterSession {
     }
 
     fn force_kill(&mut self) -> Result<u32, AdapterError> {
-        self.force_kill_recording(None)
+        let (survivors, cleanup) = self.force_kill_recording(None);
+        cleanup.map(|()| survivors)
     }
 
     fn force_kill_recording(
         &mut self,
         backend: Option<&dyn HostBackend>,
-    ) -> Result<u32, AdapterError> {
+    ) -> (u32, Result<(), AdapterError>) {
         if self.closed {
-            return Ok(0);
+            return (0, Ok(()));
         }
         self.channel.take();
         self.containment.record_live_pids(self.root_pid);
@@ -969,8 +1006,7 @@ impl WarmAdapterSession {
         }
         #[cfg(not(target_os = "linux"))]
         let _ = backend;
-        self.finish_driver()?;
-        Ok(survivors)
+        (survivors, self.finish_driver())
     }
 }
 
@@ -1089,16 +1125,8 @@ fn decode_warm_done_line(attempt_id: &str, raw_line: &str) -> Result<AdapterTria
     }
 }
 
-fn warm_delivery(
-    output: AdapterTrialOutput,
-    usage: ProcessTreeUsage,
-) -> (AdapterTrialExecution, Option<ContainerPodEvidence>) {
-    let pod_evidence = output.container_pod.clone();
-    let usage = match &pod_evidence {
-        Some(pod) => merge_pod_evidence_into_usage(usage, pod),
-        None => usage,
-    };
-    let execution = AdapterTrialExecution {
+fn warm_delivery(output: AdapterTrialOutput, usage: ProcessTreeUsage) -> AdapterTrialExecution {
+    AdapterTrialExecution {
         lifecycle: LifecycleKind::Warm,
         launch_unix_micros: None,
         termination: RunTermination::Exited { code: Some(0) },
@@ -1106,8 +1134,7 @@ fn warm_delivery(
         surviving_children: 0,
         output: Some(output),
         diagnostic: None,
-    };
-    (execution, pod_evidence)
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

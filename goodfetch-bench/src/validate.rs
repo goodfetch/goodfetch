@@ -29,8 +29,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::adapter::{
-    AdapterTrialExecution, AdapterTrialSpec, WarmAdapterSession, build_competitor,
-    run_cold_trial_with_pod_evidence,
+    AdapterTrialExecution, AdapterTrialSpec, MeasuredTrial, WarmAdapterSession, build_competitor,
+    run_cold_trial,
 };
 use crate::backend::HostBackend;
 use crate::chrome::{
@@ -48,8 +48,7 @@ use crate::competitor::{
     default_workspace_root, load_competitor_dir, resolve_competitor,
 };
 use crate::container_pod::{
-    BENCH_POD_RUN_ENV, BENCH_POD_RUN_LABEL, ContainerPodEvidence, ContainerRunLabelGuard,
-    validate_container_pod_evidence,
+    BENCH_POD_RUN_ENV, BENCH_POD_RUN_LABEL, ContainerRunLabelGuard, validate_container_pod_evidence,
 };
 use crate::proving_ground::{ProvingGroundHandle, ProvingGroundLaunchOptions};
 use crate::schema::MicroError;
@@ -366,6 +365,9 @@ pub struct ValidateScenarioReport {
     pub oracle_ok: bool,
     /// Whether all declared behavioral guarantees passed.
     pub guarantees_ok: bool,
+    /// Driver teardown failed after at least one dispatch. No further work was scheduled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub teardown_error: Option<String>,
     /// Surviving child process count after teardown (`0` required).
     pub surviving_children: u32,
     /// Smallest delivered page count across the checked jobs.
@@ -483,18 +485,21 @@ pub fn validate_competitor_with_backend(
     for mut profile in profiles {
         let guard = inject_container_run_label(&competitor, &mut profile, pg.address().port())
             .map(ContainerRunLabelGuard::new);
-        for &lifecycle in &competitor.manifest.lifecycles {
+        let mut stop = false;
+        'lifecycles: for &lifecycle in &competitor.manifest.lifecycles {
             for (scenario, cap) in &supported_scenarios {
-                scenario_reports.push(site.check(
-                    &profile,
-                    scenario,
-                    cap,
-                    lifecycle,
-                    &mut violations,
-                )?);
+                let report = site.check(&profile, scenario, cap, lifecycle, &mut violations)?;
+                stop = report.teardown_error.is_some();
+                scenario_reports.push(report);
+                if stop {
+                    break 'lifecycles;
+                }
             }
         }
         verify_no_surviving_containers(guard, &mut violations);
+        if stop {
+            break;
+        }
     }
 
     let passed = violations.is_empty()
@@ -592,17 +597,16 @@ fn verify_no_surviving_containers(
 
 fn check_container_pod_contract(
     competitor: &LoadedCompetitor,
-    pod_evidence: Option<&ContainerPodEvidence>,
     exec: &AdapterTrialExecution,
     report: &mut ValidateScenarioReport,
 ) {
     let Some(container_manifest) = &competitor.manifest.container else {
         return;
     };
-    if exec.output.is_none() {
+    let Some(output) = &exec.output else {
         return;
-    }
-    match pod_evidence {
+    };
+    match &output.container_pod {
         None => {
             report.violations.push(
                 "container scaffold trial did not emit `container_pod` telemetry and completeness evidence"
@@ -705,29 +709,29 @@ impl ValidationSite<'_> {
         let profile = self.competitor.scenario_profile(profile, scenario);
         let spec =
             build_validation_spec(self.req, self.competitor, scenario, self.pg, self.chrome)?;
-        let evaluate = |arm: SmokeArm<'_>,
-                        exec: &AdapterTrialExecution,
-                        obs: &Value,
-                        pod: Option<&ContainerPodEvidence>| {
+        let evaluate = |arm: SmokeArm<'_>, trial: MeasuredTrial, obs: &Value| {
+            let exec = &trial.execution;
             let mut report = evaluate_smoke_trial(arm, scenario, cap, &spec, exec, obs, self.pg);
-            check_container_pod_contract(self.competitor, pod, exec, &mut report);
+            check_container_pod_contract(self.competitor, exec, &mut report);
+            if let Some(error) = trial.teardown_error {
+                report.fail_teardown(error);
+            }
             report
         };
         if lifecycle == LifecycleKind::Cold {
             self.pg.reset_observations()?;
-            return Ok(
-                match run_cold_trial_with_pod_evidence(
-                    self.backend,
-                    self.competitor,
-                    &profile,
-                    &spec,
-                    PageCacheMode::Unchanged,
-                    &[],
-                ) {
-                    Ok((exec, pod)) => evaluate(arm, &exec, &self.pg.observations()?, pod.as_ref()),
-                    Err(err) => arm.failure(scenario, lifecycle, err.to_string()),
-                },
+            let result = run_cold_trial(
+                self.backend,
+                self.competitor,
+                &profile,
+                &spec,
+                PageCacheMode::Unchanged,
+                &[],
             );
+            return Ok(match MeasuredTrial::retain(result) {
+                Ok(trial) => evaluate(arm, trial, &self.pg.observations()?),
+                Err(err) => arm.failure(scenario, lifecycle, err.to_string()),
+            });
         }
 
         let mut session = match WarmAdapterSession::start(
@@ -748,17 +752,17 @@ impl ValidationSite<'_> {
         let result = warm::check_jobs(arm.name, scenario, |attempt| {
             self.pg.reset_observations()?;
             let began = clock.now().into_std();
-            let (exec, pod) =
-                match session.run_trial_with_pod_evidence(self.backend, attempt, &spec) {
-                    Ok(pair) => pair,
-                    Err(err) => return Ok(arm.failure(scenario, lifecycle, err.to_string())),
-                };
+            let result = session.run_trial(self.backend, attempt, &spec);
+            let measured = match MeasuredTrial::retain(result) {
+                Ok(trial) => trial,
+                Err(err) => return Ok(arm.failure(scenario, lifecycle, err.to_string())),
+            };
             let obs = self.pg.observations()?;
             let trial = SmokeArm {
                 prior: cache.as_ref().map(|cache| (cache, began)),
                 ..arm
             };
-            let report = evaluate(trial, &exec, &obs, pod.as_ref());
+            let report = evaluate(trial, measured, &obs);
             if report.passed
                 && let Some(cache) = &mut cache
             {
@@ -770,7 +774,9 @@ impl ValidationSite<'_> {
             Ok(survivors) => survivors,
             Err(error) => {
                 let mut report = result?;
-                report.fail_warm_session(error.to_string());
+                report.fail_teardown(error.to_string());
+                report.same_work_ok = false;
+                report.guarantees_ok = false;
                 report.oracle_ok = false;
                 return Ok(report);
             }
@@ -1355,6 +1361,7 @@ fn evaluate_smoke_trial_with_answers_and_w8(
         same_work_ok,
         oracle_ok,
         guarantees_ok,
+        teardown_error: None,
         surviving_children: exec.surviving_children,
         adapter_pages,
         observed_pages,
@@ -2118,6 +2125,7 @@ impl SmokeArm<'_> {
             same_work_ok: false,
             oracle_ok: false,
             guarantees_ok: false,
+            teardown_error: None,
             surviving_children: 0,
             adapter_pages: 0,
             observed_pages: 0,

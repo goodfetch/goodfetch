@@ -37,7 +37,8 @@ use goodfetch_protocol::connection::ProductVersion;
 use serde::{Deserialize, Serialize};
 
 use crate::adapter::{
-    AdapterTrialExecution, AdapterTrialSpec, WarmAdapterSession, build_competitor, run_cold_trial,
+    AdapterTrialExecution, AdapterTrialSpec, MeasuredTrial, WarmAdapterSession, build_competitor,
+    run_cold_trial,
 };
 use crate::backend::HostBackend;
 use crate::chrome::{
@@ -1520,7 +1521,10 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                     let warmup_attempt_id =
                         row.attempt_id(&trial_order.suffix(&format!("warmup{warmup_idx}")));
                     let began = Instant::now();
-                    let discarded = execute_trial_symmetric(
+                    let MeasuredTrial {
+                        execution: discarded,
+                        teardown_error,
+                    } = execute_trial_symmetric(
                         backend,
                         row,
                         &row.profile,
@@ -1532,7 +1536,8 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                     .map_err(|detail| {
                         interrupted_session(req, &mut new_records, &warmup_attempt_id, detail)
                     })?;
-                    if let Some(detail) = broken_warm_session(&discarded) {
+                    if let Some(detail) = interruption_reason(&discarded, teardown_error.as_deref())
+                    {
                         return Err(interrupted_session(
                             req,
                             &mut new_records,
@@ -1626,7 +1631,10 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                     None
                 };
                 let began = Instant::now();
-                let exec = execute_trial_symmetric(
+                let MeasuredTrial {
+                    execution: exec,
+                    teardown_error,
+                } = execute_trial_symmetric(
                     backend,
                     row,
                     &effective_profile,
@@ -1672,6 +1680,7 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                     spec,
                     &exec,
                     TrialEvidence {
+                        teardown_error: teardown_error.as_deref(),
                         observations: obs.as_ref(),
                         extraction_answers: extraction_answers.as_ref(),
                         w8_oracle_answers: w8_oracle_answers.as_ref(),
@@ -1707,7 +1716,7 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                     );
                 }
                 new_records.push(record);
-                if let Some(detail) = broken_warm_session(&exec) {
+                if let Some(detail) = interruption_reason(&exec, teardown_error.as_deref()) {
                     return Err(interrupted_session(
                         req,
                         &mut new_records,
@@ -2065,8 +2074,8 @@ fn execute_trial_symmetric(
     pinned_cores: &[u32],
     warm_sessions: &mut BTreeMap<String, WarmAdapterSession>,
     attempt_id: &str,
-) -> Result<AdapterTrialExecution, String> {
-    match lifecycle {
+) -> Result<MeasuredTrial, String> {
+    let trial = match lifecycle {
         LifecycleKind::Cold => run_cold_trial(
             backend,
             row.comp,
@@ -2084,21 +2093,26 @@ fn execute_trial_symmetric(
                 .ok_or_else(|| format!("no live warm session for {key}"))?
                 .run_trial(backend, attempt_id, &row.spec)
         }
-    }
-    .map_err(|error| error.to_string())
+    };
+    MeasuredTrial::retain(trial).map_err(|error| error.to_string())
 }
 
 // A well-formed negative product result is a real observation. A missing
 // response or a killed process cannot execute any later warm samples.
-fn broken_warm_session(exec: &AdapterTrialExecution) -> Option<String> {
-    (exec.lifecycle == LifecycleKind::Warm
+// Failed teardown also stops the campaign after preserving the current job.
+fn interruption_reason(exec: &AdapterTrialExecution, teardown: Option<&str>) -> Option<String> {
+    let mut reason = (exec.lifecycle == LifecycleKind::Warm
         && (exec.output.is_none()
             || !matches!(exec.termination, RunTermination::Exited { code: Some(0) })))
     .then(|| {
         exec.diagnostic
             .clone()
             .unwrap_or_else(|| format!("warm session ended: {:?}", exec.termination))
-    })
+    });
+    if let Some(error) = teardown {
+        append_failed_reason(&mut reason, error);
+    }
+    reason
 }
 
 fn interrupted_session(
@@ -2430,6 +2444,7 @@ struct ScenarioWitnessResults {
 
 #[derive(Clone, Copy, Default)]
 struct TrialEvidence<'a> {
+    teardown_error: Option<&'a str>,
     verified_warmups: u32,
     observations: Option<&'a serde_json::Value>,
     extraction_answers: Option<&'a goodfetch_test_support::ArticleAnswers>,
@@ -2804,6 +2819,10 @@ fn build_trial_record_with_allocator(
     let mut same_work_ok = w.same_work_ok;
     let mut oracle_ok = w.oracle_ok;
     let mut failed_reason = resolve_trial_failed_reason(exec, w.verification_err);
+    if let Some(error) = evidence.teardown_error {
+        verified_results = 0;
+        append_failed_reason(&mut failed_reason, error);
+    }
     let surviving_children = exec.surviving_children.saturating_add(container_survivors);
     if !container_violations.is_empty() {
         verified_results = 0;

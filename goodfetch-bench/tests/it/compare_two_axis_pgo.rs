@@ -1716,8 +1716,17 @@ exit /b 0\r\n";
     }
 }
 
-struct ExtractionCompareMockBackend {
-    mode: &'static str,
+#[cfg(target_os = "linux")]
+type LockedScratch = (
+    goodfetch_test_support::ReadOnlyBrowserCache,
+    std::path::PathBuf,
+);
+
+enum ExtractionCompareMockBackend {
+    TitleOnly,
+    FullBody,
+    #[cfg(target_os = "linux")]
+    WithReadOnlyScratch(std::sync::Mutex<Vec<LockedScratch>>),
 }
 
 impl goodfetch_bench::HostBackend for ExtractionCompareMockBackend {
@@ -1864,7 +1873,7 @@ impl goodfetch_bench::HostBackend for ExtractionCompareMockBackend {
                     .split_whitespace()
                     .collect::<Vec<_>>()
                     .join(" ");
-                let main_text = if self.mode == "title-only" {
+                let main_text = if matches!(self, Self::TitleOnly) {
                     title.clone()
                 } else {
                     // This fixture represents a site-specific article recipe.
@@ -1916,6 +1925,13 @@ impl goodfetch_bench::HostBackend for ExtractionCompareMockBackend {
             serde_json::to_vec(&payload).expect("encode output"),
         )
         .expect("write adapter output");
+
+        #[cfg(target_os = "linux")]
+        if let Self::WithReadOnlyScratch(profiles) = self {
+            let scratch = std::path::Path::new(out_path).parent().unwrap();
+            let guard = goodfetch_test_support::ReadOnlyBrowserCache::new(scratch).unwrap();
+            profiles.lock().unwrap().push((guard, scratch.to_owned()));
+        }
 
         Ok(goodfetch_bench::types::WorkloadRun {
             launch_unix_micros: None,
@@ -2041,6 +2057,69 @@ fn make_stub_compare_request(
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_cold_cleanup_preserves_the_first_attempt_in_the_partial_ledger() {
+    use goodfetch_bench::MicroError;
+    use goodfetch_bench::compare::run_competitive_campaign_with_backend;
+    use goodfetch_bench::trial_schema::parse_ndjson;
+
+    if !crate::can_lock_trial_directory() {
+        return;
+    }
+    let tmp = tempfile::TempDir::new().unwrap();
+    let registry = tmp.path().join("registry");
+    write_scenario_stub_competitor(&registry, "stub-extractor", &["extraction"]);
+    let req = make_stub_compare_request(
+        &registry,
+        tmp.path(),
+        vec!["stub-extractor".to_owned()],
+        vec!["extraction".to_owned()],
+        Some("attempts.ndjson"),
+        "attempts.lock",
+    );
+    let backend = ExtractionCompareMockBackend::WithReadOnlyScratch(std::sync::Mutex::default());
+
+    let result = run_competitive_campaign_with_backend(&req, &backend);
+
+    let ExtractionCompareMockBackend::WithReadOnlyScratch(profiles) = backend else {
+        unreachable!()
+    };
+    let profiles = profiles.into_inner().unwrap();
+    let dispatched = profiles.len();
+    for (guard, scratch) in profiles {
+        drop(guard);
+        std::fs::remove_dir_all(scratch).unwrap();
+    }
+    assert!(matches!(result, Err(MicroError::WorkerFailed { .. })));
+    assert_eq!(dispatched, 1);
+    let out = req.ndjson_out.unwrap();
+    assert!(!out.exists());
+    let partial = std::fs::read_to_string(out.with_extension("partial.ndjson")).unwrap();
+    let rows = parse_ndjson(&partial).unwrap();
+    let [failed] = rows.as_slice() else {
+        panic!("expected only the first dispatched job")
+    };
+    assert!(!failed.invalidation.is_valid());
+    assert!(failed.failed_reason.is_some());
+    assert_eq!(failed.verified_results, 0);
+    assert_eq!(failed.usage.processes_observed, 1);
+    assert_eq!(
+        failed.usage.peak_memory_bytes,
+        Metric::Measured(8 * 1024 * 1024)
+    );
+    let job = failed
+        .provenance
+        .as_ref()
+        .unwrap()
+        .workload
+        .as_ref()
+        .unwrap();
+    assert_eq!(job.adapter_reported_success, Some(true));
+    assert_eq!(job.adapter_reported_browser_launch, Some(false));
+    assert_eq!(job.traffic.as_ref().unwrap().case_requests, 2);
+}
+
 #[test]
 fn compare_extraction_oracle_rejects_title_only_and_accepts_full_body_against_proving_ground() {
     use goodfetch_bench::compare::run_competitive_campaign_with_backend;
@@ -2060,11 +2139,9 @@ fn compare_extraction_oracle_rejects_title_only_and_accepts_full_body_against_pr
         Some("title-only.ndjson"),
         "title-only.lock",
     );
-    let title_report = run_competitive_campaign_with_backend(
-        &title_req,
-        &ExtractionCompareMockBackend { mode: "title-only" },
-    )
-    .expect("title-only compare campaign completes");
+    let title_report =
+        run_competitive_campaign_with_backend(&title_req, &ExtractionCompareMockBackend::TitleOnly)
+            .expect("title-only compare campaign completes");
     let title_records = parse_ndjson(
         &std::fs::read_to_string(title_req.ndjson_out.as_ref().expect("ndjson path"))
             .expect("read title-only ndjson"),
@@ -2101,11 +2178,9 @@ fn compare_extraction_oracle_rejects_title_only_and_accepts_full_body_against_pr
         Some("full-body.ndjson"),
         "full-body.lock",
     );
-    let body_report = run_competitive_campaign_with_backend(
-        &body_req,
-        &ExtractionCompareMockBackend { mode: "full-body" },
-    )
-    .expect("full-body compare campaign completes");
+    let body_report =
+        run_competitive_campaign_with_backend(&body_req, &ExtractionCompareMockBackend::FullBody)
+            .expect("full-body compare campaign completes");
     let body_records = parse_ndjson(
         &std::fs::read_to_string(body_req.ndjson_out.as_ref().expect("ndjson path"))
             .expect("read full-body ndjson"),
@@ -2163,11 +2238,9 @@ fn compare_default_scenarios_align_with_baseline_0_requirements() {
         None,
         "defaults.lock",
     );
-    let report = run_competitive_campaign_with_backend(
-        &req,
-        &ExtractionCompareMockBackend { mode: "full-body" },
-    )
-    .expect("default compare succeeds");
+    let report =
+        run_competitive_campaign_with_backend(&req, &ExtractionCompareMockBackend::FullBody)
+            .expect("default compare succeeds");
 
     let scheduled: std::collections::BTreeSet<String> =
         report.views.iter().map(|v| v.family.clone()).collect();

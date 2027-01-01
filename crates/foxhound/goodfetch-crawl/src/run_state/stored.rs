@@ -42,19 +42,15 @@ use goodfetch_frontier::queue_position::QueuePosition;
 use goodfetch_frontier::revisit::{self, DueKey, DueWindow};
 use goodfetch_frontier::{Lookup, SharedBudget, queue_position};
 use goodfetch_protocol::foxhound::batch::InputPosition;
-use goodfetch_protocol::foxhound::frontier::{Enqueued, SeedAttempt};
 use goodfetch_protocol::foxhound::outcomes::OutcomeKind;
 use goodfetch_protocol::run::RunId;
 use goodfetch_session_pool::SessionPool;
 use rusqlite::Connection;
 
-/// An attempt-staged admission answer (`None` once the attempt ended).
-type StagedAnswer<T> = Option<Result<T, CallError>>;
-
 /// What a links batch's job answers.
 type Linked = asks::Staged<goodfetch_protocol::foxhound::frontier::EnqueuedLinks>;
 
-use super::admission::{self, AdmissionContext, Enqueue, EnqueueInput, Link, LinksBatch};
+use super::admission::{self, AdmissionContext, Link, LinksBatch};
 use super::asks::{self, Answering, Ask, BatchRetryOutcome, HopAsk, Queued};
 use super::kept::Whole;
 use super::revisits::{OpenedRevisits, Refusal};
@@ -281,21 +277,15 @@ impl Stored {
     /// and hands its future to the waiting task instead.
     pub(super) async fn answer(&self, ask: Ask, continuous: bool) -> Option<Given> {
         let given = match ask {
-            Ask::Seed { seed, answer } => {
-                self.live_admission(answer, move |conn, positions, ctx| {
-                    admission::seed(conn, positions, ctx, seed, None)
-                })
-                .await
-            }
             Ask::Seeds { seeds, answer } => {
                 self.live_admission(answer, move |conn, positions, ctx| {
-                    admission::seeds(conn, positions, ctx, seeds, None)
+                    admission::seeds(conn, positions, ctx, seeds)
                 })
                 .await
             }
             Ask::Forwarded { requests, answer } => {
                 self.live_admission(answer, move |conn, positions, ctx| {
-                    admission::transferred(conn, positions, ctx, requests).map(Some)
+                    admission::transferred(conn, positions, ctx, requests)
                 })
                 .await
             }
@@ -328,30 +318,30 @@ impl Stored {
                 })
                 .await
             }
-            Ask::StagedSeed {
-                seed,
-                attempt,
-                answer,
-            } => {
-                // Made inside a handler, it rides its attempt's batch: a
-                // crash that takes it takes the outcome after it, so the
-                // page makes it again (ADR 0142; synced at `full`).
-                self.queue_staged(answer, attempt, seed, admission::seed)
-                    .await;
-                return None;
-            }
             Ask::StagedSeeds {
                 seeds,
                 attempt,
                 answer,
             } => {
-                self.queue_staged(answer, attempt, seeds, admission::seeds)
-                    .await;
+                // A crash that loses these seeds also loses the handler's
+                // outcome, so the handler adds them again (ADR 0142).
+                self.queue(answer, STAGED, move |stored, connection| {
+                    stored.intake.admitting(|| {
+                        admission::stage_seeds(
+                            connection,
+                            &stored.staging,
+                            stored.admission_context(),
+                            &attempt,
+                            seeds,
+                        )
+                    })
+                })
+                .await;
                 return None;
             }
             Ask::Enqueue { enqueue, answer } => {
                 self.queue(answer, STAGED, move |stored, connection| {
-                    stored.enqueue(connection, &enqueue)
+                    enqueue.stage(connection, &stored.staging, stored.admission_context())
                 })
                 .await;
                 return None;
@@ -412,48 +402,6 @@ impl Stored {
             invariants: &self.invariants,
             work: &self.work,
         }
-    }
-
-    /// The outer option tracks the crawl's intake. The inner option
-    /// tracks whether the attempt still owns the lease.
-    async fn queue_staged<T, I, F>(
-        &self,
-        answer: Answering<Option<StagedAnswer<T>>>,
-        attempt: SeedAttempt,
-        input: I,
-        admit: F,
-    ) where
-        T: Send + 'static,
-        I: Send + 'static,
-        F: FnOnce(
-                &Connection,
-                &mut Positions,
-                AdmissionContext<'_>,
-                I,
-                Option<&SeedAttempt>,
-            ) -> crate::staging::Answered<T>
-            + Send
-            + 'static,
-    {
-        self.queue(answer, STAGED, move |stored, connection| {
-            stored.intake.admitting(|| {
-                stored.staging.admit(
-                    connection,
-                    &attempt.crawl_request_id,
-                    attempt.lease_epoch,
-                    |connection, positions| {
-                        admit(
-                            connection,
-                            positions,
-                            stored.admission_context(),
-                            input,
-                            Some(&attempt),
-                        )
-                    },
-                )
-            })
-        })
-        .await;
     }
 
     /// Counts `pages` waits of a page for the run file's writer
@@ -551,12 +499,12 @@ impl Stored {
 
     async fn live_admission<T: Send + 'static>(
         &self,
-        answer: asks::Written<StagedAnswer<T>>,
+        answer: asks::Written<Option<Result<T, CallError>>>,
         admit: impl FnOnce(
             &Connection,
             &mut Positions,
             AdmissionContext<'_>,
-        ) -> crate::staging::Answered<T>
+        ) -> rusqlite::Result<Result<T, CallError>>
         + Send
         + 'static,
     ) -> Given {
@@ -565,8 +513,7 @@ impl Stored {
             let admitted = stored
                 .intake
                 .admitting(|| admit(connection, &mut positions, stored.admission_context()))?;
-            // These admissions have no attempt. Only a closed intake can withhold an answer.
-            Ok((admitted.flatten(), given(connection, &mut positions)?))
+            Ok((admitted, given(connection, &mut positions)?))
         })
         .await
     }
@@ -655,33 +602,6 @@ impl Stored {
         Ok((result, (rows, changed)))
     }
 
-    /// Stages `enqueue` with its attempt.
-    fn enqueue(
-        &self,
-        connection: &Connection,
-        enqueue: &Enqueue,
-    ) -> crate::staging::Answered<Enqueued> {
-        let request = &enqueue.request;
-        self.staging.admit(
-            connection,
-            &request.crawl_request_id,
-            request.lease_epoch,
-            |connection, positions| {
-                admission::enqueue(
-                    connection,
-                    positions,
-                    self.admission_context(),
-                    EnqueueInput {
-                        params: request,
-                        payload: enqueue.payload.as_ref(),
-                        document: enqueue.document.as_ref(),
-                        known_from: enqueue.from.as_ref(),
-                    },
-                )
-            },
-        )
-    }
-
     /// Stages the batch `links` with its attempt, and notes with it the
     /// requests it added through links suspected traps: their Provenance
     /// entries wait for the attempt's commit, which writes those of the
@@ -691,20 +611,13 @@ impl Stored {
         connection: &Connection,
         links: &LinksBatch,
     ) -> crate::staging::Answered<goodfetch_protocol::foxhound::frontier::EnqueuedLinks> {
-        let (work_item, lease_epoch) = (
-            links.request.crawl_request_id.as_str(),
-            links.request.lease_epoch,
-        );
-        let answered = self.staging.admit(
-            connection,
-            work_item,
-            lease_epoch,
-            |connection, positions| admission::links(connection, positions, links),
-        )?;
+        let answered = links.stage(connection, &self.staging)?;
         Ok(answered.map(|answered| {
             answered.map(|admitted| {
-                self.staging
-                    .suspected(AttemptKey::new(work_item, lease_epoch), admitted.suspected);
+                self.staging.suspected(
+                    AttemptKey::new(&links.request.crawl_request_id, links.request.lease_epoch),
+                    admitted.suspected,
+                );
                 admitted.links
             })
         }))

@@ -32,7 +32,7 @@ use serde_json::{Value, json};
 use super::links::mark_suspected;
 use crate::invariants::{Invariants, fixture};
 use crate::labels::Fragments;
-use crate::run_state::admission::{AdmissionContext, EnqueueInput, enqueue as add};
+use crate::run_state::admission::{AdmissionContext, Enqueue};
 use crate::staging::{Marked, Staging};
 use crate::start::tests::{Reply, crawl_on, dependencies, engine_with, run_file, run_folder};
 use crate::work_items;
@@ -106,19 +106,19 @@ fn an_enqueue_is_measured_against_the_scope_the_run_recorded() {
         .unwrap();
         let egress = every_host();
         let work = CountedWork::default();
-        add(
+        Enqueue {
+            request: params,
+            payload: None,
+            document: None,
+            from: None,
+        }
+        .admit(
             &connection,
             &mut work_items::Positions::of(&connection).unwrap(),
             AdmissionContext {
                 egress: &egress,
                 invariants: &invariants,
                 work: &work,
-            },
-            EnqueueInput {
-                params: &params,
-                payload: None,
-                document: None,
-                known_from: None,
             },
         )
         .unwrap()
@@ -190,29 +190,26 @@ fn a_staged_enqueue_is_checked_once_and_its_commit_adds_it_with_its_payload() {
         lease_epoch,
     );
 
-    let answered = staging
-        .admit(&connection, "1", lease_epoch, |connection, positions| {
-            let egress = every_host();
-            add(
-                connection,
-                positions,
-                AdmissionContext {
-                    egress: &egress,
-                    invariants: &invariants,
-                    work: &work,
-                },
-                EnqueueInput {
-                    params: &params,
-                    payload: Some(&payload),
-                    document: None,
-                    known_from: None,
-                },
-            )
-        })
-        .unwrap()
-        .unwrap()
-        .map_err(|error| error.code())
-        .unwrap();
+    let egress = every_host();
+    let answered = Enqueue {
+        request: params,
+        payload: Some(payload),
+        document: None,
+        from: None,
+    }
+    .stage(
+        &connection,
+        &staging,
+        AdmissionContext {
+            egress: &egress,
+            invariants: &invariants,
+            work: &work,
+        },
+    )
+    .unwrap()
+    .unwrap()
+    .map_err(|error| error.code())
+    .unwrap();
     let staged = ROWS.map(|row| work.read(row));
     let held_before: Option<String> = work_items::url_of(&connection, "2").unwrap();
     let not_added = staging

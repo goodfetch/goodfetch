@@ -43,15 +43,6 @@ pub(crate) struct AdmissionContext<'a> {
     pub(crate) work: &'a CountedWork,
 }
 
-/// Handler enqueue inputs passed to [`enqueue`].
-#[derive(Clone, Copy)]
-pub(crate) struct EnqueueInput<'a> {
-    pub(crate) params: &'a CrawlRequestEnqueueParams,
-    pub(crate) payload: Option<&'a Arc<Payload>>,
-    pub(crate) document: Option<&'a ParsedUrl>,
-    pub(crate) known_from: Option<&'a ParsedUrl>,
-}
-
 /// A handler's enqueue as its call's task read it: its params, its Payload
 /// serialized once, and the base URL of the document it names, if any.
 pub(crate) struct Enqueue {
@@ -61,108 +52,92 @@ pub(crate) struct Enqueue {
     pub(crate) from: Option<ParsedUrl>,
 }
 
-/// Adds `params`'s request, carrying `payload`, through the Frontier, at
-/// its position from `positions`, within the Run's `invariants` and under
-/// its domain policy `egress`, while its attempt holds its lease, against
-/// `document`'s base URL, else the attempt's own URL, once the crawl
-/// declares its Label, else `label_unknown`, and its Payload fits its
-/// Label's schema and the cap, else `payload_invalid`; `None` once the
-/// attempt ended.
-pub(crate) fn enqueue(
-    connection: &Connection,
-    positions: &mut Positions,
-    ctx: AdmissionContext<'_>,
-    input: EnqueueInput<'_>,
-) -> Answered<Enqueued> {
-    let AdmissionContext {
-        egress,
-        invariants,
-        work,
-    } = ctx;
-    let EnqueueInput {
-        params,
-        payload,
-        document,
-        known_from,
-    } = input;
-    let Some((url, depth)) = work_items::attempt(
-        connection,
-        AttemptKey::new(&params.crawl_request_id, params.lease_epoch),
-    )?
-    else {
-        return Ok(None);
-    };
-    let fallback_from;
-    let from = match known_from {
-        Some(parsed) if parsed.as_str() == url => parsed.as_url(),
-        _ => {
-            let Ok(parsed) = ParsedUrl::parse_counted(work, &url) else {
-                return Ok(None);
-            };
-            fallback_from = parsed;
-            fallback_from.as_url()
-        }
-    };
-    let checked = payload.map(|payload| &**payload);
-    if let Err(refused) = invariants.payloads().check(&params.label, checked, work) {
-        return Ok(Some(Err(refused)));
+impl Enqueue {
+    /// Stage the request under the same lease used for admission.
+    pub(crate) fn stage(
+        &self,
+        connection: &Connection,
+        staging: &Staging,
+        ctx: AdmissionContext<'_>,
+    ) -> Answered<Enqueued> {
+        staging.admit(
+            connection,
+            &self.request.crawl_request_id,
+            self.request.lease_epoch,
+            |connection, positions| self.admit(connection, positions, ctx),
+        )
     }
-    let base = document.map_or(from, ParsedUrl::as_url);
-    let candidate = Candidate::Enqueue {
-        url: &params.url,
-        base,
-        from,
-        declared: Declared {
-            method: &params.method,
-            body: params.body.as_ref().map(HttpBody::bytes),
-            key: params.key.as_deref(),
-            keeps_fragment: invariants.keeps_fragment(&params.label),
-        },
-        narrowing: Narrowing::none(),
-        depth: depth + 1,
-    };
-    let adding = Adding {
-        method: &params.method,
-        headers: (!params.headers.is_empty()).then_some(&params.headers),
-        secret_headers: (!params.secret_headers.is_empty()).then_some(&params.secret_headers),
-        body: params.body.as_ref(),
-        label: &params.label,
-        payload,
-        priority: params.priority,
-        forefront: params.forefront,
-        depth: depth + 1,
-        attempts: 0,
-        retried_from: 0,
-        initial_interval_ms: None,
-    };
-    let result = work_items::admit(connection, positions, invariants, egress, candidate, adding)
-        .map(|enqueued| Some(Ok(enqueued)));
-    positions.flush_forwarded(invariants.partition_router());
-    result
-}
 
-/// Admits `seed` within the Run's `invariants` and under its domain policy
-/// `egress`, at its position from `positions`, while `attempt`, when
-/// given, holds its lease, once the crawl declares its Label, else
-/// `label_unknown`, and its Payload fits that Label's schema and the cap,
-/// else `payload_invalid`; `None` once that attempt ended. It
-/// runs once: an attempt's commit applies what its staging decided
-/// (#2245).
-pub(crate) fn seed(
-    connection: &Connection,
-    positions: &mut Positions,
-    ctx: AdmissionContext<'_>,
-    seed: Seed,
-    attempt: Option<&SeedAttempt>,
-) -> Answered<Enqueued> {
-    let Some(result) = seeds(connection, positions, ctx, [seed], attempt)? else {
-        return Ok(None);
-    };
-    Ok(Some(result.map(|mut answers| {
-        answers
-            .pop()
-            .expect("invariant: the Frontier answers each seed")
-    })))
+    /// The document's base URL takes precedence over the attempt's URL.
+    /// Once the attempt has ended its request cannot be added.
+    pub(crate) fn admit(
+        &self,
+        connection: &Connection,
+        positions: &mut Positions,
+        ctx: AdmissionContext<'_>,
+    ) -> Answered<Enqueued> {
+        let AdmissionContext {
+            egress,
+            invariants,
+            work,
+        } = ctx;
+        let params = &self.request;
+        let Some((url, depth)) = work_items::attempt(
+            connection,
+            AttemptKey::new(&params.crawl_request_id, params.lease_epoch),
+        )?
+        else {
+            return Ok(None);
+        };
+        let fallback_from;
+        let from = match self.from.as_ref() {
+            Some(parsed) if parsed.as_str() == url => parsed.as_url(),
+            _ => {
+                let Ok(parsed) = ParsedUrl::parse_counted(work, &url) else {
+                    return Ok(None);
+                };
+                fallback_from = parsed;
+                fallback_from.as_url()
+            }
+        };
+        let checked = self.payload.as_deref();
+        if let Err(refused) = invariants.payloads().check(&params.label, checked, work) {
+            return Ok(Some(Err(refused)));
+        }
+        let base = self.document.as_ref().map_or(from, ParsedUrl::as_url);
+        let candidate = Candidate::Enqueue {
+            url: &params.url,
+            base,
+            from,
+            declared: Declared {
+                method: &params.method,
+                body: params.body.as_ref().map(HttpBody::bytes),
+                key: params.key.as_deref(),
+                keeps_fragment: invariants.keeps_fragment(&params.label),
+            },
+            narrowing: Narrowing::none(),
+            depth: depth + 1,
+        };
+        let adding = Adding {
+            method: &params.method,
+            headers: (!params.headers.is_empty()).then_some(&params.headers),
+            secret_headers: (!params.secret_headers.is_empty()).then_some(&params.secret_headers),
+            body: params.body.as_ref(),
+            label: &params.label,
+            payload: self.payload.as_ref(),
+            priority: params.priority,
+            forefront: params.forefront,
+            depth: depth + 1,
+            attempts: 0,
+            retried_from: 0,
+            initial_interval_ms: None,
+        };
+        let result =
+            work_items::admit(connection, positions, invariants, egress, candidate, adding)
+                .map(|enqueued| Some(Ok(enqueued)));
+        positions.flush_forwarded(invariants.partition_router());
+        result
+    }
 }
 
 /// Admits transferred Crawl requests received on their owning Partition
@@ -186,31 +161,43 @@ pub(crate) fn transferred(
     Ok(Ok(answers))
 }
 
-/// Checks the entire batch before admitting any seed and returns answers
-/// in input order. An ended attempt takes precedence over a validation
-/// error because it can no longer stage the batch.
+/// Both the staged changes and the lease in the Run file must belong to
+/// this attempt. An ended attempt takes precedence over a validation
+/// error because it can no longer stage the batch (#2245).
+pub(crate) fn stage_seeds(
+    connection: &Connection,
+    staging: &Staging,
+    ctx: AdmissionContext<'_>,
+    attempt: &SeedAttempt,
+    seeds: Vec<Seed>,
+) -> Answered<Vec<Enqueued>> {
+    let key = AttemptKey::new(attempt.crawl_request_id.as_str(), attempt.lease_epoch);
+    staging.admit(
+        connection,
+        key.work_item,
+        key.lease_epoch,
+        |connection, positions| {
+            if work_items::attempt(connection, key)?.is_none() {
+                return Ok(None);
+            }
+            self::seeds(connection, positions, ctx, seeds).map(Some)
+        },
+    )
+}
+
+/// Checks every Label and Payload before admitting any seed, then
+/// returns the Frontier's answers in input order.
 pub(crate) fn seeds(
     connection: &Connection,
     positions: &mut Positions,
     ctx: AdmissionContext<'_>,
-    seeds: impl IntoIterator<Item = Seed>,
-    attempt: Option<&SeedAttempt>,
-) -> Answered<Vec<Enqueued>> {
-    if let Some(attempt) = attempt
-        && work_items::attempt(
-            connection,
-            AttemptKey::new(&attempt.crawl_request_id, attempt.lease_epoch),
-        )?
-        .is_none()
-    {
-        return Ok(None);
-    }
+    seeds: Vec<Seed>,
+) -> rusqlite::Result<Result<Vec<Enqueued>, CallError>> {
     let checked = match work_items::check_seeds(ctx.invariants, seeds, ctx.work) {
         Ok(checked) => checked,
-        Err(refused) => return Ok(Some(Err(refused))),
+        Err(refused) => return Ok(Err(refused)),
     };
-    let answers = admit_seeds(connection, positions, ctx.egress, ctx.invariants, &checked)?;
-    Ok(Some(Ok(answers)))
+    admit_seeds(connection, positions, ctx.egress, ctx.invariants, &checked).map(Ok)
 }
 
 /// Admits each of `checked`, seeds whose Payloads were checked, within the
@@ -285,6 +272,20 @@ pub(crate) struct LinksBatch {
 }
 
 impl LinksBatch {
+    /// A program needs the answers before the attempt can commit (#2245).
+    pub(crate) fn stage(
+        &self,
+        connection: &Connection,
+        staging: &Staging,
+    ) -> Answered<LinksAdmitted> {
+        staging.admit(
+            connection,
+            &self.request.crawl_request_id,
+            self.request.lease_epoch,
+            |connection, positions| links(connection, positions, self),
+        )
+    }
+
     /// Stages it with its attempt in `staging`, unanswered and unrun: its
     /// attempt's commit admits it, the first time, in its outcome's one
     /// job (ADR 0138). `None` once the attempt ended; refused as
@@ -372,7 +373,7 @@ pub(crate) struct LinksAdmitted {
 /// reaches again how it was seen (ADR 0035). It runs once for a batch:
 /// when its call stages it, or at its attempt's commit for a code-free
 /// page's (#2245).
-pub(crate) fn links(
+fn links(
     connection: &Connection,
     positions: &mut Positions,
     batch: &LinksBatch,

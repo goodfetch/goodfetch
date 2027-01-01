@@ -6,6 +6,8 @@
  * (spec #4144, ticket #4175; fairness & arm separation in #4728).
  */
 
+import { channel } from "node:diagnostics_channel";
+import { once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -235,6 +237,57 @@ async function runCollieActionabilityTrial(spec, started) {
   });
 }
 
+// Stagehand 4.4 sends Browser.close, then immediately signals Chrome's
+// process group. On Linux this can kill the zygote during shutdown. Let
+// Chrome stop its own children first, keeping the SDK close as a backstop.
+async function closeLinuxChrome(child, deadline) {
+  const remaining = Math.min(3000, Math.floor(deadline - performance.now()));
+  if (remaining <= 0) throw new Error("Stagehand job deadline expired before Chrome shutdown");
+  if (child.exitCode !== null || child.signalCode !== null || !child.kill("SIGTERM")) {
+    throw new Error("Stagehand Chrome exited before shutdown");
+  }
+  const [code, signal] = await once(child, "exit", { signal: AbortSignal.timeout(remaining) });
+  if (code !== 0) throw new Error(`Stagehand Chrome exited with ${signal ?? code}`);
+}
+
+async function launchStagehandBrowser(localBrowser, options, deadline, cleanup) {
+  if (process.platform !== "linux") {
+    return cleanup.adopt(await localBrowser.launch(options), (browser) => browser.close());
+  }
+
+  // The SDK exposes no ChildProcess. Match only this launch, by executable
+  // and a private profile we own even if the SDK loses its CDP connection.
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "stagehand-chrome-"));
+  cleanup.defer(() => fs.rmSync(userDataDir, { recursive: true, force: true }));
+  const launches = channel("child_process");
+  const children = [];
+  const record = ({ process }) => children.push(process);
+  let browser;
+  let child;
+  launches.subscribe(record);
+  try {
+    browser = await localBrowser.launch({ ...options, userDataDir });
+  } finally {
+    launches.unsubscribe(record);
+    child = children.find(
+      (candidate) =>
+        candidate.spawnfile === options.executablePath &&
+        candidate.spawnargs.includes(`--user-data-dir=${userDataDir}`),
+    );
+    if (child) {
+      cleanup.defer(async () => {
+        if (child.exitCode === null && child.signalCode === null && child.kill("SIGKILL")) {
+          await once(child, "exit");
+        }
+      });
+    }
+  }
+  cleanup.defer(() => browser.close());
+  if (!child) throw new Error("Stagehand did not launch the selected Chrome with its own profile");
+  cleanup.defer(() => closeLinuxChrome(child, deadline));
+  return browser;
+}
+
 async function runStagehandTrial(spec, started) {
   const { Stagehand, localBrowser } = await import("@browserbasehq/stagehand");
   const chromeInfo = resolvePuppeteerChrome(spec);
@@ -246,23 +299,30 @@ async function runStagehandTrial(spec, started) {
   const launchArgs = resolverArgsForSpec(spec);
   const viewport = requestedViewportForSpec(spec);
 
-  const browser = await localBrowser.launch({
-    executablePath: chromeInfo.executablePath,
-    headless: true,
-    chromiumSandbox: spec.extra?.require_sandbox !== false,
-    viewport,
-    args: launchArgs,
-  });
-  const observed = observeChrome(chromeInfo);
+  let observed;
   let openElapsedMs;
-  let stagehand = null;
   let engineInstanceId;
-  let crawlResult = { items: [], firstResultMs: null, lastConsumedMs: null };
-  try {
-    stagehand = await Stagehand.create({
+  let crawlResult;
+  {
+    await using cleanup = new AsyncDisposableStack();
+    const browser = await launchStagehandBrowser(
+      localBrowser,
+      {
+        executablePath: chromeInfo.executablePath,
+        headless: true,
+        chromiumSandbox: spec.extra?.require_sandbox !== false,
+        viewport,
+        args: launchArgs,
+      },
+      started + timeout,
+      cleanup,
+    );
+    observed = observeChrome(chromeInfo);
+    const stagehand = await Stagehand.create({
       browser,
       logging: { level: "off" },
     });
+    cleanup.defer(() => stagehand.close());
     engineInstanceId = nextInstanceId("stagehand");
     const ctx = stagehand.browser.context;
     const initialPages = await ctx.pages();
@@ -282,12 +342,6 @@ async function runStagehandTrial(spec, started) {
       },
       visitPage: libraryVisitor({ scenario: spec.scenario, sandbox: observed.sandbox, timeout }),
     });
-  } finally {
-    try {
-      await stagehand?.close();
-    } finally {
-      await browser.close();
-    }
   }
 
   return buildRenderedTrialOutput({

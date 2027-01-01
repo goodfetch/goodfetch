@@ -412,6 +412,14 @@ mod tests {
     use crate::sync::{AtomicUsize, Ordering};
     use crate::wire;
 
+    fn paused_runtime() -> tokio::runtime::Runtime {
+        goodfetch_runtime::current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap()
+    }
+
     fn sample_hello_params() -> HelloParams {
         HelloParams::new(
             Surface::Mcp,
@@ -466,11 +474,7 @@ mod tests {
 
     #[test]
     fn open_greeted_completes_hello_preserves_pipelined_bytes_and_closes_on_drop() {
-        let rt = goodfetch_runtime::current_thread()
-            .enable_all()
-            .start_paused(true)
-            .build()
-            .unwrap();
+        let rt = paused_runtime();
         rt.block_on(async {
             let tracker = TaskTracker::new();
             let dials = Arc::new(AtomicUsize::new(0));
@@ -571,27 +575,66 @@ mod tests {
         }
     }
 
-    #[test]
-    fn handshake_budget_clamps_timeout_and_skips_timer_above_max_local_deadline() {
-        let rt = goodfetch_runtime::current_thread()
-            .enable_all()
-            .start_paused(true)
-            .build()
-            .unwrap();
+    fn hanging_redirect() -> (RedirectOrchestrator, Arc<AtomicUsize>) {
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let dialer = HangingDialer {
+            dropped: Arc::clone(&dropped),
+        };
+        let orchestrator = RedirectOrchestrator::new(
+            SharedRedirectDialer::new(dialer),
+            Some(Duration::from_secs(5)),
+        );
+        (orchestrator, dropped)
+    }
+
+    fn assert_redirect_timeout(call_timeout: Duration, expected: Duration) {
+        let rt = paused_runtime();
         rt.block_on(async {
             let runtime = rt.handle();
-            assert!(
-                bounded_expiry(runtime, Duration::from_millis(MAX_LOCAL_DEADLINE_MS + 1)).is_none()
+            let tracker = TaskTracker::new();
+            let (orchestrator, dropped) = hanging_redirect();
+            let hello = sample_hello_params();
+            let started = now_on(runtime);
+            let dial = orchestrator.open_greeted(
+                "ws://127.0.0.1:9999",
+                &hello,
+                Some(call_timeout),
+                runtime,
+                &tracker,
+                None,
             );
+            let error = tokio::time::timeout(Duration::from_secs(11), dial)
+                .await
+                .expect("redirect did not enforce either budget")
+                .unwrap_err();
+            assert_eq!(error, RedirectError::TimedOut);
+            assert_eq!(now_on(runtime).duration_since(started), expected);
+            assert_eq!(dropped.load(Ordering::Acquire), 1);
+            tracker.close();
+            tracker.wait().await;
+        });
+    }
+
+    #[test]
+    fn shorter_call_budget_bounds_the_redirect_handshake() {
+        assert_redirect_timeout(Duration::from_millis(50), Duration::from_millis(50));
+    }
+
+    #[test]
+    fn shorter_connect_budget_bounds_the_redirect_handshake() {
+        assert_redirect_timeout(Duration::from_secs(10), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn handshake_budget_clamps_timeout_and_skips_timer_above_max_local_deadline() {
+        let rt = paused_runtime();
+        rt.block_on(async {
+            let runtime = rt.handle();
+            let over_horizon = Duration::from_millis(MAX_LOCAL_DEADLINE_MS + 1);
+            assert!(bounded_expiry(runtime, over_horizon).is_none());
 
             let tracker = TaskTracker::new();
-            let dropped = Arc::new(AtomicUsize::new(0));
-            let orchestrator = RedirectOrchestrator::new(
-                SharedRedirectDialer::new(HangingDialer {
-                    dropped: Arc::clone(&dropped),
-                }),
-                Some(Duration::from_secs(5)),
-            );
+            let (orchestrator, dropped) = hanging_redirect();
             let hello = sample_hello_params();
             let dial = |call_timeout| {
                 orchestrator.open_greeted(
@@ -603,19 +646,17 @@ mod tests {
                     None,
                 )
             };
-            for (call_timeout, expected) in [
-                (Duration::from_millis(50), Duration::from_millis(50)),
-                (Duration::from_secs(10), Duration::from_secs(5)),
-            ] {
-                let started = now_on(runtime);
-                let error = tokio::time::timeout(Duration::from_secs(11), dial(Some(call_timeout)))
-                    .await
-                    .expect("redirect did not enforce either budget")
-                    .unwrap_err();
-                assert_eq!(error, RedirectError::TimedOut);
-                assert_eq!(now_on(runtime).duration_since(started), expected);
-            }
-            assert_eq!(dropped.load(Ordering::Acquire), 2);
+            let started = now_on(runtime);
+            let error = tokio::time::timeout(Duration::from_secs(6), dial(Some(over_horizon)))
+                .await
+                .expect("a finite connect timeout still applies")
+                .unwrap_err();
+            assert_eq!(error, RedirectError::TimedOut);
+            assert_eq!(
+                now_on(runtime).duration_since(started),
+                Duration::from_secs(5)
+            );
+            assert_eq!(dropped.load(Ordering::Acquire), 1);
 
             assert!(
                 tokio::time::timeout(Duration::from_millis(10), dial(None))
@@ -626,17 +667,13 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(1), tracker.wait())
                 .await
                 .expect("dropping open_greeted must abort the pending dial before its 5 s timeout");
-            assert_eq!(dropped.load(Ordering::Acquire), 3);
+            assert_eq!(dropped.load(Ordering::Acquire), 2);
         });
     }
 
     #[test]
     fn missing_or_invalid_advertise_url_surfaces_original_run_moved_unchanged() {
-        let rt = goodfetch_runtime::current_thread()
-            .enable_all()
-            .start_paused(true)
-            .build()
-            .unwrap();
+        let rt = paused_runtime();
         rt.block_on(async {
             let tracker = TaskTracker::new();
             let dials = Arc::new(AtomicUsize::new(0));

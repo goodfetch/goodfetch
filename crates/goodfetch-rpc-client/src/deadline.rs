@@ -516,6 +516,59 @@ mod tests {
     use crate::wire::encode_request_line;
     use crate::write_queue::Unwritten;
 
+    fn assert_untimed(timeout: Deadline) {
+        let deadlines = Deadlines::<()>::new();
+        assert!(deadlines.resolve(timeout, now()).is_none());
+    }
+
+    #[test]
+    fn client_deadline_one_ms_over_the_horizon_is_untimed() {
+        assert_untimed(Deadline::Client(Duration::from_millis(
+            MAX_LOCAL_DEADLINE_MS + 1,
+        )));
+    }
+
+    #[test]
+    fn maximum_client_duration_does_not_wrap() {
+        assert_untimed(Deadline::Client(Duration::MAX));
+    }
+
+    #[test]
+    fn explicit_engine_deadline_beyond_the_horizon_is_untimed() {
+        assert_untimed(Deadline::ExplicitEngine {
+            setting: "timeout.navigation",
+            after: Duration::from_secs(100_000_000),
+        });
+    }
+
+    #[test]
+    fn maximum_explicit_engine_timeout_does_not_wrap() {
+        assert_untimed(Deadline::ExplicitEngine {
+            setting: "timeout.navigation",
+            after: Duration::from_millis(u64::MAX),
+        });
+    }
+
+    fn navigation_limit(ms: u64) -> SettingLimit {
+        SettingLimit {
+            key: "timeout.navigation".to_owned(),
+            value: Value::from(ms),
+            layer: SettingsLayer::Run,
+            origin: None,
+        }
+    }
+
+    #[test]
+    fn maximum_resolved_engine_timeout_does_not_wrap() {
+        let mut deadlines = Deadlines::<()>::new();
+        deadlines.set_timeouts(vec![navigation_limit(u64::MAX)]);
+        assert!(
+            deadlines
+                .resolve(Deadline::ResolvedSetting("timeout.navigation"), now())
+                .is_none()
+        );
+    }
+
     #[test]
     fn timeouts_above_max_local_deadline_stay_untimed_without_panicking() {
         let rt = goodfetch_runtime::current_thread()
@@ -525,51 +578,13 @@ mod tests {
             .unwrap();
         rt.block_on(async {
             let mut deadlines: Deadlines<i64> = Deadlines::new();
-            deadlines.set_timeouts(vec![
-                SettingLimit {
-                    key: "timeout.huge".to_owned(),
-                    value: Value::from(100_000_000_000_u64),
-                    layer: SettingsLayer::Run,
-                    origin: None,
-                },
-                SettingLimit {
-                    key: "timeout.max".to_owned(),
-                    value: Value::from(u64::MAX),
-                    layer: SettingsLayer::Run,
-                    origin: None,
-                },
-                SettingLimit {
-                    key: "timeout.boundary".to_owned(),
-                    value: Value::from(MAX_LOCAL_DEADLINE_MS),
-                    layer: SettingsLayer::Run,
-                    origin: None,
-                },
-            ]);
-            for timeout in [
-                Deadline::Client(Duration::from_millis(MAX_LOCAL_DEADLINE_MS + 1)),
-                Deadline::Client(Duration::MAX),
-                Deadline::ExplicitEngine {
-                    setting: "timeout.navigation",
-                    after: Duration::from_secs(100_000_000),
-                },
-                Deadline::ExplicitEngine {
-                    setting: "timeout.navigation",
-                    after: Duration::from_millis(u64::MAX),
-                },
-                Deadline::ResolvedSetting("timeout.huge"),
-                Deadline::ResolvedSetting("timeout.max"),
-            ] {
-                let submitted = SubmittedDeadline::stamp(timeout, rt.handle());
-                assert!(
-                    deadlines.resolve_submitted(submitted).is_none(),
-                    "{timeout:?}"
-                );
-            }
+            let timeout = Deadline::ResolvedSetting("timeout.navigation");
+            deadlines.set_timeouts(vec![navigation_limit(100_000_000_000)]);
+            let above = SubmittedDeadline::stamp(timeout, rt.handle());
+            assert!(deadlines.resolve_submitted(above).is_none());
 
-            let boundary = SubmittedDeadline::stamp(
-                Deadline::ResolvedSetting("timeout.boundary"),
-                rt.handle(),
-            );
+            deadlines.set_timeouts(vec![navigation_limit(MAX_LOCAL_DEADLINE_MS)]);
+            let boundary = SubmittedDeadline::stamp(timeout, rt.handle());
             let active = deadlines.resolve_submitted(boundary).unwrap();
             assert_eq!(active.kept_by, KeptBy::Engine);
             let key = deadlines

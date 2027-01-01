@@ -1,11 +1,4 @@
-"""ClientConnection `run_moved` timeout preservation and Run-scoped `StreamRedirect`.
-
-Exercises real loopback WebSocket peers for redirected Group members alongside
-an in-memory primary transport so wire timeout preservation, handshake clamping,
-`StreamRedirect` with `after` / `events.resync`, fail-closed single-hop
-guardrails, primary relink, and mid-stream re-issue run deterministically.
-TypeScript's `client-connection.test.ts` redirect block is its twin.
-"""
+"""Redirects from an in-memory primary to real loopback WebSocket peers."""
 
 from __future__ import annotations
 
@@ -244,6 +237,35 @@ def _hello_reply(
     return {"id": call_id, "result": result}
 
 
+async def _open_primary(
+    primary: _PlayedEngine,
+    *,
+    engine_instance: str = "eng-a",
+    connect_timeout: int = 5_000,
+) -> ClientConnection:
+    async def greet() -> None:
+        hello = await primary.next_message(0)
+        assert hello["method"] == "hello"
+        primary.reply(_hello_reply(hello["id"], engine_instance=engine_instance))
+
+    connection: ClientConnection | None = None
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(greet)
+        connection = await ClientConnection.open(
+            primary,
+            needs="collie",
+            error_classes=ERROR_CLASSES,
+            reached=Reached("remote", None, "ws://127.0.0.1:7900"),
+            connect_timeout=connect_timeout,
+        )
+    assert connection is not None
+    return connection
+
+
+async def _stall_hello(_msg: dict[str, object], _peer: _WsPeerHandle) -> None:
+    await anyio.sleep_forever()
+
+
 def _run_moved_reply(
     call_id: object, url: str, *, run_id: str = "run-1", owner: str = "member-b"
 ) -> dict[str, object]:
@@ -299,14 +321,9 @@ async def test_run_moved_preserves_timeout_clamps_handshake_and_keeps_defaults()
             {"id": msg["id"], "result": {"run_id": "run-1", "ok": True}}
         )
 
-    async def handle_slow_target(msg: dict[str, object], peer: _WsPeerHandle) -> None:
-        del msg, peer
-        # Never answers hello so the clamped redirect handshake timeout fires.
-        await anyio.sleep(30)
-
     primary = _PlayedEngine()
     target = _LoopbackWsServer(handle_target)
-    slow_target = _LoopbackWsServer(handle_slow_target)
+    slow_target = _LoopbackWsServer(_stall_hello)
 
     async with anyio.create_task_group() as servers:
         await target.start(servers)
@@ -525,25 +542,7 @@ async def test_events_subscribe_stream_redirect_resync_and_guardrails() -> None:
     async with anyio.create_task_group() as servers:
         await target.start(servers)
         try:
-            conn_holder: list[ClientConnection] = []
-
-            async def open_conn() -> None:
-                conn_holder.append(
-                    await ClientConnection.open(
-                        primary,
-                        needs="collie",
-                        error_classes=ERROR_CLASSES,
-                        reached=Reached("remote", None, "ws://127.0.0.1:7900"),
-                        connect_timeout=5_000,
-                    )
-                )
-
-            async with anyio.create_task_group() as open_tg:
-                open_tg.start_soon(open_conn)
-                hello_req = await primary.next_message(0)
-                primary.reply(_hello_reply(hello_req["id"], engine_instance="eng-a"))
-
-            connection = conn_holder[0]
+            connection = await _open_primary(primary)
             try:
                 # 1) session.on("page") opens Run-scoped events.subscribe, follows
                 #    StreamRedirect with after=eng-a:7, receives resync + page, closes.
@@ -745,36 +744,13 @@ async def test_events_subscribe_stream_redirect_resync_and_guardrails() -> None:
 @pytest.mark.anyio
 async def test_stream_redirect_handshake_timeout_fails_closed() -> None:
     """`timeout.connect` expiry during `StreamRedirect` handshake fails closed."""
-
-    async def handle_stalled(msg: dict[str, object], peer: _WsPeerHandle) -> None:
-        del msg, peer
-        await anyio.sleep(30)
-
     primary = _PlayedEngine()
-    stalled = _LoopbackWsServer(handle_stalled)
+    stalled = _LoopbackWsServer(_stall_hello)
 
     async with anyio.create_task_group() as servers:
         await stalled.start(servers)
         try:
-            conn_holder: list[ClientConnection] = []
-
-            async def open_conn() -> None:
-                conn_holder.append(
-                    await ClientConnection.open(
-                        primary,
-                        needs="collie",
-                        error_classes=ERROR_CLASSES,
-                        reached=Reached("remote", None, "ws://127.0.0.1:7900"),
-                        connect_timeout=150,
-                    )
-                )
-
-            async with anyio.create_task_group() as open_tg:
-                open_tg.start_soon(open_conn)
-                hello_req = await primary.next_message(0)
-                primary.reply(_hello_reply(hello_req["id"], engine_instance="eng-a"))
-
-            connection = conn_holder[0]
+            connection = await _open_primary(primary, connect_timeout=150)
             try:
                 timed_out: list[DeadlineExceededError] = []
 
@@ -833,25 +809,7 @@ async def test_redirected_events_reissues_on_primary_after_mid_stream_drop() -> 
     async with anyio.create_task_group() as servers:
         await target.start(servers)
         try:
-            conn_holder: list[ClientConnection] = []
-
-            async def open_conn() -> None:
-                conn_holder.append(
-                    await ClientConnection.open(
-                        primary,
-                        needs="collie",
-                        error_classes=ERROR_CLASSES,
-                        reached=Reached("remote", None, "ws://127.0.0.1:7900"),
-                        connect_timeout=5_000,
-                    )
-                )
-
-            async with anyio.create_task_group() as open_tg:
-                open_tg.start_soon(open_conn)
-                hello_req = await primary.next_message(0)
-                primary.reply(_hello_reply(hello_req["id"], engine_instance="eng-prim"))
-
-            connection = conn_holder[0]
+            connection = await _open_primary(primary, engine_instance="eng-prim")
             try:
                 received_positions: list[int] = []
                 got_pos9 = anyio.Event()
@@ -1098,25 +1056,7 @@ async def test_connection_close_cancels_active_redirected_events_stream() -> Non
     async with anyio.create_task_group() as servers:
         await target.start(servers)
         try:
-            conn_holder: list[ClientConnection] = []
-
-            async def open_conn() -> None:
-                conn_holder.append(
-                    await ClientConnection.open(
-                        primary,
-                        needs="collie",
-                        error_classes=ERROR_CLASSES,
-                        reached=Reached("remote", None, "ws://127.0.0.1:7900"),
-                        connect_timeout=5_000,
-                    )
-                )
-
-            async with anyio.create_task_group() as open_tg:
-                open_tg.start_soon(open_conn)
-                hello_req = await primary.next_message(0)
-                primary.reply(_hello_reply(hello_req["id"], engine_instance="eng-a"))
-
-            connection = conn_holder[0]
+            connection = await _open_primary(primary)
             caught: list[CallCancelledError] = []
 
             async def run_redirected() -> None:
@@ -1158,7 +1098,6 @@ async def test_connection_close_cancels_active_redirected_events_stream() -> Non
 async def test_client_kept_dispatch_timeout_budget_and_expiry() -> None:
     """Client-kept `dispatch_timeout` carries remaining budget across `run_moved`."""
     received_params: list[dict[str, object]] = []
-    target_mode = "slow"
 
     async def handle_target(msg: dict[str, object], peer: _WsPeerHandle) -> None:
         method = msg.get("method")
@@ -1166,21 +1105,7 @@ async def test_client_kept_dispatch_timeout_budget_and_expiry() -> None:
             await peer.send_json(_hello_reply(msg["id"], engine_instance="eng-b"))
             return
         if method == "run.start":
-            received_params.append(dict(_params_of(msg)))
-            if target_mode == "slow":
-                await anyio.sleep(2.0)
-            else:
-                await peer.send_json(
-                    {
-                        "id": msg["id"],
-                        "result": {
-                            "run_id": "run-dispatch-ok",
-                            "lifecycle": "running",
-                            "needs": "collie",
-                            "started_as": "new",
-                        },
-                    }
-                )
+            received_params.append(_params_of(msg))
 
     primary = _PlayedEngine()
     target = _LoopbackWsServer(handle_target)
@@ -1188,68 +1113,30 @@ async def test_client_kept_dispatch_timeout_budget_and_expiry() -> None:
     async with anyio.create_task_group() as servers:
         await target.start(servers)
         try:
-            conn_holder: list[ClientConnection] = []
-
-            async def open_conn() -> None:
-                conn_holder.append(
-                    await ClientConnection.open(
-                        primary,
-                        needs="collie",
-                        error_classes=ERROR_CLASSES,
-                        reached=Reached("remote", None, "ws://127.0.0.1:7900"),
-                        connect_timeout=5_000,
-                    )
-                )
-
-            async with anyio.create_task_group() as open_tg:
-                open_tg.start_soon(open_conn)
-                hello_req = await primary.next_message(0)
-                primary.reply(_hello_reply(hello_req["id"], engine_instance="eng-a"))
-
-            connection = conn_holder[0]
+            connection = await _open_primary(primary)
             try:
-                # 1) Partially elapsed `dispatch_timeout` (250 ms; 100 ms on primary)
-                #    carries remaining ~150 ms without adding `timeout` to wire params,
-                #    so a stalled target fails well before a reset 250 ms budget.
-                started_at = anyio.current_time()
 
                 async def run_partial() -> None:
-                    with pytest.raises(DeadlineExceededError):
+                    with pytest.raises(DeadlineExceededError) as caught:
                         await connection.start(
                             dispatch_timeout=timedelta(milliseconds=250)
                         )
+                    limit = caught.value.limit
+                    assert limit is not None
+                    assert limit.key == "timeout.run"
+                    assert 0 < limit.value < 200
 
                 cursor = len(primary.written)
                 async with anyio.create_task_group() as tg1:
                     tg1.start_soon(run_partial)
                     _, start_req = await primary.next_method("run.start", start=cursor)
                     await anyio.sleep(0.10)
-                    primary.reply(
-                        {
-                            "id": start_req["id"],
-                            "error": {
-                                "code": -32000,
-                                "message": "run moved",
-                                "data": {
-                                    "code": "run_moved",
-                                    "group": "unavailable",
-                                    "retryable": True,
-                                    "run_id": "run-1",
-                                    "owner": "member-b",
-                                    "advertise_url": target.url,
-                                },
-                            },
-                        }
-                    )
-                elapsed = anyio.current_time() - started_at
-                assert elapsed < 0.45, (
-                    f"expected remaining budget expiry, got {elapsed:.3f}s"
-                )
+                    primary.reply(_run_moved_reply(start_req["id"], target.url))
                 assert len(received_params) == 1
                 assert "timeout" not in received_params[0]
                 accepted_after_partial = target.accepted_connections
 
-                # 2) Already-expired `dispatch_timeout` fails closed with zero dials.
+                # An already expired deadline must fail before dialing the owner.
                 async def run_expired() -> None:
                     with pytest.raises(DeadlineExceededError):
                         await connection._follow_run_moved(  # pyright: ignore[reportPrivateUsage]
@@ -1292,7 +1179,7 @@ async def test_connection_close_cancels_in_flight_redirect_dial() -> None:
         del peer
         if msg.get("method") == "hello":
             hello_received.set()
-            await anyio.sleep(30)
+            await anyio.sleep_forever()
 
     primary = _PlayedEngine()
     stalled = _LoopbackWsServer(handle_stalled)
@@ -1300,25 +1187,7 @@ async def test_connection_close_cancels_in_flight_redirect_dial() -> None:
     async with anyio.create_task_group() as servers:
         await stalled.start(servers)
         try:
-            conn_holder: list[ClientConnection] = []
-
-            async def open_conn() -> None:
-                conn_holder.append(
-                    await ClientConnection.open(
-                        primary,
-                        needs="collie",
-                        error_classes=ERROR_CLASSES,
-                        reached=Reached("remote", None, "ws://127.0.0.1:7900"),
-                        connect_timeout=30_000,
-                    )
-                )
-
-            async with anyio.create_task_group() as open_tg:
-                open_tg.start_soon(open_conn)
-                hello_req = await primary.next_message(0)
-                primary.reply(_hello_reply(hello_req["id"], engine_instance="eng-a"))
-
-            connection = conn_holder[0]
+            connection = await _open_primary(primary, connect_timeout=30_000)
             caught: list[CallCancelledError] = []
 
             async def run_sub() -> None:

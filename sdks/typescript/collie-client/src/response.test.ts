@@ -1,13 +1,10 @@
-// Unit tests for `Response` (ADRs 0024, 0055, 0085, 0118, and 0119): local
-// `handle.path` reads vs remote `page.body` streaming under `$/credit` and
-// `timeout.wait`, single-hop `run_moved` redirects, incremental chunk checks
-// and SHA-256 verification, decoding from `BodyHandle.encoding`, synchronous
-// `encoding()`, and UTF-8 `json()` ignoring a leading BOM.
+// Remote bodies stream under credit limits. Local bodies read from the handle's path.
+// See ADRs 0024, 0055, 0085, 0118 and 0119.
 import { createHash } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, onTestFinished, test } from "vitest";
+import { afterEach, assert, beforeEach, describe, expect, onTestFinished, test } from "vitest";
 import { playedEngine } from "../tests/helpers/played-engine.ts";
 import { startWsPeer } from "../tests/helpers/ws-peer.ts";
 import type { CallOptions } from "./caller.ts";
@@ -945,7 +942,6 @@ describe("Response", () => {
         });
       };
 
-      // 1. Single-hop run_moved before first $/chunk succeeds and closes temp WS.
       {
         const response = new Response(fakeHost("page-1", [], handle, connection), pageResponse());
         const reading = response.body();
@@ -957,10 +953,10 @@ describe("Response", () => {
         const bytes = await reading;
         expect(Uint8Array.from(bytes)).toEqual(payload);
         expect(targetBodyCalls).toBe(1);
+        await target.waitForDisconnect();
         expect(target.received.some((m) => m["method"] === "$/credit")).toBe(true);
       }
 
-      // 2. Second run_moved from redirected target fails closed with RunMovedError.
       {
         targetMode = "second-redirect";
         const response = new Response(fakeHost("page-1", [], handle, connection), pageResponse());
@@ -972,9 +968,10 @@ describe("Response", () => {
         const err = await reading;
         expect(err).toBeInstanceOf(RunMovedError);
         expect(targetBodyCalls).toBe(2);
+        await target.waitForDisconnect();
       }
 
-      // 3. run_moved AFTER first $/chunk does NOT redirect and fails with RunMovedError.
+      // After a chunk, switching peers would mix bytes from different streams.
       {
         targetMode = "stream";
         const response = new Response(fakeHost("page-1", [], handle, connection), pageResponse());
@@ -1045,9 +1042,7 @@ describe("Response", () => {
         encoding: "UTF-8",
       };
 
-      // 1. Primary holds 100ms then redirects -> target stalls page.body -> remaining ~140ms expires.
       {
-        const t0 = Date.now();
         const response = new Response(fakeHost("page-1", [], handle, connection), pageResponse());
         const reading = failure(response.body());
         const req = await engine.next();
@@ -1063,16 +1058,17 @@ describe("Response", () => {
         });
 
         const err = await reading;
-        expect(err).toBeInstanceOf(DeadlineExceededError);
+        assert.instanceOf(err, DeadlineExceededError);
         expect(err).toMatchObject({
           code: "deadline_exceeded",
           limit: { key: "timeout.wait" },
         });
-        expect(Date.now() - t0).toBeLessThan(600);
+        expect(err.limit?.value).toBeGreaterThan(0);
+        expect(err.limit?.value).toBeLessThan(190);
         expect(targetBodyCalls).toBe(1);
       }
 
-      // 2. Remaining budget exhausted during redirected hello -> fails closed without sending page.body.
+      // If hello consumes the remaining budget, the target cannot receive page.body.
       {
         targetMode = "slow-hello";
         const response = new Response(fakeHost("page-1", [], handle, connection), pageResponse());

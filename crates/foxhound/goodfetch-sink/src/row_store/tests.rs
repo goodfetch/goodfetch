@@ -9,7 +9,8 @@ use rstest::rstest;
 
 use super::{ReplaceOutcome, RowStoreConfig, RowStoreDialect, RowStoreSink, conflict_key_digest};
 use crate::contract::{
-    Batch, Failure, FailureKind, GuaranteeClass, Primitives, Probe, ProbeOutcome, RunCopy, Written,
+    Batch, Delivered, Failure, FailureKind, GuaranteeClass, Primitives, Probe, ProbeOutcome,
+    RunCopy, Written,
 };
 use crate::schema::{PreparedBatch, TableSchema};
 
@@ -148,8 +149,8 @@ fn finish_replacement_is_a_noop_outside_replace_mode(#[case] mode: WriteMode) {
 }
 
 #[test]
-fn finish_routes_through_single_finish_replacement_seam_for_swap_and_supersession() {
-    let mut swapped_sink = FakeDialect {
+fn a_zero_row_retry_preserves_the_published_count_after_a_swap() {
+    let mut sink = FakeDialect {
         outcomes: vec![
             ReplaceOutcome::Swapped { rows: 7 },
             ReplaceOutcome::Swapped { rows: 0 },
@@ -159,27 +160,31 @@ fn finish_routes_through_single_finish_replacement_seam_for_swap_and_supersessio
     .into_sink(WriteMode::Replace);
     let run = copy("run-swap", 1);
 
-    assert_eq!(swapped_sink.published_records(), Some(0));
-    assert_eq!(swapped_sink.finish(&run).unwrap(), Written::Delivered);
-    assert_eq!(swapped_sink.published_records(), Some(7));
+    assert_eq!(sink.published_records(), Some(0));
+    assert_eq!(sink.finish(&run).unwrap(), Written::Delivered);
+    assert_eq!(sink.published_records(), Some(7));
     // A retry can copy zero rows after the first swap committed.
-    assert_eq!(swapped_sink.finish(&run).unwrap(), Written::Delivered);
-    assert_eq!(swapped_sink.published_records(), Some(7));
-    assert_eq!(swapped_sink.dialect().ensure_ready_calls, 2);
-    assert_eq!(swapped_sink.dialect().finish_replace_calls, 2);
+    assert_eq!(sink.finish(&run).unwrap(), Written::Delivered);
+    assert_eq!(sink.published_records(), Some(7));
+    assert_eq!(sink.dialect().ensure_ready_calls, 2);
+    assert_eq!(sink.dialect().finish_replace_calls, 2);
+}
 
-    let mut superseded_sink = FakeDialect {
+#[test]
+fn a_superseded_replacement_publishes_no_rows() {
+    let run = copy("run-swap", 1);
+    let mut sink = FakeDialect {
         outcomes: vec![ReplaceOutcome::Superseded { run_epoch: 3 }],
         ..Default::default()
     }
     .into_sink(WriteMode::Replace);
     assert_eq!(
-        superseded_sink.finish(&run).unwrap(),
+        sink.finish(&run).unwrap(),
         Written::Superseded { run_epoch: 3 }
     );
-    assert_eq!(superseded_sink.published_records(), Some(0));
-    assert_eq!(superseded_sink.dialect().ensure_ready_calls, 1);
-    assert_eq!(superseded_sink.dialect().finish_replace_calls, 1);
+    assert_eq!(sink.published_records(), Some(0));
+    assert_eq!(sink.dialect().ensure_ready_calls, 1);
+    assert_eq!(sink.dialect().finish_replace_calls, 1);
 }
 
 #[test]
@@ -216,16 +221,8 @@ fn ad_hoc_probes_propagate_dialect_refusals_without_preparing_the_table() {
 }
 
 #[test]
-fn probe_reloads_schema_reprobe_reports_supersession_and_write_reloads_once_on_drift() {
-    use crate::contract::Delivered;
-    use crate::schema::ColumnType;
-    use serde_json::json;
-
-    let mut sink = FakeDialect {
-        drift_remaining: 1,
-        ..Default::default()
-    }
-    .into_sink(WriteMode::Append);
+fn initial_probes_refresh_the_schema_and_reprobes_keep_it() {
+    let mut sink = FakeDialect::default().into_sink(WriteMode::Append);
     let run = copy("run-drift", 1);
     assert!(sink.probe(&run).unwrap().superseded_by.is_none());
     assert_eq!(sink.dialect().load_schema_calls, 1);
@@ -237,6 +234,14 @@ fn probe_reloads_schema_reprobe_reports_supersession_and_write_reloads_once_on_d
         ProbeOutcome::Ready(GuaranteeClass::Fenced)
     );
     assert_eq!(sink.dialect().load_schema_calls, 2);
+}
+
+#[test]
+fn superseded_probes_report_the_new_epoch_without_reloading_the_schema() {
+    let run = copy("run-fenced", 1);
+    let mut sink = FakeDialect::default().into_sink(WriteMode::Append);
+    assert_eq!(sink.probe(&run).unwrap().superseded_by, None);
+    assert_eq!(sink.dialect().load_schema_calls, 1);
 
     sink.target_and_dialect_mut().1.superseded_by = Some(4);
     assert_eq!(sink.probe(&run).unwrap().superseded_by, Some(4));
@@ -244,28 +249,58 @@ fn probe_reloads_schema_reprobe_reports_supersession_and_write_reloads_once_on_d
         sink.reprobe(&run).unwrap(),
         ProbeOutcome::Superseded { run_epoch: 4 }
     );
-    assert_eq!(sink.dialect().load_schema_calls, 2);
-    sink.target_and_dialect_mut().1.superseded_by = None;
+    assert_eq!(sink.dialect().load_schema_calls, 1);
+}
 
-    sink.target_and_dialect_mut().1.loaded_columns =
-        vec![("metric".to_owned(), ColumnType::Integer)];
-    let batch = Batch {
+fn keyless_batch() -> Batch {
+    let run = copy("run-1", 1);
+    let record = Delivered::new(
+        &run.run_id,
+        "out",
+        "products",
+        1,
+        std::time::SystemTime::UNIX_EPOCH,
+        serde_json::json!({ "metric": "high" }),
+    );
+    Batch {
         run,
         dataset: "products".to_owned(),
         declared_schema: None,
-        records: [Delivered::new(
-            "run-drift",
-            "out",
-            "products",
-            1,
-            std::time::SystemTime::UNIX_EPOCH,
-            json!({ "metric": "high" }),
-        )]
-        .into(),
-    };
-    assert_eq!(sink.write(&batch).unwrap(), Written::Delivered);
+        records: [record].into(),
+    }
+}
+
+#[test]
+fn upsert_rejects_a_record_without_its_key_before_applying_the_batch() {
+    let mut sink = FakeDialect::default().into_sink(WriteMode::Upsert);
+    let failure: Failure = sink.write(&keyless_batch()).unwrap_err();
+    assert_eq!(failure.kind(), FailureKind::RejectedRecords);
+    assert_eq!(sink.dialect().apply_batch_calls, 0);
+}
+
+#[rstest]
+#[case::recovered(1, Ok(Written::Delivered))]
+#[case::exhausted(2, Err(FailureKind::Transient))]
+fn schema_drift_allows_one_reload_and_one_retry(
+    #[case] drift_remaining: usize,
+    #[case] expected: Result<Written, FailureKind>,
+) {
+    use crate::schema::ColumnType;
+
+    let batch = keyless_batch();
+    let mut sink = FakeDialect {
+        drift_remaining,
+        ..Default::default()
+    }
+    .into_sink(WriteMode::Append);
+    assert_eq!(sink.probe(&batch.run).unwrap().superseded_by, None);
+    assert_eq!(sink.dialect().load_schema_calls, 1);
+    sink.target_and_dialect_mut().1.loaded_columns =
+        vec![("metric".to_owned(), ColumnType::Integer)];
+
+    assert_eq!(sink.write(&batch).map_err(|error| error.kind()), expected);
     assert_eq!(sink.dialect().apply_batch_calls, 2);
-    assert_eq!(sink.dialect().load_schema_calls, 3);
+    assert_eq!(sink.dialect().load_schema_calls, 2);
 }
 
 #[test]
@@ -360,40 +395,4 @@ fn conflict_key_digest_enforces_domain_tag_length_framing_and_mode_separation() 
         conflict_key_digest(WriteMode::Upsert, "run-1", "products", &key_a),
         conflict_key_digest(WriteMode::Upsert, "run-1", "products", &key_b),
     );
-}
-
-#[test]
-fn row_store_primitives_return_failure_directly_after_schema_drift_retry_budget() {
-    use crate::contract::Delivered;
-    use serde_json::json;
-
-    let mut keyed_sink = FakeDialect::default().into_sink(WriteMode::Upsert);
-    let run = copy("run-direct-failure", 1);
-    let keyless_batch = Batch {
-        run: run.clone(),
-        dataset: "products".to_owned(),
-        declared_schema: None,
-        records: [Delivered::new(
-            "run-direct-failure",
-            "out",
-            "products",
-            1,
-            std::time::SystemTime::UNIX_EPOCH,
-            json!({ "sku": "no-key" }),
-        )]
-        .into(),
-    };
-    let failure: Failure = keyed_sink.write(&keyless_batch).unwrap_err();
-    assert_eq!(failure.kind(), FailureKind::RejectedRecords);
-
-    let mut drifting_sink = FakeDialect {
-        drift_remaining: 2,
-        ..Default::default()
-    }
-    .into_sink(WriteMode::Append);
-    let _ = drifting_sink.probe(&run).unwrap();
-    let drift_failure: Failure = drifting_sink.write(&keyless_batch).unwrap_err();
-    assert_eq!(drift_failure.kind(), FailureKind::Transient);
-    assert_eq!(drifting_sink.dialect().apply_batch_calls, 2);
-    assert_eq!(drifting_sink.dialect().load_schema_calls, 2);
 }

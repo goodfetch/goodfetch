@@ -394,45 +394,104 @@ enum RedirectOutcome {
     ),
 }
 
-/// Mutable state owned by a [`Subscription`]'s reader task across redirects
-/// and mid-stream re-issues.
+/// A redirected Subscription that drops without an event gets one retry on
+/// the primary. Only an event from a redirected member restores that retry.
+#[derive(Default)]
+enum RedirectProgress {
+    #[default]
+    Waiting,
+    Received,
+    Retried,
+}
+
+/// Both explicit and shared `events.subscribe` calls resume after the last
+/// event received, even when it matched none of the local readers (ADR 0055).
+#[derive(Default)]
+pub(crate) struct SubscriptionCursor {
+    after: Option<LastRead>,
+    progress: RedirectProgress,
+}
+
+impl SubscriptionCursor {
+    pub(crate) fn after(&self) -> Option<&LastRead> {
+        self.after.as_ref()
+    }
+
+    pub(crate) fn read_batch(
+        &mut self,
+        params: Value,
+        redirected: Option<&EngineInstance>,
+        primary: impl FnOnce() -> Option<EngineInstance>,
+    ) -> Option<EventBatch> {
+        // The primary may have reconnected since the preceding batch.
+        let instance = redirected.cloned().or_else(primary);
+        let batch = decode_batch(params)?;
+        if let Some(last) = batch.events.last() {
+            if redirected.is_some() {
+                self.progress = RedirectProgress::Received;
+            }
+            if let Some(engine_instance) = instance {
+                self.after = Some(LastRead {
+                    engine_instance,
+                    position: last.position,
+                });
+            }
+        }
+        Some(batch)
+    }
+
+    pub(crate) fn retry_on_primary(&mut self, error: &Error) -> bool {
+        if error.is_answer()
+            || !matches!(error.code(), ErrorCode::CLOSED | ErrorCode::CONNECTION_LOST)
+        {
+            return false;
+        }
+        self.progress = match self.progress {
+            RedirectProgress::Waiting => RedirectProgress::Retried,
+            RedirectProgress::Received => RedirectProgress::Waiting,
+            RedirectProgress::Retried => return false,
+        };
+        true
+    }
+}
+
+pub(crate) fn decode_batch(params: Value) -> Option<EventBatch> {
+    serde_json::from_value(params)
+        .inspect_err(|error| {
+            tracing::debug!(target: logging::CLIENT, %error, "a batch of events that is no batch");
+        })
+        .ok()
+}
+
+#[derive(Default)]
 struct ReadState {
-    temp_guard: Option<CloseOnDrop>,
-    on_redirected_link: bool,
-    received_on_redirect: bool,
-    reissued_without_event: bool,
-    active_instance: Option<EngineInstance>,
-    last_read: Option<LastRead>,
+    redirected: Option<(CloseOnDrop, EngineInstance)>,
+    cursor: SubscriptionCursor,
 }
 
 impl ReadState {
-    fn new(core: &Core) -> Self {
-        Self {
-            temp_guard: None,
-            on_redirected_link: false,
-            received_on_redirect: false,
-            reissued_without_event: false,
-            active_instance: lock(&core.engine_instance).clone(),
-            last_read: None,
+    fn record_heard(&mut self, core: &Core, subscription: &Subscription, heard: Heard) {
+        if let Heard::Notified { method, params } = heard
+            && method == EVENTS
+            && let Some(batch) = self.cursor.read_batch(
+                params,
+                self.redirected.as_ref().map(|(_, instance)| instance),
+                || lock(&core.engine_instance).clone(),
+            )
+        {
+            subscription.hand(batch);
         }
     }
 
-    fn record_heard(&mut self, core: &Core, subscription: &Subscription, heard_item: Heard) {
-        if !self.on_redirected_link {
-            self.active_instance
-                .clone_from(&lock(&core.engine_instance));
-        }
-        if let Some(position) = subscription.hear(heard_item) {
-            if self.on_redirected_link {
-                self.received_on_redirect = true;
-                self.reissued_without_event = false;
-            }
-            if let Some(instance) = self.active_instance.as_ref() {
-                self.last_read = Some(LastRead {
-                    engine_instance: instance.clone(),
-                    position,
-                });
-            }
+    // Notifications queued ahead of an answer belong to the finishing readers.
+    fn drain(
+        &mut self,
+        core: &Core,
+        subscription: &Subscription,
+        heard: &mut mpsc::Receiver<Heard>,
+    ) {
+        while let Ok(item) = heard.try_recv() {
+            self.record_heard(core, subscription, item);
         }
     }
 
@@ -441,22 +500,18 @@ impl ReadState {
         core: &Core,
         subscription: &Subscription,
         run_id: Option<&RunId>,
+        error: &Error,
     ) -> ReissueOutcome {
-        if !self.on_redirected_link
+        if self.redirected.is_none()
             || run_id.is_none()
             || core.sender.is_closed()
-            || (!self.received_on_redirect && self.reissued_without_event)
+            || !self.cursor.retry_on_primary(error)
         {
             return ReissueOutcome::NotApplicable;
         }
-        self.temp_guard = None;
-        self.reissued_without_event = !self.received_on_redirect;
-        self.on_redirected_link = false;
-        self.received_on_redirect = false;
-        self.active_instance
-            .clone_from(&lock(&core.engine_instance));
+        self.redirected = None;
         let (new_call, new_heard, new_replied) =
-            open_subscribe_call(&core.sender, run_id.cloned(), self.last_read.clone());
+            open_subscribe_call(&core.sender, run_id.cloned(), self.cursor.after.clone());
         if !subscription.switch_link(core.sender.clone(), new_call.clone(), false) {
             core.sender.cancel_call(&new_call);
             return ReissueOutcome::SubscriptionGone;
@@ -479,7 +534,7 @@ impl ReadState {
             &url,
             format!("the event Subscription redirected to Group member `{owner}`"),
         ));
-        if self.on_redirected_link || run_id.is_none() {
+        if self.redirected.is_some() || run_id.is_none() {
             return RedirectOutcome::Ended(redirect_err);
         }
         let opened = tokio::select! {
@@ -496,15 +551,12 @@ impl ReadState {
         match opened {
             Ok((guard, target_instance)) => {
                 let (new_call, new_heard, new_replied) =
-                    open_subscribe_call(guard.sender(), run_id.cloned(), self.last_read.clone());
+                    open_subscribe_call(guard.sender(), run_id.cloned(), self.cursor.after.clone());
                 if !subscription.switch_link(guard.sender().clone(), new_call, true) {
                     drop(guard);
                     return RedirectOutcome::Stopped;
                 }
-                self.temp_guard = Some(guard);
-                self.on_redirected_link = true;
-                self.received_on_redirect = false;
-                self.active_instance = Some(target_instance);
+                self.redirected = Some((guard, target_instance));
                 RedirectOutcome::Followed(new_heard, new_replied)
             }
             Err(error) => RedirectOutcome::Ended(error),
@@ -526,34 +578,25 @@ async fn read(
     mut replied: oneshot::Receiver<Result<Value, CallFailure>>,
     mut stopped: oneshot::Receiver<()>,
 ) {
-    let mut state = ReadState::new(&core);
+    let mut state = ReadState::default();
 
     loop {
         tokio::select! {
             biased;
-            _ = &mut stopped => {
-                drop(state.temp_guard);
-                return;
-            }
+            _ = &mut stopped => return,
             Some(heard_item) = heard.recv() => {
                 state.record_heard(&core, &subscription, heard_item);
             }
             () = subscription.finishing.notified() => {
                 let finished = subscription.finished();
-                // Their calls' answers came after these on the Connection.
-                while let Ok(heard_item) = heard.try_recv() {
-                    state.record_heard(&core, &subscription, heard_item);
-                }
+                state.drain(&core, &subscription, &mut heard);
                 for key in finished {
                     subscription.leave(&core, key);
                 }
             }
             reply = &mut replied => {
-                // Drain any event notifications buffered ahead of the final reply.
-                while let Ok(heard_item) = heard.try_recv() {
-                    state.record_heard(&core, &subscription, heard_item);
-                }
-                match reply {
+                state.drain(&core, &subscription, &mut heard);
+                let error = match reply {
                     Ok(Ok(value)) => {
                         if let Ok(SubscriptionEnded {
                             redirect: Some(redirect),
@@ -575,52 +618,29 @@ async fn read(
                                     continue;
                                 }
                                 RedirectOutcome::Ended(error) => {
-                                    drop(state.temp_guard);
+                                    drop(state);
                                     subscription.ended(&core, Some(error));
                                     return;
                                 }
-                                RedirectOutcome::Stopped => {
-                                    drop(state.temp_guard);
-                                    return;
-                                }
+                                RedirectOutcome::Stopped => return,
                             }
                         }
-                        drop(state.temp_guard);
+                        drop(state);
                         subscription.ended(&core, None);
                         return;
                     }
-                    Ok(Err(failure)) => {
-                        let error = failure.error;
-                        if !error.is_answer()
-                            && matches!(error.code(), ErrorCode::CLOSED | ErrorCode::CONNECTION_LOST)
-                        {
-                            match state.try_reissue_on_primary(&core, &subscription, run_id.as_ref())
-                            {
-                                ReissueOutcome::Reissued(new_heard, new_replied) => {
-                                    heard = new_heard;
-                                    replied = new_replied;
-                                    continue;
-                                }
-                                ReissueOutcome::SubscriptionGone => return,
-                                ReissueOutcome::NotApplicable => {}
-                            }
-                        }
-                        drop(state.temp_guard);
-                        subscription.ended(&core, Some(error));
-                        return;
+                    Ok(Err(failure)) => failure.error,
+                    Err(_) => Error::closed(),
+                };
+                match state.try_reissue_on_primary(&core, &subscription, run_id.as_ref(), &error) {
+                    ReissueOutcome::Reissued(new_heard, new_replied) => {
+                        heard = new_heard;
+                        replied = new_replied;
                     }
-                    Err(_) => {
-                        match state.try_reissue_on_primary(&core, &subscription, run_id.as_ref()) {
-                            ReissueOutcome::Reissued(new_heard, new_replied) => {
-                                heard = new_heard;
-                                replied = new_replied;
-                                continue;
-                            }
-                            ReissueOutcome::SubscriptionGone => return,
-                            ReissueOutcome::NotApplicable => {}
-                        }
-                        drop(state.temp_guard);
-                        subscription.ended(&core, Some(Error::closed()));
+                    ReissueOutcome::SubscriptionGone => return,
+                    ReissueOutcome::NotApplicable => {
+                        drop(state);
+                        subscription.ended(&core, Some(error));
                         return;
                     }
                 }
@@ -717,31 +737,6 @@ impl Subscription {
             .is_some_and(|held| std::ptr::eq(Arc::as_ptr(held), self))
         {
             current.remove(&self.key);
-        }
-    }
-
-    /// Hands a batch's events to their readers, returning the position of the
-    /// last event in the batch (if any) for `after: LastRead` tracking.
-    fn hear(&self, heard: Heard) -> Option<goodfetch_protocol::events::Position> {
-        match heard {
-            Heard::Notified { method, params } if method == EVENTS => {
-                match serde_json::from_value::<EventBatch>(params) {
-                    Ok(batch) => {
-                        let last_pos = batch.events.last().map(|envelope| envelope.position);
-                        self.hand(batch);
-                        last_pos
-                    }
-                    Err(error) => {
-                        tracing::debug!(
-                            target: logging::CLIENT,
-                            %error,
-                            "a batch of events that is no batch"
-                        );
-                        None
-                    }
-                }
-            }
-            Heard::Sent(_) | Heard::Notified { .. } => None,
         }
     }
 

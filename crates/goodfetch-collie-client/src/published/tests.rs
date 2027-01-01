@@ -10,9 +10,11 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
-use goodfetch_protocol::connection::{CallCancelledDetails, CancelledBy, ClosedValue};
+use goodfetch_protocol::connection::{
+    CallCancelledDetails, CancelledBy, ClosedValue, EngineInstance,
+};
 use goodfetch_protocol::error_code::ErrorCode;
-use goodfetch_protocol::events::EVENTS;
+use goodfetch_protocol::events::{EVENTS, LastRead, Position};
 use goodfetch_protocol::run::RunId;
 use goodfetch_rpc_client::call_bounds::CallBounds;
 use serde_json::{Map, json};
@@ -20,7 +22,7 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, duplex};
 use tokio::runtime::Handle;
 use tokio_util::task::TaskTracker;
 
-use super::{Interest, Membership, Published, Received, Taken, copied};
+use super::{Interest, Membership, Published, Received, SubscriptionCursor, Taken, copied};
 use crate::error::Error;
 use crate::handler::Streams;
 use crate::listener_queue::ListenerQueue;
@@ -28,6 +30,47 @@ use crate::redirect::RedirectSlot;
 use crate::rpc;
 use crate::sync::Mutex;
 use crate::transport::Link;
+
+#[test]
+fn only_a_redirected_event_restores_the_primary_retry_after_an_empty_disconnect() {
+    let mut cursor = SubscriptionCursor::default();
+    let primary = || Some(EngineInstance::new("primary"));
+    let target = EngineInstance::new("member");
+    let events = json!({"id": 2, "events": [
+        {"position": 6, "event": "session.page", "data": {}},
+        {"position": 7, "event": "session.page", "data": {}}
+    ]});
+    let closed = Error::closed();
+    assert!(!cursor.retry_on_primary(&Error::answered(closed.to_error_object())));
+    assert!(cursor.retry_on_primary(&closed));
+
+    cursor.read_batch(events.clone(), None, primary).unwrap();
+    cursor
+        .read_batch(json!({"id": 3, "events": []}), Some(&target), primary)
+        .unwrap();
+    assert!(!cursor.retry_on_primary(&closed));
+    assert_eq!(
+        cursor.after(),
+        Some(&LastRead {
+            engine_instance: EngineInstance::new("primary"),
+            position: Position(7),
+        })
+    );
+
+    let mut resumed = SubscriptionCursor::default();
+    assert!(resumed.retry_on_primary(&closed));
+    resumed.read_batch(events, Some(&target), primary).unwrap();
+    assert_eq!(
+        resumed.after(),
+        Some(&LastRead {
+            engine_instance: target,
+            position: Position(7),
+        })
+    );
+    assert!(resumed.retry_on_primary(&closed));
+    assert!(resumed.retry_on_primary(&closed));
+    assert!(!resumed.retry_on_primary(&closed));
+}
 
 #[test]
 fn a_copy_of_the_closes_cancellation_is_the_runtimes_as_the_original() {

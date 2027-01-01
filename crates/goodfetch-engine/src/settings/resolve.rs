@@ -433,6 +433,14 @@ impl Resolved {
         self.settings.get(setting.name)
     }
 
+    /// The layer behind [`Self::get`], including the catalog default for
+    /// settings the Run's Product does not honour.
+    #[must_use]
+    pub fn layer_or_default(&self, setting: &Setting) -> SettingsLayer {
+        self.effective(setting)
+            .map_or(SettingsLayer::Default, |effective| effective.layer)
+    }
+
     /// The effective value of the setting named `name`, when the Product
     /// honours it.
     pub(crate) fn effective_named(&self, name: &str) -> Option<&Effective> {

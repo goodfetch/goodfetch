@@ -5247,6 +5247,30 @@ esac
         );
     }
 
+    #[rstest::rstest]
+    #[case::base_matched(CompileAxis::Base, GuaranteeAxis::Matched)]
+    #[case::peak_matched(CompileAxis::Peak, GuaranteeAxis::Matched)]
+    #[case::peak_default(CompileAxis::Peak, GuaranteeAxis::Default)]
+    fn spider_enforces_the_requested_worker_ceiling(
+        #[case] compile: CompileAxis,
+        #[case] guarantee: GuaranteeAxis,
+    ) {
+        const KEY: &str = "SPIDER_RESPECT_CONCURRENCY_UNDER_LOAD";
+        let ws = default_workspace_root();
+        let spider =
+            load_competitor_dir(&default_registry_dir(&ws).join("spider"), &ws).expect("spider");
+        let env = spider
+            .manifest
+            .run_cmd
+            .resolve_env(TargetOs::current(), &spider.dir, &ws);
+        assert_eq!(env.get(KEY).map(String::as_str), Some("1"));
+        let profiles = spider
+            .manifest
+            .resolve_cell_profiles(compile, guarantee, true);
+        assert!(!profiles.is_empty());
+        assert!(profiles.iter().all(|p| !p.env.contains_key(KEY)));
+    }
+
     #[test]
     fn spider_manifest_declares_all_three_allocators_with_distinct_run_targets() {
         let ws = default_workspace_root();

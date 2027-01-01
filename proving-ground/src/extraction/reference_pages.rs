@@ -6,21 +6,13 @@
 //! URL after the redirect. One more page, not listed, changes its link
 //! while a program reads it.
 
-use std::fmt::Write as _;
 use std::sync::LazyLock;
 
 use serde::Deserialize;
 
+use super::listed::{Collection, Format, ListedPage, read};
 use crate::task::Record;
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Pages {
-    pages: Vec<Page>,
-}
-
-/// One page: its path under `/references/`, where it moves, its HTML and
-/// each format as JSON with `{origin}` for the task's origin.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Page {
@@ -33,20 +25,47 @@ struct Page {
     tables: String,
 }
 
-static PAGES: LazyLock<Pages> = LazyLock::new(|| {
-    toml::from_str(include_str!("../../pages/references.toml"))
-        .expect("invariant: the committed reference pages parse, which the tests check")
-});
-
-/// The path of the index that lists every page.
-pub(super) const INDEX: &str = "/references";
+pub(super) static PAGES: Collection = Collection {
+    ordinal: 9,
+    index: "/references",
+    title: "Reference pages",
+    description: "Crawl every page the index links and return one Record per page with \
+        the fields `id` (the path the index links, before any redirect) and, as JSON \
+        arrays in document order: `links`, each `<a href>` and `<area href>` as \
+        `{ \"url\", \"href\", \"text\", \"rel\" }`; `images`, each `<img src>` as \
+        `{ \"url\", \"src\", \"alt\" }`; `media`, each `<video>` and `<audio>` source \
+        as `{ \"url\", \"src\", \"kind\" (\"video\" or \"audio\"), \"type\" }`; and \
+        `tables`, each table as `{ \"caption\", \"header_rows\", \"body_rows\" }`, a \
+        row a list of its cells' text, a row's header its first cell. `href` and `src` \
+        are as the page writes them, character references decoded; `url` is that \
+        value resolved against the document's base URL (its `<base href>`, else its \
+        URL after redirects) by the WHATWG URL Standard, `null` when it does not \
+        parse; `alt`, `type` and `caption` are `null` when absent; text has its white \
+        space collapsed. Each field is judged as a JSON value.",
+    format: Format::Json,
+    pages: LazyLock::new(|| {
+        read(include_str!("../../pages/references.toml"), |page: Page| {
+            ListedPage {
+                path: page.path,
+                moves_to: page.moves_to,
+                fields: Record::from([
+                    ("links", page.links),
+                    ("images", page.images),
+                    ("media", page.media),
+                    ("tables", page.tables),
+                ]),
+                html: page.html,
+            }
+        })
+    }),
+};
 
 /// The path of the page whose link changes while it is read.
 pub(super) const CHANGING: &str = "/references/changing";
 
 /// A page whose script rewrites its one link, href and text together,
 /// every millisecond, counting up from 1.
-const CHANGING_PAGE: &str = r#"<!doctype html>
+pub(super) const CHANGING_PAGE: &str = r#"<!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><title>A changing page | Northwind</title></head>
 <body>
@@ -70,66 +89,3 @@ setInterval(() => {
 </body>
 </html>
 "#;
-
-/// The page at `path`: the index, the changing page or one page's HTML,
-/// served where it moves to if it moves.
-pub(super) fn page(path: &str) -> Option<String> {
-    if path == INDEX {
-        return Some(index());
-    }
-    if path == CHANGING {
-        return Some(CHANGING_PAGE.to_owned());
-    }
-    let path = path.strip_prefix(INDEX)?.strip_prefix('/')?;
-    PAGES
-        .pages
-        .iter()
-        .find(|page| page.moves_to.as_deref().unwrap_or(&page.path) == path)
-        .map(|page| page.html.clone())
-}
-
-/// Where the page at `path` moves, a path on the same host, if it moves.
-pub(super) fn moved(path: &str) -> Option<String> {
-    let path = path.strip_prefix(INDEX)?.strip_prefix('/')?;
-    PAGES
-        .pages
-        .iter()
-        .find(|page| page.path == path)
-        .and_then(|page| page.moves_to.as_ref())
-        .map(|to| format!("{INDEX}/{to}"))
-}
-
-fn index() -> String {
-    let mut html = String::from(
-        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>Reference pages</title>\n</head>\n<body>\n<ul>\n",
-    );
-    for page in &PAGES.pages {
-        writeln!(
-            html,
-            "<li><a href=\"{INDEX}/{path}\">{path}</a></li>",
-            path = page.path
-        )
-        .expect("invariant: writing to a String succeeds");
-    }
-    html.push_str("</ul>\n</body>\n</html>\n");
-    html
-}
-
-/// One Record per page: its listed path as `id`, and each format as JSON
-/// text, `origin` in place of `{origin}`.
-pub(super) fn records(origin: &str) -> Vec<Record> {
-    PAGES
-        .pages
-        .iter()
-        .map(|page| {
-            let json = |text: &str| text.replace("{origin}", origin).trim().to_owned();
-            Record::from([
-                ("id", format!("{INDEX}/{}", page.path)),
-                ("links", json(&page.links)),
-                ("images", json(&page.images)),
-                ("media", json(&page.media)),
-                ("tables", json(&page.tables)),
-            ])
-        })
-        .collect()
-}

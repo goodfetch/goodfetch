@@ -22,6 +22,8 @@ default = [
 
 [run_cmd]
 default = ["{target_dir}/competitors/spider-{allocator}/release/goodfetch-compare-spider{exe_suffix}"]
+# Keep the requested worker ceiling when Spider detects host pressure.
+env = { SPIDER_RESPECT_CONCURRENCY_UNDER_LOAD = "1" }
 
 [profiles.base_matched]
 allocator = "system"

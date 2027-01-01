@@ -16,6 +16,7 @@ use std::io::{BufRead, Read as _, Seek as _, SeekFrom, Write as _};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -408,7 +409,25 @@ struct TrialSpec {
     expected_chrome_version: Option<String>,
 }
 
+const RETRY_LIMIT: u8 = 0;
+
 impl TrialSpec {
+    fn scheduled(&self) -> bool {
+        self.respect_robots || self.scenario == "handled"
+    }
+
+    fn worker_limit(&self) -> usize {
+        usize::try_from(self.concurrency.max(1)).unwrap_or(4)
+    }
+
+    fn website_page_budget(&self) -> u32 {
+        u32::try_from(self.expected_pages.max(1)).unwrap_or(u32::MAX)
+    }
+
+    fn scheduled_page_budget(&self) -> usize {
+        usize::try_from(self.expected_pages.max(1)).unwrap_or(usize::MAX)
+    }
+
     fn from_value(v: &Value) -> Result<Self, String> {
         let scenario = v
             .get("scenario")
@@ -494,7 +513,12 @@ async fn main() {
                         .and_then(TrialSpec::from_value)
                     {
                         Ok(spec) => run_spider_trial(&spec).await,
-                        Err(err) => error_output(&err, 0.0),
+                        Err(err) => setup_error(
+                            &err,
+                            0.0,
+                            msg["spec"]["scenario"].as_str().unwrap_or_default(),
+                            msg["spec"]["render_js"].as_bool().unwrap_or(false),
+                        ),
                     };
                     emit_line(&json!({
                         "type": "done",
@@ -667,6 +691,7 @@ async fn crawl_scheduled(
     mut website: Website,
     spec: &TrialSpec,
     started: Instant,
+    attempts: &Arc<AtomicU64>,
 ) -> Result<Delivery, String> {
     let (sender, mut pages) = mpsc::channel(subscribe_capacity(spec.concurrency));
     let is_handled = spec.scenario == "handled";
@@ -686,7 +711,7 @@ async fn crawl_scheduled(
         delivery
     });
     let (client, _control) = website.setup_base();
-    let crawl_result = crawl_pages(spec, sender, client).await;
+    let crawl_result = crawl_pages(spec, sender, client, attempts).await;
     let mut delivery = reading
         .await
         .map_err(|err| format!("collector task failed: {err}"))?;
@@ -694,6 +719,56 @@ async fn crawl_scheduled(
         delivery.error.get_or_insert(err);
     }
     Ok(delivery)
+}
+
+fn is_http_trial(scenario: &str, render_js: bool) -> bool {
+    !render_js
+        && matches!(
+            scenario,
+            "raw" | "realistic" | "handled" | "polite" | "extraction"
+        )
+}
+
+fn setup_error(message: &str, elapsed_ms: f64, scenario: &str, render_js: bool) -> Value {
+    let mut output = error_output(message, elapsed_ms);
+    if is_http_trial(scenario, render_js) {
+        output["http_client"] = http_client(None, Some(0));
+    }
+    output
+}
+
+fn http_client(applied: Option<&TrialSpec>, page_attempts: Option<u64>) -> Value {
+    // In 2.53.9 the balance feature may replace Website's semaphore under
+    // load. Direct runs can omit the opt-in that the manifest sets.
+    let worker_limit = applied
+        .filter(|spec| {
+            spec.scheduled()
+                || std::env::var("SPIDER_RESPECT_CONCURRENCY_UNDER_LOAD")
+                    .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+        })
+        .map(TrialSpec::worker_limit);
+    let page_budget = applied.map(|spec| {
+        if spec.scheduled() {
+            spec.scheduled_page_budget()
+        } else {
+            spec.website_page_budget() as usize
+        }
+    });
+    json!({
+        "page_attempts": page_attempts,
+        // Both paths stop scheduling at the cap, without a refusal hook.
+        "budget_rejections": null,
+        "settings": {
+            "worker_limit": worker_limit,
+            "page_budget": page_budget,
+            "request_timeout_ms": applied.map(|spec| spec.timeout.as_millis()),
+            "retry_limit": applied.map(|_| RETRY_LIMIT),
+            "transport_retry_limit": applied.map(|_| 0),
+            "client_scope": applied.map(|_| "job"),
+            "policy_scope": applied.map(|spec| if spec.respect_robots { "job" } else { "disabled" }),
+            "document_cache": applied.map(|_| "bypassed"),
+        },
+    })
 }
 
 async fn run_spider_trial(spec: &TrialSpec) -> Value {
@@ -711,29 +786,53 @@ async fn run_spider_trial(spec: &TrialSpec) -> Value {
         }
     }
 
-    let target = spec.expected_pages.max(1);
     let mut website = Website::new(&spec.seed_url);
     website
         .with_respect_robots_txt(false)
-        .with_retry(0)
+        .with_retry(RETRY_LIMIT)
         .with_request_timeout(Some(spec.timeout))
         .with_subdomains(spec.scenario == "polite")
-        .with_limit(u32::try_from(target).unwrap_or(u32::MAX))
-        .with_concurrency_limit(Some(usize::try_from(spec.concurrency.max(1)).unwrap_or(4)));
+        .with_limit(spec.website_page_budget())
+        .with_concurrency_limit(Some(spec.worker_limit()));
+    // The pinned HTTP build omits cache_request. ETag storage is opt-in.
+    website.configuration.with_etag_cache(false);
 
     let client =
         match build_local_redirect_client(&mut website, &spec.seed_url, spec.proving_ground_addr) {
             Ok(client) => client,
-            Err(err) => return error_output(&err, started.elapsed().as_secs_f64() * 1000.0),
+            Err(err) => {
+                return setup_error(
+                    &err,
+                    started.elapsed().as_secs_f64() * 1000.0,
+                    &spec.scenario,
+                    spec.render_js,
+                );
+            }
         };
     website.set_http_client(client);
 
-    let result = if spec.respect_robots || spec.scenario == "handled" {
-        crawl_scheduled(website, spec, started).await
+    // Website's link callback runs after the seed fetch. Only the Page
+    // scheduler exposes a pre-dispatch hook for every page.
+    let (result, attempts) = if spec.scheduled() {
+        let attempts = Arc::default();
+        let result = crawl_scheduled(website, spec, started, &attempts).await;
+        (result, Some(attempts.load(Ordering::Relaxed)))
     } else {
-        crawl_website(website, spec.render_js, started).await
+        (crawl_website(website, spec.render_js, started).await, None)
     };
     let close_completed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let mut output = delivery_output(result, spec, close_completed_ms);
+    if is_http_trial(&spec.scenario, spec.render_js) {
+        output["http_client"] = http_client(Some(spec), attempts);
+    }
+    output
+}
+
+fn delivery_output(
+    result: Result<Delivery, String>,
+    spec: &TrialSpec,
+    close_completed_ms: f64,
+) -> Value {
     let Delivery {
         items,
         first_result_ms,
@@ -752,6 +851,7 @@ async fn run_spider_trial(spec: &TrialSpec) -> Value {
         return output;
     }
 
+    let target = spec.expected_pages.max(1);
     let fetched = items.len() as u64;
     let steady_rate_per_sec =
         compute_steady_rate_per_sec(fetched, first_result_ms, last_consumed_ms);
@@ -975,20 +1075,21 @@ async fn crawl_pages(
     spec: &TrialSpec,
     sender: mpsc::Sender<Page>,
     client: Client,
+    attempts: &Arc<AtomicU64>,
 ) -> Result<(), String> {
     let seed = Url::parse(&spec.seed_url).map_err(|e| e.to_string())?;
     let mut pending = VecDeque::from([seed.clone()]);
     let mut queued = HashSet::from([seed.clone()]);
     let mut policies = HashMap::new();
     let mut jobs = tokio::task::JoinSet::new();
-    let limit = spec.concurrency.max(1) as usize;
-    let mut remaining = usize::try_from(spec.expected_pages.max(1)).unwrap_or(usize::MAX);
+    let limit = spec.worker_limit();
+    let mut remaining = spec.scheduled_page_budget();
     let external = Arc::new(
         [spider::CaseInsensitiveString::from("*")]
             .into_iter()
             .collect(),
     );
-    loop {
+    let failure = loop {
         while jobs.len() < limit.min(remaining)
             && let Some(url) = pending.pop_front()
         {
@@ -1001,6 +1102,7 @@ async fn crawl_pages(
             });
             let client = client.clone();
             let external = Arc::clone(&external);
+            let attempts = Arc::clone(attempts);
             jobs.spawn(async move {
                 if let Some(policy) = policy {
                     let rules = policy
@@ -1011,6 +1113,7 @@ async fn crawl_pages(
                         return Ok::<_, String>(None);
                     }
                 }
+                attempts.fetch_add(1, Ordering::Relaxed);
                 let mut page = Page::new_page(url.as_str(), &client).await;
                 page.set_external(external);
                 let final_url = Url::parse(page.get_url_final()).map_err(|e| e.to_string())?;
@@ -1020,15 +1123,17 @@ async fn crawl_pages(
             });
         }
         let Some(result) = jobs.join_next().await else {
-            break;
+            return Ok(());
         };
-        let Some((page, links)) = result.map_err(|e| e.to_string())?? else {
-            continue;
+        let (page, links) = match result {
+            Ok(Ok(Some(page))) => page,
+            Ok(Ok(None)) => continue,
+            Ok(Err(err)) => break err,
+            Err(err) => break err.to_string(),
         };
-        sender
-            .send(page)
-            .await
-            .map_err(|_| "Spider page stream closed")?;
+        if sender.send(page).await.is_err() {
+            break "Spider page stream closed".to_owned();
+        }
         remaining -= 1;
         for link in links {
             let Ok(mut next) = Url::parse(&link) else {
@@ -1048,8 +1153,11 @@ async fn crawl_pages(
                 pending.push_back(next);
             }
         }
-    }
-    Ok(())
+    };
+    // Dropping a JoinSet requests cancellation but does not wait for it.
+    // Finish cancellation before reporting the last admitted dispatch.
+    jobs.shutdown().await;
+    Err(failure)
 }
 
 async fn fetch_robots_disallows(client: &Client, url: &Url) -> Result<RobotsRules, String> {
@@ -1246,7 +1354,7 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::os::unix::fs::PermissionsExt as _;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     use super::*;
 
@@ -1540,6 +1648,23 @@ Disallow: /corpus/private
         let out = run_spider_trial(&spec).await;
         assert_eq!(out["ok"], Value::Bool(true), "unexpected output: {out}");
         assert_eq!(out["pages_fetched"], json!(3), "unexpected output: {out}");
+        assert_eq!(
+            out["http_client"],
+            json!({
+                "page_attempts": 3,
+                "budget_rejections": null,
+                "settings": {
+                    "worker_limit": 4,
+                    "page_budget": 3,
+                    "request_timeout_ms": 5000,
+                    "retry_limit": 0,
+                    "transport_retry_limit": 0,
+                    "client_scope": "job",
+                    "policy_scope": "job",
+                    "document_cache": "bypassed",
+                },
+            })
+        );
         assert!(out["delivery_timing"]["first_result_ms"].is_number());
         assert!(out["delivery_timing"]["last_consumed_ms"].is_number());
         assert!(out["delivery_timing"]["close_completed_ms"].is_number());
@@ -1713,7 +1838,8 @@ Disallow: /corpus/private
             }
             urls
         };
-        let (result, urls) = tokio::join!(crawl_pages(&spec, sender, client), consume);
+        let attempts = Arc::default();
+        let (result, urls) = tokio::join!(crawl_pages(&spec, sender, client, &attempts), consume);
         result.unwrap();
         assert_eq!(urls.len(), 11);
     }
@@ -1757,6 +1883,70 @@ Disallow: /corpus/private
         assert_eq!(
             out["delivery_timing"]["first_result_ms"],
             out["delivery_timing"]["last_consumed_ms"]
+        );
+    }
+
+    #[tokio::test]
+    async fn policy_failure_prevents_page_admission() {
+        let server = TestServer::start();
+        let spec = TrialSpec::from_value(&json!({
+            "scenario": "polite", "respect_robots": true,
+            "seed_url": format!("http://busy.localhost:{}/secret", server.port),
+            "proving_ground_addr": format!("127.0.0.1:{}", server.port),
+        }))
+        .unwrap();
+        let out = run_spider_trial(&spec).await;
+        assert_eq!(out["ok"], json!(false), "{out}");
+        assert_eq!(server.robots_fetches.load(Ordering::SeqCst), 1);
+        assert_eq!(out["http_client"]["page_attempts"], json!(0));
+    }
+
+    #[tokio::test]
+    async fn handled_dispatch_counts_a_dropped_connection_before_delivery() {
+        let server = TestServer::start();
+        let spec = TrialSpec::from_value(&json!({
+            "scenario": "handled", "concurrency": 1,
+            "seed_url": format!("http://one.localhost:{}/sites/3/drop", server.port),
+            "proving_ground_addr": format!("127.0.0.1:{}", server.port),
+        }))
+        .unwrap();
+        let out = run_spider_trial(&spec).await;
+        assert_eq!(out["ok"], json!(false), "{out}");
+        assert_eq!(out["handler_calls"], json!(0));
+        assert_eq!(out["http_client"]["page_attempts"], json!(1));
+        assert_eq!(out["http_client"]["settings"]["worker_limit"], json!(1));
+    }
+
+    #[tokio::test]
+    async fn website_discloses_its_budget_without_deriving_attempts_from_delivery() {
+        let server = TestServer::start();
+        let spec = TrialSpec::from_value(&json!({
+            "scenario": "raw", "expected_pages": 4_294_967_296_u64,
+            "seed_url": format!("http://127.0.0.1:{}/sites/3/3", server.port),
+            "proving_ground_addr": format!("127.0.0.1:{}", server.port),
+        }))
+        .unwrap();
+        let out = run_spider_trial(&spec).await;
+        assert_eq!(out["pages_fetched"], json!(1));
+        let client = &out["http_client"];
+        assert_eq!(client.get("page_attempts"), Some(&Value::Null));
+        assert_eq!(client["settings"]["page_budget"], json!(u32::MAX));
+        assert_eq!(client["settings"]["policy_scope"], json!("disabled"));
+    }
+
+    #[tokio::test]
+    async fn invalid_http_seed_cannot_claim_applied_client_controls() {
+        let spec = TrialSpec::from_value(&json!({
+            "scenario": "raw", "seed_url": "invalid",
+            "proving_ground_addr": "127.0.0.1:1234",
+        }))
+        .unwrap();
+        let out = run_spider_trial(&spec).await;
+        assert_eq!(out["ok"], json!(false));
+        assert_eq!(out["http_client"]["page_attempts"], json!(0));
+        assert_eq!(
+            out["http_client"]["settings"].get("worker_limit"),
+            Some(&Value::Null)
         );
     }
 

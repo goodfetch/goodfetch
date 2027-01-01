@@ -6,6 +6,7 @@ use std::pin::Pin;
 use std::task::Poll;
 
 use goodfetch_protocol::catalog::Product;
+use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::jsonrpc::{ErrorObject, Message, Request, RequestId};
 use serde_json::{Map, Value, json};
 use tokio::io::{
@@ -407,6 +408,17 @@ impl FakeEngine {
             }
         }))
         .await;
+    }
+}
+
+pub(crate) fn link_config(product: Product) -> EngineLinkConfig {
+    EngineLinkConfig {
+        product,
+        product_version: ProductVersion::parse("0.1.0").unwrap(),
+        token: None,
+        live_view_base_url: None,
+        redirect_dialer: None,
+        connect_timeout: None,
     }
 }
 

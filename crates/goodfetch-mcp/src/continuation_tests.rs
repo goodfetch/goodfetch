@@ -14,7 +14,7 @@ use std::time::Duration;
 use data_encoding::BASE64URL_NOPAD;
 use ed25519_dalek::{Signer as _, SigningKey};
 use goodfetch_protocol::catalog::{OperationClass, Product};
-use goodfetch_protocol::connection::{CancelledBy, ProductVersion, cancelled_call};
+use goodfetch_protocol::connection::{CancelledBy, cancelled_call};
 use goodfetch_protocol::jsonrpc::{ErrorObject, Message, RequestId};
 use goodfetch_protocol::mcp::ContinuationUnsupportedReason;
 use rmcp::model::{CallToolRequestParams, CallToolResult, ProtocolVersion};
@@ -34,8 +34,7 @@ use crate::continuation::{
     ContinuationStore, InitialWaitOutcome, policy_for_operation,
 };
 use crate::engine::{
-    EngineConnector, EngineLink, EngineLinkConfig, EngineLinkError, ProgressUpdate,
-    SharedEngineConnector,
+    EngineConnector, EngineLink, EngineLinkError, ProgressUpdate, SharedEngineConnector,
 };
 use crate::oauth::{
     EpochSecondsClock, OAuthConfig, OAuthMetadataFetcher, OAuthResourceServer,
@@ -49,7 +48,8 @@ use crate::resources::ResourceStore;
 use crate::server::{McpServer, ServerOptions};
 use crate::sync::{AtomicUsize, Mutex, Ordering};
 use crate::test_harness::{
-    hello_ok_value, multi_thread_runtime as test_runtime, try_read_json_message as read_message,
+    hello_ok_value, link_config, multi_thread_runtime as test_runtime,
+    try_read_json_message as read_message,
     try_read_tool_request_from_lines as read_next_tool_request, write_json_line as write_line,
 };
 use crate::tests::{BROWSER_CAP, CRAWL_CAP, FULL_CAP, ToolsListCap};
@@ -110,14 +110,7 @@ where
     let (mcp_engine_side, fake_engine_side) = tokio::io::duplex(64 * 1024);
     tasks.spawn(engine_fn(fake_engine_side));
 
-    let config = EngineLinkConfig {
-        product: Product::Collie,
-        product_version: ProductVersion::parse("0.1.0").unwrap(),
-        token: None,
-        live_view_base_url: None,
-        redirect_dialer: None,
-        connect_timeout: None,
-    };
+    let config = link_config(Product::Collie);
     let (link, _hello) = EngineLink::connect(mcp_engine_side, config)
         .await
         .expect("engine link hello succeeded");
@@ -1652,14 +1645,7 @@ impl EngineConnector for DelayedHttpConnector {
                 }
             });
 
-            let config = EngineLinkConfig {
-                product: Product::Collie,
-                product_version: ProductVersion::parse("0.1.0").unwrap(),
-                token: None,
-                live_view_base_url: None,
-                redirect_dialer: None,
-                connect_timeout: None,
-            };
+            let config = link_config(Product::Collie);
             let (link, _) = EngineLink::connect(mcp_side, config).await?;
             Ok(link)
         })
@@ -2598,14 +2584,7 @@ impl EngineConnector for ReconnectContinuationConnector {
                     ReconnectStep::Fail(_) => unreachable!(),
                 }
             });
-            let config = EngineLinkConfig {
-                product: Product::Collie,
-                product_version: ProductVersion::parse("0.1.0").unwrap(),
-                token: None,
-                live_view_base_url: None,
-                redirect_dialer: None,
-                connect_timeout: None,
-            };
+            let config = link_config(Product::Collie);
             let (link, _) = EngineLink::connect(mcp_side, config).await?;
             Ok(link)
         })

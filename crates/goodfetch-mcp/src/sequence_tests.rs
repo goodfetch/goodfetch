@@ -6,7 +6,7 @@
 use std::future::Future;
 
 use goodfetch_protocol::catalog::Product;
-use goodfetch_protocol::connection::{CancelledBy, ProductVersion, cancelled_call};
+use goodfetch_protocol::connection::{CancelledBy, cancelled_call};
 use goodfetch_protocol::error_code::ErrorCode;
 use goodfetch_protocol::jsonrpc::{ErrorData, ErrorObject, ProtocolFailure, TraceContext};
 use serde_json::{Map, Value, json};
@@ -14,8 +14,10 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::engine::{CallMeta, EngineLink, EngineLinkBounds, EngineLinkConfig};
-use crate::test_harness::{FakeEngine, await_handle, connect_fake_engine, paused_runtime};
+use crate::engine::{CallMeta, EngineLink, EngineLinkBounds};
+use crate::test_harness::{
+    FakeEngine, await_handle, connect_fake_engine, link_config, paused_runtime,
+};
 
 fn run_paused<F, Fut>(body: F)
 where
@@ -35,14 +37,7 @@ async fn connect_link(
     tasks: &TaskTracker,
     max_calls_in_flight: Option<u64>,
 ) -> (EngineLink, FakeEngine) {
-    let config = EngineLinkConfig {
-        product: Product::Foxhound,
-        product_version: ProductVersion::parse("0.1.0").unwrap(),
-        token: None,
-        live_view_base_url: None,
-        redirect_dialer: None,
-        connect_timeout: None,
-    };
+    let config = link_config(Product::Foxhound);
     connect_fake_engine(
         tasks,
         config,

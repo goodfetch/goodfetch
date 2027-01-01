@@ -32,7 +32,7 @@ use crate::engine::{EngineLink, EngineLinkConfig, build_clean_link};
 use crate::profiles::{ProfileName, ResolvedProfile};
 use crate::server::{McpServer, ServerOptions};
 use crate::test_harness::{
-    DUPLEX_BUF_BYTES, hello_ok_value, multi_thread_runtime as test_runtime,
+    DUPLEX_BUF_BYTES, hello_ok_value, link_config, multi_thread_runtime as test_runtime,
     read_json_message as read_message, read_tool_request_from_lines as read_tool_request,
     write_json_line as write_line,
 };
@@ -480,14 +480,7 @@ fn cancelled_tool_call_reports_a_non_retryable_client_cancellation() {
             cancel_observed.notify_one();
         };
         let call = async {
-            let config = EngineLinkConfig {
-                product: Product::Collie,
-                product_version: ProductVersion::parse("0.1.0").unwrap(),
-                token: None,
-                live_view_base_url: None,
-                redirect_dialer: None,
-                connect_timeout: None,
-            };
+            let config = link_config(Product::Collie);
             let (link, _) = EngineLink::connect(client, config).await.unwrap();
             let mut args = Map::new();
             args.insert("run_id".to_owned(), json!("run_slow"));
@@ -2391,18 +2384,8 @@ impl crate::engine::EngineConnector for ScriptedSessionConnector {
         ));
 
         Box::pin(async move {
-            let (link, _) = EngineLink::connect(
-                client_stream,
-                EngineLinkConfig {
-                    product: Product::Collie,
-                    product_version: ProductVersion::parse("0.1.0").unwrap(),
-                    token: None,
-                    live_view_base_url: None,
-                    redirect_dialer: None,
-                    connect_timeout: None,
-                },
-            )
-            .await?;
+            let (link, _) =
+                EngineLink::connect(client_stream, link_config(Product::Collie)).await?;
             Ok(link)
         })
     }
@@ -4643,19 +4626,9 @@ fn code_mode_flag_adds_code_mode_run_and_trims_declarations_to_profile() {
 async fn make_negotiation_server(tasks: &TaskTracker) -> McpServer {
     let (mcp_engine_side, fake_engine_side) = tokio::io::duplex(64 * 1024);
     tasks.spawn(hello_only_engine(fake_engine_side));
-    let (link, _hello) = EngineLink::connect(
-        mcp_engine_side,
-        EngineLinkConfig {
-            product: Product::Collie,
-            product_version: ProductVersion::parse("0.1.0").unwrap(),
-            token: None,
-            live_view_base_url: None,
-            redirect_dialer: None,
-            connect_timeout: None,
-        },
-    )
-    .await
-    .expect("engine link hello succeeded");
+    let (link, _hello) = EngineLink::connect(mcp_engine_side, link_config(Product::Collie))
+        .await
+        .expect("engine link hello succeeded");
     McpServer::new(
         ServerOptions {
             product: Product::Collie,
@@ -5641,14 +5614,7 @@ fn streamable_http_stateful_and_stateless_reconnect_preserve_isolation() {
                         }
                     }
                 });
-                let config = EngineLinkConfig {
-                    product: Product::Collie,
-                    product_version: ProductVersion::parse("0.1.0").unwrap(),
-                    token: None,
-                    live_view_base_url: None,
-                    redirect_dialer: None,
-                    connect_timeout: None,
-                };
+                let config = link_config(Product::Collie);
                 let (link, _) = crate::engine::EngineLink::connect(mcp_io, config).await?;
                 opened_links.lock().push(link.clone());
                 Ok(link)

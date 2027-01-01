@@ -617,14 +617,14 @@ fn format_run_progress(progress: &RunProgress) -> String {
 #[cfg(test)]
 mod tests {
     use goodfetch_protocol::catalog::Product;
-    use goodfetch_protocol::connection::{CancelledBy, ProductVersion, cancelled_call};
+    use goodfetch_protocol::connection::{CancelledBy, cancelled_call};
     use goodfetch_protocol::jsonrpc::TraceContext;
     use serde_json::{Map, json};
 
     use super::*;
     use crate::engine::admission::{CallMeta, EngineLinkBounds, validate_bounds};
     use crate::engine::sequence::SequenceSpec;
-    use crate::test_harness::{FakeEngine, paused_runtime};
+    use crate::test_harness::{FakeEngine, link_config, paused_runtime};
 
     async fn start_actor(tasks: &TaskTracker) -> (Arc<Admission>, FakeEngine) {
         start_actor_with_cap(tasks, 4, Vec::new()).await
@@ -740,14 +740,7 @@ mod tests {
         let (mcp_r, mcp_w) = tokio::io::split(mcp_io);
 
         let bounds = validate_bounds(EngineLinkBounds::default()).unwrap();
-        let config = EngineLinkConfig {
-            product: Product::Foxhound,
-            product_version: ProductVersion::parse("0.1.0").unwrap(),
-            token: None,
-            live_view_base_url: None,
-            redirect_dialer: None,
-            connect_timeout: None,
-        };
+        let config = link_config(Product::Foxhound);
         let (connected, ()) = tokio::join!(
             Actor::connect(mcp_r, mcp_w, config, bounds, tasks),
             engine.accept_hello_blocking(

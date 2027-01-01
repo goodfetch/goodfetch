@@ -79,8 +79,8 @@ fn published_browser_delivery_has_no_comparison_credit() {
     let observed = view.descriptive_delivery.as_ref().unwrap();
     assert_eq!(observed.delivered_results, 1);
     assert!(summary.standings.is_empty() && summary.claims.is_empty());
-    assert!(summary.best_rival_conclusions.is_empty());
-    assert!(summary.pareto_frontier_conclusions.is_empty());
+    assert_eq!(summary.best_rival_conclusions, []);
+    assert_eq!(summary.pareto_frontier_conclusions, []);
     let markdown = std::fs::read_to_string(published.compare_dir.join("report.md")).unwrap();
     let row = markdown
         .lines()

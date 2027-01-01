@@ -1,54 +1,164 @@
-//! A persistent child is part of the warm session even when the driver stays alive.
-//! Runs on Unix with an isolated environment and a scripted process.
-
+//! Interrupt a persistent child only after a complete, verified warm exchange.
 use std::io::Write as _;
+use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::process::{Command, Stdio};
 
 use goodfetch_bench::adapter::{AdapterTrialSpec, WarmMessageIn, WarmMessageOut};
-use goodfetch_bench::competitor::{CompileAxis, GuaranteeAxis};
-use serde_json::json;
+use goodfetch_bench::competitor::{CompileAxis, GuaranteeAxis, resolve_executable_on_path};
+use goodfetch_protocol::catalog::PROTOCOL_VERSION;
+use goodfetch_protocol::connection::{HelloParams, HelloResult};
+use goodfetch_protocol::foxhound::crawl::{CrawlStartParams, CrawlStarted};
+use goodfetch_protocol::foxhound::outcomes::{CrawlRequestOutcomes, RunOutcomesParams};
+use goodfetch_protocol::run::{RunFinishParams, RunReport};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
 
-const ATTACHED_WARMUP: &str = r#"
-id=0
-reply() {
-    read -r request || exit 1
-    id=$((id + 1))
-    printf '{"jsonrpc":"2.0","id":%d,%s}\n' "$id" "$1"
-}
-success() {
-    reply '"result":{}'
-    reply '"result":{"lifecycle":"finished","requests":{"succeeded":1}}'
-    reply '"result":{"outcomes":[{"position":1,"request":{"id":"a","url":"http://realistic.localhost:8080/sites/1/1","label":"page","depth":0},"attempts":1,"errors":[],"ended_at":"2026-12-13T00:00:00Z","kind":"succeeded","records":[]}],"next":1,"ended":true}'
-}
-reply '"result":{}'
-success
-"#;
+const RAW: &str = "http://realistic.localhost:8080/sites/1/1";
+const ARTICLE: &str = "http://article.localhost:8080/sites/1/1";
 
-const HANDLED_WARMUP: &str = r#"
-success() {
-    read -r request
-    echo '{"ok":true,"browser_launched":false,"handled_mode":"read","handler_calls":1,"pages_fetched":1,"items":[{"url":"http://realistic.localhost:8080/sites/1/1","status":200}]}'
-}
-success
-"#;
+// An object is a complete reply, null closes stdout and a string omits the LF.
+type Exchange = (&'static str, Value);
 
-fn warm_replies(scenario: &str, script: &str) -> Vec<WarmMessageOut> {
+fn rpc<T: DeserializeOwned>(method: &'static str, result: Value) -> Exchange {
+    serde_json::from_value::<T>(result.clone()).expect("reply must match the engine contract");
+    (method, json!({ "result": result }))
+}
+
+fn hello() -> Exchange {
+    rpc::<HelloResult>(
+        "hello",
+        json!({
+            "protocol_version": PROTOCOL_VERSION.to_string(),
+            "product": "foxhound",
+            "product_version": "0.0.0",
+            "engine_instance": "warm-fixture",
+        }),
+    )
+}
+
+fn crawl(run: u8) -> [Exchange; 3] {
+    let run_id = format!("compare-layer3-warm-{run}");
+    [
+        rpc::<CrawlStarted>(
+            "crawl.start",
+            json!({
+                "run_id": run_id, "started_as": "new", "lifecycle": "running", "needs": "foxhound",
+            }),
+        ),
+        rpc::<RunReport>(
+            "run.finish",
+            json!({
+                "run_id": run_id, "lifecycle": "finished", "verdict": "verified",
+                "completeness": "complete", "started_at": "2026-12-13T00:00:00Z",
+                "ended_at": "2026-12-13T00:00:01Z", "warnings": [],
+                "usage": {
+                    "model": {
+                        "calls": 0, "tokens": 0, "input_tokens": 0, "cache_read_tokens": 0,
+                        "cache_write_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0, "price": null,
+                    },
+                    "browser_time": 0, "proxy_bytes": 0, "requests": 1,
+                    "paid_fetches": [], "other": [], "limits": [],
+                },
+                "requests": {"succeeded": 1, "failed": 0, "skipped": 0, "blocked": 0, "pending": 0},
+                "records": [],
+            }),
+        ),
+        rpc::<CrawlRequestOutcomes>(
+            "run.outcomes",
+            json!({
+                "outcomes": [{
+                    "position": 1, "request": {"id": "a", "url": RAW, "label": "page", "depth": 0},
+                    "attempts": 1, "errors": [], "ended_at": "2026-12-13T00:00:01Z",
+                    "kind": "succeeded", "records": [],
+                }],
+                "next": 1, "ended": true,
+            }),
+        ),
+    ]
+}
+
+fn handled() -> Exchange {
+    (
+        "read",
+        json!({
+            "ok": true, "error": null, "browser_launched": false, "handled_mode": "read",
+            "handler_calls": 1, "pages_fetched": 1, "elapsed_ms": 8.0,
+            "items": [{
+                "url": ARTICLE, "status": 200, "title": "Article", "format": "fields", "bytes": 0,
+                "fields": {
+                    "title": "Article", "name": "Book", "id": "1", "home": "/sites/1/1",
+                    "home_label": "Home", "header": "Header", "nav": "Index", "footer": "Footer",
+                    "first_child": null, "first_child_name": null,
+                    "second_child": null, "second_child_name": null,
+                    "paragraph_1": "A", "paragraph_2": "B", "paragraph_3": "C", "paragraph_4": null,
+                    "paragraph_5": null, "paragraph_6": null, "paragraph_7": null, "paragraph_8": null,
+                },
+            }],
+            "delivery_timing": {
+                "first_result_ms": 7.0, "last_consumed_ms": 7.0,
+                "close_completed_ms": 8.0, "steady_rate_per_sec": null,
+            },
+        }),
+    )
+}
+
+fn assert_requests(script: &[Exchange], transcript: &str) {
+    assert_eq!(transcript.lines().count(), script.len());
+    let mut run = 0;
+    for (index, ((method, _), line)) in script.iter().zip(transcript.lines()).enumerate() {
+        let request: Value = serde_json::from_str(line).expect("request JSON");
+        if *method == "read" {
+            run += 1;
+            assert_eq!(request["url"], ARTICLE);
+            assert_eq!(request["mode"], "read");
+            assert_eq!(request["datasetName"], "pages");
+            assert!(request["settings"].is_object());
+            assert_eq!(request["runId"], format!("compare-layer3-warm-{run}"));
+            continue;
+        }
+        assert_eq!(request["method"], *method);
+        assert_eq!(request["id"], index + 1);
+        assert_eq!(request["jsonrpc"], "2.0");
+        let params = &request["params"];
+        match *method {
+            "hello" => {
+                serde_json::from_value::<HelloParams>(params.clone()).unwrap();
+                assert_eq!(params["needs"], "foxhound");
+                assert_eq!(params["protocol_version"], PROTOCOL_VERSION.to_string());
+                continue;
+            }
+            "crawl.start" => {
+                run += 1;
+                serde_json::from_value::<CrawlStartParams>(params.clone()).unwrap();
+                assert_eq!(params["seeds"][0]["url"], RAW);
+            }
+            "run.finish" => {
+                serde_json::from_value::<RunFinishParams>(params.clone()).unwrap();
+            }
+            "run.outcomes" => {
+                serde_json::from_value::<RunOutcomesParams>(params.clone()).unwrap();
+            }
+            other => panic!("unexpected operation {other}"),
+        }
+        assert_eq!(params["run_id"], format!("compare-layer3-warm-{run}"));
+    }
+}
+
+fn warm_replies(scenario: &str, seed: &str, script: &[Exchange]) -> Vec<WarmMessageOut> {
     let dir = tempfile::tempdir().expect("trial home");
     let engine = dir.path().join("engine");
-    let status = Command::new("/bin/sh")
-        .args([
-            "-c",
-            r#"printf '#!/bin/sh\n%s\n' "$2" > "$1" && chmod +x "$1""#,
-            "--",
-        ])
-        .arg(&engine)
-        .arg(script)
-        .status()
-        .expect("write engine script");
-    assert!(status.success());
+    let python = resolve_executable_on_path("python3").expect("python3");
+    symlink(&python, dir.path().join("python3")).unwrap();
+    std::fs::write(&engine, include_bytes!("../../fixtures/warm_session.py")).unwrap();
+    std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(
+        dir.path().join("session.json"),
+        serde_json::to_vec(script).unwrap(),
+    )
+    .unwrap();
     let spec = AdapterTrialSpec {
         scenario: scenario.to_owned(),
-        seed_url: "http://realistic.localhost:8080/sites/1/1".to_owned(),
+        seed_url: seed.to_owned(),
         proving_ground_addr: "127.0.0.1:8080".to_owned(),
         expected_pages: 1,
         concurrency: 1,
@@ -62,13 +172,11 @@ fn warm_replies(scenario: &str, script: &str) -> Vec<WarmMessageOut> {
         extra: [("shipped_bin".to_owned(), json!(engine))].into(),
     };
     let mut driver = Command::new(crate::bench_bin());
-    driver.env_clear();
+    driver.env_clear().env("PATH", dir.path());
     if scenario == "handled" {
         // Supply a local, scripted consumer on Node's stdin/stdout boundary.
-        std::os::unix::fs::symlink("/bin/sh", dir.path().join("node")).expect("script runner");
-        driver
-            .env("PATH", dir.path())
-            .env("GOODFETCH_BENCH_HANDLED_SCRIPT", &engine);
+        symlink(&python, dir.path().join("node")).expect("script runner");
+        driver.env("GOODFETCH_BENCH_HANDLED_SCRIPT", &engine);
     }
     let mut driver = driver
         .args(["__competitor-foxhound", "--warm"])
@@ -92,25 +200,39 @@ fn warm_replies(scenario: &str, script: &str) -> Vec<WarmMessageOut> {
         .write_all(&input)
         .expect("send runs");
     let output = driver.wait_with_output().expect("warm driver stopped");
-    String::from_utf8(output.stdout)
+    let replies: Vec<WarmMessageOut> = String::from_utf8(output.stdout)
         .expect("UTF-8")
         .lines()
         .map(|line| serde_json::from_str(line).expect("warm reply"))
-        .collect()
+        .collect();
+    if scenario == "handled" {
+        let WarmMessageOut::Done { result, .. } = &replies[1] else {
+            panic!("missing completed handled warmup");
+        };
+        assert_eq!(result.handler_calls, Some(1));
+        assert_eq!(result.items[0].format.as_deref(), Some("fields"));
+        assert_eq!(result.items[0].fields.as_ref().unwrap().len(), 20);
+        assert!(result.delivery_timing.is_some());
+    }
+    let transcript = std::fs::read_to_string(dir.path().join("requests.ndjson"))
+        .expect("scripted process must attest the requests before injecting a fault");
+    assert_requests(script, &transcript);
+    replies
 }
 
 #[rstest::rstest]
-#[case::start("")]
-#[case::delivery(
-    r#"reply '"result":{}'
-reply '"result":{"lifecycle":"finished","requests":{"succeeded":1}}'"#
-)]
-fn attached_eof_after_warmup_ends_the_session(#[case] before_eof: &str) {
-    let replies = warm_replies(
-        "raw",
-        &format!("{ATTACHED_WARMUP}\n{before_eof}\nread -r request\nexit 22"),
-    );
-    assert_interrupted(&replies);
+#[case::start(vec![("crawl.start", Value::Null)])]
+#[case::delivery(interrupt_during_delivery())]
+fn attached_eof_after_warmup_ends_the_session(#[case] interrupted: Vec<Exchange>) {
+    let mut script = vec![hello()];
+    script.extend(crawl(1));
+    script.extend(interrupted);
+    assert_interrupted(&warm_replies("raw", RAW, &script));
+}
+
+fn interrupt_during_delivery() -> Vec<Exchange> {
+    let [start, finish, _] = crawl(2);
+    vec![start, finish, ("run.outcomes", Value::Null)]
 }
 
 fn assert_interrupted(replies: &[WarmMessageOut]) {
@@ -119,61 +241,74 @@ fn assert_interrupted(replies: &[WarmMessageOut]) {
             replies,
             [
                 WarmMessageOut::Ready { .. },
-                WarmMessageOut::Done { result, .. },
+                WarmMessageOut::Done { result, id: warmup },
                 WarmMessageOut::Error { id: Some(id), .. },
-            ] if result.ok && id == "trial"
+            ] if result.ok && warmup == "warmup" && id == "trial"
         ),
         "{replies:?}"
     );
 }
 
 #[rstest::rstest]
-#[case::closed("")]
-#[case::unterminated(r#"printf '%s' '{"ok":false,"browser_launched":false}'"#)]
-fn handled_eof_after_warmup_ends_the_session(#[case] before_eof: &str) {
-    let script = format!("{HANDLED_WARMUP}\nread -r request\n{before_eof}\nexit 22");
-    let replies = warm_replies("handled", &script);
-    assert_interrupted(&replies);
+#[case::closed(Value::Null)]
+#[case::unterminated(Value::String(handled().1.to_string()))]
+fn handled_eof_after_warmup_ends_the_session(#[case] fragment: Value) {
+    let script = [handled(), ("read", fragment)];
+    assert_interrupted(&warm_replies("handled", ARTICLE, &script));
+}
+
+#[test]
+fn an_oversized_valid_handler_reply_ends_the_session() {
+    let mut oversized = handled();
+    oversized.1["oversized"] = json!(true);
+    let script = [handled(), oversized];
+    assert_interrupted(&warm_replies("handled", ARTICLE, &script));
+}
+
+fn product_deadline() -> Vec<Exchange> {
+    let mut script = vec![hello()];
+    script.extend(crawl(1));
+    script.push((
+        "crawl.start",
+        json!({
+            "error": {"code": -32000, "message": "deadline", "data": {"code": "deadline_exceeded"}},
+        }),
+    ));
+    script.extend(crawl(3));
+    script
+}
+
+fn handler_failure() -> Vec<Exchange> {
+    let failure = json!({
+        "ok": false, "error": "handler failed", "browser_launched": false, "handled_mode": "read",
+        "handler_calls": 1, "pages_fetched": 0, "items": [], "elapsed_ms": 8.0,
+        "delivery_timing": {
+            "first_result_ms": null, "last_consumed_ms": null,
+            "close_completed_ms": 8.0, "steady_rate_per_sec": null,
+        }
+    });
+    vec![handled(), ("read", failure), handled()]
 }
 
 #[rstest::rstest]
-#[case::product_deadline(
-    "raw",
-    ATTACHED_WARMUP,
-    r#"reply '"error":{"code":-32000,"message":"deadline","data":{"code":"deadline_exceeded"}}'"#
-)]
-#[case::handler_failure(
-    "handled",
-    HANDLED_WARMUP,
-    r#"read -r request
-echo '{"ok":false,"browser_launched":false,"error":"handler failed","handled_mode":"read"}'"#
-)]
+#[case::product_deadline("raw", RAW, product_deadline())]
+#[case::handler_failure("handled", ARTICLE, handler_failure())]
 fn an_ordinary_failure_counts_as_a_trial_and_keeps_the_engine_warm(
     #[case] scenario: &str,
-    #[case] warmup: &str,
-    #[case] failure: &str,
+    #[case] seed: &str,
+    #[case] script: Vec<Exchange>,
 ) {
-    // Refuse a replacement process. Only this engine can finish the third request.
-    let script = format!(
-        r#"
-set -C
-: > "$0.started"
-{warmup}
-{failure}
-success
-"#
-    );
-    let replies = warm_replies(scenario, &script);
-
+    let replies = warm_replies(scenario, seed, &script);
     assert!(
         matches!(
             replies.as_slice(),
             [
                 WarmMessageOut::Ready { .. },
-                WarmMessageOut::Done { result: warmup, .. },
+                WarmMessageOut::Done { result: warmup, id: first },
                 WarmMessageOut::Done { result: failed, id },
-                WarmMessageOut::Done { result: next, .. },
-            ] if warmup.ok && id == "trial" && !failed.ok && failed.error.is_some() && next.ok
+                WarmMessageOut::Done { result: next, id: last },
+            ] if first == "warmup" && warmup.ok && id == "trial" && !failed.ok
+                && failed.error.is_some() && last == "next" && next.ok
         ),
         "{replies:?}"
     );

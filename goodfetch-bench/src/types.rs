@@ -1264,6 +1264,11 @@ pub(crate) fn is_raw_visit_scenario(scenario: &str) -> bool {
     matches!(scenario, "raw" | "polite" | "realistic")
 }
 
+/// Page jobs with HTTP client controls, excluding the separate auto task.
+pub(crate) fn is_http_scenario(scenario: &str) -> bool {
+    is_raw_visit_scenario(scenario) || matches!(scenario, "handled" | "extraction")
+}
+
 const DESCRIPTIVE_PREFIX: &str = "descriptive/";
 
 pub(crate) fn descriptive_profile(label: &str) -> String {

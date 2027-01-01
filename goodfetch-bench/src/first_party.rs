@@ -74,7 +74,7 @@ use crate::types::{
     RenderedIdentityEffectiveSettings, RenderedIdentityProfile, RenderedLifetimeEvidence,
     RenderedPageEvidence, SandboxCondition, SessionReuseScope,
 };
-use crate::witness::raw_visit::{RawOutcomesDrainState, is_raw_visit_scenario};
+use crate::witness::raw_visit::RawOutcomesDrainState;
 use crate::witness::rendered::{DEFAULT_RENDERED_ACCOUNT, read_process_start_identity};
 use crate::witness::snapshot::{
     DATASET_PAGE_MAX_LIMIT, ExtractionFormat, SnapshotDrainState, SnapshotPayloadMode,
@@ -1081,7 +1081,7 @@ impl PersistentWarmHandledNode {
         dataset_name: &str,
         label: &str,
     ) -> Result<AdapterTrialOutput, MicroError> {
-        use std::io::{BufRead as _, Write as _};
+        use std::io::Write as _;
 
         let Some(stdin) = self.stdin.as_mut() else {
             return Err(MicroError::WorkerFailed {
@@ -1108,21 +1108,11 @@ impl PersistentWarmHandledNode {
             context: "flushing warm handled job to Node stdin".to_owned(),
             source,
         })?;
-        let mut reply = String::new();
-        self.stdout
-            .read_line(&mut reply)
-            .map_err(|source| MicroError::Io {
-                context: "reading warm handled reply from Node stdout".to_owned(),
+        let reply =
+            crate::adapter::read_warm_reply(&mut self.stdout).map_err(|source| MicroError::Io {
+                context: format!("{label}: reading warm handled reply from Node stdout"),
                 source,
             })?;
-        if !reply.ends_with('\n') {
-            return Err(MicroError::Io {
-                context: format!(
-                    "{label}: warm handled Node client closed stdout before a complete reply"
-                ),
-                source: std::io::ErrorKind::UnexpectedEof.into(),
-            });
-        }
         serde_json::from_str(&reply).map_err(|source| MicroError::Json {
             context: "decoding warm handled JSON reply".to_owned(),
             source,
@@ -1177,8 +1167,7 @@ struct FoxhoundTrial {
 impl FoxhoundTrial {
     fn start(spec: &AdapterTrialSpec) -> Self {
         // Default handled jobs may escalate from HTTP. The auto workload is separate.
-        let native_http = is_raw_visit_scenario(&spec.scenario)
-            || matches!(spec.scenario.as_str(), "extraction" | "handled");
+        let native_http = crate::types::is_http_scenario(&spec.scenario);
         Self {
             started: Instant::now(),
             http_client: native_http.then(|| {

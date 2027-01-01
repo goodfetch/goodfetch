@@ -450,8 +450,7 @@ impl Layer3TrialRecord {
             && self.witness_eligibility.is_eligible()
             && self.failure_before_activity().is_some_and(|work| {
                 let family = self.family.as_str();
-                let http = crate::types::is_raw_visit_scenario(family)
-                    || matches!(family, "handled" | "extraction");
+                let http = crate::types::is_http_scenario(family);
                 work.adapter_reported_success.is_none()
                     && work.adapter_reported_browser_launch.is_none()
                     && (matches!(family, "browser" | "rendered")

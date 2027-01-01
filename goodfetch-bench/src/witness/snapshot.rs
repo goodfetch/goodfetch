@@ -1164,64 +1164,65 @@ mod tests {
         }
     }
 
-    #[test]
-    fn drain_snapshot_crosses_1000_page_boundary_for_999_1000_1001_1002() {
+    #[rstest::rstest]
+    #[case::below_limit(999, 1, &[(None, None, 1_000)])]
+    #[case::at_limit(1_000, 1, &[(None, None, 1_000)])]
+    #[case::one_more(1_001, 2, &[(None, None, 1_000), (Some(1_000), Some(1_001), 1_000)])]
+    #[case::two_more(1_002, 2, &[(None, None, 1_000), (Some(1_000), Some(1_002), 1_000)])]
+    fn drain_snapshot_crosses_1000_page_boundary_for_999_1000_1001_1002(
+        #[case] size: u64,
+        #[case] expected_pages_read: u64,
+        #[case] expected_calls: &[PageCall],
+    ) {
         let rt = crate::bricks::build_runtime("test-snapshot", 1, 1).expect("rt");
-        for size in [999_u64, 1_000, 1_001, 1_002] {
-            let answers = fake_answers(size);
-            let calls: Rc<RefCell<Vec<PageCall>>> = Rc::new(RefCell::new(Vec::new()));
-            let calls_ref = Rc::clone(&calls);
+        let answers = fake_answers(size);
+        let calls: Rc<RefCell<Vec<PageCall>>> = Rc::new(RefCell::new(Vec::new()));
+        let calls_ref = Rc::clone(&calls);
 
-            let outcome = rt
-                .block_on(drain_dataset_snapshot(
-                    move |after, through, limit| {
-                        calls_ref.borrow_mut().push((after, through, limit));
-                        async move {
-                            let effective_through = through.unwrap_or(size);
-                            let start = after.map_or(1, |a| a + 1);
-                            let end = (start + u64::from(limit) - 1).min(effective_through);
-                            let recs: Vec<Value> = if start <= end {
-                                (start..=end)
-                                    .map(|n| fake_record_json(n, size, ExtractionFormat::Text))
-                                    .collect()
-                            } else {
-                                Vec::new()
-                            };
-                            let next = (end < effective_through).then_some(end);
-                            Ok(json!({
-                                "result": {
-                                    "records": recs,
-                                    "through": effective_through,
-                                    "next": next,
-                                }
-                            }))
-                        }
-                    },
-                    DATASET_PAGE_MAX_LIMIT,
-                    ExtractionFormat::Text,
-                    Instant::now(),
-                ))
-                .expect("drain must succeed");
+        let outcome = rt
+            .block_on(drain_dataset_snapshot(
+                move |after, through, limit| {
+                    calls_ref.borrow_mut().push((after, through, limit));
+                    async move {
+                        let effective_through = through.unwrap_or(size);
+                        let start = after.map_or(1, |a| a + 1);
+                        let end = (start + u64::from(limit) - 1).min(effective_through);
+                        let recs: Vec<Value> = if start <= end {
+                            (start..=end)
+                                .map(|n| fake_record_json(n, size, ExtractionFormat::Text))
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        let next = (end < effective_through).then_some(end);
+                        Ok(json!({
+                            "result": {
+                                "records": recs,
+                                "through": effective_through,
+                                "next": next,
+                            }
+                        }))
+                    }
+                },
+                DATASET_PAGE_MAX_LIMIT,
+                ExtractionFormat::Text,
+                Instant::now(),
+            ))
+            .expect("drain must succeed");
 
-            assert_eq!(outcome.fixed_through, size);
-            assert_eq!(outcome.items.len() as u64, size);
-            let expected_pages_read = if size <= 1_000 { 1 } else { 2 };
-            assert_eq!(outcome.pages_read, expected_pages_read);
-            let recorded_calls = calls.borrow().clone();
-            if size > 1_000 {
-                assert_eq!(recorded_calls[0], (None, None, 1_000));
-                assert_eq!(recorded_calls[1], (Some(1_000), Some(size), 1_000));
-            }
-            let report = verify_article_delivery(
-                &outcome.items,
-                &answers,
-                size,
-                Some(ExtractionFormat::Text),
-                &format!("http://article.localhost:8080/sites/{size}/1"),
-            );
-            assert!(report.ok, "size {size} failed: {:?}", report.failure_reason);
-            assert_eq!(report.verified_pages, size);
-        }
+        assert_eq!(outcome.fixed_through, size);
+        assert_eq!(outcome.items.len() as u64, size);
+        assert_eq!(outcome.pages_read, expected_pages_read);
+        assert_eq!(calls.borrow().as_slice(), expected_calls);
+        let report = verify_article_delivery(
+            &outcome.items,
+            &answers,
+            size,
+            Some(ExtractionFormat::Text),
+            &format!("http://article.localhost:8080/sites/{size}/1"),
+        );
+        assert!(report.ok, "size {size} failed: {:?}", report.failure_reason);
+        assert_eq!(report.verified_pages, size);
     }
 
     #[test]
@@ -1365,145 +1366,152 @@ mod tests {
         );
     }
 
-    #[test]
-    fn snapshot_status_is_unknown_and_article_titles_and_clean_complete_text_are_required() {
-        let mut answers = fake_answers(1);
-        let url = "http://article.localhost:8080/sites/1/1".to_owned();
-        let record = fake_record_json(1, 1, ExtractionFormat::Text);
-        let actual = parse_snapshot_record_item(
-            1,
-            url.clone(),
-            &record,
+    const ARTICLE_URL: &str = "http://article.localhost:8080/sites/1/1";
+
+    fn drain_one_record(mode: SnapshotPayloadMode, record: Value) -> AdapterItem {
+        let mut drain = SnapshotDrainState::with_mode(1, mode, Instant::now());
+        let response = json!({
+            "result": { "records": [record], "through": 1, "next": null }
+        });
+        let outcome = drain
+            .accept_page(&response)
+            .expect("valid page")
+            .expect("complete snapshot");
+        let [item] = outcome.items.try_into().expect("one delivered record");
+        item
+    }
+
+    #[rstest::rstest]
+    #[case::text(SnapshotPayloadMode::Extraction(ExtractionFormat::Text))]
+    #[case::markdown(SnapshotPayloadMode::Extraction(ExtractionFormat::Markdown))]
+    #[case::paragraphs(SnapshotPayloadMode::ArticleParagraphs)]
+    #[case::handled(SnapshotPayloadMode::HandledFields)]
+    #[case::rendered(SnapshotPayloadMode::RenderedMarker)]
+    fn snapshot_records_leave_the_http_status_unknown(#[case] mode: SnapshotPayloadMode) {
+        let record = json!({
+            "number": 1,
+            "url": ARTICLE_URL,
+            "value": {
+                "metadata": { "title": "Article 1" },
+                "title": "Article 1",
+                "text": "First paragraph.",
+                "markdown": "# Article 1\n\nFirst paragraph.",
+                "paragraphs": ["First paragraph."],
+                "script_marker": "executed"
+            }
+        });
+
+        let item = drain_one_record(mode, record);
+
+        assert_eq!(item.url, ARTICLE_URL);
+        assert_eq!(item.status, 0);
+    }
+
+    fn text_article() -> AdapterItem {
+        drain_one_record(
             SnapshotPayloadMode::Extraction(ExtractionFormat::Text),
+            fake_record_json(1, 1, ExtractionFormat::Text),
         )
-        .unwrap();
-        for mode in [
-            SnapshotPayloadMode::HandledFields,
-            SnapshotPayloadMode::RenderedMarker,
-        ] {
-            assert_eq!(
-                parse_snapshot_record_item(1, url.clone(), &record, mode)
-                    .unwrap()
-                    .status,
-                0
-            );
-        }
-        assert_eq!(actual.status, 0);
-        let verify = |item: &AdapterItem| {
-            verify_article_delivery(
-                std::slice::from_ref(item),
-                &answers,
-                1,
-                None,
-                "http://article.localhost:8080/sites/1/1",
-            )
-            .ok
-        };
-        assert!(verify(&actual));
-        let mut other_origin = actual.clone();
-        other_origin.url = actual.url.replace("8080", "18080");
-        assert!(!verify(&other_origin));
-        let mut missing_title = actual.clone();
-        missing_title.title = None;
-        assert!(!verify(&missing_title));
-        let mut no_format = actual.clone();
-        no_format.format = None;
-        assert!(!verify(&no_format));
-        let mut polluted = actual.clone();
-        polluted.main_text = Some(format!("{} {}", answers.pages[0].paragraphs[0], answers.ad));
-        assert!(!verify(&polluted));
-        let mut failed = actual.clone();
-        failed.status = 503;
-        assert!(!verify(&failed));
-        let mut wrong_url = actual.clone();
-        wrong_url.url.push_str("?wrong=1");
-        assert!(!verify(&wrong_url));
-        answers.pages[0].paragraphs.push("End.".to_owned());
-        assert!(
-            !verify_article_delivery(
-                &[actual],
-                &answers,
-                1,
-                Some(ExtractionFormat::Text),
-                "http://article.localhost:8080/sites/1/1"
-            )
-            .ok
-        );
+    }
+
+    #[rstest::rstest]
+    #[case::complete(text_article(), true, 1)]
+    #[case::other_origin(AdapterItem {
+        url: "http://article.localhost:18080/sites/1/1".into(),
+        ..text_article()
+    }, false, 0)]
+    #[case::missing_title(AdapterItem { title: None, ..text_article() }, false, 0)]
+    #[case::missing_format(AdapterItem { format: None, ..text_article() }, false, 0)]
+    #[case::advertisement(AdapterItem {
+        main_text: Some("Article 1 is piece number 1 of the catalogue. Sponsored offer".into()),
+        ..text_article()
+    }, false, 0)]
+    #[case::failed_request(AdapterItem { status: 503, ..text_article() }, false, 0)]
+    #[case::unexpected_query(AdapterItem {
+        url: "http://article.localhost:8080/sites/1/1?wrong=1".into(),
+        ..text_article()
+    }, false, 0)]
+    fn article_delivery_requires_the_original_url_title_format_and_clean_text(
+        #[case] item: AdapterItem,
+        #[case] ok: bool,
+        #[case] verified: u64,
+    ) {
+        let verdict = verify_article_delivery(&[item], &fake_answers(1), 1, None, ARTICLE_URL);
+
+        assert_eq!(verdict.ok, ok, "{verdict:?}");
+        assert_eq!(verdict.verified_pages, verified);
     }
 
     #[test]
-    fn verify_article_delivery_rejects_duplicate_hiding_missing_and_format_mismatch() {
-        let answers = fake_answers(5);
-        let mut items: Vec<AdapterItem> = (1..=4)
+    fn article_delivery_requires_the_last_paragraph_even_at_high_recall() {
+        let mut answers = fake_answers(1);
+        answers.pages[0].paragraphs.push("End.".into());
+
+        let verdict = verify_article_delivery(
+            &[text_article()],
+            &answers,
+            1,
+            Some(ExtractionFormat::Text),
+            ARTICLE_URL,
+        );
+
+        assert!(!verdict.ok);
+        assert_eq!(verdict.verified_pages, 0);
+        assert_eq!(verdict.content_failures.len(), 1);
+    }
+
+    fn five_articles(format: Option<&str>) -> Vec<AdapterItem> {
+        (1..=5)
             .map(|n| AdapterItem {
                 url: format!("http://article.localhost:8080/sites/5/{n}"),
                 status: 200,
                 title: Some(format!("Article {n}")),
                 main_text: Some(format!("Article {n} is piece number {n} of the catalogue.")),
-                format: Some("text".to_owned()),
+                format: format.map(str::to_owned),
                 fields: None,
                 script_marker: None,
                 rendered_page: None,
                 bytes: 48,
             })
-            .collect();
-        // Duplicate item 1 so total length == 5 while item 5 is missing.
-        items.push(items[0].clone());
+            .collect()
+    }
 
-        let seed_url = "http://article.localhost:8080/sites/5/1";
-        let report =
-            verify_article_delivery(&items, &answers, 5, Some(ExtractionFormat::Text), seed_url);
+    #[test]
+    fn duplicate_article_cannot_replace_a_missing_identity_at_the_same_total() {
+        let mut items = five_articles(Some("text"));
+        items[4] = items[0].clone();
+
+        let report = verify_article_delivery(
+            &items,
+            &fake_answers(5),
+            5,
+            Some(ExtractionFormat::Text),
+            "http://article.localhost:8080/sites/5/1",
+        );
+
         assert!(!report.ok);
         assert_eq!(report.missing_identities, vec!["/sites/5/5"]);
         assert_eq!(report.duplicate_identities.get("/sites/5/1"), Some(&2));
         assert_eq!(report.verified_pages, 3);
+    }
 
-        // Requested markdown format rejected when only text was delivered.
-        let good_text: Vec<AdapterItem> = (1..=5)
-            .map(|n| AdapterItem {
-                url: format!("http://article.localhost:8080/sites/5/{n}"),
-                status: 200,
-                title: Some(format!("Article {n}")),
-                main_text: Some(format!("Article {n} is piece number {n} of the catalogue.")),
-                format: Some("text".to_owned()),
-                fields: None,
-                script_marker: None,
-                rendered_page: None,
-                bytes: 48,
-            })
-            .collect();
-        let fmt_report = verify_article_delivery(
-            &good_text,
-            &answers,
+    #[rstest::rstest]
+    #[case::wrong_format(Some("text"))]
+    #[case::missing_format(None)]
+    fn requested_markdown_rejects_every_article_without_that_format(#[case] format: Option<&str>) {
+        let items = five_articles(format);
+
+        let report = verify_article_delivery(
+            &items,
+            &fake_answers(5),
             5,
             Some(ExtractionFormat::Markdown),
-            seed_url,
+            "http://article.localhost:8080/sites/5/1",
         );
-        assert!(!fmt_report.ok);
-        assert_eq!(fmt_report.format_mismatches.len(), 5);
 
-        // Omitting `format` (`None`) must also fail closed when a format is requested.
-        let missing_format: Vec<AdapterItem> = good_text
-            .into_iter()
-            .map(|mut item| {
-                item.format = None;
-                item
-            })
-            .collect();
-        let missing_fmt_report = verify_article_delivery(
-            &missing_format,
-            &answers,
-            5,
-            Some(ExtractionFormat::Markdown),
-            seed_url,
-        );
-        assert!(!missing_fmt_report.ok);
-        assert_eq!(missing_fmt_report.format_mismatches.len(), 5);
-        assert!(
-            missing_fmt_report
-                .format_mismatches
-                .iter()
-                .all(|m| m.contains("got `missing`"))
-        );
+        assert!(!report.ok);
+        assert_eq!(report.format_mismatches.len(), 5);
+        assert_eq!(report.verified_pages, 0);
+        assert!(report.content_failures.is_empty());
     }
 }

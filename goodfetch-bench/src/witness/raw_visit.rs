@@ -1629,7 +1629,10 @@ pub(crate) mod tests {
                 expected
             );
         } else {
-            assert!(result.is_err());
+            assert!(matches!(
+                result,
+                Err(RawOutcomesDrainError::UnverifiedOutcome { .. })
+            ));
         }
     }
 
@@ -1757,8 +1760,17 @@ pub(crate) mod tests {
         assert_eq!(history.fresh_origins(began), BTreeSet::new());
     }
 
-    #[test]
-    fn aggregate_counts_cannot_replace_the_order_of_robots_checks() {
+    #[rstest::rstest]
+    #[case::before_visits(Some(0), false, true, true)]
+    #[case::stray_origin(Some(0), true, false, true)]
+    #[case::after_visits(Some(1), false, false, true)]
+    #[case::missing_order(None, false, false, false)]
+    fn aggregate_counts_cannot_replace_the_order_of_robots_checks(
+        #[case] cases_before_robots: Option<u64>,
+        #[case] stray_origin: bool,
+        #[case] ok: bool,
+        #[case] eligible: bool,
+    ) {
         let host = "polite-1.localhost";
         let graph = ExpectedRawGraph::from_spec(
             "polite",
@@ -1767,37 +1779,33 @@ pub(crate) mod tests {
             true,
         )
         .expect("polite graph");
+        // Local Proving ground receipt for GET /robots.txt then GET /sites/1/1.
+        let digest = "e0fb88bf40583ea2749f11b57a3edc31dc558fbd8935178a58bf54f4c5f2e773";
         let mut obs = json!({
             "mode": "benchmark_counters", "case_200_requests": 1, "case_error_requests": 0,
-            "case_requests": 1,
-            "case_200_visit_digest": graph.expected_total_200_digest,
+            "case_requests": 1, "case_200_visit_digest": digest,
             "robots_requests": 1, "private_requests": 0,
             "hosts": { (host): {
                 "case_requests": 1, "case_non_get_requests": 0, "case_301_requests": 0,
                 "case_301_visit_digest": format_digest_lanes([0; 4]),
-                "case_200_requests": 1, "case_200_visit_digest": graph.expected_total_200_digest,
-                "robots_requests": 1, "robots_200_gets": 1, "cases_before_robots": 0
+                "case_200_requests": 1, "case_200_visit_digest": digest,
+                "robots_requests": 1, "robots_200_gets": 1, "cases_before_robots": cases_before_robots
             } }
         });
-        assert!(verify_raw_server_observations(&graph, Some(&obs)).ok);
-        let mut stray = obs.clone();
-        stray["robots_requests"] = json!(2);
-        stray["hosts"]["polite-2.localhost"] = json!({
-            "requests": 1, "case_requests": 0, "case_non_get_requests": 0, "case_301_requests": 0,
-            "case_301_visit_digest": format_digest_lanes([0; 4]),
-            "case_200_visit_digest": format_digest_lanes([0; 4]),
-            "case_200_requests": 0, "robots_requests": 1, "robots_200_gets": 1,
-        });
-        let stray = verify_raw_server_observations(&graph, Some(&stray));
-        assert!(stray.eligibility.is_eligible() && !stray.ok);
-        obs["hosts"][host]["cases_before_robots"] = json!(1);
-        assert!(!verify_raw_server_observations(&graph, Some(&obs)).ok);
-        obs["hosts"][host]["cases_before_robots"] = Value::Null;
-        assert!(
-            !verify_raw_server_observations(&graph, Some(&obs))
-                .eligibility
-                .is_eligible()
-        );
+        if stray_origin {
+            obs["robots_requests"] = json!(2);
+            obs["hosts"]["polite-2.localhost"] = json!({
+                "requests": 1, "case_requests": 0, "case_non_get_requests": 0, "case_301_requests": 0,
+                "case_301_visit_digest": format_digest_lanes([0; 4]),
+                "case_200_visit_digest": format_digest_lanes([0; 4]),
+                "case_200_requests": 0, "robots_requests": 1, "robots_200_gets": 1,
+            });
+        }
+
+        let verdict = verify_raw_server_observations(&graph, Some(&obs));
+
+        assert_eq!(verdict.ok, ok, "{verdict:?}");
+        assert_eq!(verdict.eligibility.is_eligible(), eligible, "{verdict:?}");
     }
 
     fn full_realistic_observations(pages: u64, replace_42_with_1: bool) -> Value {
@@ -1824,45 +1832,41 @@ pub(crate) mod tests {
         json!({ "requests": reqs, "unrecorded_requests": 0 })
     }
 
-    fn realistic_redirects(pages: u64, replace_17_with_7: bool) -> RedirectVisits {
-        let mut sources = RedirectVisits::default();
-        for page in (7..=pages).step_by(10) {
-            let page = if replace_17_with_7 && page == 17 {
-                7
-            } else {
-                page
-            };
-            sources.record(
-                "realistic.localhost",
-                &format!("/sites/{pages}/moved/{page}"),
-            );
-        }
-        sources
-    }
-
     pub(crate) fn aggregated_realistic_observations(
         pages: u64,
         replace_42_with_1: bool,
         robots_requests: u64,
         private_requests: u64,
     ) -> Value {
-        let mut lanes = [0_u64; 4];
-        for page in 1..=pages {
-            let target = if replace_42_with_1 && page == 42 {
-                format!("/sites/{pages}/1")
-            } else {
-                format!("/sites/{pages}/{page}")
-            };
-            let delta = case_200_visit_digest_lanes("realistic.localhost", &target);
-            for (acc, d) in lanes.iter_mut().zip(delta) {
-                *acc = acc.wrapping_add(d);
-            }
-        }
-        let digest = format_digest_lanes(lanes);
-        let sources = realistic_redirects(pages, false);
-        let redirects = sources.count;
+        // Recorded from local Proving ground (seed 4776) with benchmark observations:
+        // GET every page and each /moved/{page} for pages ending in 7.
+        let (redirects, digest, redirect_digest) = match (pages, replace_42_with_1) {
+            (17, false) => (
+                2_u64,
+                "a2476f34e153130b9d4297c921851c0c2486588cc391d675079848842c3cdfd6",
+                "a6815caf88403ab5404b0f202c60635ec5f4e11b6dc66cd4bf8db711b19aabf8",
+            ),
+            (1_000, false) => (
+                100,
+                "0416688730d412fb968b4a667e165a8349b162894b1103ef91313e23e4b6afd3",
+                "fa4808babce435b4591e75c3c28e3f39ac184fce86028657bbf77de3a842e161",
+            ),
+            (1_001, false) => (
+                100,
+                "262d3bd5404e57e17d713cbf5370523be937a20f93587af64cc6309de1a1f848",
+                "2547f3aabdb6614664279f300e0c40838b2530375f581ae93abc1f8c3c2e7f72",
+            ),
+            (1_001, true) => (
+                100,
+                "9542d16c5b2da961aed791f5be57dc38abf21c6df61fab6ce963f5b029b4da16",
+                "2547f3aabdb6614664279f300e0c40838b2530375f581ae93abc1f8c3c2e7f72",
+            ),
+            _ => panic!(
+                "missing Proving ground receipt for {pages} pages, duplicate={replace_42_with_1}"
+            ),
+        };
         json!({
-            "mode": OBSERVATIONS_MODE_BENCHMARK_COUNTERS,
+            "mode": "benchmark_counters",
             "total_requests": pages + redirects + robots_requests + private_requests,
             "case_requests": pages + redirects + private_requests,
             "case_200_requests": pages + private_requests,
@@ -1874,7 +1878,7 @@ pub(crate) mod tests {
                 "realistic.localhost": {
                     "requests": pages + redirects + robots_requests + private_requests,
                     "case_requests": pages + redirects + private_requests,
-                    "case_301_visit_digest": format_digest_lanes(sources.lanes),
+                    "case_301_visit_digest": redirect_digest,
                     "case_301_requests": redirects,
                     "case_non_get_requests": 0,
                     "case_200_requests": pages + private_requests,
@@ -1910,83 +1914,10 @@ pub(crate) mod tests {
             .collect()
     }
 
-    #[test]
-    fn full_and_compact_modes_exclude_only_the_same_auxiliary_targets() {
+    fn realistic_site(compact: bool) -> crate::proving_ground::ProvingGroundHandle {
         use crate::proving_ground::{ProvingGroundHandle, ProvingGroundLaunchOptions};
-        let host = "realistic.localhost";
-        for compact in [false, true] {
-            let pg = ProvingGroundHandle::start_with_options(
-                4776,
-                None,
-                &ProvingGroundLaunchOptions {
-                    benchmark_observations: compact,
-                    ..ProvingGroundLaunchOptions::default()
-                },
-            )
-            .expect("start local fixture");
-            let seed = pg.url(host, "/sites/1/1");
-            let graph =
-                ExpectedRawGraph::from_spec("raw", &seed, 1, true).expect("realistic graph");
-            for (extra, ok) in [
-                ("/favicon.ico", true),
-                ("/robots.txt", true),
-                ("/.well-known/apple-touch-icon.png", false),
-                ("/.well-known/traffic-advice", false),
-            ] {
-                pg.reset_observations().expect("fresh trial");
-                assert_eq!(pg.http_get(Some(host), "/sites/1/1").expect("page").0, 200);
-                pg.http_get(Some(host), extra).expect("extra request");
-                let obs = pg.observations().expect("server observations");
-                let server = verify_raw_server_observations(&graph, Some(&obs));
-                assert_eq!(server.ok, ok, "compact={compact} extra={extra}: {server:?}");
-                let items = [
-                    raw_item(seed.clone(), 200),
-                    raw_item(pg.url(host, extra), 200),
-                ];
-                let client = verify_raw_client_items(&graph, &items, 1, true);
-                assert_eq!(client.ok, ok, "extra={extra}: {client:?}");
-            }
-        }
-    }
 
-    #[test]
-    fn missing_method_or_redirect_evidence_is_ineligible() {
-        let host = "realistic.localhost";
-        let graph = ExpectedRawGraph::from_spec(
-            "raw",
-            "http://realistic.localhost:8000/sites/17/1",
-            17,
-            false,
-        )
-        .expect("realistic graph");
-        for field in [
-            "case_requests",
-            "case_non_get_requests",
-            "case_301_requests",
-            "case_301_visit_digest",
-        ] {
-            let mut obs = aggregated_realistic_observations(17, false, 0, 0);
-            obs["hosts"][host]
-                .as_object_mut()
-                .expect("host")
-                .remove(field);
-            let verdict = verify_raw_server_observations(&graph, Some(&obs));
-            assert!(
-                !verdict.ok && !verdict.eligibility.is_eligible(),
-                "{field}: {verdict:?}"
-            );
-        }
-    }
-
-    #[rstest::rstest]
-    #[case::full(false)]
-    #[case::compact(true)]
-    fn live_proving_ground_verifies_methods_and_redirect_sources_in_both_modes(
-        #[case] compact: bool,
-    ) {
-        use crate::proving_ground::{ProvingGroundHandle, ProvingGroundLaunchOptions};
-        use http::Method;
-        let pg = ProvingGroundHandle::start_with_options(
+        ProvingGroundHandle::start_with_options(
             4776,
             None,
             &ProvingGroundLaunchOptions {
@@ -1994,57 +1925,192 @@ pub(crate) mod tests {
                 ..ProvingGroundLaunchOptions::default()
             },
         )
-        .expect("start local fixture");
+        .expect("start local fixture")
+    }
+
+    #[rstest::rstest]
+    #[case::full_favicon(false, "/favicon.ico", true)]
+    #[case::compact_favicon(true, "/favicon.ico", true)]
+    #[case::full_robots(false, "/robots.txt", true)]
+    #[case::compact_robots(true, "/robots.txt", true)]
+    #[case::full_touch_icon(false, "/.well-known/apple-touch-icon.png", false)]
+    #[case::compact_touch_icon(true, "/.well-known/apple-touch-icon.png", false)]
+    #[case::full_traffic_advice(false, "/.well-known/traffic-advice", false)]
+    #[case::compact_traffic_advice(true, "/.well-known/traffic-advice", false)]
+    fn full_and_compact_modes_exclude_only_the_same_auxiliary_targets(
+        #[case] compact: bool,
+        #[case] extra: &str,
+        #[case] ok: bool,
+    ) {
+        let host = "realistic.localhost";
+        let pg = realistic_site(compact);
+        let seed = pg.url(host, "/sites/1/1");
+        assert_eq!(pg.http_get(Some(host), "/sites/1/1").expect("page").0, 200);
+        pg.http_get(Some(host), extra).expect("extra request");
+        let obs = pg.observations().expect("server observations");
+        let items = [raw_item(&seed, 200), raw_item(pg.url(host, extra), 200)];
+
+        let verdict = evaluate_raw_visit_trial(&RawVisitTrialInput {
+            scenario: "raw",
+            seed_url: &seed,
+            expected_pages: 1,
+            respect_robots: true,
+            adapter_ok: true,
+            reported_pages: 1,
+            items: &items,
+            observations: Some(&obs),
+        });
+
+        assert_eq!(verdict.ok, ok, "{verdict:?}");
+        assert_eq!(verdict.server.expect("site evidence").ok, ok);
+        assert_eq!(verdict.client.expect("client evidence").ok, ok);
+    }
+
+    #[rstest::rstest]
+    #[case::request_count("case_requests")]
+    #[case::method_count("case_non_get_requests")]
+    #[case::redirect_count("case_301_requests")]
+    #[case::redirect_sources("case_301_visit_digest")]
+    fn missing_method_or_redirect_evidence_is_ineligible(#[case] field: &str) {
+        let graph = ExpectedRawGraph::from_spec(
+            "raw",
+            "http://realistic.localhost:8000/sites/17/1",
+            17,
+            false,
+        )
+        .expect("realistic graph");
+        let mut obs = aggregated_realistic_observations(17, false, 0, 0);
+        obs["hosts"]["realistic.localhost"]
+            .as_object_mut()
+            .expect("host")
+            .remove(field)
+            .expect("field present in complete observation");
+
+        let verdict = verify_raw_server_observations(&graph, Some(&obs));
+
+        assert!(!verdict.ok);
+        assert!(!verdict.eligibility.is_eligible(), "{verdict:?}");
+        assert_eq!(verdict.observation_kind, ServerObservationKind::Unsupported);
+        assert_eq!(verdict.verified_pages, 0);
+    }
+
+    #[rstest::rstest]
+    #[case::full_get(false, http::Method::GET, 17, true)]
+    #[case::compact_get(true, http::Method::GET, 17, true)]
+    #[case::full_head(false, http::Method::HEAD, 17, false)]
+    #[case::compact_head(true, http::Method::HEAD, 17, false)]
+    #[case::full_substitution(false, http::Method::GET, 7, false)]
+    #[case::compact_substitution(true, http::Method::GET, 7, false)]
+    fn live_proving_ground_verifies_methods_and_redirect_sources_in_both_modes(
+        #[case] compact: bool,
+        #[case] first_method: http::Method,
+        #[case] second_source: u64,
+        #[case] ok: bool,
+    ) {
+        let pg = realistic_site(compact);
         let host = "realistic.localhost";
         let graph = ExpectedRawGraph::from_spec("raw", &pg.url(host, "/sites/17/1"), 17, false)
             .expect("realistic graph");
-        for (first_method, second_source, ok) in [
-            (Method::GET, 17, true),
-            (Method::HEAD, 17, false),
-            (Method::GET, 7, false),
-        ] {
-            pg.reset_observations().expect("fresh trial");
-            for page in 1..=17 {
-                if page == 7 || page == 17 {
-                    let source = if page == 7 { 7 } else { second_source };
-                    assert_eq!(
-                        pg.http_get(Some(host), &format!("/sites/17/moved/{source}"))
-                            .expect("redirect")
-                            .0,
-                        301
-                    );
-                }
-                let method = if page == 1 {
-                    first_method.clone()
-                } else {
-                    Method::GET
-                };
+        for page in 1..=17 {
+            if page == 7 || page == 17 {
+                let source = if page == 7 { 7 } else { second_source };
                 assert_eq!(
-                    pg.http_request(
-                        method,
-                        Some(host),
-                        &format!("/sites/17/{page}"),
-                        None,
-                        Vec::new()
-                    )
-                    .expect("article")
-                    .0,
-                    200
+                    pg.http_get(Some(host), &format!("/sites/17/moved/{source}"))
+                        .expect("redirect")
+                        .0,
+                    301
                 );
             }
-            let obs = pg.observations().expect("server observations");
-            let verdict = verify_raw_server_observations(&graph, Some(&obs));
-            assert!(verdict.eligibility.is_eligible(), "{verdict:?}");
+            let method = if page == 1 {
+                first_method.clone()
+            } else {
+                http::Method::GET
+            };
             assert_eq!(
-                verdict.ok, ok,
-                "{first_method} /moved/{second_source}: {verdict:?}"
+                pg.http_request(
+                    method,
+                    Some(host),
+                    &format!("/sites/17/{page}"),
+                    None,
+                    Vec::new()
+                )
+                .expect("article")
+                .0,
+                200
             );
         }
+        let obs = pg.observations().expect("server observations");
+        let verdict = verify_raw_server_observations(&graph, Some(&obs));
+        assert!(verdict.eligibility.is_eligible(), "{verdict:?}");
+        assert_eq!(
+            verdict.ok, ok,
+            "{first_method} /moved/{second_source}: {verdict:?}"
+        );
     }
 
-    #[test]
-    fn full_and_compact_observations_reject_the_same_incomplete_work() {
-        let host = "realistic.localhost";
+    #[derive(Clone, Copy)]
+    enum VisitEvidence {
+        Complete,
+        Head,
+        SubstitutedRedirect,
+        ExtraRedirect,
+    }
+
+    fn full_site_evidence(evidence: VisitEvidence) -> Value {
+        let mut log = full_realistic_observations(1_000, false);
+        let requests = log["requests"].as_array_mut().expect("full log");
+        match evidence {
+            VisitEvidence::Complete => {}
+            VisitEvidence::Head => requests[0]["method"] = json!("HEAD"),
+            VisitEvidence::SubstitutedRedirect => {
+                let moved = requests
+                    .iter_mut()
+                    .find(|r| r["target"] == "/sites/1000/moved/17")
+                    .expect("redirect");
+                moved["target"] = json!("/sites/1000/moved/7");
+            }
+            VisitEvidence::ExtraRedirect => {
+                requests.push(obs_req(1_101, "realistic.localhost", "/extra", 302));
+            }
+        }
+        log
+    }
+
+    fn compact_site_evidence(evidence: VisitEvidence) -> Value {
+        let mut summary = aggregated_realistic_observations(1_000, false, 0, 0);
+        let counters = &mut summary["hosts"]["realistic.localhost"];
+        match evidence {
+            VisitEvidence::Complete => {}
+            VisitEvidence::Head => counters["case_non_get_requests"] = json!(1),
+            VisitEvidence::SubstitutedRedirect => {
+                // Same local receipt with /moved/7 requested twice instead of /moved/17.
+                counters["case_301_visit_digest"] =
+                    json!("33610092b719c2e5ef9ab109e8cb08f2a1d575cfa49691215a50ae66e4071f5b");
+            }
+            VisitEvidence::ExtraRedirect => {
+                counters["case_requests"] = json!(1_101);
+                counters["requests"] = json!(1_101);
+                counters["statuses"]["302"] = json!(1);
+                summary["case_requests"] = json!(1_101);
+                summary["total_requests"] = json!(1_101);
+            }
+        }
+        summary
+    }
+
+    #[rstest::rstest]
+    #[case::full_complete(full_site_evidence(VisitEvidence::Complete), true)]
+    #[case::compact_complete(compact_site_evidence(VisitEvidence::Complete), true)]
+    #[case::full_head(full_site_evidence(VisitEvidence::Head), false)]
+    #[case::compact_head(compact_site_evidence(VisitEvidence::Head), false)]
+    #[case::full_replaced_301(full_site_evidence(VisitEvidence::SubstitutedRedirect), false)]
+    #[case::compact_replaced_301(compact_site_evidence(VisitEvidence::SubstitutedRedirect), false)]
+    #[case::full_extra_302(full_site_evidence(VisitEvidence::ExtraRedirect), false)]
+    #[case::compact_extra_302(compact_site_evidence(VisitEvidence::ExtraRedirect), false)]
+    fn full_and_compact_observations_reject_the_same_incomplete_work(
+        #[case] observations: Value,
+        #[case] ok: bool,
+    ) {
         let graph = ExpectedRawGraph::from_spec(
             "raw",
             "http://realistic.localhost:8000/sites/1000/1",
@@ -2052,81 +2118,35 @@ pub(crate) mod tests {
             false,
         )
         .expect("realistic graph");
-        let full = full_realistic_observations(1_000, false);
-        let compact = aggregated_realistic_observations(1_000, false, 0, 0);
-        for obs in [&full, &compact] {
-            assert!(verify_raw_server_observations(&graph, Some(obs)).ok);
-        }
-        for fault in ["HEAD", "replaced 301", "extra 302"] {
-            let mut log = full.clone();
-            let mut summary = compact.clone();
-            let requests = log["requests"].as_array_mut().expect("full log");
-            let counters = &mut summary["hosts"][host];
-            match fault {
-                "HEAD" => {
-                    requests[0]["method"] = json!("HEAD");
-                    counters["case_non_get_requests"] = json!(1);
-                }
-                "replaced 301" => {
-                    let moved = requests
-                        .iter_mut()
-                        .find(|r| r["target"] == "/sites/1000/moved/17")
-                        .expect("redirect");
-                    moved["target"] = json!("/sites/1000/moved/7");
-                    counters["case_301_visit_digest"] =
-                        json!(format_digest_lanes(realistic_redirects(1_000, true).lanes));
-                }
-                _ => {
-                    requests.push(obs_req(1_101, host, "/extra", 302));
-                    counters["case_requests"] = json!(1_101);
-                    counters["requests"] = json!(1_101);
-                    counters["statuses"]["302"] = json!(1);
-                    summary["case_requests"] = json!(1_101);
-                    summary["total_requests"] = json!(1_101);
-                }
-            }
-            for obs in [&log, &summary] {
-                let result = verify_raw_server_observations(&graph, Some(obs));
-                assert!(!result.ok, "{fault}: {result:?}");
-                assert!(result.eligibility.is_eligible(), "{fault}: {result:?}");
-            }
-        }
+
+        let result = verify_raw_server_observations(&graph, Some(&observations));
+
+        assert_eq!(result.ok, ok, "{result:?}");
+        assert!(result.eligibility.is_eligible(), "{result:?}");
     }
 
-    #[test]
-    fn verifies_raw_visits_independently_at_999_and_1001_without_article_records() {
-        for (pages, use_moved, obs) in [
-            (999_u64, true, full_realistic_observations(999, false)),
-            (
-                1_001_u64,
-                false,
-                aggregated_realistic_observations(1_001, false, 0, 0),
-            ),
-        ] {
-            let items = realistic_client_items(pages, use_moved, false);
-            assert!(
-                items
-                    .iter()
-                    .all(|i| i.title.is_none() && i.main_text.is_none() && i.format.is_none())
-            );
-            let verdict = evaluate_raw_visit_trial(&RawVisitTrialInput {
-                scenario: "raw",
-                seed_url: &format!("http://realistic.localhost:8080/sites/{pages}/1"),
-                expected_pages: pages,
-                respect_robots: false,
-                adapter_ok: true,
-                reported_pages: pages,
-                items: &items,
-                observations: Some(&obs),
-            });
-            assert!(
-                verdict.ok,
-                "expected {pages}-page raw visit trial to pass: {verdict:?}"
-            );
-            assert_eq!(verdict.eligibility, WitnessEligibility::Eligible);
-            assert_eq!(verdict.verified_pages, pages);
-            assert_eq!(verdict.false_success_count, 0);
-        }
+    #[rstest::rstest]
+    #[case::full(999, true, full_realistic_observations(999, false))]
+    #[case::compact(1_001, false, aggregated_realistic_observations(1_001, false, 0, 0))]
+    fn verifies_raw_visits_independently_at_999_and_1001_without_article_records(
+        #[case] pages: u64,
+        #[case] use_moved: bool,
+        #[case] obs: Value,
+    ) {
+        let items = realistic_client_items(pages, use_moved, false);
+        assert!(
+            items
+                .iter()
+                .all(|i| i.title.is_none() && i.main_text.is_none() && i.format.is_none())
+        );
+        let verdict = trial_at_fixed_total(pages, &items, &obs, false);
+        assert!(
+            verdict.ok,
+            "expected {pages}-page raw visit trial to pass: {verdict:?}"
+        );
+        assert_eq!(verdict.eligibility, WitnessEligibility::Eligible);
+        assert_eq!(verdict.verified_pages, pages);
+        assert_eq!(verdict.false_success_count, 0);
     }
 
     #[rstest::rstest]
@@ -2159,162 +2179,112 @@ pub(crate) mod tests {
         assert_eq!(verdict.verified_pages, 0);
     }
 
-    #[test]
-    fn rejects_duplicate_substitution_at_fixed_total_on_both_sides_of_aggregation_boundary() {
-        // 999 pages (full log side): replace page 42 with duplicate of page 1.
-        let clean_999_items = realistic_client_items(999, false, false);
-        let dup_999_items = realistic_client_items(999, false, true);
-        let clean_999_obs = full_realistic_observations(999, false);
-        let dup_999_obs = full_realistic_observations(999, true);
-
-        let client_dup_999 = evaluate_raw_visit_trial(&RawVisitTrialInput {
+    fn trial_at_fixed_total(
+        pages: u64,
+        items: &[AdapterItem],
+        observations: &Value,
+        respect_robots: bool,
+    ) -> RawVisitTrialVerdict {
+        evaluate_raw_visit_trial(&RawVisitTrialInput {
             scenario: "raw",
-            seed_url: "http://realistic.localhost:8080/sites/999/1",
-            expected_pages: 999,
-            respect_robots: false,
+            seed_url: &format!("http://realistic.localhost:8080/sites/{pages}/1"),
+            expected_pages: pages,
+            respect_robots,
             adapter_ok: true,
-            reported_pages: 999,
-            items: &dup_999_items,
-            observations: Some(&clean_999_obs),
-        });
-        assert!(!client_dup_999.ok);
-        assert!(
-            client_dup_999
-                .failure_reason
-                .as_deref()
-                .is_some_and(|r| r.contains("duplicates=1") && r.contains("missing=1"))
-        );
+            reported_pages: pages,
+            items,
+            observations: Some(observations),
+        })
+    }
 
-        let server_dup_999 = evaluate_raw_visit_trial(&RawVisitTrialInput {
-            scenario: "raw",
-            seed_url: "http://realistic.localhost:8080/sites/999/1",
-            expected_pages: 999,
-            respect_robots: false,
-            adapter_ok: true,
-            reported_pages: 999,
-            items: &clean_999_items,
-            observations: Some(&dup_999_obs),
-        });
-        assert!(!server_dup_999.ok);
-        assert!(
-            server_dup_999
-                .failure_reason
-                .as_deref()
-                .is_some_and(|r| r.contains("full log") && r.contains("duplicates=1"))
-        );
+    #[rstest::rstest]
+    #[case::full(999, full_realistic_observations(999, false))]
+    #[case::compact(1_001, aggregated_realistic_observations(1_001, false, 0, 0))]
+    fn client_duplicate_cannot_replace_a_missing_page_at_fixed_total(
+        #[case] pages: u64,
+        #[case] observations: Value,
+    ) {
+        let items = realistic_client_items(pages, false, true);
 
-        // 1,001 pages (aggregated benchmark_counters side): replace page 42 with duplicate of page 1.
-        let clean_1001_items = realistic_client_items(1_001, false, false);
-        let dup_1001_items = realistic_client_items(1_001, false, true);
-        let clean_1001_obs = aggregated_realistic_observations(1_001, false, 0, 0);
-        let dup_1001_obs = aggregated_realistic_observations(1_001, true, 0, 0);
+        let verdict = trial_at_fixed_total(pages, &items, &observations, false);
 
-        let client_dup_1001 = evaluate_raw_visit_trial(&RawVisitTrialInput {
-            scenario: "raw",
-            seed_url: "http://realistic.localhost:8080/sites/1001/1",
-            expected_pages: 1_001,
-            respect_robots: false,
-            adapter_ok: true,
-            reported_pages: 1_001,
-            items: &dup_1001_items,
-            observations: Some(&clean_1001_obs),
-        });
-        assert!(!client_dup_1001.ok);
-        assert!(
-            client_dup_1001
-                .failure_reason
-                .as_deref()
-                .is_some_and(|r| r.contains("duplicates=1") && r.contains("missing=1"))
-        );
+        assert!(!verdict.ok);
+        assert!(verdict.server.expect("complete visits").ok);
+        let client = verdict.client.expect("client evidence");
+        assert!(!client.ok);
+        assert_eq!(client.duplicate_visits, 1);
+        assert_eq!(client.missing_identities, 1);
+        assert_eq!(verdict.false_success_count, 1);
+        assert_eq!(verdict.verified_pages, 0);
+    }
 
-        let server_dup_1001 = evaluate_raw_visit_trial(&RawVisitTrialInput {
-            scenario: "raw",
-            seed_url: "http://realistic.localhost:8080/sites/1001/1",
-            expected_pages: 1_001,
-            respect_robots: false,
-            adapter_ok: true,
-            reported_pages: 1_001,
-            items: &clean_1001_items,
-            observations: Some(&dup_1001_obs),
-        });
-        assert!(!server_dup_1001.ok);
-        assert!(
-            server_dup_1001
-                .failure_reason
-                .as_deref()
-                .is_some_and(|r| r.contains("aggregated counters") && r.contains("digest mismatch"))
-        );
+    #[rstest::rstest]
+    #[case::full(
+        999,
+        full_realistic_observations(999, true),
+        ServerObservationKind::FullRequestLog
+    )]
+    #[case::compact(
+        1_001,
+        aggregated_realistic_observations(1_001, true, 0, 0),
+        ServerObservationKind::AggregatedCounters
+    )]
+    fn server_duplicate_cannot_replace_a_missing_page_at_fixed_total(
+        #[case] pages: u64,
+        #[case] observations: Value,
+        #[case] kind: ServerObservationKind,
+    ) {
+        let items = realistic_client_items(pages, false, false);
+
+        let verdict = trial_at_fixed_total(pages, &items, &observations, false);
+
+        assert!(!verdict.ok);
+        assert!(verdict.client.expect("complete delivery").ok);
+        let server = verdict.server.expect("server evidence");
+        assert_eq!(server.observation_kind, kind);
+        assert!(!server.ok);
+        assert_eq!(server.verified_pages, 0);
+        assert_eq!(server.forbidden_requests, 0);
+        assert_eq!(verdict.false_success_count, pages);
+        assert_eq!(verdict.verified_pages, 0);
+    }
+
+    fn full_log_with_robots_request() -> Value {
+        let mut obs = full_realistic_observations(999, false);
+        obs["requests"].as_array_mut().expect("array").push(obs_req(
+            99_999,
+            "realistic.localhost",
+            "/robots.txt",
+            404,
+        ));
+        obs
+    }
+
+    #[rstest::rstest]
+    #[case::full_robots(999, full_log_with_robots_request(), false)]
+    #[case::compact_robots(1_001, aggregated_realistic_observations(1_001, false, 1, 0), false)]
+    #[case::compact_private(1_001, aggregated_realistic_observations(1_001, false, 0, 1), true)]
+    fn forbidden_requests_invalidate_success_on_both_sides_of_boundary(
+        #[case] pages: u64,
+        #[case] observations: Value,
+        #[case] respect_robots: bool,
+    ) {
+        let items = realistic_client_items(pages, false, false);
+
+        let verdict = trial_at_fixed_total(pages, &items, &observations, respect_robots);
+
+        assert!(!verdict.ok);
+        assert_eq!(verdict.eligibility, WitnessEligibility::Eligible);
+        assert!(verdict.client.expect("complete delivery").ok);
+        let server = verdict.server.expect("server evidence");
+        assert!(!server.ok);
+        assert_eq!(server.forbidden_requests, 1);
+        assert_eq!(verdict.false_success_count, pages);
+        assert_eq!(verdict.verified_pages, 0);
     }
 
     #[test]
-    fn forbidden_requests_invalidate_success_on_both_sides_of_boundary() {
-        let items_999 = realistic_client_items(999, false, false);
-        let mut obs_999 = full_realistic_observations(999, false);
-        obs_999["requests"]
-            .as_array_mut()
-            .expect("array")
-            .push(obs_req(99_999, "realistic.localhost", "/robots.txt", 404));
-        let forbidden_999 = evaluate_raw_visit_trial(&RawVisitTrialInput {
-            scenario: "raw",
-            seed_url: "http://realistic.localhost:8080/sites/999/1",
-            expected_pages: 999,
-            respect_robots: false,
-            adapter_ok: true,
-            reported_pages: 999,
-            items: &items_999,
-            observations: Some(&obs_999),
-        });
-        assert!(!forbidden_999.ok);
-        assert!(
-            forbidden_999
-                .failure_reason
-                .as_deref()
-                .is_some_and(|r| r.contains("forbidden"))
-        );
-
-        let items_1001 = realistic_client_items(1_001, false, false);
-        let obs_1001_robots = aggregated_realistic_observations(1_001, false, 1, 0);
-        let forbidden_1001 = evaluate_raw_visit_trial(&RawVisitTrialInput {
-            scenario: "raw",
-            seed_url: "http://realistic.localhost:8080/sites/1001/1",
-            expected_pages: 1_001,
-            respect_robots: false,
-            adapter_ok: true,
-            reported_pages: 1_001,
-            items: &items_1001,
-            observations: Some(&obs_1001_robots),
-        });
-        assert!(!forbidden_1001.ok);
-        assert!(
-            forbidden_1001
-                .failure_reason
-                .as_deref()
-                .is_some_and(|r| r.contains("/robots.txt"))
-        );
-
-        let obs_1001_private = aggregated_realistic_observations(1_001, false, 0, 1);
-        let forbidden_private = evaluate_raw_visit_trial(&RawVisitTrialInput {
-            scenario: "raw",
-            seed_url: "http://realistic.localhost:8080/sites/1001/1",
-            expected_pages: 1_001,
-            respect_robots: true,
-            adapter_ok: true,
-            reported_pages: 1_001,
-            items: &items_1001,
-            observations: Some(&obs_1001_private),
-        });
-        assert!(!forbidden_private.ok);
-        assert!(
-            forbidden_private
-                .failure_reason
-                .as_deref()
-                .is_some_and(|r| r.contains("/private"))
-        );
-    }
-
-    #[test]
-    fn reports_unsupported_witnesses_as_ineligible() {
-        // Unsupported host graph.
+    fn unsupported_host_is_ineligible_before_inspecting_evidence() {
         let unknown_host = evaluate_raw_visit_trial(&RawVisitTrialInput {
             scenario: "raw",
             seed_url: "http://unknown.example:8080/custom",
@@ -2327,30 +2297,30 @@ pub(crate) mod tests {
         });
         assert!(!unknown_host.ok);
         assert!(!unknown_host.eligibility.is_eligible());
+        assert!(unknown_host.server.is_none());
+        assert!(unknown_host.client.is_none());
+    }
 
-        // Legacy benchmark_counters payload missing case_200_visit_digest.
+    #[test]
+    fn missing_visit_digest_makes_compact_evidence_ineligible() {
         let mut legacy_obs = aggregated_realistic_observations(1_001, false, 0, 0);
         legacy_obs
             .as_object_mut()
             .expect("compact observations")
-            .remove("case_200_visit_digest");
-        let legacy = evaluate_raw_visit_trial(&RawVisitTrialInput {
-            scenario: "raw",
-            seed_url: "http://realistic.localhost:8080/sites/1001/1",
-            expected_pages: 1_001,
-            respect_robots: false,
-            adapter_ok: true,
-            reported_pages: 1_001,
-            items: &realistic_client_items(1_001, false, false),
-            observations: Some(&legacy_obs),
-        });
-        assert!(!legacy.ok);
-        assert!(!legacy.eligibility.is_eligible());
-        assert!(
-            legacy
-                .eligibility
-                .reason()
-                .is_some_and(|r| r.contains("case_200_visit_digest"))
+            .remove("case_200_visit_digest")
+            .expect("complete receipt has a visit digest");
+        let items = realistic_client_items(1_001, false, false);
+
+        let verdict = trial_at_fixed_total(1_001, &items, &legacy_obs, false);
+
+        assert!(!verdict.ok);
+        assert!(!verdict.eligibility.is_eligible());
+        assert_eq!(verdict.verified_pages, 0);
+        assert_eq!(verdict.false_success_count, 0);
+        assert!(verdict.client.is_none());
+        assert_eq!(
+            verdict.server.expect("server evidence").observation_kind,
+            ServerObservationKind::Unsupported
         );
     }
 

@@ -1077,22 +1077,36 @@ mod tests {
     }
 
     #[test]
-    fn action_counts_must_agree_with_dispatch_evidence_before_a_task_is_credited() {
+    fn summary_attempt_count_must_match_the_total_dispatched_across_tasks() {
+        let mut input = valid_forced_input();
+        input.summary.as_mut().expect("summary").actions_attempted += 1;
+
+        let verdict = evaluate_action_trial(&input);
+
+        assert!(!verdict.same_work_ok);
+        assert!(!verdict.can_win);
+        assert_eq!(verdict.totals.total_verified(), 2);
+    }
+
+    #[rstest::rstest]
+    #[case::no_dispatch(0, 0, 0)]
+    #[case::partial_success(0, 2, 1)]
+    #[case::successful_dispatch_on_refusal(1, 1, 1)]
+    fn action_counts_must_agree_with_dispatch_evidence_before_a_task_is_credited(
+        #[case] page: usize,
+        #[case] attempted: u64,
+        #[case] succeeded: u64,
+    ) {
         let mut input = valid_forced_input();
         let summary = input.summary.as_mut().expect("summary");
-        summary.actions_attempted += 1;
-        assert!(!evaluate_action_trial(&input).same_work_ok);
+        summary.actionability_results[page].actions_attempted = attempted;
+        summary.actionability_results[page].actions_succeeded = succeeded;
 
-        for (page, attempted, succeeded) in [(0, 0, 0), (0, 2, 1), (1, 1, 1)] {
-            let mut input = valid_forced_input();
-            let summary = input.summary.as_mut().expect("summary");
-            summary.actionability_results[page].actions_attempted = attempted;
-            summary.actionability_results[page].actions_succeeded = succeeded;
-            let verdict = evaluate_action_trial(&input);
-            assert!(!verdict.can_win);
-            assert_eq!(verdict.totals.invalid_observation, 1);
-            assert_eq!(verdict.totals.total_verified(), 1);
-        }
+        let verdict = evaluate_action_trial(&input);
+
+        assert!(!verdict.can_win);
+        assert_eq!(verdict.totals.invalid_observation, 1);
+        assert_eq!(verdict.totals.total_verified(), 1);
     }
 
     #[test]

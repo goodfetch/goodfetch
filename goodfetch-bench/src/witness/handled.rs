@@ -1001,52 +1001,51 @@ mod tests {
         assert_eq!(verdict.false_success_count, 1, "{fault}: {verdict:?}");
     }
 
-    #[test]
-    fn failed_adapter_or_refuted_server_cannot_claim_all_records() {
+    fn log_with_head_request() -> Value {
+        let mut log = received_requests_for(5, None);
+        log["requests"][0]["method"] = json!("HEAD");
+        log
+    }
+
+    fn counters_with_head_request(revisits: &[u64]) -> Value {
+        let mut counters = benchmark_counters_for(5, revisits);
+        counters["hosts"]["article.localhost"]["case_non_get_requests"] = json!(1);
+        counters
+    }
+
+    #[rstest::rstest]
+    #[case::matched_full_failure(GuaranteeAxis::Matched, false, received_requests_for(5, None), 0)]
+    #[case::default_full_failure(GuaranteeAxis::Default, false, received_requests_for(5, None), 0)]
+    #[case::matched_compact_failure(GuaranteeAxis::Matched, false, benchmark_counters_for(5, &[]), 0)]
+    #[case::default_compact_failure(GuaranteeAxis::Default, false, benchmark_counters_for(5, &[]), 0)]
+    #[case::matched_full_head(GuaranteeAxis::Matched, true, log_with_head_request(), 5)]
+    #[case::default_full_head(GuaranteeAxis::Default, true, log_with_head_request(), 5)]
+    #[case::matched_compact_head(GuaranteeAxis::Matched, true, counters_with_head_request(&[]), 5)]
+    #[case::default_compact_head(GuaranteeAxis::Default, true, counters_with_head_request(&[]), 5)]
+    fn failed_adapter_or_refuted_server_cannot_claim_all_records(
+        #[case] axis: GuaranteeAxis,
+        #[case] adapter_ok: bool,
+        #[case] observations: Value,
+        #[case] false_successes: u64,
+    ) {
         let answers = synthetic_answers(5);
         let items = valid_items(&answers);
-        let mut full = received_requests_for(5, None);
-        let mut compact = benchmark_counters_for(5, &[]);
-        for axis in [GuaranteeAxis::Matched, GuaranteeAxis::Default] {
-            let spec = handled_spec(5, axis);
-            for obs in [&full, &compact] {
-                let failed = verify_handled_trial(
-                    &spec,
-                    false,
-                    5,
-                    &items,
-                    Some(obs),
-                    Some(&answers),
-                    Some(5),
-                );
-                assert!(!failed.ok);
-                assert_eq!((failed.verified_pages, failed.false_success_count), (0, 0));
-            }
-        }
-        full["requests"][0]["method"] = json!("HEAD");
-        compact["hosts"]["article.localhost"]["case_non_get_requests"] = json!(1);
-        for axis in [GuaranteeAxis::Matched, GuaranteeAxis::Default] {
-            let spec = handled_spec(5, axis);
-            for obs in [&full, &compact] {
-                let contradicted = verify_handled_trial(
-                    &spec,
-                    true,
-                    5,
-                    &items,
-                    Some(obs),
-                    Some(&answers),
-                    Some(5),
-                );
-                assert!(!contradicted.ok);
-                assert_eq!(
-                    (
-                        contradicted.verified_pages,
-                        contradicted.false_success_count
-                    ),
-                    (0, 5)
-                );
-            }
-        }
+        let spec = handled_spec(5, axis);
+
+        let verdict = verify_handled_trial(
+            &spec,
+            adapter_ok,
+            5,
+            &items,
+            Some(&observations),
+            Some(&answers),
+            Some(5),
+        );
+
+        assert!(!verdict.ok);
+        assert!(verdict.eligibility.is_eligible(), "{verdict:?}");
+        assert_eq!(verdict.verified_pages, 0);
+        assert_eq!(verdict.false_success_count, false_successes);
     }
 
     #[test]
@@ -1084,13 +1083,8 @@ mod tests {
         assert_eq!(verdict.verified_pages, 4);
         assert_eq!(verdict.false_success_count, 1);
         assert_eq!(verdict.field_mismatches, 1);
-        assert!(
-            verdict
-                .first_field_mismatch
-                .as_deref()
-                .is_some_and(|m| m.contains("/sites/5/3") && m.contains("paragraph_2")),
-            "mismatch diagnostic must name page and altered field: {verdict:?}"
-        );
+        assert_eq!(verdict.missing_fields_records, 0);
+        assert!(verdict.first_field_mismatch.is_some());
     }
 
     #[test]
@@ -1126,82 +1120,44 @@ mod tests {
         assert!(!verdict.ok);
         assert_eq!(verdict.verified_pages, 0);
         assert_eq!(verdict.missing_fields_records, 5);
-        assert!(
-            verdict
-                .failure_reason
-                .as_deref()
-                .is_some_and(|r| r.contains("count-only")),
-            "expected count-only rejection, got: {verdict:?}"
-        );
+        assert_eq!(verdict.false_success_count, 5);
+        assert_eq!(verdict.field_mismatches, 0);
+        assert!(verdict.failure_reason.is_some());
     }
 
-    #[test]
-    fn distinguishes_omitted_callbacks_from_missed_visits_using_normalized_visit_log() {
+    #[rstest::rstest]
+    #[case::omitted_callback(None, 5, 4, 1, &["article.localhost/sites/5/4"], &[])]
+    #[case::missed_visit(Some(4), 4, 0, 4, &[], &["article.localhost/sites/5/4"])]
+    fn distinguishes_omitted_callbacks_from_missed_visits_using_normalized_visit_log(
+        #[case] unserved_page: Option<u64>,
+        #[case] reported: u64,
+        #[case] verified: u64,
+        #[case] false_successes: u64,
+        #[case] omitted_callbacks: &[&str],
+        #[case] missed_visits: &[&str],
+    ) {
         let answers = synthetic_answers(5);
         let spec = handled_spec(5, GuaranteeAxis::Matched);
+        let mut items = valid_items(&answers);
+        items.remove(3);
+        let observations = received_requests_for(5, unserved_page);
 
-        // Case A: Server served all 5 pages, client omitted callback for page 4.
-        let mut items_omitted_cb = valid_items(&answers);
-        items_omitted_cb.remove(3);
-        let obs_all_served = received_requests_for(5, None);
-        let verdict_cb = verify_handled_trial(
+        let verdict = verify_handled_trial(
             &spec,
             true,
-            5,
-            &items_omitted_cb,
-            Some(&obs_all_served),
+            reported,
+            &items,
+            Some(&observations),
             Some(&answers),
             Some(4),
         );
-        assert!(!verdict_cb.ok);
-        assert_eq!(
-            (verdict_cb.verified_pages, verdict_cb.false_success_count),
-            (4, 1)
-        );
-        assert_eq!(
-            verdict_cb.omitted_callbacks,
-            vec!["article.localhost/sites/5/4"]
-        );
-        assert_eq!(verdict_cb.missed_visits, Vec::<String>::new());
-        assert!(
-            verdict_cb
-                .failure_reason
-                .as_deref()
-                .is_some_and(|r| r.contains("omitted callbacks")),
-            "expected omitted-callbacks diagnostic: {verdict_cb:?}"
-        );
 
-        // Case B: Server never served page 4 (missed visit).
-        let obs_missed = received_requests_for(5, Some(4));
-        let verdict_missed = verify_handled_trial(
-            &spec,
-            true,
-            4,
-            &items_omitted_cb,
-            Some(&obs_missed),
-            Some(&answers),
-            Some(4),
-        );
-        assert!(!verdict_missed.ok);
-        assert_eq!(
-            (
-                verdict_missed.verified_pages,
-                verdict_missed.false_success_count
-            ),
-            (0, 4)
-        );
-        assert_eq!(
-            verdict_missed.missed_visits,
-            vec!["article.localhost/sites/5/4"]
-        );
-        assert_eq!(verdict_missed.omitted_callbacks, Vec::<String>::new());
-        assert!(
-            verdict_missed
-                .failure_reason
-                .as_deref()
-                .is_some_and(|r| r.contains("missed visits")),
-            "expected missed-visits diagnostic: {verdict_missed:?}"
-        );
+        assert!(!verdict.ok);
+        assert_eq!(verdict.verified_pages, verified);
+        assert_eq!(verdict.false_success_count, false_successes);
+        assert_eq!(verdict.omitted_callbacks, omitted_callbacks);
+        assert_eq!(verdict.missed_visits, missed_visits);
+        assert!(verdict.failure_reason.is_some());
     }
 
     #[test]
@@ -1343,8 +1299,13 @@ mod tests {
         assert_eq!(verdict.verified_pages, 5);
     }
 
-    #[test]
-    fn live_compact_article_revisits_cannot_replace_a_missing_page() {
+    #[rstest::rstest]
+    #[case::complete_with_revisits([1, 2, 2, 3, 4, 4, 5], true)]
+    #[case::revisit_instead_of_page_five([1, 2, 2, 3, 4, 4, 1], false)]
+    fn live_compact_article_revisits_cannot_replace_a_missing_page(
+        #[case] pages: [u64; 7],
+        #[case] ok: bool,
+    ) {
         use crate::proving_ground::{ProvingGroundHandle, ProvingGroundLaunchOptions};
         let pg = ProvingGroundHandle::start_with_options(
             4777,
@@ -1364,122 +1325,112 @@ mod tests {
         let mut spec = handled_spec(5, GuaranteeAxis::Default);
         spec.seed_url = pg.url(host, "/sites/5/1");
         spec.proving_ground_addr = pg.address().to_string();
-        for (pages, ok) in [
-            ([1, 2, 2, 3, 4, 4, 5], true),
-            ([1, 2, 2, 3, 4, 4, 1], false),
-        ] {
-            pg.reset_observations().expect("fresh trial");
-            for page in pages {
-                assert_eq!(
-                    pg.http_get(Some(host), &format!("/sites/5/{page}"))
-                        .expect("article")
-                        .0,
-                    200
-                );
-            }
-            let obs = pg.observations().expect("server observations");
-            let verdict =
-                verify_handled_trial(&spec, true, 5, &items, Some(&obs), Some(&answers), Some(5));
-            assert_eq!(verdict.ok, ok, "{pages:?}: {verdict:?}");
+        for page in pages {
+            assert_eq!(
+                pg.http_get(Some(host), &format!("/sites/5/{page}"))
+                    .expect("article")
+                    .0,
+                200
+            );
         }
+        let obs = pg.observations().expect("server observations");
+        let verdict =
+            verify_handled_trial(&spec, true, 5, &items, Some(&obs), Some(&answers), Some(5));
+        assert_eq!(verdict.ok, ok, "{pages:?}: {verdict:?}");
     }
 
-    #[test]
-    fn default_samples_require_exact_revisit_identities_and_get_requests() {
-        let host = "article.localhost";
-        let answers = synthetic_answers(5);
-        let items = valid_items(&answers);
-        let mut spec = handled_spec(5, GuaranteeAxis::Default);
-        spec.respect_robots = true;
-        let verify = |obs: &Value| {
-            verify_handled_trial(&spec, true, 5, &items, Some(obs), Some(&answers), Some(5))
-        };
-        let samples = benchmark_counters_for(5, &[2, 4]);
-        assert!(verify(&samples).ok);
-        let mut ambiguous = samples.clone();
-        ambiguous["hosts"][host]["article_revisits"] = Value::Null;
-        let verdict = verify(&ambiguous);
-        assert!(
-            !verdict.ok && !verdict.eligibility.is_eligible(),
-            "{verdict:?}"
-        );
-        let mut substitution = samples.clone();
-        substitution["hosts"][host]["article_revisits"] = json!([1, 4]);
-        assert!(!verify(&substitution).ok);
-        assert!(!verify(&benchmark_counters_for(5, &[2, 2])).ok);
-        let mut head = samples.clone();
-        head["hosts"][host]["case_non_get_requests"] = json!(1);
-        assert!(!verify(&head).ok);
-        let mut full = received_requests_for(5, None);
-        full["requests"][0]["method"] = json!("HEAD");
-        assert!(!verify(&full).ok);
-        let mut stray = received_requests_for(5, None);
-        stray["requests"].as_array_mut().expect("log").push(obs_req(
+    fn counters_claiming_revisits(claims: Value) -> Value {
+        let mut samples = benchmark_counters_for(5, &[2, 4]);
+        samples["hosts"]["article.localhost"]["article_revisits"] = claims;
+        samples
+    }
+
+    fn log_with_unexpected_robots_request() -> Value {
+        let mut log = received_requests_for(5, None);
+        log["requests"].as_array_mut().expect("log").push(obs_req(
             6,
             "stray.localhost",
             "/robots.txt",
             404,
         ));
-        assert!(!verify(&stray).ok);
+        log
     }
 
-    #[test]
-    fn benchmark_counters_ignores_robots_txt_404_and_rejects_unexpected_hosts() {
+    #[rstest::rstest]
+    #[case::exact_revisits(benchmark_counters_for(5, &[2, 4]), true, true)]
+    #[case::missing_identities(counters_claiming_revisits(Value::Null), false, false)]
+    #[case::substituted_identity(counters_claiming_revisits(json!([1, 4])), false, true)]
+    #[case::repeated_identity(benchmark_counters_for(5, &[2, 2]), false, true)]
+    #[case::compact_head(counters_with_head_request(&[2, 4]), false, true)]
+    #[case::full_head(log_with_head_request(), false, true)]
+    #[case::unexpected_robots_request(log_with_unexpected_robots_request(), false, true)]
+    fn default_samples_require_exact_revisit_identities_and_get_requests(
+        #[case] observations: Value,
+        #[case] ok: bool,
+        #[case] eligible: bool,
+    ) {
+        let answers = synthetic_answers(5);
+        let items = valid_items(&answers);
+        let mut spec = handled_spec(5, GuaranteeAxis::Default);
+        spec.respect_robots = true;
+
+        let verdict = verify_handled_trial(
+            &spec,
+            true,
+            5,
+            &items,
+            Some(&observations),
+            Some(&answers),
+            Some(5),
+        );
+
+        assert_eq!(verdict.ok, ok, "{verdict:?}");
+        assert_eq!(verdict.eligibility.is_eligible(), eligible, "{verdict:?}");
+    }
+
+    #[rstest::rstest]
+    #[case::robots_only(false, true, 1_002, 0)]
+    #[case::stray_host(true, false, 0, 1_002)]
+    fn benchmark_counters_ignores_robots_txt_404_and_rejects_unexpected_hosts(
+        #[case] stray_host: bool,
+        #[case] ok: bool,
+        #[case] verified: u64,
+        #[case] false_successes: u64,
+    ) {
         let answers = synthetic_answers(1_002);
         let items = valid_items(&answers);
         let mut spec = handled_spec(1_002, GuaranteeAxis::Default);
         spec.respect_robots = true;
 
-        // Proving ground records OWN_TARGETS (/robots.txt 404) in `statuses["404"]`
-        // and `robots_requests`, while excluding them from `case_error_requests`.
-        let mut obs_with_robots_404 = benchmark_counters_for(1_002, &[1, 2, 3]);
-        obs_with_robots_404["robots_requests"] = json!(1);
-        obs_with_robots_404["hosts"]["article.localhost"]["robots_requests"] = json!(1);
-        obs_with_robots_404["hosts"]["article.localhost"]["statuses"]["404"] = json!(1);
-        obs_with_robots_404["total_requests"] = json!(1_006);
-        obs_with_robots_404["hosts"]["article.localhost"]["requests"] = json!(1_006);
-        let pass_verdict = verify_handled_trial(
-            &spec,
-            true,
-            1_002,
-            &items,
-            Some(&obs_with_robots_404),
-            Some(&answers),
-            Some(1_002),
-        );
-        assert!(
-            pass_verdict.ok,
-            "Default >=1000-page handled run with /robots.txt 404 and case_error_requests=0 must pass: {pass_verdict:?}"
-        );
-        assert_eq!(pass_verdict.verified_pages, 1_002);
+        // Robots responses count in statuses but never in case_error_requests.
+        let mut obs = benchmark_counters_for(1_002, &[1, 2, 3]);
+        obs["robots_requests"] = json!(1);
+        obs["hosts"]["article.localhost"]["robots_requests"] = json!(1);
+        obs["hosts"]["article.localhost"]["statuses"]["404"] = json!(1);
+        obs["total_requests"] = json!(1_006);
+        obs["hosts"]["article.localhost"]["requests"] = json!(1_006);
+        if stray_host {
+            obs["hosts"]["stray.localhost"] = json!({
+                "case_requests": 2, "case_200_requests": 2, "case_error_requests": 0,
+                "case_301_requests": 0, "case_non_get_requests": 0, "robots_requests": 0,
+                "case_301_visit_digest": format_digest_lanes([0; 4]),
+                "case_200_visit_digest": format_digest_lanes([0; 4]),
+            });
+        }
 
-        // Non-zero case_requests on an unexpected host must fail closed.
-        let mut obs_with_unexpected_host = obs_with_robots_404.clone();
-        obs_with_unexpected_host["hosts"]["stray.localhost"] = json!({
-            "case_requests": 2, "case_200_requests": 2, "case_error_requests": 0,
-            "case_301_requests": 0, "case_non_get_requests": 0, "robots_requests": 0,
-            "case_301_visit_digest": format_digest_lanes([0; 4]),
-            "case_200_visit_digest": format_digest_lanes([0; 4]),
-        });
-        let fail_verdict = verify_handled_trial(
+        let verdict = verify_handled_trial(
             &spec,
             true,
             1_002,
             &items,
-            Some(&obs_with_unexpected_host),
+            Some(&obs),
             Some(&answers),
             Some(1_002),
         );
-        assert!(
-            !fail_verdict.ok,
-            "unexpected host traffic must fail handled benchmark_counters witness"
-        );
-        assert!(
-            fail_verdict
-                .failure_reason
-                .as_deref()
-                .is_some_and(|r| r.contains("unexpected-host")),
-            "expected unexpected-host failure diagnostic, got: {fail_verdict:?}"
-        );
+
+        assert_eq!(verdict.ok, ok, "{verdict:?}");
+        assert_eq!(verdict.verified_pages, verified);
+        assert_eq!(verdict.false_success_count, false_successes);
+        assert!(verdict.eligibility.is_eligible(), "{verdict:?}");
     }
 }

@@ -2284,7 +2284,8 @@ mod baseline_0_split_shipped_binaries {
         LifecycleKind, OsCommand, default_registry_dir, load_competitor_dir,
     };
     use goodfetch_bench::lock::HostLockManager;
-    use goodfetch_bench::release_gate::{ReleaseGateMode, evaluate_release_gate_input};
+    use goodfetch_bench::publish::SystemGitInspector;
+    use goodfetch_bench::release_gate::{ReleaseGateMode, evaluate_release_gate_input_with_git};
     use goodfetch_bench::session::resolve_git_head_sha;
     use goodfetch_bench::trial_schema::Layer3TrialRecord;
     use goodfetch_bench::types::{
@@ -2956,7 +2957,15 @@ mod baseline_0_split_shipped_binaries {
             ComputeRateCard::default_public(),
             cal,
         );
-        let decision = evaluate_release_gate_input(&gate_input, ReleaseGateMode::Release);
+        let evaluate = |input: &goodfetch_bench::release_gate::ReleaseGateInput| {
+            evaluate_release_gate_input_with_git(
+                input,
+                ReleaseGateMode::Release,
+                dir.path(),
+                &SystemGitInspector,
+            )
+        };
+        let decision = evaluate(&gate_input);
         assert_eq!(
             decision.decision,
             ReleaseGateDecisionKind::Pass,
@@ -2973,7 +2982,7 @@ mod baseline_0_split_shipped_binaries {
         // Losing both arms must not silently reduce the predeclared plan.
         let mut incomplete = gate_input;
         incomplete.candidate_trials.retain(|t| t.key.block != 7);
-        let missing = evaluate_release_gate_input(&incomplete, ReleaseGateMode::Release);
+        let missing = evaluate(&incomplete);
         assert_ne!(missing.decision, ReleaseGateDecisionKind::Pass);
         assert!(missing.baseline_established.is_none());
 

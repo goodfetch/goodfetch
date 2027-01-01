@@ -3,8 +3,8 @@
 use super::{
     ExecutionClass, FakeGitInspector, Layer3TrialRecord, PublishError, PublishRequest,
     RedoInvalidationReason, ReleaseGateMode, VERSION_COMMIT, apply_interleaved_redo,
-    build_synthetic_run, evaluate_release_gate_input, publish_run_with_git, release_input,
-    sample_host, setup_repo_competitors, write_campaign,
+    build_synthetic_run, evaluate_fixture_input, publish_run_with_git, release_input, sample_host,
+    setup_repo_competitors, write_campaign,
 };
 use goodfetch_bench::trial_schema::{parse_ndjson, serialize_ndjson};
 
@@ -123,8 +123,7 @@ fn claims_cannot_mix_independent_runs_or_partial_replacements(#[case] corruption
         publish_run_with_git(&req, &git),
         Err(PublishError::InvalidRunData { .. })
     ));
-    let gate =
-        evaluate_release_gate_input(&release_input(&report, &trials), ReleaseGateMode::Release);
+    let gate = evaluate_fixture_input(&release_input(&report, &trials), ReleaseGateMode::Release);
     assert!(
         gate.blocking_reasons
             .iter()
@@ -179,8 +178,7 @@ fn observed_job_boundaries_and_host_isolation_are_mandatory(#[case] mismatch: &s
     let Err(err) = publish_run_with_git(&req, &git) else {
         panic!("accepted {mismatch}");
     };
-    let gate =
-        evaluate_release_gate_input(&release_input(&report, &trials), ReleaseGateMode::Release);
+    let gate = evaluate_fixture_input(&release_input(&report, &trials), ReleaseGateMode::Release);
     assert_eq!(gate.standings, []);
     if matches!(mismatch, "dev" | "unknown") {
         assert!(
@@ -242,8 +240,7 @@ fn a_failed_rival_needs_sandbox_evidence_only_if_the_browser_started(#[case] lau
     let mut req = PublishRequest::new(run, root);
     req.version = Some("0.2.0".to_owned());
     let published = publish_run_with_git(&req, &git);
-    let gate =
-        evaluate_release_gate_input(&release_input(&report, &trials), ReleaseGateMode::Release);
+    let gate = evaluate_fixture_input(&release_input(&report, &trials), ReleaseGateMode::Release);
     if launched {
         assert!(published.is_err());
         assert!(
@@ -330,8 +327,7 @@ fn a_timeout_with_no_launch_or_delivery_counts_only_against_completion(
             .any(|r| r.starts_with("playwright")),
         "{ranking:?}"
     );
-    let gate =
-        evaluate_release_gate_input(&release_input(&report, &trials), ReleaseGateMode::Release);
+    let gate = evaluate_fixture_input(&release_input(&report, &trials), ReleaseGateMode::Release);
     assert!(
         !gate
             .blocking_reasons

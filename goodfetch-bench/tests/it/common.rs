@@ -17,6 +17,7 @@ use goodfetch_bench::publish::{
     GitInspector, PublishError, PublishVersion, REVIEW_WINDOWS_REL_PATH,
     compute_config_digest_from_parts,
 };
+use goodfetch_bench::release_gate::{ReleaseGateDecision, ReleaseGateInput, ReleaseGateMode};
 use goodfetch_bench::stats::{ClaimsManifest, PreRegisteredClaim, StandingComparison};
 use goodfetch_bench::trial_schema::{
     InvalidationState, LAYER3_TRIAL_SCHEMA_VERSION, Layer3TrialRecord, PairingKey,
@@ -170,7 +171,28 @@ impl FakeGitInspector {
         );
         git.main_commits.insert(VERSION_COMMIT.to_owned());
         git.main_commits.insert(INTER_VERSION_COMMIT.to_owned());
-        git
+        git.with_products(VERSION_COMMIT, "0.2.0")
+            .with_products(HARNESS_FIX_COMMIT, "0.2.0")
+            .with_products(INTER_VERSION_COMMIT, "0.1.0")
+    }
+
+    pub(crate) fn with_products(self, commit: &str, version: &str) -> Self {
+        self.with_file(
+            commit,
+            "goodfetch-bench/competitors/foxhound/competitor.toml",
+            &fixture_version(
+                include_str!("../../competitors/foxhound/competitor.toml"),
+                version,
+            ),
+        )
+        .with_file(
+            commit,
+            "goodfetch-bench/competitors/collie/competitor.toml",
+            &fixture_version(
+                include_str!("../../competitors/collie/competitor.toml"),
+                version,
+            ),
+        )
     }
 
     pub(crate) fn with_file(mut self, commit: &str, rel_path: &str, contents: &str) -> Self {
@@ -267,48 +289,84 @@ impl GitInspector for FakeGitInspector {
     }
 }
 
+fn fixture_version(source: &str, version: &str) -> String {
+    let mut manifest: toml::Value = toml::from_str(source).unwrap();
+    manifest["version"] = toml::Value::String(version.to_owned());
+    toml::to_string(&manifest).unwrap()
+}
+
 pub(crate) fn spider_manifest(version: &str) -> String {
-    format!(
-        r#"name = "spider"
-display_name = "Spider"
-ecosystem = "rust"
-tier = "core"
-version = "{version}"
-lockfile = "Cargo.lock"
-license = "MIT"
-homepage = "https://github.com/spider-rs/spider"
-lifecycles = ["cold", "warm"]
-"#
+    fixture_version(
+        include_str!("../../competitors/spider/competitor.toml"),
+        version,
     )
 }
 
 pub(crate) fn crawlee_manifest(version: &str) -> String {
-    format!(
-        r#"name = "crawlee-js"
-display_name = "Crawlee (JS)"
-ecosystem = "node"
-tier = "core"
-version = "{version}"
-lockfile = "pnpm-lock.yaml"
-license = "Apache-2.0"
-homepage = "https://crawlee.dev"
-lifecycles = ["cold", "warm"]
-"#
+    fixture_version(
+        include_str!("../../competitors/crawlee-js/competitor.toml"),
+        version,
     )
 }
 
 pub(crate) fn playwright_manifest(version: &str) -> String {
-    format!(
-        r#"name = "playwright"
-display_name = "Playwright"
-ecosystem = "node"
-tier = "core"
-version = "{version}"
-lockfile = "pnpm-lock.yaml"
-license = "Apache-2.0"
-homepage = "https://playwright.dev"
-lifecycles = ["cold", "warm"]
-"#
+    fixture_version(
+        include_str!("../../competitors/playwright/competitor.toml"),
+        version,
+    )
+}
+
+/// Every synthetic candidate and previous build has its own source tree.
+/// A revision outside this set has no measured capabilities.
+fn release_registry() -> &'static FakeGitInspector {
+    static REGISTRY: std::sync::LazyLock<FakeGitInspector> = std::sync::LazyLock::new(|| {
+        let mut git = FakeGitInspector::standard()
+            .with_products("deadbeef", "0.2.0")
+            .with_products("c0ffeec0", "0.2.0");
+        for manifest in [
+            include_str!("../../competitors/spider/competitor.toml"),
+            include_str!("../../competitors/crawlee-js/competitor.toml"),
+            include_str!("../../competitors/playwright/competitor.toml"),
+            include_str!("../../competitors/puppeteer/competitor.toml"),
+            include_str!("../../competitors/stagehand/competitor.toml"),
+        ] {
+            let name = toml::from_str::<goodfetch_bench::competitor::CompetitorManifest>(manifest)
+                .unwrap()
+                .name;
+            let path = format!("goodfetch-bench/competitors/{name}/competitor.toml");
+            for commit in [
+                VERSION_COMMIT,
+                INTER_VERSION_COMMIT,
+                HARNESS_FIX_COMMIT,
+                "deadbeef",
+                "c0ffeec0",
+            ] {
+                git = git.with_file(commit, &path, manifest);
+            }
+        }
+        git
+    });
+    &REGISTRY
+}
+
+pub(crate) fn evaluate_fixture_input(
+    input: &ReleaseGateInput,
+    mode: ReleaseGateMode,
+) -> ReleaseGateDecision {
+    goodfetch_bench::release_gate::evaluate_release_gate_input_with_git(
+        input,
+        mode,
+        Path::new("fixture"),
+        release_registry(),
+    )
+}
+
+pub(crate) fn evaluate_fixture_path(path: &Path, mode: ReleaseGateMode) -> ReleaseGateDecision {
+    goodfetch_bench::release_gate::evaluate_release_gate_path_with_git(
+        path,
+        mode,
+        Path::new("fixture"),
+        release_registry(),
     )
 }
 

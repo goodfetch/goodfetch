@@ -71,6 +71,18 @@ fn read_profile_selection(
     Ok(selected)
 }
 
+/// Alias directories and guard variants never supply an independent arm.
+pub(super) fn is_canonical_arm(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        && crate::compare::canonical_competitor_name(name) == name
+        && crate::competitor::competitor_dir_candidates(name)
+            .first()
+            .is_some_and(|primary| primary == name)
+}
+
 pub(super) fn pinned_capabilities(
     repo_root: &Path,
     commit: &str,
@@ -79,12 +91,7 @@ pub(super) fn pinned_capabilities(
 ) -> Result<CompetitorManifest, PublishError> {
     use crate::competitor::COMPETITOR_MANIFEST_FILE;
 
-    if name.is_empty()
-        || !name
-            .bytes()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
-        || crate::compare::canonical_competitor_name(name) != name
-    {
+    if !is_canonical_arm(name) {
         return Err(PublishError::InvalidRunData {
             reason: format!("non-canonical tool `{name}` at `{commit}`"),
         });

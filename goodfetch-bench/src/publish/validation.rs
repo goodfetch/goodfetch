@@ -12,7 +12,7 @@ use super::price_table::{
     load_price_table_from_path,
 };
 use super::schema::{PublishRequest, RedoDisclosure};
-use super::selection::pinned_capabilities;
+use super::selection::{is_canonical_arm, pinned_capabilities};
 use super::types::{PublishError, is_first_party_arm};
 use crate::calibration::{CalibrationConfig, load_builtin_calibrated, load_calibrated_from_path};
 use crate::compare::CompetitiveReport;
@@ -276,7 +276,7 @@ fn validate_confirmatory_plan(
         let manifest = match manifests.entry((commit, arm)) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => {
-                if crate::compare::canonical_competitor_name(arm) != arm {
+                if !is_canonical_arm(arm) {
                     return Err(invalid(format!(
                         "noncanonical comparison arm {arm} on {family}"
                     )));

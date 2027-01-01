@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
+use crate::common::{evaluate_fixture_input, evaluate_fixture_path};
 use goodfetch_bench::calibration::{
     CalibrationConfigError, load_builtin_calibration, save_calibration_to_path,
 };
@@ -19,10 +20,7 @@ use goodfetch_bench::publish::{
     REVIEW_WINDOWS_REL_PATH, ReleaseAssetManifest, SystemGitInspector,
     compute_config_digest_from_parts, publish_run_with_git, redact_trace_content, sha256_prefixed,
 };
-use goodfetch_bench::release_gate::{
-    ReleaseGateDecisionKind, ReleaseGateInput, ReleaseGateMode, evaluate_release_gate_input,
-    evaluate_release_gate_path,
-};
+use goodfetch_bench::release_gate::{ReleaseGateDecisionKind, ReleaseGateInput, ReleaseGateMode};
 use goodfetch_bench::stats::{
     ClaimsManifest, PairedStatsConfig, PreRegisteredClaim, PrimaryMetric, StandingVerdict,
     compare_campaign_arms, wilson_ci95,
@@ -374,6 +372,7 @@ fn setup_repo_competitors(
 }
 
 fn standard_competitors(git: FakeGitInspector, commit: &str) -> FakeGitInspector {
+    let git = git.with_products(commit, "0.2.0");
     let spider_toml = spider_manifest("2.53.9");
     let spider_lock = "[[package]]\nname = \"spider\"\nversion = \"2.53.9\"\n";
     let crawlee_toml = crawlee_manifest("3.18.2");
@@ -528,8 +527,7 @@ fn verified_adapter_results_must_match_size_and_independent_evidence(
         _ => mismatch,
     };
     assert!(error.to_string().contains(detail), "{error}");
-    let gate =
-        evaluate_release_gate_input(&release_input(&report, &trials), ReleaseGateMode::Release);
+    let gate = evaluate_fixture_input(&release_input(&report, &trials), ReleaseGateMode::Release);
     assert!(
         gate.blocking_reasons
             .iter()
@@ -1230,8 +1228,7 @@ fn complete_plans_still_require_a_primed_session_and_first_party_candidate(#[cas
         matches!(&err, PublishError::InvalidClaimsEvidence { reason: message } if message.contains(reason)),
         "{err}"
     );
-    let gate =
-        evaluate_release_gate_input(&release_input(&report, &trials), ReleaseGateMode::Release);
+    let gate = evaluate_fixture_input(&release_input(&report, &trials), ReleaseGateMode::Release);
     assert!(
         gate.blocking_reasons
             .iter()
@@ -1265,7 +1262,26 @@ fn replanning_cannot_make_an_unsupported_or_diagnostic_comparator_eligible(
     let tmp = tempfile::tempdir().expect("tempdir");
     let run = tmp.path().join("run");
     let root = tmp.path().join("repo");
-    let git = setup_repo_competitors(&root, FakeGitInspector::standard(), VERSION_COMMIT);
+    let mut git = setup_repo_competitors(&root, FakeGitInspector::standard(), VERSION_COMMIT);
+    for manifest in [
+        include_str!("../../competitors/lightpanda/competitor.toml"),
+        include_str!("../../competitors/camoufox/competitor.toml"),
+        include_str!("../../competitors/patchright/competitor.toml"),
+        include_str!("../../competitors/playwright-cli/competitor.toml"),
+        include_str!("../../competitors/playwright-mcp/competitor.toml"),
+        include_str!("../../competitors/agent-browser/competitor.toml"),
+        include_str!("../../competitors/chrome-devtools-mcp/competitor.toml"),
+        include_str!("../../competitors/browser-use/competitor.toml"),
+    ] {
+        let name = toml::from_str::<goodfetch_bench::competitor::CompetitorManifest>(manifest)
+            .unwrap()
+            .name;
+        git = git.with_file(
+            VERSION_COMMIT,
+            &format!("goodfetch-bench/competitors/{name}/competitor.toml"),
+            manifest,
+        );
+    }
     let (mut report, mut trials) = build_synthetic_run(
         &run,
         VERSION_COMMIT,
@@ -1323,8 +1339,12 @@ fn replanning_cannot_make_an_unsupported_or_diagnostic_comparator_eligible(
         matches!(&err, PublishError::InvalidClaimsEvidence { reason: message } if message.contains(reason)),
         "{arm}: {err}"
     );
-    let gate =
-        evaluate_release_gate_input(&release_input(&report, &trials), ReleaseGateMode::Release);
+    let gate = goodfetch_bench::release_gate::evaluate_release_gate_input_with_git(
+        &release_input(&report, &trials),
+        ReleaseGateMode::Release,
+        &req.repo_root,
+        &git,
+    );
     assert!(
         gate.blocking_reasons
             .iter()
@@ -1410,7 +1430,7 @@ fn replanning_cannot_turn_off_the_required_robots_check_or_relabel_the_adapter_j
             "foxhound".to_owned(),
             vec![family.to_owned(), "raw".to_owned()],
         );
-        let gate = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+        let gate = evaluate_fixture_input(&input, ReleaseGateMode::Release);
         assert!(
             gate.blocking_reasons
                 .iter()
@@ -1482,7 +1502,7 @@ fn extraction_replay_requires_the_same_known_template_and_format(
         "foxhound".to_owned(),
         vec!["extraction".into(), "raw".into()],
     );
-    let gate = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+    let gate = evaluate_fixture_input(&input, ReleaseGateMode::Release);
     if valid {
         assert!(
             gate.standings.iter().any(|s| s.family == "extraction"),
@@ -1553,8 +1573,7 @@ fn replay_requires_the_planned_common_worker_limit(#[case] limit: u32, #[case] v
     }
     write_campaign(&run, &report, &trials);
     let published = publish_run_with_git(&req, &git);
-    let gate =
-        evaluate_release_gate_input(&release_input(&report, &trials), ReleaseGateMode::Release);
+    let gate = evaluate_fixture_input(&release_input(&report, &trials), ReleaseGateMode::Release);
     if valid {
         published.unwrap();
         assert!(
@@ -1643,8 +1662,7 @@ fn replay_verifies_every_shipped_build_before_ranking(#[case] change: &str) {
         published,
         Err(PublishError::InvalidClaimsEvidence { .. })
     ));
-    let gate =
-        evaluate_release_gate_input(&release_input(&report, &trials), ReleaseGateMode::Release);
+    let gate = evaluate_fixture_input(&release_input(&report, &trials), ReleaseGateMode::Release);
     assert!(
         gate.blocking_reasons
             .iter()
@@ -1827,7 +1845,7 @@ fn tampering_with_control_inputs_or_discarding_workload_evidence_blocks_replay()
             "{change}"
         );
         let gate =
-            evaluate_release_gate_input(&release_input(&report, &trials), ReleaseGateMode::Release);
+            evaluate_fixture_input(&release_input(&report, &trials), ReleaseGateMode::Release);
         assert!(
             gate.blocking_reasons
                 .iter()
@@ -1938,7 +1956,7 @@ fn publication_uses_the_larger_of_calibration_and_campaign_power_floors() {
         })
     ));
     let input = release_input(&report, &trials);
-    let gate = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+    let gate = evaluate_fixture_input(&input, ReleaseGateMode::Release);
     assert_eq!(gate.decision, ReleaseGateDecisionKind::InsufficientData);
     assert_eq!(gate.standings.len(), 103);
     assert_eq!(gate.behind_competitors, []);
@@ -1958,7 +1976,7 @@ fn release_cannot_accept_a_precomputed_competitor_win_without_raw_trials() {
         }]
     });
     std::fs::write(&file, payload.to_string()).unwrap();
-    let gate = evaluate_release_gate_path(&file, ReleaseGateMode::Release);
+    let gate = evaluate_fixture_path(&file, ReleaseGateMode::Release);
     assert_eq!(gate.behind_competitors, []);
     assert!(
         gate.blocking_reasons
@@ -1980,7 +1998,7 @@ fn release_requires_planned_blocks_and_consistent_manifest_sources() {
     );
     let mut input = release_input(&report, &trials);
     let mode = ReleaseGateMode::Release;
-    let complete = evaluate_release_gate_input(&input, mode);
+    let complete = evaluate_fixture_input(&input, mode);
     assert_eq!(
         complete.decision,
         ReleaseGateDecisionKind::Pass,
@@ -1993,7 +2011,7 @@ fn release_requires_planned_blocks_and_consistent_manifest_sources() {
         .unwrap()
         .planned_blocks
         .clear();
-    let unplanned = evaluate_release_gate_input(&input, mode);
+    let unplanned = evaluate_fixture_input(&input, mode);
     assert!(
         unplanned
             .blocking_reasons
@@ -2006,7 +2024,7 @@ fn release_requires_planned_blocks_and_consistent_manifest_sources() {
     input.claims_manifest_path = Some("trials.claims.json".into());
     let file = tmp.path().join("gate-input.json");
     std::fs::write(&file, serde_json::to_vec(&input).unwrap()).unwrap();
-    let conflict = evaluate_release_gate_path(&file, mode);
+    let conflict = evaluate_fixture_path(&file, mode);
     assert!(
         conflict
             .blocking_reasons
@@ -2014,7 +2032,7 @@ fn release_requires_planned_blocks_and_consistent_manifest_sources() {
             .any(|r| r.kind == "invalid_claims_manifest")
     );
     assert_eq!(conflict.standings, []);
-    let unresolved = evaluate_release_gate_input(&input, mode);
+    let unresolved = evaluate_fixture_input(&input, mode);
     assert_eq!(unresolved.standings, []);
     assert!(
         unresolved
@@ -2034,7 +2052,7 @@ fn release_requires_planned_blocks_and_consistent_manifest_sources() {
     )
     .unwrap();
     std::fs::write(&file, serde_json::to_vec(&input).unwrap()).unwrap();
-    let substituted = evaluate_release_gate_path(&file, mode);
+    let substituted = evaluate_fixture_path(&file, mode);
     assert_eq!(substituted.standings, []);
     assert!(
         substituted
@@ -2043,7 +2061,7 @@ fn release_requires_planned_blocks_and_consistent_manifest_sources() {
             .any(|r| r.kind == "invalid_claims_manifest")
     );
     std::fs::remove_file(tmp.path().join("trials.claims.json")).unwrap();
-    let missing = evaluate_release_gate_path(&file, mode);
+    let missing = evaluate_fixture_path(&file, mode);
     assert!(
         missing
             .blocking_reasons
@@ -2066,7 +2084,7 @@ fn release_cannot_replace_the_calibrated_margin_or_ignore_a_second_calibration()
     let mode = ReleaseGateMode::Release;
     let mut input = release_input(&report, &trials);
     input.rope_delta = 0.5;
-    let wider = evaluate_release_gate_input(&input, mode);
+    let wider = evaluate_fixture_input(&input, mode);
     assert!(
         wider
             .blocking_reasons
@@ -2080,7 +2098,7 @@ fn release_cannot_replace_the_calibrated_margin_or_ignore_a_second_calibration()
     let file = tmp.path().join("gate-input.json");
     std::fs::write(&file, serde_json::to_vec(&input).unwrap()).unwrap();
     assert_eq!(
-        evaluate_release_gate_path(&file, mode).decision,
+        evaluate_fixture_path(&file, mode).decision,
         ReleaseGateDecisionKind::Pass
     );
     save_calibration_to_path(
@@ -2088,7 +2106,7 @@ fn release_cannot_replace_the_calibrated_margin_or_ignore_a_second_calibration()
         &crate::common::calibrated_config(15),
     )
     .unwrap();
-    let conflict = evaluate_release_gate_path(&file, mode);
+    let conflict = evaluate_fixture_path(&file, mode);
     assert!(
         conflict
             .blocking_reasons
@@ -2099,7 +2117,7 @@ fn release_cannot_replace_the_calibrated_margin_or_ignore_a_second_calibration()
 
     input.calibration_path = None;
     input.calibration.as_mut().unwrap().alpha = 0.1;
-    let uncalibrated = evaluate_release_gate_input(&input, mode);
+    let uncalibrated = evaluate_fixture_input(&input, mode);
     assert_ne!(uncalibrated.decision, ReleaseGateDecisionKind::Pass);
     assert_eq!(uncalibrated.behind_competitors, []);
     assert!(
@@ -2136,7 +2154,7 @@ fn release_checks_calibration_for_every_claim_even_when_base_satisfies_the_famil
         });
     let mut input = release_input(&report, &trials);
     input.calibration = Some(crate::common::calibrated_config(15));
-    let gate = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+    let gate = evaluate_fixture_input(&input, ReleaseGateMode::Release);
     assert_eq!(gate.decision, ReleaseGateDecisionKind::InsufficientData);
     assert!(
         gate.blocking_reasons
@@ -2186,7 +2204,7 @@ fn default_scoped_claims_cannot_represent_a_whole_release() {
             }
         }
         let gate =
-            evaluate_release_gate_input(&release_input(&report, &trials), ReleaseGateMode::Release);
+            evaluate_fixture_input(&release_input(&report, &trials), ReleaseGateMode::Release);
         assert_eq!(gate.decision, ReleaseGateDecisionKind::Failed);
         assert!(
             gate.blocking_reasons
@@ -2299,8 +2317,7 @@ fn spider_peak_control_cannot_replace_the_predeclared_primary_in_rankings() {
             .iter()
             .any(|arm| arm.starts_with("spider") && arm.contains("mimalloc"))
     }));
-    let gate =
-        evaluate_release_gate_input(&release_input(&report, &trials), ReleaseGateMode::Release);
+    let gate = evaluate_fixture_input(&release_input(&report, &trials), ReleaseGateMode::Release);
     assert_eq!(
         gate.decision,
         ReleaseGateDecisionKind::Pass,
@@ -2456,7 +2473,7 @@ fn relabelled_diagnostics_cannot_acquire_a_speed_claim() {
             "{family}"
         );
         let gate =
-            evaluate_release_gate_input(&release_input(&report, &trials), ReleaseGateMode::Release);
+            evaluate_fixture_input(&release_input(&report, &trials), ReleaseGateMode::Release);
         assert!(
             gate.blocking_reasons
                 .iter()
@@ -2527,7 +2544,7 @@ fn descriptive_cells_stay_visible_without_changing_claims_or_coverage() {
     );
     let mut input = release_input(&report, &trials);
     let mode = ReleaseGateMode::Release;
-    let decision = evaluate_release_gate_input(&input, mode);
+    let decision = evaluate_fixture_input(&input, mode);
     assert_eq!(
         decision.decision,
         ReleaseGateDecisionKind::Pass,
@@ -2556,7 +2573,7 @@ fn descriptive_cells_stay_visible_without_changing_claims_or_coverage() {
         let diagnostic = contaminated.candidate_trials.last_mut().unwrap();
         diagnostic.invalidation = invalidation;
         diagnostic.surviving_children = survivors;
-        let blocked = evaluate_release_gate_input(&contaminated, mode);
+        let blocked = evaluate_fixture_input(&contaminated, mode);
         assert_ne!(blocked.decision, ReleaseGateDecisionKind::Pass);
         assert!(blocked.blocking_reasons.iter().any(|r| r.kind == kind));
         assert!(
@@ -2570,7 +2587,7 @@ fn descriptive_cells_stay_visible_without_changing_claims_or_coverage() {
     input
         .required_families
         .insert("foxhound".to_owned(), vec!["standalone".to_owned()]);
-    let decision = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+    let decision = evaluate_fixture_input(&input, ReleaseGateMode::Release);
     assert!(
         decision
             .blocking_reasons
@@ -3048,7 +3065,7 @@ notes = "Spider 2.54.0 release build"
     );
 
     // P3b: Unrelated transitive crate version in Cargo.lock or prefix version (3.18.20) in pnpm-lock.yaml is refused.
-    let bad_lock_git = FakeGitInspector::standard()
+    let bad_lock_git = git
         .with_competitor(
             VERSION_COMMIT,
             "spider",
@@ -3887,35 +3904,9 @@ fn write_dedicated_puppeteer_stagehand_run(
 }
 
 fn dedicated_puppeteer_stagehand_files() -> Vec<(&'static str, &'static str)> {
-    let collie_toml = r#"name = "collie"
-display_name = "Goodfetch Collie"
-ecosystem = "rust"
-tier = "core"
-version = "0.2.0"
-lockfile = "stdlib"
-license = "Apache-2.0"
-lifecycles = ["cold", "warm"]
-"#;
-    let puppeteer_toml = r#"name = "puppeteer"
-display_name = "Puppeteer"
-ecosystem = "node"
-tier = "full"
-version = "25.17.0"
-lockfile = "../puppeteer-stagehand/pnpm-lock.yaml"
-license = "Apache-2.0"
-homepage = "https://pptr.dev"
-lifecycles = ["cold", "warm"]
-"#;
-    let stagehand_toml = r#"name = "stagehand"
-display_name = "Stagehand"
-ecosystem = "node"
-tier = "full"
-version = "4.4.0"
-lockfile = "../puppeteer-stagehand/pnpm-lock.yaml"
-license = "MIT"
-homepage = "https://github.com/browserbase/stagehand"
-lifecycles = ["cold", "warm"]
-"#;
+    let collie_toml = include_str!("../../competitors/collie/competitor.toml");
+    let puppeteer_toml = include_str!("../../competitors/puppeteer/competitor.toml");
+    let stagehand_toml = include_str!("../../competitors/stagehand/competitor.toml");
     let shared_lock = "packages:\n  'puppeteer-core@25.17.0':\n    version: 25.17.0\n  '@browserbasehq/stagehand@4.4.0':\n    version: 4.4.0\n";
     let licenses_toml = r#"[[package]]
 ecosystem = "npm"
@@ -5792,15 +5783,7 @@ usd_per_ram_gb_second = 0.00005
         fx.git
             .version_commits
             .insert("0.3.0".to_owned(), VERSION_COMMIT.to_owned());
-        let crawl4ai_manifest = r#"
-name = "crawl4ai"
-display_name = "Crawl4AI"
-ecosystem = "python"
-tier = "full"
-version = "0.9.6"
-lockfile = "uv.lock"
-license = "Apache-2.0"
-"#;
+        let crawl4ai_manifest = include_str!("../../competitors/crawl4ai/competitor.toml");
         let crawl4ai_uv_lock = "[[package]]\nname = \"crawl4ai\"\nversion = \"0.9.6\"\n";
         let crawl4ai_adapter = "def main(): pass\n";
         fx.git.files.insert(

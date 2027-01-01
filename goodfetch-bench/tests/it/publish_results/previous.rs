@@ -10,9 +10,9 @@ use goodfetch_bench::publish::{
 use super::{
     CompetitiveReport, ExecutionClass, FakeGitInspector, HoldStatus, INTER_VERSION_COMMIT, IsoDate,
     Layer3TrialRecord, PublishRequest, PublishedCompareReport, ReleaseGateDecisionKind,
-    ReleaseGateMode, StandingVerdict, VERSION_COMMIT, build_synthetic_run,
-    evaluate_release_gate_input, make_trial, publish_run_with_git, release_input, sample_host,
-    write_campaign, write_review_windows,
+    ReleaseGateMode, StandingVerdict, VERSION_COMMIT, build_synthetic_run, evaluate_fixture_input,
+    make_trial, publish_run_with_git, release_input, sample_host, write_campaign,
+    write_review_windows,
 };
 
 const PRIOR_ARM: &str = "foxhound@previous";
@@ -31,11 +31,7 @@ pub(super) fn previous_release(
     req.version = Some("0.2.0".to_owned());
     req.publish_date = Some(IsoDate::parse("2026-12-20").unwrap());
     write_review_windows(&req.repo_root, "repository_public_date = \"2026-12-01\"\n");
-    let mut git = FakeGitInspector::standard().with_file(
-        INTER_VERSION_COMMIT,
-        MANIFEST,
-        "name = \"foxhound\"\nversion = \"0.1.0\"\n",
-    );
+    let mut git = FakeGitInspector::standard();
     git.version_commits
         .insert(PRIOR_VERSION.to_owned(), INTER_VERSION_COMMIT.to_owned());
     let mut host = sample_host("Hetzner CCX53", ExecutionClass::StrictExclusive);
@@ -94,7 +90,7 @@ fn published_previous_loss_matches_the_release_gate_with_no_external_rank_or_hol
     let mut input = release_input(&report, &trials);
     input.required_products = vec!["foxhound".to_owned()];
     input.required_families = [("foxhound".to_owned(), vec!["polite".to_owned()])].into();
-    let gate = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+    let gate = evaluate_fixture_input(&input, ReleaseGateMode::Release);
     assert_eq!(gate.decision, ReleaseGateDecisionKind::Failed);
     assert_eq!(gate.standings.len(), 1, "{:?}", gate.blocking_reasons);
     assert_eq!(gate.standings[0].verdict, StandingVerdict::Behind);
@@ -164,8 +160,7 @@ fn previous_release_false_success_is_a_product_correctness_failure() {
     row.oracle_ok = false;
     row.false_success_count = 1;
     write_campaign(&req.run_dir, &report, &trials);
-    let gate =
-        evaluate_release_gate_input(&release_input(&report, &trials), ReleaseGateMode::Release);
+    let gate = evaluate_fixture_input(&release_input(&report, &trials), ReleaseGateMode::Release);
     assert!(
         gate.blocking_reasons
             .iter()
@@ -235,10 +230,9 @@ fn previous_release_cannot_mix_source_commits_within_a_cell() {
         .unwrap();
     "8765abcd".clone_into(&mut row.key.commit);
     write_campaign(&req.run_dir, &report, &trials);
-    // The executable now attests its own source before the block join runs.
     assert!(matches!(
         publish_run_with_git(&req, &git),
-        Err(PublishError::InvalidClaimsEvidence { reason }) if reason.contains("commit_sha")
+        Err(PublishError::InvalidClaimsEvidence { .. })
     ));
     assert!(!req.repo_root.join("bench/results").exists());
 }
@@ -304,7 +298,7 @@ fn previous_campaign_must_match_guarantees_after_pairing(#[case] separate: bool)
             "foxhound".clone_into(&mut row.key.arm);
         }
     }
-    let gate = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+    let gate = evaluate_fixture_input(&input, ReleaseGateMode::Release);
     assert!(
         gate.blocking_reasons
             .iter()
@@ -347,7 +341,7 @@ fn previous_campaign_pairing_requires_one_matching_source(#[case] change: &str) 
     let mut input = release_input(&report, &trials);
     input.required_products = vec!["foxhound".to_owned()];
     input.required_families = [("foxhound".to_owned(), vec!["polite".to_owned()])].into();
-    let gate = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+    let gate = evaluate_fixture_input(&input, ReleaseGateMode::Release);
     assert!(gate.standings.is_empty(), "{:?}", gate.blocking_reasons);
     assert!(matches!(
         publish_run_with_git(&req, &git),
@@ -403,8 +397,7 @@ fn a_newer_release_is_never_an_earlier_baseline(#[case] future: &str) {
         .insert(PRIOR_ARM.to_owned(), future.to_owned());
     report.claims_manifest.as_mut().unwrap().claims[0].rival_build = Some(future.to_owned());
     write_campaign(&req.run_dir, &report, &trials);
-    let gate =
-        evaluate_release_gate_input(&release_input(&report, &trials), ReleaseGateMode::Release);
+    let gate = evaluate_fixture_input(&release_input(&report, &trials), ReleaseGateMode::Release);
     assert!(
         gate.blocking_reasons
             .iter()

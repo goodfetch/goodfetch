@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::common::{evaluate_fixture_input, evaluate_fixture_path};
 use goodfetch_bench::calibration::{
     CalibrationConfig, load_builtin_calibration, save_calibration_to_path,
 };
@@ -13,7 +14,6 @@ use goodfetch_bench::open_loop::histogram::{
 };
 use goodfetch_bench::release_gate::{
     RegressionWaiver, ReleaseGateDecisionKind, ReleaseGateInput, ReleaseGateMode,
-    evaluate_release_gate_input, evaluate_release_gate_path,
 };
 use goodfetch_bench::stats::{
     BrunnerMunzelConfig, BrunnerMunzelResult, BrunnerMunzelStatistic, ClaimsManifest,
@@ -463,13 +463,12 @@ fn non_destructive_interleaved_redo_and_invalidation_propagation() {
 fn release_gate_fails_closed_on_missing_empty_partial_or_invalidated_inputs_and_passes_complete() {
     // 1. Missing path -> InsufficientData (exit 75).
     let tmp = TempDir::new().expect("tempdir");
-    let missing =
-        evaluate_release_gate_path(&tmp.path().join("nope.json"), ReleaseGateMode::Release);
+    let missing = evaluate_fixture_path(&tmp.path().join("nope.json"), ReleaseGateMode::Release);
     assert_eq!(missing.decision, ReleaseGateDecisionKind::InsufficientData);
     assert_eq!(missing.decision.exit_code(), 75);
 
     // 2. Empty directory -> InsufficientData (fixing P0 bug A).
-    let empty_dir = evaluate_release_gate_path(tmp.path(), ReleaseGateMode::Release);
+    let empty_dir = evaluate_fixture_path(tmp.path(), ReleaseGateMode::Release);
     assert_eq!(
         empty_dir.decision,
         ReleaseGateDecisionKind::InsufficientData
@@ -500,7 +499,7 @@ fn release_gate_fails_closed_on_missing_empty_partial_or_invalidated_inputs_and_
         inconclusive_promotion_decisions: Vec::new(),
         evaluated_on: None,
     };
-    let empty_res = evaluate_release_gate_input(&empty_input, ReleaseGateMode::Release);
+    let empty_res = evaluate_fixture_input(&empty_input, ReleaseGateMode::Release);
     assert_eq!(
         empty_res.decision,
         ReleaseGateDecisionKind::InsufficientData
@@ -519,7 +518,7 @@ fn release_gate_fails_closed_on_missing_empty_partial_or_invalidated_inputs_and_
     let mut full_input = empty_input;
     full_input.claims = vec!["collie:browser".to_owned(), "foxhound:raw".to_owned()];
     full_input.candidate_trials = valid_trials;
-    let pass_res = evaluate_release_gate_input(&full_input, ReleaseGateMode::Release);
+    let pass_res = evaluate_fixture_input(&full_input, ReleaseGateMode::Release);
     assert_eq!(
         pass_res.decision,
         ReleaseGateDecisionKind::Pass,
@@ -534,7 +533,7 @@ fn release_gate_fails_closed_on_missing_empty_partial_or_invalidated_inputs_and_
         reason: "thermal throttling".to_owned(),
     };
     bad_inv.declared_views_valid = Some(true);
-    let inv_res = evaluate_release_gate_input(&bad_inv, ReleaseGateMode::Release);
+    let inv_res = evaluate_fixture_input(&bad_inv, ReleaseGateMode::Release);
     assert_eq!(inv_res.decision, ReleaseGateDecisionKind::Failed);
     assert_eq!(inv_res.decision.exit_code(), 1);
 }
@@ -627,7 +626,7 @@ fn summary_release_gate_fails_closed_when_required_product_or_claims_missing() {
     )
     .expect("write partial summary input");
 
-    let res = evaluate_release_gate_path(&partial, ReleaseGateMode::Release);
+    let res = evaluate_fixture_path(&partial, ReleaseGateMode::Release);
     assert_eq!(res.decision, ReleaseGateDecisionKind::InsufficientData);
     assert_eq!(res.decision.exit_code(), 75);
     assert!(
@@ -677,7 +676,7 @@ fn release_gate_rejects_uncalibrated_builtin_config_fail_closed() {
         evaluated_on: None,
     };
     // 1. Omitted calibration falls back to built-in pre-Baseline-0 default (`calibrated = false`) -> rejected.
-    let res = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+    let res = evaluate_fixture_input(&input, ReleaseGateMode::Release);
     assert_eq!(res.decision, ReleaseGateDecisionKind::InsufficientData);
     assert_eq!(res.decision.exit_code(), 75);
     assert!(
@@ -692,7 +691,7 @@ fn release_gate_rejects_uncalibrated_builtin_config_fail_closed() {
     let uncalibrated: CalibrationConfig = load_builtin_calibration();
     assert!(!uncalibrated.calibrated);
     input.calibration = Some(uncalibrated.clone());
-    let explicit_res = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+    let explicit_res = evaluate_fixture_input(&input, ReleaseGateMode::Release);
     assert_eq!(
         explicit_res.decision,
         ReleaseGateDecisionKind::InsufficientData
@@ -716,7 +715,7 @@ fn release_gate_rejects_uncalibrated_builtin_config_fail_closed() {
         serde_json::to_string_pretty(&input).expect("serialize gate-uncal"),
     )
     .expect("write gate-uncal.json");
-    let path_uncal = evaluate_release_gate_path(&gate_json, ReleaseGateMode::Release);
+    let path_uncal = evaluate_fixture_path(&gate_json, ReleaseGateMode::Release);
     assert_eq!(
         path_uncal.decision,
         ReleaseGateDecisionKind::InsufficientData
@@ -738,7 +737,7 @@ fn release_gate_rejects_uncalibrated_builtin_config_fail_closed() {
         serde_json::to_string_pretty(&input).expect("serialize gate-cal"),
     )
     .expect("write gate-cal.json");
-    let path_cal = evaluate_release_gate_path(&gate_cal_json, ReleaseGateMode::Release);
+    let path_cal = evaluate_fixture_path(&gate_cal_json, ReleaseGateMode::Release);
     assert_eq!(
         path_cal.decision,
         ReleaseGateDecisionKind::Pass,
@@ -817,7 +816,7 @@ fn summary_release_gate_fails_closed_when_calibration_omitted_and_passes_when_ca
     let uncal_summary = tmp.path().join("summary-no-cal.json");
     std::fs::write(&uncal_summary, summary_gate_payload(false).to_string())
         .expect("write summary without cal");
-    let uncal_res = evaluate_release_gate_path(&uncal_summary, ReleaseGateMode::Release);
+    let uncal_res = evaluate_fixture_path(&uncal_summary, ReleaseGateMode::Release);
     assert_eq!(
         uncal_res.decision,
         ReleaseGateDecisionKind::InsufficientData
@@ -834,7 +833,7 @@ fn summary_release_gate_fails_closed_when_calibration_omitted_and_passes_when_ca
     let cal_summary = tmp.path().join("summary-with-cal.json");
     std::fs::write(&cal_summary, summary_gate_payload(true).to_string())
         .expect("write summary with cal");
-    let cal_res = evaluate_release_gate_path(&cal_summary, ReleaseGateMode::Release);
+    let cal_res = evaluate_fixture_path(&cal_summary, ReleaseGateMode::Release);
     assert_eq!(
         cal_res.decision,
         ReleaseGateDecisionKind::Pass,
@@ -863,7 +862,7 @@ fn summary_gate_cannot_discard_raw_previous_evidence(#[case] from_path: bool) {
     }
     std::fs::write(dir.path().join("gate-input.json"), payload.to_string()).unwrap();
 
-    let result = evaluate_release_gate_path(dir.path(), ReleaseGateMode::Release);
+    let result = evaluate_fixture_path(dir.path(), ReleaseGateMode::Release);
 
     assert_eq!(result.decision, ReleaseGateDecisionKind::InsufficientData);
     assert!(
@@ -993,7 +992,7 @@ fn previous_release(row: &mut Layer3TrialRecord) {
 }
 
 fn assert_previous_build_rejected(input: &ReleaseGateInput) {
-    let result = evaluate_release_gate_input(input, ReleaseGateMode::Release);
+    let result = evaluate_fixture_input(input, ReleaseGateMode::Release);
 
     assert_eq!(result.decision, ReleaseGateDecisionKind::Failed);
     assert!(
@@ -1099,7 +1098,7 @@ fn naming_a_previous_ledger_requires_active_comparable_evidence(#[case] state: &
     )
     .unwrap();
 
-    let result = evaluate_release_gate_path(dir.path(), ReleaseGateMode::Release);
+    let result = evaluate_fixture_path(dir.path(), ReleaseGateMode::Release);
 
     assert_eq!(result.decision, ReleaseGateDecisionKind::InsufficientData);
     assert!(
@@ -1137,7 +1136,7 @@ fn archived_previous_input_cannot_establish_a_new_baseline() {
         row.archived = true;
     }
 
-    let result = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+    let result = evaluate_fixture_input(&input, ReleaseGateMode::Release);
 
     assert_eq!(result.decision, ReleaseGateDecisionKind::InsufficientData);
     assert!(
@@ -1155,7 +1154,7 @@ fn release_gate_previous_pairing_fails_closed_on_cross_campaign_regression_misma
     // 1. Cross-campaign @previous with IDENTICAL HostIdentityHard SHA-256 pairs cleanly
     // and catches a candidate regression instead of silently passing.
     let base_input = cross_campaign_regression_gate_input();
-    let reg_res = evaluate_release_gate_input(&base_input, ReleaseGateMode::Release);
+    let reg_res = evaluate_fixture_input(&base_input, ReleaseGateMode::Release);
     assert_eq!(
         reg_res.decision,
         ReleaseGateDecisionKind::Failed,
@@ -1176,7 +1175,7 @@ fn release_gate_previous_pairing_fails_closed_on_cross_campaign_regression_misma
     for rec in &mut bad_host_input.previous_release_trials {
         "host-different-sha256".clone_into(&mut rec.key.host_id);
     }
-    let host_res = evaluate_release_gate_input(&bad_host_input, ReleaseGateMode::Release);
+    let host_res = evaluate_fixture_input(&bad_host_input, ReleaseGateMode::Release);
     assert_ne!(host_res.decision, ReleaseGateDecisionKind::Pass);
     assert!(
         host_res
@@ -1192,7 +1191,7 @@ fn release_gate_previous_pairing_fails_closed_on_cross_campaign_regression_misma
     missing_pair_input
         .previous_release_trials
         .retain(|r| r.key.block < 5);
-    let pair_res = evaluate_release_gate_input(&missing_pair_input, ReleaseGateMode::Release);
+    let pair_res = evaluate_fixture_input(&missing_pair_input, ReleaseGateMode::Release);
     assert_ne!(pair_res.decision, ReleaseGateDecisionKind::Pass);
     assert!(
         pair_res
@@ -1218,7 +1217,7 @@ fn release_gate_previous_pairing_supports_interleaved_blocks_and_dated_owner_wai
         expires_on: "2026-12-01".to_owned(),
         reason: "temporary parser migration".to_owned(),
     }];
-    let expired_res = evaluate_release_gate_input(&expired_waiver_input, ReleaseGateMode::Release);
+    let expired_res = evaluate_fixture_input(&expired_waiver_input, ReleaseGateMode::Release);
     assert_eq!(expired_res.decision, ReleaseGateDecisionKind::Failed);
     assert!(
         expired_res
@@ -1239,7 +1238,7 @@ fn release_gate_previous_pairing_supports_interleaved_blocks_and_dated_owner_wai
         expires_on: "2027-01-30".to_owned(),
         reason: "accepted during Phase 0 migration (#4659)".to_owned(),
     }];
-    let waived_res = evaluate_release_gate_input(&waived_input, ReleaseGateMode::Release);
+    let waived_res = evaluate_fixture_input(&waived_input, ReleaseGateMode::Release);
     assert_eq!(
         waived_res.decision,
         ReleaseGateDecisionKind::Pass,
@@ -1294,8 +1293,7 @@ fn release_gate_previous_pairing_supports_interleaved_blocks_and_dated_owner_wai
         .planned_blocks = planned_keys(&interleaved_trials);
     same_campaign_input.candidate_trials = interleaved_trials;
     same_campaign_input.previous_release_trials = Vec::new();
-    let same_campaign_res =
-        evaluate_release_gate_input(&same_campaign_input, ReleaseGateMode::Release);
+    let same_campaign_res = evaluate_fixture_input(&same_campaign_input, ReleaseGateMode::Release);
     assert_eq!(
         same_campaign_res.decision,
         ReleaseGateDecisionKind::Pass,
@@ -1323,7 +1321,7 @@ fn release_gate_fails_closed_on_unapproved_summary_regression_and_separates_meas
     payload["candidate_rows"][0]["primary_metric_value"] = serde_json::json!(150.0); // 50% worse latency
     let path = tmp.path().join("unapproved-reg.json");
     std::fs::write(&path, payload.to_string()).expect("write unapproved reg");
-    let res = evaluate_release_gate_path(&path, ReleaseGateMode::Release);
+    let res = evaluate_fixture_path(&path, ReleaseGateMode::Release);
     assert_eq!(
         res.decision,
         ReleaseGateDecisionKind::Block,
@@ -1341,7 +1339,7 @@ fn release_gate_fails_closed_on_unapproved_summary_regression_and_separates_meas
     }]);
     let waived_path = tmp.path().join("waived-summary.json");
     std::fs::write(&waived_path, payload.to_string()).expect("write waived summary");
-    let waived_res = evaluate_release_gate_path(&waived_path, ReleaseGateMode::Release);
+    let waived_res = evaluate_fixture_path(&waived_path, ReleaseGateMode::Release);
     assert_eq!(
         waived_res.decision,
         ReleaseGateDecisionKind::Pass,
@@ -1353,7 +1351,7 @@ fn release_gate_fails_closed_on_unapproved_summary_regression_and_separates_meas
     payload["regression_waivers"][0]["expires_on"] = serde_json::json!("2026-12-01");
     let expired_path = tmp.path().join("expired-waiver-summary.json");
     std::fs::write(&expired_path, payload.to_string()).expect("write expired waiver summary");
-    let expired_res = evaluate_release_gate_path(&expired_path, ReleaseGateMode::Release);
+    let expired_res = evaluate_fixture_path(&expired_path, ReleaseGateMode::Release);
     assert_eq!(expired_res.decision, ReleaseGateDecisionKind::Block);
 
     // 2. Behind-competitor rows must NEVER copy StandingComparison::reason into measured_cause.
@@ -1422,7 +1420,7 @@ fn release_gate_fails_closed_on_unapproved_summary_regression_and_separates_meas
         inconclusive_promotion_decisions: Vec::new(),
         evaluated_on: None,
     });
-    let decision = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+    let decision = evaluate_fixture_input(&input, ReleaseGateMode::Release);
     assert_eq!(
         decision.decision,
         ReleaseGateDecisionKind::Pass,
@@ -1592,7 +1590,7 @@ fn compare_campaign_arms_and_release_gate_never_cross_pair_foreign_previous_arms
         inconclusive_promotion_decisions: Vec::new(),
         evaluated_on: Some("2026-12-10".to_owned()),
     });
-    let decision = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+    let decision = evaluate_fixture_input(&input, ReleaseGateMode::Release);
     assert_eq!(
         decision.decision,
         ReleaseGateDecisionKind::Pass,
@@ -1772,7 +1770,7 @@ fn release_gate_fails_closed_when_any_required_cell_lacks_previous_pairs_without
         evaluated_on: Some("2026-12-10".to_owned()),
     });
 
-    let missing_res = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+    let missing_res = evaluate_fixture_input(&input, ReleaseGateMode::Release);
     assert_ne!(
         missing_res.decision,
         ReleaseGateDecisionKind::Pass,
@@ -1806,7 +1804,7 @@ fn release_gate_fails_closed_when_any_required_cell_lacks_previous_pairs_without
         crate::common::capture_fixture_workload(&mut p_fox_b);
         input.previous_release_trials.push(p_fox_b);
     }
-    let covered_res = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+    let covered_res = evaluate_fixture_input(&input, ReleaseGateMode::Release);
     assert_eq!(
         covered_res.decision,
         ReleaseGateDecisionKind::Pass,
@@ -1828,7 +1826,7 @@ fn release_gate_rejects_future_dated_regression_waiver_before_approval_date() {
         reason: "future-dated waiver not yet effective".to_owned(),
     }];
 
-    let early_res = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+    let early_res = evaluate_fixture_input(&input, ReleaseGateMode::Release);
     assert_eq!(
         early_res.decision,
         ReleaseGateDecisionKind::Failed,
@@ -1847,7 +1845,7 @@ fn release_gate_rejects_future_dated_regression_waiver_before_approval_date() {
 
     // On the approval date itself, the waiver becomes active and passes.
     input.evaluated_on = Some("2026-12-15".to_owned());
-    let active_res = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+    let active_res = evaluate_fixture_input(&input, ReleaseGateMode::Release);
     assert_eq!(
         active_res.decision,
         ReleaseGateDecisionKind::Pass,
@@ -1970,7 +1968,7 @@ fn release_gate_accepts_positive_action_witness_and_surfaces_outcomes() {
     );
     trial.action_witness = Some(positive);
     let input = make_action_release_gate_input("collie", trial);
-    let decision = evaluate_release_gate_input(&input, ReleaseGateMode::PatchCorrectnessOnly);
+    let decision = evaluate_fixture_input(&input, ReleaseGateMode::PatchCorrectnessOnly);
     assert_eq!(
         decision.decision,
         ReleaseGateDecisionKind::Pass,
@@ -2012,7 +2010,7 @@ fn release_gate_separates_action_tool_failure_contradicted_success_and_invalid_o
     trial.false_success_count = mixed.totals.reported_success_contradicted_by_site;
     trial.action_witness = Some(mixed);
     let input = make_action_release_gate_input("playwright", trial);
-    let decision = evaluate_release_gate_input(&input, ReleaseGateMode::PatchCorrectnessOnly);
+    let decision = evaluate_fixture_input(&input, ReleaseGateMode::PatchCorrectnessOnly);
     assert_eq!(decision.decision, ReleaseGateDecisionKind::Failed);
     for expected_kind in [
         "action_invalid_observation",
@@ -2051,7 +2049,7 @@ fn release_gate_marks_action_invalid_observation_alone_as_insufficient_not_tool_
     );
     trial.action_witness = Some(verdict);
     let input = make_action_release_gate_input("collie", trial);
-    let decision = evaluate_release_gate_input(&input, ReleaseGateMode::PatchCorrectnessOnly);
+    let decision = evaluate_fixture_input(&input, ReleaseGateMode::PatchCorrectnessOnly);
     assert_eq!(
         decision.decision,
         ReleaseGateDecisionKind::InsufficientData,
@@ -2167,7 +2165,7 @@ fn descriptive_site_ledger_families_never_enter_views_standings_or_release_gate_
         inconclusive_promotion_decisions: Vec::new(),
         evaluated_on: None,
     };
-    let decision = evaluate_release_gate_input(&input, ReleaseGateMode::PatchCorrectnessOnly);
+    let decision = evaluate_fixture_input(&input, ReleaseGateMode::PatchCorrectnessOnly);
     assert_eq!(
         decision.decision,
         ReleaseGateDecisionKind::InsufficientData,
@@ -2507,6 +2505,7 @@ fn saved_site_ledger_fixtures_cover_both_profiles_repeated_identity_refusal_inva
 mod predeclared_claims {
     use std::collections::BTreeMap;
 
+    use crate::common::{evaluate_fixture_input, evaluate_fixture_path};
     use goodfetch_bench::calibration::{MarginConvention, save_calibration_to_path};
     use goodfetch_bench::compare::{
         COMPETITIVE_REPORT_SCHEMA_VERSION, CompetitiveReport, TargetsSummary,
@@ -2519,7 +2518,6 @@ mod predeclared_claims {
     };
     use goodfetch_bench::release_gate::{
         ReleaseGateDecision, ReleaseGateDecisionKind, ReleaseGateInput, ReleaseGateMode,
-        evaluate_release_gate_input, evaluate_release_gate_path,
     };
     use goodfetch_bench::stats::{
         ClaimsManifest, PairedStatsConfig, PairingError, PreRegisteredClaim, PrimaryMetric,
@@ -2807,7 +2805,7 @@ mod predeclared_claims {
             serde_json::to_string_pretty(&gate_payload).expect("gate payload"),
         )
         .expect("write gate-input.json");
-        let gate_out = evaluate_release_gate_path(&gate_json_path, ReleaseGateMode::Release);
+        let gate_out = evaluate_fixture_path(&gate_json_path, ReleaseGateMode::Release);
         (pub_out.summary, report_md, gate_out)
     }
 
@@ -3025,7 +3023,7 @@ mod predeclared_claims {
         let (trials, plan) = build_two_size_fixture(&host);
         let dir = raw_campaign_directory(&trials, Some(&plan));
 
-        let result = evaluate_release_gate_path(dir.path(), ReleaseGateMode::Release);
+        let result = evaluate_fixture_path(dir.path(), ReleaseGateMode::Release);
 
         assert_eq!(
             result.decision,
@@ -3044,7 +3042,7 @@ mod predeclared_claims {
         trials.retain(|row| row.key.arm == "foxhound");
         let dir = raw_campaign_directory(&trials, Some(&plan));
 
-        let result = evaluate_release_gate_path(dir.path(), ReleaseGateMode::Release);
+        let result = evaluate_fixture_path(dir.path(), ReleaseGateMode::Release);
 
         assert_eq!(result.decision, ReleaseGateDecisionKind::InsufficientData);
         assert!(
@@ -3071,7 +3069,7 @@ mod predeclared_claims {
         trials.retain(|row| row.key.arm == "foxhound");
         let dir = raw_campaign_directory(&trials, sidecar.as_ref());
 
-        let result = evaluate_release_gate_path(dir.path(), ReleaseGateMode::Release);
+        let result = evaluate_fixture_path(dir.path(), ReleaseGateMode::Release);
 
         assert_eq!(
             result.decision,
@@ -3109,7 +3107,7 @@ mod predeclared_claims {
             evaluated_on: None,
         };
 
-        let gate_res = evaluate_release_gate_input(&gate_input, ReleaseGateMode::Release);
+        let gate_res = evaluate_fixture_input(&gate_input, ReleaseGateMode::Release);
         assert_ne!(gate_res.decision, ReleaseGateDecisionKind::Pass);
         assert!(
             gate_res
@@ -3191,6 +3189,7 @@ mod predeclared_claims {
 mod literal_margins_and_reliability {
     use std::collections::BTreeMap;
 
+    use crate::common::evaluate_fixture_input;
     use goodfetch_bench::calibrate::{
         evaluate_intra_binary_aa, evaluate_intra_binary_aa_with_metric,
     };
@@ -3207,7 +3206,7 @@ mod literal_margins_and_reliability {
         IsoDate, PublishRequest, PublishedSummary, publish_run_with_git, regenerate_benchmarks_page,
     };
     use goodfetch_bench::release_gate::{
-        ReleaseGateDecisionKind, ReleaseGateInput, ReleaseGateMode, evaluate_release_gate_input,
+        ReleaseGateDecisionKind, ReleaseGateInput, ReleaseGateMode,
     };
     use goodfetch_bench::stats::{
         COMPLETION_FEASIBILITY_FLOOR, ClaimsManifest, FeasibilityStatus, PairedStatsConfig,
@@ -3741,7 +3740,7 @@ mod literal_margins_and_reliability {
             evaluated_on: Some("2026-12-12".to_owned()),
         };
 
-        let decision = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+        let decision = evaluate_fixture_input(&input, ReleaseGateMode::Release);
         let fox_view = decision
             .views
             .iter()
@@ -5618,6 +5617,7 @@ mod report_and_release_gate_reconciliation {
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::Path;
 
+    use crate::common::{evaluate_fixture_input, evaluate_fixture_path};
     use goodfetch_bench::calibration::{
         CalibrationConfig, CalibrationConfigError, LiteralMarginBounds, MarginConvention,
         load_builtin_calibration, save_calibration_to_path,
@@ -5632,8 +5632,7 @@ mod report_and_release_gate_reconciliation {
     };
     use goodfetch_bench::release_gate::{
         InconclusivePromotionDecision, ReleaseGateDecisionKind, ReleaseGateInput, ReleaseGateMode,
-        adverse_ci_endpoint_requires_owner_decision, evaluate_release_gate_input,
-        evaluate_release_gate_path, inconclusive_previous_requires_owner_decision,
+        adverse_ci_endpoint_requires_owner_decision, inconclusive_previous_requires_owner_decision,
     };
     use goodfetch_bench::stats::{
         ClaimsManifest, FeasibilityStatus, PreRegisteredClaim, PrimaryMetric, StandingComparison,
@@ -5862,7 +5861,7 @@ mod report_and_release_gate_reconciliation {
                 0.88, 0.90, 0.92, 0.94, 0.96, 0.97, 0.99, 1.00, 1.01, 1.02, 1.03, 1.04,
             ],
         );
-        let blocked = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+        let blocked = evaluate_fixture_input(&input, ReleaseGateMode::Release);
         assert_eq!(blocked.standings.len(), 1);
         assert_eq!(blocked.standings[0].verdict, StandingVerdict::Inconclusive);
         assert!(blocked.standings[0].ci95_log_low.expect("ci95") < 0.95_f64.ln());
@@ -5887,7 +5886,7 @@ mod report_and_release_gate_reconciliation {
             .inconclusive_promotion_decisions
             .push(owner_promotion_decision("2026-12-20"));
 
-        let passed = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+        let passed = evaluate_fixture_input(&input, ReleaseGateMode::Release);
         assert_eq!(
             passed.decision,
             ReleaseGateDecisionKind::Pass,
@@ -5909,7 +5908,7 @@ mod report_and_release_gate_reconciliation {
             .inconclusive_promotion_decisions
             .push(owner_promotion_decision("2026-12-12"));
 
-        let res = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+        let res = evaluate_fixture_input(&input, ReleaseGateMode::Release);
         assert_eq!(res.decision, ReleaseGateDecisionKind::Failed);
         assert!(res.blocking_reasons.iter().any(|r| {
             r.kind == "inconclusive_promotion_decision_required" && r.message.contains("expired")
@@ -5924,7 +5923,7 @@ mod report_and_release_gate_reconciliation {
                 0.96, 0.97, 0.99, 1.01, 1.03, 1.04, 1.05, 1.06, 1.07, 1.08, 1.09, 1.10,
             ],
         );
-        let res = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+        let res = evaluate_fixture_input(&input, ReleaseGateMode::Release);
         assert_eq!(res.standings[0].verdict, StandingVerdict::Inconclusive);
         assert!(res.standings[0].ci95_log_low.expect("ci95") >= 0.95_f64.ln());
         assert_eq!(res.decision, ReleaseGateDecisionKind::Pass);
@@ -5938,7 +5937,7 @@ mod report_and_release_gate_reconciliation {
                 1.12, 1.10, 1.08, 1.06, 1.04, 1.03, 1.01, 1.00, 0.99, 0.98, 0.97, 0.96,
             ],
         );
-        let blocked = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+        let blocked = evaluate_fixture_input(&input, ReleaseGateMode::Release);
         assert_eq!(blocked.standings[0].verdict, StandingVerdict::Inconclusive);
         assert!(blocked.standings[0].ci95_log_low.expect("ci95") < -(1.05_f64.ln()));
         assert_eq!(blocked.decision, ReleaseGateDecisionKind::Failed);
@@ -5958,7 +5957,7 @@ mod report_and_release_gate_reconciliation {
                 1.04, 1.03, 1.01, 0.99, 0.97, 0.96, 0.95, 0.94, 0.93, 0.92, 0.91, 0.90,
             ],
         );
-        let res = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+        let res = evaluate_fixture_input(&input, ReleaseGateMode::Release);
         assert_eq!(res.standings[0].verdict, StandingVerdict::Inconclusive);
         assert!(res.standings[0].ci95_log_low.expect("ci95") >= -(1.05_f64.ln()));
         assert_eq!(res.decision, ReleaseGateDecisionKind::Pass);
@@ -5975,7 +5974,7 @@ mod report_and_release_gate_reconciliation {
         input.previous_release_trials.clear();
         input.claims_manifest = None;
 
-        let res = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+        let res = evaluate_fixture_input(&input, ReleaseGateMode::Release);
         assert_eq!(res.decision, ReleaseGateDecisionKind::Pass);
         assert_eq!(res.standings, Vec::new());
         assert!(res.baseline_established.is_some());
@@ -5991,7 +5990,7 @@ mod report_and_release_gate_reconciliation {
         );
         input.calibration = Some(load_builtin_calibration());
 
-        let res = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+        let res = evaluate_fixture_input(&input, ReleaseGateMode::Release);
         assert_eq!(res.decision, ReleaseGateDecisionKind::InsufficientData);
         assert!(
             res.blocking_reasons
@@ -6187,7 +6186,7 @@ mod report_and_release_gate_reconciliation {
             trials.push(spider);
         }
 
-        let res = evaluate_release_gate_input(
+        let res = evaluate_fixture_input(
             &foxhound_vs_spider_gate_input(trials),
             ReleaseGateMode::Release,
         );
@@ -6214,7 +6213,7 @@ mod report_and_release_gate_reconciliation {
     #[test]
     fn rival_only_action_failure_does_not_veto_goodfetch() {
         let input = collie_action_gate_input(collie_vs_playwright_action_trials(false));
-        let res = evaluate_release_gate_input(&input, ReleaseGateMode::PatchCorrectnessOnly);
+        let res = evaluate_fixture_input(&input, ReleaseGateMode::PatchCorrectnessOnly);
         assert_eq!(
             res.decision,
             ReleaseGateDecisionKind::Pass,
@@ -6231,7 +6230,7 @@ mod report_and_release_gate_reconciliation {
     #[test]
     fn invalid_action_witness_observation_blocks_release_gate() {
         let input = collie_action_gate_input(collie_vs_playwright_action_trials(true));
-        let res = evaluate_release_gate_input(&input, ReleaseGateMode::PatchCorrectnessOnly);
+        let res = evaluate_fixture_input(&input, ReleaseGateMode::PatchCorrectnessOnly);
         assert_eq!(res.decision, ReleaseGateDecisionKind::InsufficientData);
         assert!(
             res.blocking_reasons
@@ -6265,7 +6264,7 @@ mod report_and_release_gate_reconciliation {
     /// Covers: story:2-22
     #[test]
     fn rival_timing_miss_surfaces_behind_competitors_without_vetoing_release() {
-        let res = evaluate_release_gate_input(
+        let res = evaluate_fixture_input(
             &spider_timing_input(12, LifecycleKind::Warm),
             ReleaseGateMode::Release,
         );
@@ -6327,7 +6326,7 @@ mod report_and_release_gate_reconciliation {
             }
         }
 
-        let result = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+        let result = evaluate_fixture_input(&input, ReleaseGateMode::Release);
         assert_eq!(result.decision, ReleaseGateDecisionKind::Failed);
         assert!(
             result
@@ -6348,7 +6347,7 @@ mod report_and_release_gate_reconciliation {
             .required_families
             .insert("spider".to_owned(), vec!["raw".to_owned()]);
 
-        let result = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+        let result = evaluate_fixture_input(&input, ReleaseGateMode::Release);
 
         assert_eq!(result.decision, ReleaseGateDecisionKind::Failed);
         assert!(
@@ -6401,7 +6400,7 @@ mod report_and_release_gate_reconciliation {
             .unwrap();
         miss_delivery(row);
 
-        let result = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+        let result = evaluate_fixture_input(&input, ReleaseGateMode::Release);
 
         assert_eq!(
             result.decision,
@@ -6458,7 +6457,7 @@ mod report_and_release_gate_reconciliation {
         }) {
             miss_delivery(row);
         }
-        let result = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+        let result = evaluate_fixture_input(&input, ReleaseGateMode::Release);
 
         assert_eq!(
             result.decision,
@@ -6487,7 +6486,7 @@ mod report_and_release_gate_reconciliation {
         }) {
             miss_delivery(row);
         }
-        let result = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+        let result = evaluate_fixture_input(&input, ReleaseGateMode::Release);
 
         assert_eq!(result.decision, ReleaseGateDecisionKind::Pass);
         assert_eq!(result.rival_failures.len(), 1);
@@ -6519,7 +6518,7 @@ mod report_and_release_gate_reconciliation {
         row.verified_results = 0;
         row.failed_reason = Some("independent oracle mismatch".to_owned());
 
-        let result = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+        let result = evaluate_fixture_input(&input, ReleaseGateMode::Release);
 
         assert_eq!(
             result.decision,
@@ -6546,7 +6545,7 @@ mod report_and_release_gate_reconciliation {
             .inconclusive_promotion_decisions
             .push(owner_promotion_decision("2026-12-20"));
 
-        let res = evaluate_release_gate_input(&regressed, ReleaseGateMode::Release);
+        let res = evaluate_fixture_input(&regressed, ReleaseGateMode::Release);
         assert_eq!(res.standings[0].verdict, StandingVerdict::Behind);
         assert_eq!(res.decision, ReleaseGateDecisionKind::Failed);
         assert!(
@@ -7106,7 +7105,7 @@ mod report_and_release_gate_reconciliation {
             &fx.manifest,
             &calibrated_config(12),
         );
-        let gate = evaluate_release_gate_path(&run_dir, ReleaseGateMode::Release);
+        let gate = evaluate_fixture_path(&run_dir, ReleaseGateMode::Release);
         assert!(
             gate.blocking_reasons
                 .iter()
@@ -7170,7 +7169,7 @@ mod report_and_release_gate_reconciliation {
         assert!(fp_eval.all_origin_policies_respected);
         assert!(fp_eval.compute_usd_per_1k_verified.as_usd().is_some());
 
-        let gate = evaluate_release_gate_path(&run_dir, ReleaseGateMode::Release);
+        let gate = evaluate_fixture_path(&run_dir, ReleaseGateMode::Release);
         assert_eq!(
             gate.decision,
             ReleaseGateDecisionKind::Pass,
@@ -7238,7 +7237,7 @@ mod report_and_release_gate_reconciliation {
             &calibrated_config(12),
         );
 
-        let gate = evaluate_release_gate_path(&run_dir, ReleaseGateMode::Release);
+        let gate = evaluate_fixture_path(&run_dir, ReleaseGateMode::Release);
         assert_eq!(gate.decision, ReleaseGateDecisionKind::InsufficientData);
         assert!(gate.blocking_reasons.iter().any(|r| {
             r.kind == "missing_required_family" || r.kind == "missing_required_product"
@@ -7386,7 +7385,7 @@ mod report_and_release_gate_reconciliation {
             &calibrated_config(12),
         );
 
-        let gate = evaluate_release_gate_path(&run_dir, ReleaseGateMode::Release);
+        let gate = evaluate_fixture_path(&run_dir, ReleaseGateMode::Release);
         assert_eq!(
             gate.decision,
             ReleaseGateDecisionKind::Pass,
@@ -7444,7 +7443,7 @@ mod report_and_release_gate_reconciliation {
             &calibrated_config(12),
         );
 
-        let gate = evaluate_release_gate_path(&run_dir, ReleaseGateMode::Release);
+        let gate = evaluate_fixture_path(&run_dir, ReleaseGateMode::Release);
         assert_eq!(
             gate.decision,
             ReleaseGateDecisionKind::Pass,
@@ -7500,7 +7499,7 @@ mod report_and_release_gate_reconciliation {
             &calibrated_config(12),
         );
 
-        let gate = evaluate_release_gate_path(&run_dir, ReleaseGateMode::Release);
+        let gate = evaluate_fixture_path(&run_dir, ReleaseGateMode::Release);
         assert_eq!(gate.decision, ReleaseGateDecisionKind::Failed);
         assert!(
             gate.blocking_reasons
@@ -7530,7 +7529,7 @@ mod report_and_release_gate_reconciliation {
             &cal_false,
         );
 
-        let gate = evaluate_release_gate_path(&run_dir, ReleaseGateMode::Release);
+        let gate = evaluate_fixture_path(&run_dir, ReleaseGateMode::Release);
         assert_eq!(gate.decision, ReleaseGateDecisionKind::InsufficientData);
         assert!(
             gate.blocking_reasons
@@ -7573,7 +7572,7 @@ mod report_and_release_gate_reconciliation {
             &calibrated_config(12),
         );
 
-        let gate = evaluate_release_gate_path(&run_dir, ReleaseGateMode::Release);
+        let gate = evaluate_fixture_path(&run_dir, ReleaseGateMode::Release);
         assert_eq!(gate.decision, ReleaseGateDecisionKind::Failed);
         assert!(
             gate.blocking_reasons
@@ -7614,7 +7613,7 @@ mod report_and_release_gate_reconciliation {
             &calibrated_config(12),
         );
 
-        let gate = evaluate_release_gate_path(&run_dir, ReleaseGateMode::Release);
+        let gate = evaluate_fixture_path(&run_dir, ReleaseGateMode::Release);
         assert_eq!(gate.decision, ReleaseGateDecisionKind::InsufficientData);
         assert!(
             gate.blocking_reasons
@@ -7645,7 +7644,7 @@ mod report_and_release_gate_reconciliation {
             &calibrated_config(12),
         );
 
-        let gate = evaluate_release_gate_path(&run_dir, ReleaseGateMode::Release);
+        let gate = evaluate_fixture_path(&run_dir, ReleaseGateMode::Release);
         assert_eq!(gate.decision, ReleaseGateDecisionKind::Failed);
         assert!(
             gate.blocking_reasons
@@ -7662,9 +7661,10 @@ mod report_and_release_gate_reconciliation {
 mod adversarial_disproval_regressions {
     use std::collections::BTreeMap;
 
+    use crate::common::evaluate_fixture_input;
     use goodfetch_bench::competitor::{CompileAxis, GuaranteeAxis, LifecycleKind};
     use goodfetch_bench::release_gate::{
-        ReleaseGateDecisionKind, ReleaseGateInput, ReleaseGateMode, evaluate_release_gate_input,
+        ReleaseGateDecisionKind, ReleaseGateInput, ReleaseGateMode,
     };
     use goodfetch_bench::stats::{
         ClaimsManifest, PreRegisteredClaim, PrimaryMetric, StandingVerdict,
@@ -7750,7 +7750,7 @@ mod adversarial_disproval_regressions {
             reason: "thermal throttling on @previous host".to_owned(),
         };
         inv_host.declared_views_valid = None;
-        let res_host = evaluate_release_gate_input(&inv_host, ReleaseGateMode::Release);
+        let res_host = evaluate_fixture_input(&inv_host, ReleaseGateMode::Release);
         assert_ne!(
             res_host.decision,
             ReleaseGateDecisionKind::Pass,
@@ -7761,7 +7761,7 @@ mod adversarial_disproval_regressions {
         // 2. Missing provenance on previous_release_trials must fail closed.
         let mut no_prov = paired_previous_release_input(12, 0.70, 12);
         no_prov.previous_release_trials[0].provenance = None;
-        let res_prov = evaluate_release_gate_input(&no_prov, ReleaseGateMode::Release);
+        let res_prov = evaluate_fixture_input(&no_prov, ReleaseGateMode::Release);
         assert_eq!(res_prov.decision, ReleaseGateDecisionKind::Failed);
         assert!(
             res_prov
@@ -7780,7 +7780,7 @@ mod adversarial_disproval_regressions {
             .expect("provenance");
         prov.used_linked_fallback = true;
         prov.binary_target_triple = Some("x86_64-unknown-linux-gnu".to_owned());
-        let res_linked = evaluate_release_gate_input(&linked_prev, ReleaseGateMode::Release);
+        let res_linked = evaluate_fixture_input(&linked_prev, ReleaseGateMode::Release);
         assert_eq!(res_linked.decision, ReleaseGateDecisionKind::Failed);
         assert!(
             res_linked
@@ -7804,7 +7804,7 @@ mod adversarial_disproval_regressions {
             rec.timed_out = true;
             rec.verified_results = 0;
         }
-        let res_unrel = evaluate_release_gate_input(&unreliable, ReleaseGateMode::Release);
+        let res_unrel = evaluate_fixture_input(&unreliable, ReleaseGateMode::Release);
         assert_eq!(res_unrel.standings[0].verdict, StandingVerdict::Unreliable);
         assert_eq!(
             res_unrel.decision,
@@ -7816,7 +7816,7 @@ mod adversarial_disproval_regressions {
         // 2. Leaked child processes (surviving_children > 0) must be a hard correctness failure.
         let mut leaked = paired_previous_release_input(12, 1.0, 12);
         leaked.candidate_trials[0].surviving_children = 1;
-        let res_leaked = evaluate_release_gate_input(&leaked, ReleaseGateMode::Release);
+        let res_leaked = evaluate_fixture_input(&leaked, ReleaseGateMode::Release);
         assert_eq!(res_leaked.decision, ReleaseGateDecisionKind::Failed);
         assert!(
             res_leaked
@@ -7833,7 +7833,7 @@ mod adversarial_disproval_regressions {
         // B=5 with a -50% regression clamps Standing to Inconclusive (publishable=false) because
         // 5 < confirmatory_block_floor (6 for m=1, alpha=0.05); release-gate must NOT pass.
         let input = paired_previous_release_input(5, 0.50, 12);
-        let res = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+        let res = evaluate_fixture_input(&input, ReleaseGateMode::Release);
         assert_eq!(res.standings[0].verdict, StandingVerdict::Inconclusive);
         assert!(!res.standings[0].publishable);
         assert_ne!(
@@ -8210,7 +8210,7 @@ mod adversarial_disproval_regressions {
                 .map(goodfetch_bench::trial_schema::Layer3TrialRecord::planned_block_join_key)
                 .collect();
         }
-        let res = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+        let res = evaluate_fixture_input(&input, ReleaseGateMode::Release);
         assert_ne!(
             res.decision,
             ReleaseGateDecisionKind::Pass,
@@ -8437,7 +8437,7 @@ mod adversarial_disproval_regressions {
             inconclusive_promotion_decisions: Vec::new(),
             evaluated_on: Some("2026-12-13".to_owned()),
         };
-        let gate = evaluate_release_gate_input(&gate_input, ReleaseGateMode::Release);
+        let gate = evaluate_fixture_input(&gate_input, ReleaseGateMode::Release);
         assert_eq!(gate.decision, ReleaseGateDecisionKind::Pass);
         assert!(
             gate.behind_competitors
@@ -9282,7 +9282,7 @@ mod adversarial_disproval_regressions {
             ("foxhound".to_owned(), vec!["raw".to_owned()]),
         ]);
         // Without claims_manifest (old live baseline-0 bug), release-gate fails with missing_claims_manifest.
-        let gate_without = evaluate_release_gate_input(
+        let gate_without = evaluate_fixture_input(
             &build_baseline_0_release_gate_input(
                 "0.1.0",
                 req_fams.clone(),
@@ -9305,7 +9305,7 @@ mod adversarial_disproval_regressions {
         );
 
         // With merged claims_manifest preserved by baseline-0, release-gate passes cleanly.
-        let gate_with = evaluate_release_gate_input(
+        let gate_with = evaluate_fixture_input(
             &build_baseline_0_release_gate_input(
                 "0.1.0",
                 req_fams,

@@ -53,6 +53,10 @@ impl MemberId {
     fn overlaps(&self, other: &Self) -> bool {
         self.0.starts_with(&other.0) || other.0.starts_with(&self.0)
     }
+
+    fn listed_in_full_pod(&self, pod: &Self, pods: &Pods) -> bool {
+        pod.0.len() == Self::FULL && pods.get(pod).is_some_and(|ids| ids.contains(self))
+    }
 }
 
 type Ids = BTreeSet<MemberId>;
@@ -64,7 +68,7 @@ struct Reply {
 }
 
 enum Verification {
-    Owned(MemberId),
+    Owned { id: MemberId, pod: Option<MemberId> },
     Conflict { id: MemberId, pod: Option<MemberId> },
 }
 
@@ -265,35 +269,51 @@ impl<'a> Discovery<'a> {
     }
 
     fn resolve(&mut self, kind: Kind, mut members: Members, pods: &Pods) -> Ids {
+        let mut resolved = BTreeMap::new();
+        let mut conflicts = Vec::new();
         // Inspect partial results even when a successful pod query lists the
         // same member. A prefix sorts before every full ID it could denote.
         // Only the exact ID returned by inspection can be deduplicated.
         while let Some(candidate) = members.candidates.pop_first() {
             match self.confirm(kind, &candidate, pods) {
-                Ok(Verification::Owned(id)) => {
+                Ok(Verification::Owned { id, pod }) => {
                     members.candidates.remove(&id);
+                    if candidate.0.len() == MemberId::SHORT
+                        && let Some(parent) = pod.filter(|p| candidate.listed_in_full_pod(p, pods))
+                    {
+                        resolved.insert(candidate, (id.clone(), parent));
+                    }
                     members.known.insert(id);
                 }
                 Ok(Verification::Conflict { id, pod }) => {
-                    let short = id.short();
                     members.candidates.remove(&id);
-                    members.known.remove(&short);
-                    members.known.remove(&id);
-                    self.failures
-                        .push(format!("container {} has a conflicting run label", id.0));
-                    for (parent, listed) in pods {
-                        let implicated = listed.contains(&id)
-                            || listed.contains(&short)
-                            || pod.as_ref().is_some_and(|p| parent.overlaps(p));
-                        if implicated && self.protected_pods.insert(parent.clone()) {
-                            self.failures.push(format!(
-                                "skipped pod {} to preserve its conflicting member",
-                                parent.0
-                            ));
-                        }
-                    }
+                    conflicts.push((id, pod));
                 }
                 Err(error) => self.failures.push(error.to_string()),
+            }
+        }
+        // Compare both inspections before narrowing a short listing. Explicit
+        // full records and inspected parent links always protect their pods.
+        for (id, pod) in conflicts {
+            let short = id.short();
+            members.known.remove(&short);
+            members.known.remove(&id);
+            self.failures
+                .push(format!("container {} has a conflicting run label", id.0));
+            let parent_confirmed = pod.as_ref().is_some_and(|p| id.listed_in_full_pod(p, pods));
+            let peer = resolved.get(&short);
+            for (parent, listed) in pods {
+                let distinct_member = parent_confirmed
+                    && peer.is_some_and(|(other, owner)| other != &id && owner == parent);
+                let implicated = listed.contains(&id)
+                    || (listed.contains(&short) && !distinct_member)
+                    || pod.as_ref().is_some_and(|p| parent.overlaps(p));
+                if implicated && self.protected_pods.insert(parent.clone()) {
+                    self.failures.push(format!(
+                        "skipped pod {} to preserve its conflicting member",
+                        parent.0
+                    ));
+                }
             }
         }
         members.unique()
@@ -320,7 +340,7 @@ impl<'a> Discovery<'a> {
             .and_then(MemberId::parse)
             .filter(|id| id.0.len() == MemberId::FULL && id.0.starts_with(&candidate.0))
             .ok_or_else(|| failure("unconfirmed ID".to_owned()))?;
-        let labels = match kind {
+        let (labels, pod) = match kind {
             Kind::Container if item["Config"].is_object() => {
                 // Podman can leave the infra container unlabelled. A conflicting
                 // run label is never evidence for this run.
@@ -332,19 +352,19 @@ impl<'a> Discovery<'a> {
                     return Ok(Verification::Conflict { id, pod });
                 }
                 if labels.get(self.label_key).is_none()
-                    && pod.is_some_and(|pod| pods.contains_key(&pod))
+                    && pod.as_ref().is_some_and(|pod| pods.contains_key(pod))
                 {
-                    return Ok(Verification::Owned(id));
+                    return Ok(Verification::Owned { id, pod });
                 }
-                labels
+                (labels, pod)
             }
-            Kind::Pod if item["State"].is_string() => &item["Labels"],
-            Kind::Network if item["Driver"].is_string() => &item["Labels"],
+            Kind::Pod if item["State"].is_string() => (&item["Labels"], None),
+            Kind::Network if item["Driver"].is_string() => (&item["Labels"], None),
             _ => return Err(failure("unconfirmed object kind".to_owned())),
         };
         if labels[self.label_key].as_str() != Some(self.label_value) {
             return Err(failure("unconfirmed label".to_owned()));
         }
-        Ok(Verification::Owned(id))
+        Ok(Verification::Owned { id, pod })
     }
 }

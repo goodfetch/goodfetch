@@ -27,7 +27,40 @@ fn validate_service(env: &TestEnv) -> ValidateReport {
 const CONTAINER: &str = "123456abcdef0000000000000000000000000000000000000000000000000000";
 const SAME_PREFIX: &str = "123456abcdef1111111111111111111111111111111111111111111111111111";
 const POD: &str = "1111111111110000000000000000000000000000000000000000000000000000";
+const OTHER_POD: &str = "2222222222220000000000000000000000000000000000000000000000000000";
+const UNLISTED_POD: &str = "3333333333330000000000000000000000000000000000000000000000000000";
 const NETWORK: &str = "dddddddddddd0000000000000000000000000000000000000000000000000000";
+
+fn prefix_peers(owned_parent: Option<&str>, foreign_parent: Option<&str>) -> Value {
+    let inspected = |id: &str, label: &str, parent: Option<&str>| {
+        let mut item = json!({"Id": id, "Config": {"Labels": {"goodfetch.bench.run": label}}});
+        if let Some(parent) = parent {
+            item["Pod"] = json!(parent);
+        }
+        [item]
+    };
+    json!({
+        "containers": {"stdout": format!("{CONTAINER}\n"), "stderr": "list interrupted"},
+        "pods": [POD, OTHER_POD],
+        (format!("pod={POD}")): {"stdout": "123456abcdef\n", "stderr": "members interrupted"},
+        (format!("pod={OTHER_POD}")): [CONTAINER],
+        "container inspect 123456abcdef": inspected(SAME_PREFIX, "this-run", owned_parent),
+        (format!("container inspect {CONTAINER}")): inspected(CONTAINER, "other-run", foreign_parent)
+    })
+}
+
+const BOTH_PODS_PROTECTED: &[&str] = &[
+    "list interrupted",
+    "members interrupted",
+    "conflict",
+    "skipped pod 111111111111",
+    "skipped pod 222222222222",
+];
+const ONLY_OWNED_PEER_REMOVED: &[&str] = &[
+    "container inspect 123456abcdef",
+    "container inspect 123456abcdef0000000000000000000000000000000000000000000000000000",
+    "rm -f --volumes -t 0 123456abcdef1111111111111111111111111111111111111111111111111111",
+];
 
 #[rstest]
 #[case::confirmed_container(
@@ -287,6 +320,93 @@ const NETWORK: &str = "dddddddddddd000000000000000000000000000000000000000000000
         "pod rm -f -t 0 222222222222"
     ]
 )]
+#[case::confirmed_short_member_has_a_distinct_parent_from_its_foreign_peer(
+    ContainerRuntime::Podman, prefix_peers(Some(POD), Some(OTHER_POD)),
+    2, &["list interrupted", "members interrupted", "conflict", "skipped pod 222222222222"],
+    &[
+        "container inspect 123456abcdef",
+        "container inspect 123456abcdef0000000000000000000000000000000000000000000000000000",
+        "rm -f --volumes -t 0 123456abcdef1111111111111111111111111111111111111111111111111111",
+        "pod rm -f -t 0 1111111111110000000000000000000000000000000000000000000000000000"
+    ]
+)]
+#[case::missing_owned_parent_preserves_the_short_listing(
+    ContainerRuntime::Podman,
+    prefix_peers(None, Some(OTHER_POD)),
+    2,
+    BOTH_PODS_PROTECTED,
+    ONLY_OWNED_PEER_REMOVED
+)]
+#[case::contradictory_owned_parent_preserves_the_short_listing(
+    ContainerRuntime::Podman,
+    prefix_peers(Some(OTHER_POD), Some(OTHER_POD)),
+    2,
+    BOTH_PODS_PROTECTED,
+    ONLY_OWNED_PEER_REMOVED
+)]
+#[case::short_owned_parent_preserves_the_short_listing(
+    ContainerRuntime::Podman, {
+        let mut responses = prefix_peers(Some("111111111111"), Some(OTHER_POD));
+        responses["pods"] = json!(["111111111111", OTHER_POD]);
+        responses["pod=111111111111"] = responses[format!("pod={POD}")].take();
+        responses
+    },
+    2, BOTH_PODS_PROTECTED, ONLY_OWNED_PEER_REMOVED
+)]
+#[case::missing_foreign_parent_preserves_the_short_listing(
+    ContainerRuntime::Podman,
+    prefix_peers(Some(POD), None),
+    2,
+    BOTH_PODS_PROTECTED,
+    ONLY_OWNED_PEER_REMOVED
+)]
+#[case::contradictory_foreign_parent_preserves_the_short_listing(
+    ContainerRuntime::Podman,
+    prefix_peers(Some(POD), Some(UNLISTED_POD)),
+    2,
+    BOTH_PODS_PROTECTED,
+    ONLY_OWNED_PEER_REMOVED
+)]
+#[case::short_foreign_parent_preserves_the_short_listing(
+    ContainerRuntime::Podman, {
+        let mut responses = prefix_peers(Some(POD), Some("222222222222"));
+        responses["pods"] = json!([POD, "222222222222"]);
+        responses["pod=222222222222"] = json!([CONTAINER]);
+        responses
+    },
+    2, BOTH_PODS_PROTECTED, ONLY_OWNED_PEER_REMOVED
+)]
+#[case::unlisted_foreign_member_preserves_the_short_listing(
+    ContainerRuntime::Podman, {
+        let mut responses = prefix_peers(Some(POD), Some(OTHER_POD));
+        responses[format!("pod={OTHER_POD}")] = json!([]);
+        responses
+    },
+    2, BOTH_PODS_PROTECTED, ONLY_OWNED_PEER_REMOVED
+)]
+#[case::explicit_full_conflict_beside_a_resolved_short_member_protects_both_pods(
+    ContainerRuntime::Podman, {
+        let mut responses = prefix_peers(Some(POD), Some(OTHER_POD));
+        responses[format!("pod={POD}")]["stdout"] = json!(format!("123456abcdef\n{CONTAINER}\n"));
+        responses
+    },
+    2, BOTH_PODS_PROTECTED, ONLY_OWNED_PEER_REMOVED
+)]
+#[case::failed_short_inspection_preserves_both_listings(
+    ContainerRuntime::Podman, {
+        let mut responses = prefix_peers(Some(POD), Some(OTHER_POD));
+        responses["container inspect 123456abcdef"] = json!("lookup unavailable");
+        responses
+    },
+    2, &[
+        "list interrupted", "members interrupted", "lookup unavailable", "conflict",
+        "skipped pod 111111111111", "skipped pod 222222222222"
+    ],
+    &[
+        "container inspect 123456abcdef",
+        "container inspect 123456abcdef0000000000000000000000000000000000000000000000000000"
+    ]
+)]
 fn guard_removes_only_confirmed_members(
     #[case] runtime: ContainerRuntime,
     #[case] responses: Value,
@@ -339,6 +459,25 @@ fn guard_removes_only_confirmed_members(
         assert_eq!(actions, expected_actions, "{log}");
     });
 }
+
+fn interrupted_peer_listings(owned: &str) -> Value {
+    json!({
+        "pods": [POD, OTHER_POD],
+        (format!("pod={POD}")): {"stdout": format!("{CONTAINER}\n"), "stderr": "first interrupted"},
+        (format!("pod={OTHER_POD}")): {"stdout": format!("{owned}\n"), "stderr": "second interrupted"},
+        (format!("container inspect {CONTAINER}")): [{
+            "Id": CONTAINER, "Pod": POD, "Config": {"Labels": {"goodfetch.bench.run": "other-run"}}
+        }],
+        (format!("container inspect {owned}")): [{
+            "Id": SAME_PREFIX, "Pod": OTHER_POD, "Config": {"Labels": null}
+        }]
+    })
+}
+
+const SECOND_POD_REMOVED: &[&str] = &[
+    "rm -f --volumes -t 0 123456abcdef1111111111111111111111111111111111111111111111111111",
+    "pod rm -f -t 0 2222222222220000000000000000000000000000000000000000000000000000",
+];
 
 #[rstest]
 #[case::containers(
@@ -412,6 +551,16 @@ fn guard_removes_only_confirmed_members(
     }),
     &["members-partial", "conflict", "skipped pod"], 2,
     &["rm -f --volumes -t 0 aaaaaaaaaaaa cccccccccccc", "pod rm -f -t 0 222222222222"]
+)]
+#[case::unlabelled_short_peer_in_the_second_pod(
+    LifecycleKind::Cold, 1, interrupted_peer_listings("123456abcdef"),
+    &["first interrupted", "second interrupted", "conflict", "skipped pod 111111111111"],
+    2, SECOND_POD_REMOVED
+)]
+#[case::unlabelled_full_peer_inspected_after_the_foreign_member(
+    LifecycleKind::Cold, 1, interrupted_peer_listings(SAME_PREFIX),
+    &["first interrupted", "second interrupted", "conflict", "skipped pod 111111111111"],
+    2, SECOND_POD_REMOVED
 )]
 fn partial_inspection_stops_dispatch_and_removes_known_members(
     #[case] first: LifecycleKind,

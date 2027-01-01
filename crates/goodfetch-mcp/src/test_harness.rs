@@ -8,6 +8,7 @@ use std::task::Poll;
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::jsonrpc::{ErrorObject, Message, Request, RequestId};
+use goodfetch_protocol::log::{LOG, LogEvent, LogLevel};
 use rmcp::service::{RoleClient, RunningService, Service, ServiceExt as _};
 use serde_json::{Map, Value, json};
 use tokio::io::{
@@ -164,6 +165,17 @@ pub(crate) fn hello_ok_value(
         "id": id,
         "result": Value::Object(result),
     })
+}
+
+pub(crate) fn untargeted_warning(message: impl Into<String>) -> Value {
+    let event = LogEvent {
+        level: LogLevel::Warn,
+        target: "goodfetch::run".to_owned(),
+        message: message.into(),
+        fields: Map::new(),
+        dropped: 0,
+    };
+    json!({ "jsonrpc": "2.0", "method": LOG, "params": event })
 }
 
 /// Encodes `value` as a newline-delimited JSON-RPC frame and flushes `writer`.

@@ -49,7 +49,7 @@ use crate::sync::{AtomicUsize, Mutex, Ordering};
 use crate::test_harness::{
     DUPLEX_BUF_BYTES, InMemoryServer, expect_tool_cancel, hello_ok_value, link_config,
     multi_thread_runtime as test_runtime, read_json_message, read_tool_request_from_lines,
-    server_options, try_read_tool_request_from_lines as read_next_tool_request,
+    server_options, try_read_tool_request_from_lines as read_next_tool_request, untargeted_warning,
     write_json_line as write_line,
 };
 use crate::tests::{BROWSER_CAP, CRAWL_CAP, FULL_CAP, ToolsListCap};
@@ -1530,7 +1530,6 @@ impl EngineConnector for DelayedHttpConnector {
                         .and_then(Value::as_str)
                         .unwrap_or("https://unknown.test")
                         .to_owned();
-                    // Targeted progress for this invocation ONLY.
                     write_line(
                         &mut w,
                         &json!({
@@ -1544,19 +1543,7 @@ impl EngineConnector for DelayedHttpConnector {
                         }),
                     )
                     .await;
-                    // Untargeted warning (no run_id/call_id) — MUST NOT leak on shared links (AV 3)!
-                    write_line(
-                        &mut w,
-                        &json!({
-                            "jsonrpc": "2.0",
-                            "method": "$/log",
-                            "params": {
-                                "level": "warn",
-                                "message": "untargeted-shared-warning"
-                            }
-                        }),
-                    )
-                    .await;
+                    write_line(&mut w, &untargeted_warning("untargeted-shared-warning")).await;
                     pending_replies.push((req.id, json!({ "url": url, "status": 200 })));
                     if pending_replies.len() >= 2 {
                         release.cancelled().await;
@@ -1614,7 +1601,7 @@ async fn post_stateless_tool_call(
         .await
         .expect("HTTP POST stateless MCP");
     let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
+    let text = resp.text().await.expect("read stateless MCP response");
     let parsed = parse_json_or_sse(&text);
     (status, parsed)
 }
@@ -2458,19 +2445,8 @@ impl EngineConnector for ReconnectContinuationConnector {
                                 .unwrap_or(&req.method)
                                 .to_owned();
                             calls_per_connect.lock()[call_slot].push(url.clone());
-                            // Emit an untargeted warning to verify shared_across_callers persists on stateless HTTP.
-                            write_line(
-                                &mut w,
-                                &json!({
-                                    "jsonrpc": "2.0",
-                                    "method": "$/log",
-                                    "params": {
-                                        "level": "warn",
-                                        "message": format!("untargeted-{tag}")
-                                    }
-                                }),
-                            )
-                            .await;
+                            write_line(&mut w, &untargeted_warning(format!("untargeted-{tag}")))
+                                .await;
                             write_line(
                                 &mut w,
                                 &json!({
@@ -2490,6 +2466,16 @@ impl EngineConnector for ReconnectContinuationConnector {
             Ok(link)
         })
     }
+}
+
+fn assert_private_reconnect(result: &CallToolResult, tag: &str) {
+    assert_ne!(result.is_error, Some(true));
+    let page = structured(result);
+    assert_eq!(page["status"], "completed", "{page}");
+    assert_eq!(page["result"]["tag"], tag);
+    let items = page["items"].as_array().expect("private progress");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["message"], format!("warning: untargeted-{tag}"));
 }
 
 async fn await_continuation_lost<F, Fut>(mut read_once: F) -> Value
@@ -2603,8 +2589,7 @@ fn continuation_link_loss_marks_lost_without_replay_or_deadline_extension_across
             }))))
             .await
             .expect("stdio reconnect call");
-        assert_ne!(next_stdio.is_error, Some(true));
-        assert_eq!(structured(&next_stdio)["tag"], "stdio-gen2");
+        assert_private_reconnect(&next_stdio, "stdio-gen2");
         assert_eq!(stdio_connects.load(Ordering::SeqCst), 2);
         assert_eq!(
             stdio_calls.lock()[1],
@@ -2720,8 +2705,7 @@ fn continuation_link_loss_marks_lost_without_replay_or_deadline_extension_across
             }))))
             .await
             .expect("stateful after reconnect");
-        assert_ne!(s_after.is_error, Some(true));
-        assert_eq!(structured(&s_after)["tag"], "stateful-gen2");
+        assert_private_reconnect(&s_after, "stateful-gen2");
         assert_eq!(
             http_calls.lock()[1],
             vec!["https://http-after.test".to_owned()]
@@ -2888,7 +2872,6 @@ fn continuation_link_loss_marks_lost_without_replay_or_deadline_extension_across
             body_ok["result"]["structuredContent"]["tag"],
             "stateless-gen2"
         );
-        // Verify untargeted warning did NOT leak onto the reconnected shared stateless link.
         let body_str = serde_json::to_string(&body_ok).unwrap();
         assert!(!body_str.contains("untargeted-stateless-gen2"));
         assert_eq!(

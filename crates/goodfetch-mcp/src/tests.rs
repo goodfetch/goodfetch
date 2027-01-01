@@ -34,7 +34,7 @@ use crate::server::{McpServer, ServerOptions};
 use crate::test_harness::{
     DUPLEX_BUF_BYTES, InMemoryServer, expect_tool_cancel, hello_ok_value, link_config,
     multi_thread_runtime as test_runtime, read_json_message as read_message,
-    read_tool_request_from_lines as read_tool_request, server_options,
+    read_tool_request_from_lines as read_tool_request, server_options, untargeted_warning,
     write_json_line as write_line,
 };
 use crate::transports;
@@ -558,21 +558,7 @@ async fn play_progress_and_pause_engine(
     )
     .await;
 
-    write_line(
-        &mut w,
-        &json!({
-            "jsonrpc": "2.0",
-            "method": "$/log",
-            "params": {
-                "level": "warn",
-                "target": "goodfetch::run",
-                "message": "Storage is running low",
-                "fields": {},
-                "dropped": 0
-            }
-        }),
-    )
-    .await;
+    write_line(&mut w, &untargeted_warning("Storage is running low")).await;
 
     let _ = release_rx.recv().await;
     write_line(

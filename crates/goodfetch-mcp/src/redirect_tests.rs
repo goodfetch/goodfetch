@@ -36,7 +36,9 @@ use crate::profiles::{
 use crate::resources::ResourceStore;
 use crate::server::{McpServer, ServerOptions};
 use crate::sync::{AtomicUsize, Mutex, Ordering};
-use crate::test_harness::{FakeEngine, paused_runtime as paused_rt, pump as yield_turns};
+use crate::test_harness::{
+    FakeEngine, paused_runtime as paused_rt, pump as yield_turns, untargeted_warning,
+};
 use crate::transports;
 
 struct PeerIo(FakeEngine);
@@ -400,9 +402,15 @@ fn unary_call_follows_single_hop_run_moved_forwards_meta_progress_and_closes_tem
         let tasks = TaskTracker::new();
         let target_done = Arc::new(Notify::new());
         let done_cb = Arc::clone(&target_done);
+        let hello_received = Arc::new(Notify::new());
+        let reply_allowed = Arc::new(Notify::new());
+        let received = Arc::clone(&hello_received);
+        let allowed = Arc::clone(&reply_allowed);
 
         let (dialer, dials, urls) = target_peer_dialer(&tasks, move |url, mut target| {
             let done = Arc::clone(&done_cb);
+            let received = Arc::clone(&received);
+            let allowed = Arc::clone(&allowed);
             async move {
                 assert_eq!(url, "ws://127.0.0.1:9002");
                 let hello = target.expect_request().await;
@@ -415,6 +423,8 @@ fn unary_call_follows_single_hop_run_moved_forwards_meta_progress_and_closes_tem
                 assert_eq!(hp["product_version"], "0.1.0");
                 assert_eq!(hp["token"], "secret-daemon-token");
                 assert_eq!(hp["log_level"], "warn");
+                received.notify_one();
+                allowed.notified().await;
                 target
                     .reply_hello(&hello.id, "target-member", Some(4))
                     .await;
@@ -429,6 +439,10 @@ fn unary_call_follows_single_hop_run_moved_forwards_meta_progress_and_closes_tem
                     "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
                 );
                 assert_eq!(params["_meta"]["tracestate"], "vendor=value");
+
+                target
+                    .send_json(&untargeted_warning("another caller's warning"))
+                    .await;
 
                 target
                     .send_json(&json!({
@@ -487,6 +501,9 @@ fn unary_call_follows_single_hop_run_moved_forwards_meta_progress_and_closes_tem
             .reply_error(&primary_req.id, &run_moved_err(Some("ws://127.0.0.1:9002")))
             .await;
 
+        hello_received.notified().await;
+        link.mark_shared_across_callers();
+        reply_allowed.notify_one();
         let value = call_fut.await.unwrap().expect("redirected call succeeds");
         assert_eq!(value["owner"], "target-member");
         assert_eq!(dials.load(Ordering::Acquire), 1);
@@ -494,6 +511,10 @@ fn unary_call_follows_single_hop_run_moved_forwards_meta_progress_and_closes_tem
 
         let update = progress_rx.recv().await.expect("progress forwarded");
         assert_eq!(update.message, "redirected target progress");
+        assert!(
+            progress_rx.recv().await.is_none(),
+            "shared link leaked an untargeted warning"
+        );
 
         target_done.notified().await;
         link.close().await;

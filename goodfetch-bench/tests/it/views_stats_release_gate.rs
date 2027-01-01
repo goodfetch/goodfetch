@@ -4019,7 +4019,7 @@ mod peak_memory_cost_and_pacing {
     use goodfetch_bench::stats::{
         PairedStatsConfig, PrimaryMetric, StandingVerdict, compare_paired_blocks,
     };
-    use goodfetch_bench::trial_schema::Layer3TrialRecord;
+    use goodfetch_bench::trial_schema::{InvalidationState, Layer3TrialRecord};
     use goodfetch_bench::types::{CpuUsage, MemorySample, Metric, MissingReason, ProcessTreeUsage};
     use goodfetch_bench::views::{
         ComputeRateCard, CostValue, OriginDispatchTimestamp, OriginPacingPolicy, build_views,
@@ -4621,6 +4621,7 @@ mod peak_memory_cost_and_pacing {
         let (work, retry_fail) = fixed_rate_trial_pair();
         let summary = evaluate_fixed_rate_work(&policies, &dispatches, &[work, retry_fail], &card);
 
+        assert_eq!(summary.invalidation, InvalidationState::Valid);
         assert_eq!(summary.rate_card_version, card.version);
         assert_eq!(summary.verified_results, 4);
         assert_eq!(summary.total_attempts, 6);
@@ -4628,6 +4629,7 @@ mod peak_memory_cost_and_pacing {
         assert!(!summary.all_origin_policies_respected);
 
         let alpha = &summary.per_origin["alpha.proving-ground.test"];
+        assert!(alpha.achieved_rate_per_sec.is_some_and(|rate| rate > 0.0));
         assert_eq!(alpha.pacing_violations, 0);
         assert_eq!(alpha.observed_max_in_flight, 1);
         assert_eq!(alpha.verified_results, 2);
@@ -4676,6 +4678,109 @@ mod peak_memory_cost_and_pacing {
                 .achieved_verified_rate_per_sec
                 .is_some_and(|r| r > 0.0)
         );
+    }
+
+    fn remove_pacing_warmup(row: &mut Layer3TrialRecord) {
+        crate::common::capture_fixture_workload(row);
+        let provenance = row.provenance.as_mut().expect("trial provenance");
+        provenance
+            .workload
+            .as_mut()
+            .expect("warm job")
+            .verified_warmups = 0;
+    }
+
+    #[rstest::rstest]
+    #[case::host(|r: &mut Layer3TrialRecord| r.invalidation = InvalidationState::InvalidatedHost {
+        reason: "host unsettled".into(),
+    }, "invalidated_host")]
+    #[case::network(|r: &mut Layer3TrialRecord| r.invalidation = InvalidationState::InvalidatedNetwork {
+        reason: "network unavailable".into(),
+    }, "invalidated_network")]
+    #[case::unreported_warmup(remove_pacing_warmup, "invalidated_oracle")]
+    fn invalid_fixed_rate_work_retains_observations_without_pricing_the_window(
+        #[case] invalidate: fn(&mut Layer3TrialRecord),
+        #[case] cause: &str,
+    ) {
+        let (policies, dispatches) = two_site_pacing_fixture();
+        let (work, mut failed) = fixed_rate_trial_pair();
+        invalidate(&mut failed);
+
+        let summary =
+            evaluate_fixed_rate_work(&policies, &dispatches, &[work, failed], &known_rate_card());
+
+        assert_eq!(summary.invalidation.label(), cause);
+        assert_eq!(summary.total_attempts, 6);
+        assert_eq!(summary.verified_results, 4);
+        assert_eq!(summary.total_cpu_seconds.copied_value(), Some(4.0));
+        assert_eq!(summary.total_ram_gb_seconds.copied_value(), Some(8.0));
+        assert_eq!(summary.achieved_verified_rate_per_sec, None);
+        assert_eq!(summary.cpu_seconds_per_1k_verified, None);
+        assert_eq!(summary.ram_gb_seconds_per_1k_verified, None);
+        assert_eq!(summary.compute_usd_per_1k_verified, CostValue::unknown());
+        assert_eq!(
+            summary.dedicated_host_usd_per_1k_verified,
+            CostValue::unknown()
+        );
+        assert_eq!(
+            summary.external_service_usd_per_1k_verified,
+            CostValue::unknown()
+        );
+        let origin = &summary.per_origin["beta.proving-ground.test"];
+        assert_eq!(origin.pacing_violations, 1);
+        assert_eq!(origin.verified_results, 2);
+        assert_eq!(origin.achieved_rate_per_sec, None);
+    }
+
+    #[rstest::rstest]
+    #[case::other_product(|r: &mut Layer3TrialRecord| r.key.arm = "spider".into())]
+    #[case::mixed_invocations(|r: &mut Layer3TrialRecord| r.key.run_id = "another run".into())]
+    fn mismatched_fixed_rate_work_cannot_claim_credit_for_another_run(
+        #[case] corrupt: fn(&mut Layer3TrialRecord),
+    ) {
+        let (policies, dispatches) = two_site_pacing_fixture();
+        let (work, mut failed) = fixed_rate_trial_pair();
+        failed.key.block = work.key.block;
+        corrupt(&mut failed);
+
+        let summary =
+            evaluate_fixed_rate_work(&policies, &dispatches, &[work, failed], &known_rate_card());
+
+        assert!(matches!(
+            summary.invalidation,
+            InvalidationState::InvalidatedOracle { .. }
+        ));
+        assert_eq!(summary.verified_results, 0);
+        assert_eq!(summary.total_attempts, 6);
+        assert_eq!(summary.achieved_verified_rate_per_sec, None);
+        assert_eq!(summary.total_cpu_seconds.copied_value(), None);
+        assert_eq!(summary.total_ram_gb_seconds.copied_value(), None);
+        assert_eq!(
+            summary.dedicated_host_usd_per_1k_verified,
+            CostValue::unknown()
+        );
+        assert_eq!(
+            summary.per_origin["beta.proving-ground.test"].pacing_violations,
+            1
+        );
+    }
+
+    #[test]
+    fn archived_invalidation_does_not_remove_active_fixed_rate_work() {
+        let (work, mut archived) = fixed_rate_trial_pair();
+        archived.archived = true;
+        archived.invalidation = InvalidationState::InvalidatedOracle {
+            reason: "archived failed setup".into(),
+        };
+
+        let summary = evaluate_fixed_rate_work(&[], &[], &[archived, work], &known_rate_card());
+
+        assert_eq!(summary.invalidation, InvalidationState::Valid);
+        assert_eq!(summary.verified_results, 4);
+        assert_eq!(summary.total_attempts, 1);
+        assert_eq!(summary.achieved_verified_rate_per_sec, Some(4.0));
+        assert_eq!(summary.cpu_seconds_per_1k_verified, Some(750.0));
+        assert_eq!(summary.ram_gb_seconds_per_1k_verified, Some(1_500.0));
     }
 
     #[test]

@@ -344,6 +344,9 @@ pub struct PerOriginPacingReport {
 /// and external service charges strictly distinct (`#4789`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FixedRateWorkSummary {
+    /// First invalid active block or ledger error. Retain observations but
+    /// withhold rates and unit costs for an invalid window.
+    pub invalidation: InvalidationState,
     /// Per-origin timestamp and policy compliance breakdown.
     pub per_origin: BTreeMap<String, PerOriginPacingReport>,
     /// Overall achieved verified delivery rate across the window (distinct from resource cost).
@@ -369,7 +372,7 @@ pub struct FixedRateWorkSummary {
     pub rate_card_version: String,
     /// Total dispatch attempts across all origins (including failures and retries).
     pub total_attempts: u64,
-    /// Total verified deliveries used as the sole cost divisor.
+    /// Total verified deliveries. Only a valid window can use this count as a cost divisor.
     pub verified_results: u64,
     /// Whether any trial included separate client-process resource accounting.
     pub includes_client_processes: bool,
@@ -657,22 +660,22 @@ pub fn build_views(
     records: &[Layer3TrialRecord],
     rate_card: &ComputeRateCard,
 ) -> Result<Vec<CellThreePlusOneViews>, MicroError> {
-    crate::trial_schema::validate_active_identities(records)
-        .map_err(|error| MicroError::InvalidArgument(error.to_string()))?;
-    group_cells(
-        records
-            .iter()
-            .filter(|r| r.is_active() && !r.is_descriptive_site_ledger()),
-    )?
-    .into_iter()
-    .map(|(key, records)| aggregate_cell_view(key, &records, rate_card))
-    .collect()
+    group_cells(records, |r| !r.is_descriptive_site_ledger())?
+        .into_iter()
+        .map(|(key, records)| aggregate_cell_view(key, &records, rate_card))
+        .collect()
 }
 
-fn group_cells<'a>(
-    records: impl Iterator<Item = &'a Layer3TrialRecord>,
-) -> Result<BTreeMap<CellGroupKey<'a>, Vec<&'a Layer3TrialRecord>>, MicroError> {
-    let mut active: Vec<&Layer3TrialRecord> = records.collect();
+fn group_cells(
+    records: &[Layer3TrialRecord],
+    include: impl Fn(&Layer3TrialRecord) -> bool,
+) -> Result<BTreeMap<CellGroupKey<'_>, Vec<&Layer3TrialRecord>>, MicroError> {
+    crate::trial_schema::validate_active_identities(records)
+        .map_err(|error| MicroError::InvalidArgument(error.to_string()))?;
+    let mut active: Vec<_> = records
+        .iter()
+        .filter(|r| r.is_active() && include(r))
+        .collect();
     active.sort_by(|a, b| a.canonical_sort_key().cmp(&b.canonical_sort_key()));
 
     let mut groups: BTreeMap<CellGroupKey<'_>, Vec<&Layer3TrialRecord>> = BTreeMap::new();
@@ -1154,6 +1157,42 @@ fn evaluate_origin_pacing(
     (report, respected)
 }
 
+#[derive(Default)]
+struct FixedRateTotals {
+    resources: TrialResourceAccumulator,
+    verified_results: u64,
+    trial_count: u64,
+    true_window_seconds: f64,
+    invalidation: InvalidationState,
+}
+
+fn fixed_rate_totals(
+    trials: &[Layer3TrialRecord],
+    dispatch_verified: u64,
+) -> Result<FixedRateTotals, MicroError> {
+    let cells = group_cells(trials, |r| !r.is_descriptive())?;
+    let mut totals = FixedRateTotals::default();
+    if cells.is_empty() {
+        totals.verified_results = dispatch_verified;
+    }
+    for records in cells.values() {
+        let mut windows = BTreeMap::new();
+        for &rec in records {
+            let window = windows.entry(rec.key.block).or_insert(0.0_f64);
+            *window = (*window).max(rec.window_ms);
+            totals.trial_count += 1;
+            totals.invalidation = totals.invalidation.combine(&rec.delivery_invalidation());
+            if rec.is_verified_delivery() {
+                totals.verified_results =
+                    totals.verified_results.saturating_add(rec.verified_results);
+            }
+            totals.resources.record_trial(rec);
+        }
+        totals.true_window_seconds += windows.values().sum::<f64>() / 1_000.0;
+    }
+    Ok(totals)
+}
+
 /// Evaluates per-origin pacing timestamps and fixed-rate resource/cost accounting
 /// across one or more origins with independent policies (`#4789`).
 ///
@@ -1164,10 +1203,6 @@ fn evaluate_origin_pacing(
 #[expect(
     clippy::cast_precision_loss,
     reason = "verified result counts fit cleanly within f64 exact integer precision"
-)]
-#[expect(
-    clippy::too_many_lines,
-    reason = "fixed-rate evaluator keeps per-origin pacing checks and full-scope block resource accounting cohesive"
 )]
 pub fn evaluate_fixed_rate_work(
     policies: &[OriginPacingPolicy],
@@ -1209,41 +1244,34 @@ pub fn evaluate_fixed_rate_work(
         per_origin.insert(origin.to_owned(), report);
     }
 
-    let cells = group_cells(
-        trials
-            .iter()
-            .filter(|r| r.is_active() && !r.is_descriptive()),
-    );
-    let mut resources = TrialResourceAccumulator::default();
-    let mut verified_results = 0_u64;
-    let mut trial_count = 0_u64;
-    let mut true_window_seconds = 0.0;
     let mut missing = MissingReason::NoSamplesCollected {};
-    match cells {
-        Ok(cells) if cells.is_empty() => verified_results = dispatch_verified,
-        Ok(cells) => {
-            for records in cells.values() {
-                let mut windows = BTreeMap::new();
-                for &rec in records {
-                    let window = windows.entry(rec.key.block).or_insert(0.0_f64);
-                    *window = (*window).max(rec.window_ms);
-                    trial_count += 1;
-                    if rec.is_verified_delivery() {
-                        verified_results = verified_results.saturating_add(rec.verified_results);
-                    }
-                    resources.record_trial(rec);
-                }
-                true_window_seconds += windows.values().sum::<f64>() / 1_000.0;
-            }
-        }
+    let FixedRateTotals {
+        resources,
+        verified_results,
+        trial_count,
+        true_window_seconds,
+        invalidation,
+    } = fixed_rate_totals(trials, dispatch_verified).unwrap_or_else(|err| {
         // Ambiguous ledger entries prove neither delivery nor a resource total.
-        // Keep the independently recorded dispatch and pacing evidence.
-        Err(err) => {
-            missing = MissingReason::SourceUnavailable {
-                detail: err.to_string(),
-            }
+        let reason = err.to_string();
+        missing = MissingReason::SourceUnavailable {
+            detail: reason.clone(),
+        };
+        FixedRateTotals {
+            invalidation: InvalidationState::InvalidatedOracle { reason },
+            ..FixedRateTotals::default()
         }
-    }
+    });
+    let divisor = if invalidation.is_valid() {
+        verified_results
+    } else {
+        // Dispatches have no block id. Keep pacing observations without
+        // inferring a rate from a window that includes invalidated work.
+        for origin in per_origin.values_mut() {
+            origin.achieved_rate_per_sec = None;
+        }
+        0
+    };
     let global_span_secs = if global_max_end.is_finite()
         && global_min_start.is_finite()
         && global_max_end > global_min_start
@@ -1252,19 +1280,17 @@ pub fn evaluate_fixed_rate_work(
     } else {
         true_window_seconds
     };
-    let achieved_verified_rate_per_sec = (verified_results > 0 && global_span_secs > 0.0)
-        .then_some(verified_results as f64 / global_span_secs);
+    let achieved_verified_rate_per_sec =
+        (divisor > 0 && global_span_secs > 0.0).then(|| divisor as f64 / global_span_secs);
 
     let total_cpu_opt = resources.total_cpu_seconds();
     let total_ram_opt = resources.total_ram_gb_seconds();
-    let cpu_per_1k = (verified_results > 0)
-        .then(|| total_cpu_opt.map(|c| (c / verified_results as f64) * 1_000.0))
-        .flatten();
-    let ram_per_1k = (verified_results > 0)
-        .then(|| total_ram_opt.map(|r| (r / verified_results as f64) * 1_000.0))
-        .flatten();
+    let per_1k = |total: f64| (divisor > 0).then(|| (total / divisor as f64) * 1_000.0);
+    let cpu_per_1k = total_cpu_opt.and_then(per_1k);
+    let ram_per_1k = total_ram_opt.and_then(per_1k);
 
     FixedRateWorkSummary {
+        invalidation,
         per_origin,
         achieved_verified_rate_per_sec,
         total_cpu_seconds: total_cpu_opt
@@ -1276,10 +1302,10 @@ pub fn evaluate_fixed_rate_work(
         dedicated_host_usd_per_1k_verified: dedicated_host_usd_per_1k(
             rate_card,
             true_window_seconds,
-            verified_results,
+            divisor,
         ),
         external_service_usd_per_1k_verified: resources
-            .external_service_view(verified_results)
+            .external_service_view(divisor)
             .usd_per_1k_verified,
         rate_card_version: rate_card.version.clone(),
         total_attempts: total_attempts.max(trial_count),

@@ -138,6 +138,13 @@ still counts against completion and can produce a measured rate of zero.
 An incompatible browser profile can warm its own descriptive row only
 when the site and client both confirm delivery.
 
+For fixed-rate work, a host, network or preparation failure in any
+active block invalidates the rates for the whole window and every origin.
+Keep the observed counts, pacing violations and resource totals. Leave
+all costs per verified result unknown. If the ledger mixes runs or
+misattributes a delivery, only the independent dispatch evidence remains
+usable. Archived records do not affect the active window.
+
 For publication, run `compare` with `--json <run>/report.json --ndjson <run>/trials.ndjson`.
 Keep `trials.profiles.json` and `trials.claims.json` alongside both files.
 `publish` also accepts `trials.json` in place of `trials.ndjson` and still

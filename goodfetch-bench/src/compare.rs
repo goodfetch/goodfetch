@@ -3412,7 +3412,9 @@ mod tests {
     use crate::competitor::{default_registry_dir, default_workspace_root, load_competitor_dir};
     use crate::session::format_utc_now;
     use crate::trial_schema::parse_ndjson;
-    use crate::types::{NetworkShaperMode, OptimizationFlag, PgoDisclosure};
+    use crate::types::{
+        NetworkShaperMode, OptimizationFlag, PgoDisclosure, RenderedLifetimeEvidence,
+    };
 
     fn test_compare_request(
         ws: PathBuf,
@@ -6762,6 +6764,62 @@ done\n",
             }
         }
         (spec, exec, serde_json::json!({"requests": requests}))
+    }
+
+    fn browser_record(
+        arm: &str,
+        spec: &AdapterTrialSpec,
+        exec: &AdapterTrialExecution,
+        observations: &serde_json::Value,
+    ) -> Layer3TrialRecord {
+        let ws = default_workspace_root();
+        let comp = load_competitor_dir(&default_registry_dir(&ws).join(arm), &ws).unwrap();
+        let mut req = test_compare_request(ws, arm, &spec.scenario, spec.expected_pages, 91);
+        req.lifecycle = exec.lifecycle;
+        build_trial_record(
+            &req,
+            "abc",
+            &crate::identity::tests::sample_identity(),
+            &comp,
+            arm,
+            &spec.scenario,
+            spec.compile_axis,
+            spec.guarantee_axis,
+            0,
+            "job",
+            spec,
+            exec,
+            Some(observations),
+            None,
+            &InvalidationState::Valid,
+        )
+    }
+
+    #[rstest::rstest]
+    #[case::no_browser(|life: &mut RenderedLifetimeEvidence| life.browser_processes.clear(), false, 0)]
+    #[case::no_ticks(|life: &mut RenderedLifetimeEvidence| life.browser_processes[0].start_time_ticks = None, false, 0)]
+    #[case::no_boot(|life: &mut RenderedLifetimeEvidence| life.driver_process.boot_id = None, false, 0)]
+    #[case::no_engine(|life: &mut RenderedLifetimeEvidence| life.engine_process = None, false, 0)]
+    #[case::no_instance(|life: &mut RenderedLifetimeEvidence| life.engine_instance_id.clear(), false, 0)]
+    #[case::cold_reuse(|life: &mut RenderedLifetimeEvidence| life.browser_lifetime = crate::types::BrowserLifetimeScope::ReusedAcrossJobs, true, 1)]
+    fn browser_false_success_requires_a_contradiction(
+        #[case] change: fn(&mut RenderedLifetimeEvidence),
+        #[case] eligible: bool,
+        #[case] false_successes: u64,
+    ) {
+        let (spec, mut exec, obs) = browser_work();
+        exec.lifecycle = LifecycleKind::Cold;
+        let output = exec.output.as_mut().unwrap();
+        change(output.rendered_lifetime.as_mut().unwrap());
+
+        let mut row = browser_record("playwright", &spec, &exec, &obs);
+        assert!(invalidate_mislabeled_lifecycle_records(
+            std::slice::from_mut(&mut row)
+        ));
+        assert!(!row.oracle_ok && !row.same_work_ok);
+        assert_eq!(row.verified_results, 0);
+        assert_eq!(row.false_success_count, false_successes);
+        assert_eq!(row.witness_eligibility.is_eligible(), eligible);
     }
 
     fn alternative_browser_work(

@@ -1425,10 +1425,31 @@ pub fn verify_lifecycle_sequence(
     trials: &[&RenderedLifetimeEvidence],
     browser_condition: BrowserLifetimeCondition,
 ) -> LifecycleSequenceVerdict {
-    let mut violations = Vec::new();
+    let issues = lifecycle_issues(lifecycle, trials, browser_condition);
+    let mut violations = issues.unavailable;
+    violations.extend(issues.mismatches);
+    LifecycleSequenceVerdict {
+        ok: violations.is_empty(),
+        violations,
+    }
+}
+
+/// Both invalidate a sequence, but only an observed mismatch refutes a claim.
+pub(super) struct LifecycleIssues {
+    pub(super) unavailable: Vec<String>,
+    pub(super) mismatches: Vec<String>,
+}
+
+pub(super) fn lifecycle_issues(
+    lifecycle: LifecycleKind,
+    trials: &[&RenderedLifetimeEvidence],
+    browser_condition: BrowserLifetimeCondition,
+) -> LifecycleIssues {
+    let mut unavailable = Vec::new();
+    let mut mismatches = Vec::new();
 
     if trials.is_empty() {
-        violations.push("no browser lifetime evidence".to_owned());
+        unavailable.push("no browser lifetime evidence".to_owned());
     }
     for (idx, trial) in trials.iter().enumerate() {
         let observed = |process: &ProcessStartIdentity| {
@@ -1440,53 +1461,53 @@ pub fn verify_lifecycle_sequence(
                     .is_some_and(|id| !id.trim().is_empty())
         };
         if !observed(&trial.driver_process) {
-            violations.push(format!(
+            unavailable.push(format!(
                 "trial #{idx}: missing driver process start identity"
             ));
         }
         if !trial.engine_process.as_ref().is_some_and(observed) {
-            violations.push(format!(
+            unavailable.push(format!(
                 "trial #{idx}: missing engine process start identity"
             ));
         }
-        if trial.browser_processes.is_empty()
-            || !trial.browser_processes.iter().all(observed)
-            || trial.browser_lifetime == BrowserLifetimeScope::None
-        {
-            violations.push(format!(
+        if trial.browser_processes.is_empty() || !trial.browser_processes.iter().all(observed) {
+            unavailable.push(format!(
                 "trial #{idx}: missing browser process start identity"
             ));
         }
+        if trial.engine_instance_id.trim().is_empty() {
+            unavailable.push(format!("trial #{idx}: missing engine_instance_id"));
+        }
+        if trial.browser_lifetime == BrowserLifetimeScope::None {
+            mismatches.push(format!("trial #{idx}: declared no browser launch"));
+        }
         if trial.requested_page_cache != trial.applied_page_cache {
-            violations.push(format!(
+            mismatches.push(format!(
                 "trial #{idx}: requested page_cache `{}` was not satisfied (applied `{}`)",
                 trial.requested_page_cache.label(),
                 trial.applied_page_cache.label()
             ));
         }
         if trial.requested_browser_cache_verify != trial.applied_browser_cache_verify {
-            violations.push(format!(
+            mismatches.push(format!(
                 "trial #{idx}: requested browser_cache.verify `{}` was not satisfied (applied `{}`)",
                 trial.requested_browser_cache_verify.as_str(),
                 trial.applied_browser_cache_verify.as_str()
             ));
         }
         if let Err(reason) = verify_opening_cache_mode(trial) {
-            violations.push(format!("trial #{idx}: {reason}"));
-        }
-        if trial.engine_instance_id.trim().is_empty() {
-            violations.push(format!("trial #{idx}: missing engine_instance_id"));
+            mismatches.push(format!("trial #{idx}: {reason}"));
         }
     }
 
     match lifecycle {
-        LifecycleKind::Warm => verify_warm_transitions(trials, browser_condition, &mut violations),
-        LifecycleKind::Cold => verify_cold_boundaries(trials, &mut violations),
+        LifecycleKind::Warm => verify_warm_transitions(trials, browser_condition, &mut mismatches),
+        LifecycleKind::Cold => verify_cold_boundaries(trials, &mut mismatches),
     }
 
-    LifecycleSequenceVerdict {
-        ok: violations.is_empty(),
-        violations,
+    LifecycleIssues {
+        unavailable,
+        mismatches,
     }
 }
 

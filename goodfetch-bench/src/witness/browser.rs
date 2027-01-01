@@ -14,7 +14,7 @@ use crate::types::{
     RenderedLifetimeEvidence, RenderedPageEvidence, SandboxCondition, WitnessEligibility,
 };
 
-/// Missing site evidence cannot establish even a contradicted success.
+/// Missing site or process evidence cannot establish a contradicted success.
 #[derive(Debug, Error)]
 pub(crate) enum BrowserEvidenceError {
     #[error("{0}")]
@@ -83,11 +83,9 @@ pub(crate) fn verify_browser_processes(
             "{arm} reported a Chromium version or full Chromium renderer sandbox"
         )));
     }
-    let verdict = super::rendered::verify_lifecycle_sequence(lifecycle, &[life], expected);
-    if !verdict.ok {
-        return Err(BrowserEvidenceError::Mismatch(
-            verdict.violations.join("; "),
-        ));
+    let issues = super::rendered::lifecycle_issues(lifecycle, &[life], expected);
+    if !issues.mismatches.is_empty() {
+        return Err(BrowserEvidenceError::Mismatch(issues.mismatches.join("; ")));
     }
     if let Some(version) = spec
         .extra
@@ -103,6 +101,11 @@ pub(crate) fn verify_browser_processes(
         })?;
         crate::chrome::assert_chrome_version_matches(std::path::Path::new(arm), observed, expected)
             .map_err(BrowserEvidenceError::Mismatch)?;
+    }
+    if !issues.unavailable.is_empty() {
+        return Err(BrowserEvidenceError::Unavailable(
+            issues.unavailable.join("; "),
+        ));
     }
     Ok(())
 }

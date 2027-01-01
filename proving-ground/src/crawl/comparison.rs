@@ -207,22 +207,37 @@ pub(super) fn respond(visit: &Visit<'_>) -> Page {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use hyper::{Method, StatusCode};
+
     use super::*;
+    use crate::crawl::Request;
+    use crate::observation::{ObservationMode, Observations};
 
     #[test]
-    fn rendered_leaf_page_omits_static_marker_and_embeds_unconditional_script_marker() {
-        let leaf_html = tree_page(4144, 5, 5, &Links::Script(LINKS_SCRIPT));
-        // Static HTML must never pre-populate `data-rendered-marker` (only JS execution stamps it).
-        assert!(
-            !leaf_html.contains("data-rendered-marker="),
-            "static HTML must not contain pre-rendered marker attribute"
-        );
-        // Leaf page 5 of 5 has empty child range (first=42 > last=5), yet inline script runs unconditionally.
+    fn rendered_leaf_markup_omits_the_script_marker_viewport_and_context() {
+        let request = Request {
+            method: &Method::GET,
+            host: "rendered.localhost",
+            authority: "rendered.localhost:4000",
+            path: "/sites/5/5",
+            query: "",
+            cookies: "",
+            peer: std::net::IpAddr::from([127, 0, 0, 1]),
+            tls: None,
+        };
+        let page = respond(&Visit {
+            seed: 4144,
+            request: &request,
+            now: 0,
+            observations: &Observations::with_mode(BTreeMap::new(), ObservationMode::Full),
+        });
+        assert_eq!(page.status, StatusCode::OK);
+        let leaf_html = std::str::from_utf8(&page.body).expect("HTML");
         assert!(leaf_html.contains("data-first=\"42\" data-last=\"5\""));
-        assert!(leaf_html.contains("list.dataset.renderedMarker = \"rendered:\""));
-        assert!(leaf_html.contains("list.dataset.renderedViewport = window.innerWidth"));
+        assert!(!leaf_html.contains("data-rendered-marker="));
+        assert!(!leaf_html.contains("data-rendered-viewport="));
         assert!(!leaf_html.contains("data-rendered-context="));
-        assert!(leaf_html.contains("list.dataset.renderedContext"));
-        assert!(leaf_html.contains("localStorage.getItem("));
     }
 }

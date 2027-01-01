@@ -168,7 +168,30 @@ fn asset_of(name: Option<&str>) -> Option<Reply> {
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
+
     use super::*;
+
+    fn get(name: &str, path: &str) -> Option<Reply> {
+        let request = Request {
+            method: &Method::GET,
+            path,
+            query: "",
+            cookies: "",
+            authorization: "",
+            headers: &hyper::HeaderMap::new(),
+            body: &hyper::body::Bytes::new(),
+            peer: std::net::IpAddr::from([127, 0, 0, 1]),
+            tls: None,
+        };
+        respond(4000, name, &request)
+    }
+
+    fn served_html(path: &str) -> String {
+        let reply = get("page-load.test", path).expect("page-load host");
+        assert_eq!(reply.status, StatusCode::OK);
+        String::from_utf8(reply.body.to_vec()).expect("HTML")
+    }
 
     /// Each subresource URL of `page`: every `src` and `href`, and each
     /// font's `url(…)`.
@@ -185,21 +208,18 @@ mod tests {
         found
     }
 
-    #[test]
-    fn only_a_loaded_page_exposes_the_javascript_proof() {
-        let body = asset_of(Some("script-1.js"))
-            .expect("first-party script")
-            .body;
-        let script = std::str::from_utf8(&body).expect("JavaScript source");
-        assert!(script.contains("addEventListener('load'"));
-        assert!(script.contains("page-load-ready-"));
-        assert!(script.contains("load-proof"));
-        assert!(!page(false, 4000).contains("page-load-ready-"));
+    #[rstest]
+    #[case::plain("/plain")]
+    #[case::ads("/ads")]
+    fn served_page_omits_the_load_proof(#[case] path: &str) {
+        let html = served_html(path);
+        assert!(!html.contains("page-load-ready-"));
+        assert!(!html.contains("id=\"load-proof\""));
     }
 
     #[test]
     fn the_plain_page_loads_150_subresources_from_its_own_host() {
-        let page = page(false, 4000);
+        let page = served_html("/plain");
         let found = subresources(&page);
         assert_eq!(found.len(), 150);
         assert!(
@@ -216,7 +236,7 @@ mod tests {
 
     #[test]
     fn the_page_with_ads_moves_30_of_them_to_six_ad_hosts_on_its_port() {
-        let page = page(true, 4000);
+        let page = served_html("/ads");
         let found = subresources(&page);
         assert_eq!(found.len(), 150);
         let own = found
@@ -234,35 +254,30 @@ mod tests {
         assert!(page.contains(CONTENT));
     }
 
+    #[rstest]
+    #[case::load_script("page-load.test", "/assets/script-1.js", "application/javascript")]
+    #[case::font("page-load.test", "/assets/font-3.woff2", "font/woff2")]
+    #[case::ad_image("u.openx.net", "/ad/2.gif", "image/gif")]
+    fn subresources_answer_with_their_media_type(
+        #[case] host: &str,
+        #[case] path: &str,
+        #[case] media_type: &str,
+    ) {
+        let reply = get(host, path).expect("subresource");
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(reply.content_type, media_type);
+    }
+
     #[test]
-    fn every_subresource_answers_and_any_other_path_is_not_found() {
-        static EMPTY: hyper::body::Bytes = hyper::body::Bytes::new();
-        let get = |name: &str, path: &str| {
-            let request = Request {
-                method: &Method::GET,
-                path,
-                query: "",
-                cookies: "",
-                authorization: "",
-                headers: &hyper::HeaderMap::new(),
-                body: &EMPTY,
-                peer: std::net::IpAddr::from([127, 0, 0, 1]),
-                tls: None,
-            };
-            respond(4000, name, &request).map(|reply| (reply.status, reply.content_type))
-        };
+    fn unknown_paths_are_not_found() {
         assert_eq!(
-            get(HOST, "/assets/font-3.woff2"),
-            Some((StatusCode::OK, "font/woff2"))
+            get("page-load.test", "/other").unwrap().status,
+            StatusCode::NOT_FOUND
         );
-        assert_eq!(
-            get("u.openx.net", "/ad/2.gif"),
-            Some((StatusCode::OK, "image/gif"))
-        );
-        assert_eq!(
-            get(HOST, "/other").map(|(status, _)| status),
-            Some(StatusCode::NOT_FOUND)
-        );
-        assert_eq!(get("other.test", "/plain"), None);
+    }
+
+    #[test]
+    fn other_hosts_are_left_to_their_own_family() {
+        assert!(get("other.test", "/plain").is_none());
     }
 }

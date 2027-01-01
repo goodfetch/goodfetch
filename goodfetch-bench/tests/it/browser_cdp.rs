@@ -24,6 +24,8 @@ use goodfetch_bench::proving_ground::ProvingGroundHandle;
 use goodfetch_bench::schema::TrialMode;
 use goodfetch_bench::types::ExecutionClass;
 use goodfetch_bench::validate::{ValidateRequest, validate_competitor};
+#[cfg(target_os = "linux")]
+use goodfetch_bench::witness::rendered::BrowserLifetimeCondition;
 use goodfetch_engine::browser_cache::{BuildPlatform, Platform};
 use goodfetch_test_support::{
     BrowserCacheError, OracleSubmission, ROUTES, TestEnv, ToolStatus, browser_cache,
@@ -176,31 +178,19 @@ fn foxhound_rendered_scenario_passes_live_validate_against_proving_ground(
         "expected both cold and warm lifecycles for rendered: {:#?}",
         report.scenarios
     );
-    assert!(
-        report
+    let check_lifecycle = |lifecycle, expected_jobs: u32| {
+        let scenario = report
             .scenarios
             .iter()
-            .any(|s| s.lifecycle == LifecycleKind::Cold)
-    );
-    assert!(
-        report
-            .scenarios
-            .iter()
-            .any(|s| s.lifecycle == LifecycleKind::Warm)
-    );
-    for scenario in &report.scenarios {
+            .find(|scenario| scenario.lifecycle == lifecycle)
+            .expect("rendered lifecycle");
         assert_eq!(scenario.scenario, "rendered");
-        let expected = if scenario.lifecycle == LifecycleKind::Warm {
-            2
-        } else {
-            1
-        };
-        assert_eq!(scenario.jobs_checked, expected);
+        assert_eq!(scenario.jobs_checked, expected_jobs);
         let json = serde_json::to_value(scenario).unwrap();
         let jobs = json["jobs"]
             .as_array()
             .expect("each probe has its own evidence");
-        assert_eq!(jobs.len(), expected as usize);
+        assert_eq!(jobs.len(), expected_jobs as usize);
         for job in jobs {
             let evidence = &job["rendered_lifetime"];
             assert!(
@@ -208,21 +198,23 @@ fn foxhound_rendered_scenario_passes_live_validate_against_proving_ground(
                     .as_u64()
                     .is_some_and(|pid| pid != 0)
             );
-            assert!(evidence["browser_lifetime"].is_string());
+            assert_eq!(evidence["browser_lifetime"], "fresh_per_job");
             assert_eq!(evidence["sandbox"]["state"], "full");
-        }
-        assert!(jobs.iter().all(|job| {
-            job["expected_pages"] == 5
-                && job["traffic"]["total_requests"]
+            assert_eq!(job["expected_pages"], 5);
+            assert!(
+                job["traffic"]["total_requests"]
                     .as_u64()
                     .is_some_and(|count| count >= 5)
-        }));
+            );
+        }
         assert!(scenario.same_work_ok);
         assert!(scenario.oracle_ok);
         assert!(scenario.guarantees_ok);
         assert_eq!(scenario.surviving_children, 0);
         assert!(scenario.observed_pages >= 5);
-    }
+    };
+    check_lifecycle(LifecycleKind::Cold, 1);
+    check_lifecycle(LifecycleKind::Warm, 2);
 }
 
 fn collie_smoke_spec(
@@ -411,20 +403,101 @@ fn stage_isolated_chrome_cache(env: &TestEnv) -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
+fn assert_plain_page_loaded(jobs: &[AdapterTrialOutput; 2], seed_url: &str) {
+    for job in jobs {
+        let [item] = job.items.as_slice() else {
+            panic!("expected the loaded page");
+        };
+        assert_eq!(item.url, seed_url);
+        assert_eq!(item.status, 200);
+        assert_eq!(item.script_marker.as_deref(), Some("page-load-ready-plain"));
+        assert!(
+            item.main_text
+                .as_deref()
+                .expect("rendered text")
+                .contains("page-load-ready-plain")
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn assert_rendered_tree_loaded(jobs: &[AdapterTrialOutput; 2], seed_url: &str) {
+    use goodfetch_bench::types::SessionReuseScope;
+
+    let origin = seed_url.strip_suffix("/sites/5/1").expect("tree root");
+    let [first, second] = jobs.each_ref().map(|job| {
+        assert_eq!(
+            job.rendered_lifetime.as_ref().unwrap().session_reuse,
+            SessionReuseScope::SharedWithinJob
+        );
+        let mut pages = job
+            .items
+            .iter()
+            .map(|item| {
+                let path = item.url.strip_prefix(origin).expect("rendered site");
+                let marker = item.script_marker.as_deref().expect("DOM marker");
+                (path, marker)
+            })
+            .collect::<Vec<_>>();
+        pages.sort_unstable();
+        assert_eq!(
+            pages,
+            [
+                ("/sites/5/1", "rendered:5:1:S-0000001"),
+                ("/sites/5/2", "rendered:5:2:S-0000002"),
+                ("/sites/5/3", "rendered:5:3:S-0000003"),
+                ("/sites/5/4", "rendered:5:4:S-0000004"),
+                ("/sites/5/5", "rendered:5:5:S-0000005"),
+            ]
+        );
+        let mut contexts = job.items.iter().map(|item| {
+            item.rendered_page
+                .as_ref()
+                .unwrap()
+                .public_context_marker
+                .as_deref()
+                .expect("public storage proof")
+        });
+        let context = contexts.next().unwrap();
+        assert!(context.starts_with("public-"), "{context}");
+        assert!(contexts.all(|observed| observed == context));
+        context
+    });
+    assert_ne!(first, second);
+}
+
+#[cfg(target_os = "linux")]
 #[rstest]
-#[case::collie("collie", "browser", "page-load.test", "/plain", 1)]
-#[case::foxhound("foxhound", "rendered", "rendered.localhost", "/sites/5/1", 5)]
+#[case::collie(
+    "collie",
+    "browser",
+    |pg: &ProvingGroundHandle| pg.url("page-load.test", "/plain"),
+    1,
+    1,
+    BrowserLifetimeCondition::DriverWarmFreshEnginePerJob,
+    assert_plain_page_loaded
+)]
+#[case::foxhound(
+    "foxhound",
+    "rendered",
+    |pg: &ProvingGroundHandle| pg.url("rendered.localhost", "/sites/5/1"),
+    5,
+    3,
+    BrowserLifetimeCondition::EngineWarmFreshBrowserPerJob,
+    assert_rendered_tree_loaded
+)]
 fn live_warm_first_party_browser_lifetimes(
     #[case] arm: &str,
     #[case] scenario: &str,
-    #[case] host: &str,
-    #[case] path: &str,
+    #[case] seed_url: fn(&ProvingGroundHandle) -> String,
     #[case] expected_pages: u64,
+    #[case] concurrency: u32,
+    #[case] lifetime_condition: BrowserLifetimeCondition,
+    #[case] assert_pages: fn(&[AdapterTrialOutput; 2], &str),
 ) {
-    use goodfetch_bench::types::SandboxCondition;
-    use goodfetch_bench::witness::rendered::{
-        expected_lifetime_condition, verify_lifecycle_sequence,
-    };
+    use goodfetch_bench::adapter::{WARM_PROTOCOL_VERSION, WarmMessageOut};
+    use goodfetch_bench::types::{SandboxCondition, ViewportSize};
+    use goodfetch_bench::witness::rendered::verify_lifecycle_sequence;
     use std::process::Stdio;
 
     let env = TestEnv::new();
@@ -434,10 +507,10 @@ fn live_warm_first_party_browser_lifetimes(
     let pg = ProvingGroundHandle::start(4144, None).expect("start proving ground");
     let mut spec = AdapterTrialSpec {
         scenario: scenario.to_owned(),
-        seed_url: pg.url(host, path),
+        seed_url: seed_url(&pg),
         proving_ground_addr: pg.address().to_string(),
         expected_pages,
-        concurrency: if scenario == "rendered" { 3 } else { 1 },
+        concurrency,
         compile_axis: CompileAxis::Base,
         guarantee_axis: GuaranteeAxis::Matched,
         profile_name: "base-matched".to_owned(),
@@ -465,76 +538,52 @@ fn live_warm_first_party_browser_lifetimes(
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success());
     let stdout = std::str::from_utf8(&output.stdout).unwrap();
-    let mut previous_context = None;
-    let jobs = stdout
+    let mut replies = stdout
         .lines()
-        .skip(1)
-        .map(|line| {
-            let done = serde_json::from_str::<serde_json::Value>(line).unwrap();
-            let result =
-                serde_json::from_value::<AdapterTrialOutput>(done["result"].clone()).unwrap();
-            assert!(result.ok, "{arm}: {:?}", result.error);
-            assert!(result.browser_launched);
-            assert_eq!(result.pages_fetched, expected_pages);
-            assert!(result.delivery_timing.unwrap().first_result_ms.is_some());
-            assert!(result.items.iter().all(|item| item.script_marker.is_some()));
-            for item in &result.items {
-                let page = item.rendered_page.as_ref().expect("observed page identity");
-                assert_eq!(page.account.as_deref(), Some("public"));
-                assert_eq!(
-                    page.viewport,
-                    Some(goodfetch_bench::witness::rendered::DEFAULT_RENDERED_VIEWPORT)
-                );
-                assert_eq!(page.sandbox, Some(SandboxCondition::Disabled));
-                if scenario == "browser" {
-                    assert_eq!(item.script_marker.as_deref(), Some("page-load-ready-plain"));
-                    assert!(
-                        item.main_text
-                            .as_ref()
-                            .unwrap()
-                            .contains("page-load-ready-plain")
-                    );
-                    assert_eq!(item.url, spec.seed_url);
-                    assert_eq!(item.status, 200);
-                }
-            }
-            let lifetime = result.rendered_lifetime.expect("measured browser lifetime");
-            if scenario == "rendered" {
-                assert_eq!(
-                    lifetime.session_reuse,
-                    goodfetch_bench::types::SessionReuseScope::SharedWithinJob
-                );
-                let context = result.items[0]
-                    .rendered_page
-                    .as_ref()
-                    .unwrap()
-                    .public_context_marker
-                    .as_deref()
-                    .expect("public storage proof");
-                assert!(context.starts_with("public-"), "{context}");
-                assert!(result.items.iter().all(|item| {
-                    item.rendered_page
-                        .as_ref()
-                        .unwrap()
-                        .public_context_marker
-                        .as_deref()
-                        == Some(context)
-                }));
-                assert_ne!(previous_context.as_deref(), Some(context));
-                previous_context = Some(context.to_owned());
-            }
-            assert_eq!(lifetime.sandbox, SandboxCondition::Disabled);
-            assert!(lifetime.chrome_version.is_some());
-            lifetime
+        .map(|line| serde_json::from_str::<WarmMessageOut>(line).unwrap());
+    assert!(matches!(
+        replies.next(),
+        Some(WarmMessageOut::Ready {
+            protocol: WARM_PROTOCOL_VERSION,
+            ..
         })
-        .collect::<Vec<_>>();
-    assert_eq!(jobs.len(), 2);
-    let warm = LifecycleKind::Warm;
-    let verdict = verify_lifecycle_sequence(
-        warm,
-        &[&jobs[0], &jobs[1]],
-        expected_lifetime_condition(arm, warm),
-    );
+    ));
+    let jobs = ["one", "two"].map(|expected_id| {
+        let WarmMessageOut::Done { id, result } = replies.next().expect("warm job") else {
+            panic!("expected a completed job");
+        };
+        assert_eq!(id, expected_id);
+        assert!(result.ok, "{arm}: {:?}", result.error);
+        assert!(result.browser_launched);
+        assert_eq!(result.pages_fetched, expected_pages);
+        let timing = result.delivery_timing.as_ref().expect("delivery timing");
+        assert!(timing.first_result_ms.is_some());
+        for item in &result.items {
+            let page = item.rendered_page.as_ref().expect("observed page identity");
+            assert_eq!(page.account.as_deref(), Some("public"));
+            assert_eq!(
+                page.viewport,
+                Some(ViewportSize {
+                    width: 1280,
+                    height: 720
+                })
+            );
+            assert_eq!(page.sandbox, Some(SandboxCondition::Disabled));
+        }
+        *result
+    });
+    assert!(replies.next().is_none());
+    assert_pages(&jobs, &spec.seed_url);
+    let lifetimes = jobs.each_ref().map(|job| {
+        let lifetime = job
+            .rendered_lifetime
+            .as_ref()
+            .expect("measured browser lifetime");
+        assert_eq!(lifetime.sandbox, SandboxCondition::Disabled);
+        assert!(lifetime.chrome_version.is_some());
+        lifetime
+    });
+    let verdict = verify_lifecycle_sequence(LifecycleKind::Warm, &lifetimes, lifetime_condition);
     assert!(verdict.ok, "{:?}", verdict.violations);
 }
 

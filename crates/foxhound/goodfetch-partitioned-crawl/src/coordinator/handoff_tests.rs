@@ -39,6 +39,7 @@ use goodfetch_protocol::foxhound::crawl::{CRAWL_START, CrawlStartParams, Seed};
 use goodfetch_protocol::group::{LeadEpoch, MemberRoute, PlacementRequest};
 use goodfetch_protocol::home::RUN_FILE;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
+use goodfetch_protocol::page::request::SecretHeader;
 use goodfetch_protocol::run::{RUN_PROGRESS_READ, RunId};
 use goodfetch_sink::Sinks;
 use goodfetch_test_support::TestEnv;
@@ -2511,6 +2512,53 @@ async fn older_peer_with_lost_phase2_start_reply_is_aborted_on_fresh_rollback() 
     );
 }
 
+fn partition_run_file(engine: &Engine, dependencies: &Dependencies, run_id: &RunId) -> PathBuf {
+    dependencies
+        .run_state_location
+        .folder(&dependencies.home, &engine.identity().product_version)
+        .join(run_id.as_str())
+        .join(RUN_FILE)
+}
+
+async fn start_prepared_partition(
+    dialer: transport::InMemoryDialer,
+    prepare: &dyn PeerExtensionHandler,
+    prepared: &PreparedPartition,
+    settings: Value,
+) -> (
+    transport::ConnectionWriter,
+    tokio::io::Lines<BufReader<transport::ConnectionReader>>,
+) {
+    let (mut writer, mut lines) = connect_and_hello(dialer).await;
+    prepare
+        .handle(
+            super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
+            serde_json::to_value(prepared).unwrap(),
+        )
+        .await
+        .unwrap();
+    let start = send_rpc(
+        &mut writer,
+        &mut lines,
+        "2",
+        "crawl.start",
+        json!({
+            "run_id": prepared.run_id,
+            "detached": true,
+            "seeds": prepared.initial_seeds,
+            "extraction": { "formats": { "text": true } },
+            "settings": settings,
+        }),
+    )
+    .await;
+    assert_eq!(
+        start["result"]["run_id"],
+        prepared.run_id.as_str(),
+        "{start}"
+    );
+    (writer, lines)
+}
+
 async fn with_live_partition<F, Fut>(spec: LivePartitionSpec, peer: Arc<dyn GroupPeer>, body: F)
 where
     F: FnOnce(PartitionSession) -> Fut,
@@ -2537,16 +2585,9 @@ where
     let (engine, dependencies, extensions) =
         build_test_engine(&env, &runtime, Arc::clone(&peer), spec.seed);
     let (network, dialer) = transport::in_memory();
-    let run_file = env
-        .home()
-        .join("0.1")
-        .join("runs")
-        .join(spec.run_id.as_str())
-        .join(RUN_FILE);
+    let run_file = partition_run_file(&engine, &dependencies, &spec.run_id);
 
     let driver = async move {
-        let (mut writer, mut lines) = connect_and_hello(dialer).await;
-
         let map = PartitionMap::new(
             spec.map_epoch,
             vec![PartitionSlot {
@@ -2564,42 +2605,22 @@ where
             initial_seeds: vec![seed(spec.initial_seed_url)],
             initial_held_domains: spec.initial_held_domains,
         };
-        let prepare_handler = extensions
-            .get(super::PEER_PREPARE_MEMBER)
-            .cloned()
-            .expect("prepare_member registered");
-        let _ = prepare_handler
-            .handle(
-                super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
-                serde_json::to_value(prepared).unwrap(),
-            )
-            .await
-            .unwrap();
-
-        let start = send_rpc(
-            &mut writer,
-            &mut lines,
-            "2",
-            "crawl.start",
+        let (writer, lines) = start_prepared_partition(
+            dialer,
+            extensions[super::PEER_PREPARE_MEMBER].as_ref(),
+            &prepared,
             json!({
-                "run_id": spec.run_id.as_str(),
-                "detached": true,
-                "seeds": [{ "url": spec.initial_seed_url, "label": "page" }],
-                "extraction": { "formats": { "text": true } },
-                "settings": {
-                    "crawl": { "scope": { "strategy": "all" } },
-                    "network": {
-                        "resolve": goodfetch_memory_site::resolve(["stay.test", "moving.test"])
-                    },
-                    "politeness": {
-                        "sharing": "run",
-                        "domain": { "concurrency": 1, "delay": 0 }
-                    }
+                "crawl": { "scope": { "strategy": "all" } },
+                "network": {
+                    "resolve": goodfetch_memory_site::resolve(["stay.test", "moving.test"])
+                },
+                "politeness": {
+                    "sharing": "run",
+                    "domain": { "concurrency": 1, "delay": 0 }
                 }
             }),
         )
         .await;
-        assert!(start.get("result").is_some(), "crawl.start failed: {start}");
 
         body(PartitionSession {
             runtime,
@@ -13622,6 +13643,55 @@ async fn cancelled_and_dropped_opening_clean_unmodified_initial_held_fences() {
     .await;
 }
 
+async fn stopped_partition(
+    mut writer: transport::ConnectionWriter,
+    mut lines: tokio::io::Lines<BufReader<transport::ConnectionReader>>,
+    run_id: &RunId,
+    file: &Path,
+) -> Connection {
+    let report = send_rpc(
+        &mut writer,
+        &mut lines,
+        "3",
+        "run.abort",
+        json!({ "run_id": run_id }),
+    )
+    .await;
+    assert_eq!(report["result"]["lifecycle"], "stopped", "{report}");
+    Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap()
+}
+
+fn link_with_headers(url: &str, header: (&str, &str)) -> TransferredCrawlRequest {
+    TransferredCrawlRequest {
+        headers: BTreeMap::from([(header.0.to_owned(), header.1.to_owned())]),
+        secret_headers: BTreeMap::from([(
+            "Authorization".to_owned(),
+            SecretHeader::Value {
+                placeholder: "api_token".to_owned(),
+                prefix: Some("Bearer ".to_owned()),
+            },
+        )]),
+        ..forwarded_link(url, 1)
+    }
+}
+
+fn assert_stored_headers(
+    request: &TransferredCrawlRequest,
+    headers: &str,
+    secret_headers: &str,
+    resolved: &str,
+) {
+    assert_eq!(
+        serde_json::from_str::<BTreeMap<String, String>>(headers).unwrap(),
+        request.headers
+    );
+    assert!(!secret_headers.contains(resolved));
+    assert_eq!(
+        serde_json::from_str::<BTreeMap<String, SecretHeader>>(secret_headers).unwrap(),
+        request.secret_headers
+    );
+}
+
 /// Regression for #5203: `ForwardLinksHandler` must preserve `headers`,
 /// `secret_headers` (placeholder only), declared `key`, `depth`, and `is_seed`
 /// end-to-end across local admission and stale-epoch rerouting, enforcing
@@ -13636,7 +13706,7 @@ async fn forward_links_preserves_headers_secret_headers_key_depth_scope_and_rero
     use crate::forwarding::{
         ForwardEnvelope, ForwardLinksRequest, ForwardLinksResponse, PEER_FORWARD_LINKS,
     };
-    use goodfetch_protocol::page::request::SecretHeader;
+    const FORWARD_TOKEN: &str = "super-secret-5203";
 
     let env = TestEnv::new();
     let crawl_id = RunId::parse("fwd-whole-5203").unwrap();
@@ -13670,17 +13740,11 @@ async fn forward_links_preserves_headers_secret_headers_key_depth_scope_and_rero
         build_test_engine(&env, &runtime, Arc::clone(&peer), 5203);
     dependencies
         .environment
-        .insert("TEST_API_TOKEN".into(), "super-secret-5203".into());
+        .insert("TEST_API_TOKEN".into(), FORWARD_TOKEN.into());
     let (network, dialer) = transport::in_memory();
-    let run_file = env
-        .home()
-        .join("0.1")
-        .join("runs")
-        .join(run_id.as_str())
-        .join(RUN_FILE);
+    let run_file = partition_run_file(&engine, &dependencies, &run_id);
 
     let driver = async move {
-        let (mut writer, mut lines) = connect_and_hello(dialer).await;
         let mut map = PartitionMap::new(
             2,
             vec![
@@ -13710,50 +13774,35 @@ async fn forward_links_preserves_headers_secret_headers_key_depth_scope_and_rero
             initial_seeds: vec![seed("https://stay.test/seed")],
             initial_held_domains: vec!["keepalive.test".to_owned()],
         };
-        extensions[super::PEER_PREPARE_MEMBER]
-            .handle(
-                super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
-                serde_json::to_value(prepared).unwrap(),
-            )
-            .await
-            .unwrap();
-        let start = send_rpc(
-            &mut writer,
-            &mut lines,
-            "2",
-            "crawl.start",
+        let (writer, lines) = start_prepared_partition(
+            dialer,
+            extensions[super::PEER_PREPARE_MEMBER].as_ref(),
+            &prepared,
             json!({
-                "run_id": run_id.as_str(),
-                "detached": true,
-                "seeds": [{ "url": "https://stay.test/seed", "label": "page" }],
-                "extraction": { "formats": { "text": true } },
-                "settings": {
-                    "crawl": { "max_depth": 1 },
-                    "secrets": {
-                        "placeholders": {
-                            "api_token": {
-                                "reference": "env:TEST_API_TOKEN",
-                                "domains": ["stay.test", "added.test"]
-                            }
+                "crawl": { "max_depth": 1 },
+                "secrets": {
+                    "placeholders": {
+                        "api_token": {
+                            "reference": "env:TEST_API_TOKEN",
+                            "domains": ["stay.test", "added.test"]
                         }
-                    },
-                    "network": {
-                        "resolve": goodfetch_memory_site::resolve([
-                            "stay.test",
-                            "added.test",
-                            "evil.test",
-                            "moved.test"
-                        ])
-                    },
-                    "politeness": {
-                        "sharing": "run",
-                        "domain": { "concurrency": 1, "delay": 0 }
                     }
+                },
+                "network": {
+                    "resolve": goodfetch_memory_site::resolve([
+                        "stay.test",
+                        "added.test",
+                        "evil.test",
+                        "moved.test"
+                    ])
+                },
+                "politeness": {
+                    "sharing": "run",
+                    "domain": { "concurrency": 1, "delay": 0 }
                 }
             }),
         )
         .await;
-        assert!(start.get("result").is_some(), "crawl.start failed: {start}");
         extensions[super::PEER_REGISTER]
             .handle(
                 super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
@@ -13781,17 +13830,8 @@ async fn forward_links_preserves_headers_secret_headers_key_depth_scope_and_rero
             .await
             .unwrap();
 
-        let headers = BTreeMap::from([("x-trace".to_owned(), "trace-5203".to_owned())]);
-        let secret_headers = BTreeMap::from([(
-            "Authorization".to_owned(),
-            SecretHeader::Value {
-                placeholder: "api_token".to_owned(),
-                prefix: Some("Bearer ".to_owned()),
-            },
-        )]);
-        let mut rich_item = forwarded_link("https://stay.test/item-1", 1);
-        rich_item.headers.clone_from(&headers);
-        rich_item.secret_headers.clone_from(&secret_headers);
+        let mut rich_item =
+            link_with_headers("https://stay.test/item-1", ("x-trace", "trace-5203"));
         rich_item.key = Some("decl-k-5203".to_owned());
 
         let mut dup_by_key = forwarded_link("https://stay.test/item-2-dup", 1);
@@ -13815,7 +13855,7 @@ async fn forward_links_preserves_headers_secret_headers_key_depth_scope_and_rero
                     domain_key: "stay.test".to_owned(),
                 },
                 ForwardEnvelope {
-                    request: rich_item,
+                    request: rich_item.clone(),
                     domain_key: "stay.test".to_owned(),
                 },
                 ForwardEnvelope {
@@ -13848,8 +13888,10 @@ async fn forward_links_preserves_headers_secret_headers_key_depth_scope_and_rero
 
         // Stale epoch-1 request for `moved.test` must reroute whole to worker-b under epoch 2.
         let mut moved_req = forwarded_link("https://moved.test/reroute-1", 1);
-        moved_req.headers.clone_from(&headers);
-        moved_req.secret_headers.clone_from(&secret_headers);
+        moved_req.headers.clone_from(&rich_item.headers);
+        moved_req
+            .secret_headers
+            .clone_from(&rich_item.secret_headers);
         moved_req.key = Some("moved-key-5203".to_owned());
         let stale_batch = ForwardLinksRequest {
             partitioned_crawl_id: crawl_id.clone(),
@@ -13886,16 +13928,7 @@ async fn forward_links_preserves_headers_secret_headers_key_depth_scope_and_rero
         assert_eq!(captured[0].links.len(), 1);
         assert_eq!(captured[0].links[0].request, moved_req);
 
-        // Wait for local admitted URLs to finish, then inspect SQLite state.
-        let _ = send_rpc(
-            &mut writer,
-            &mut lines,
-            "3",
-            "run.abort",
-            json!({ "run_id": run_id.as_str() }),
-        )
-        .await;
-        let conn = Connection::open(&run_file).unwrap();
+        let conn = stopped_partition(writer, lines, &run_id, &run_file).await;
         let rows: BTreeMap<String, (u32, Option<String>, Option<String>)> = conn
             .prepare("SELECT url, depth, headers, secret_headers FROM work_items")
             .unwrap()
@@ -13908,15 +13941,11 @@ async fn forward_links_preserves_headers_secret_headers_key_depth_scope_and_rero
         assert!(!rows.contains_key("https://stay.test/item-2-dup"));
         let (depth, hdr_json, sec_json) = rows.get("https://stay.test/item-1").unwrap();
         assert_eq!(*depth, 1);
-        assert_eq!(
-            serde_json::from_str::<BTreeMap<String, String>>(hdr_json.as_deref().unwrap()).unwrap(),
-            headers
-        );
-        let sec_raw = sec_json.as_deref().unwrap();
-        assert!(!sec_raw.contains("super-secret-5203"));
-        assert_eq!(
-            serde_json::from_str::<BTreeMap<String, SecretHeader>>(sec_raw).unwrap(),
-            secret_headers
+        assert_stored_headers(
+            &rich_item,
+            hdr_json.as_deref().unwrap(),
+            sec_json.as_deref().unwrap(),
+            FORWARD_TOKEN,
         );
         assert_eq!(rows.get("https://added.test/seed").unwrap().0, 0);
         assert_eq!(rows.get("https://added.test/child").unwrap().0, 1);
@@ -13949,40 +13978,29 @@ async fn forward_links_preserves_headers_secret_headers_key_depth_scope_and_rero
     reason = "end-to-end #5203 handoff test checks retry budget exhaustion, header/secret_header persistence, and post-handoff non-seed Scope admission"
 )]
 async fn domain_handoff_preserves_headers_secret_headers_retry_budget_and_scope_seeds() {
-    use goodfetch_protocol::page::request::SecretHeader;
+    const HANDOFF_TOKEN: &str = "handoff-secret-5203";
 
     let env = TestEnv::new();
     let crawl_id = RunId::parse("handoff-whole-5203").unwrap();
     let target_run_id = RunId::parse("handoff-whole-5203-p0").unwrap();
-    let retry_fetches = Arc::new(Mutex::new(0_usize));
-    let retry_fetches_site = Arc::clone(&retry_fetches);
-    let retry_fetch_notify = Arc::new(tokio::sync::Notify::new());
-    let retry_fetch_notify_site = Arc::clone(&retry_fetch_notify);
+    let (observed, mut retry_fetches) = watch::channel(0_u32);
     let site = MemorySite::new(move |url: &Url| {
         if url.as_str() == "https://moving.test/retry-me" {
-            *retry_fetches_site.lock() += 1;
-            retry_fetch_notify_site.notify_waiters();
+            observed.send_modify(|count| *count += 1);
             return Page::new(500, "text/plain", "boom");
         }
         Page::html("<html><body>ok</body></html>")
     });
     let runtime = CrawlRuntime::new(site.tiers(), Sinks::new());
     let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::ok("lead"));
-    let (engine, mut dependencies, extensions) =
-        build_test_engine(&env, &runtime, Arc::clone(&peer), 5204);
+    let (engine, mut dependencies, extensions) = build_test_engine(&env, &runtime, peer, 5204);
     dependencies
         .environment
-        .insert("TEST_API_TOKEN".into(), "handoff-secret-5203".into());
+        .insert("TEST_API_TOKEN".into(), HANDOFF_TOKEN.into());
     let (network, dialer) = transport::in_memory();
-    let run_file = env
-        .home()
-        .join("0.1")
-        .join("runs")
-        .join(target_run_id.as_str())
-        .join(RUN_FILE);
+    let run_file = partition_run_file(&engine, &dependencies, &target_run_id);
 
     let driver = async move {
-        let (mut writer, mut lines) = connect_and_hello(dialer).await;
         let map = PartitionMap::new(
             1,
             vec![PartitionSlot {
@@ -14000,61 +14018,37 @@ async fn domain_handoff_preserves_headers_secret_headers_retry_budget_and_scope_
             initial_seeds: vec![seed("https://stay.test/seed")],
             initial_held_domains: vec!["moving.test".to_owned(), "keepalive.test".to_owned()],
         };
-        extensions[super::PEER_PREPARE_MEMBER]
-            .handle(
-                super::test_support::test_ext_ctx("lead".to_owned(), LeadEpoch::new(1)),
-                serde_json::to_value(prepared).unwrap(),
-            )
-            .await
-            .unwrap();
-        let start = send_rpc(
-            &mut writer,
-            &mut lines,
-            "2",
-            "crawl.start",
+        let (writer, lines) = start_prepared_partition(
+            dialer,
+            extensions[super::PEER_PREPARE_MEMBER].as_ref(),
+            &prepared,
             json!({
-                "run_id": target_run_id.as_str(),
-                "detached": true,
-                "seeds": [{ "url": "https://stay.test/seed", "label": "page" }],
-                "extraction": { "formats": { "text": true } },
-                "settings": {
-                    "crawl": { "retry": { "max": 2 } },
-                    "secrets": {
-                        "placeholders": {
-                            "api_token": {
-                                "reference": "env:TEST_API_TOKEN",
-                                "domains": ["moving.test"]
-                            }
+                "crawl": { "retry": { "max": 2 } },
+                "secrets": {
+                    "placeholders": {
+                        "api_token": {
+                            "reference": "env:TEST_API_TOKEN",
+                            "domains": ["moving.test"]
                         }
-                    },
-                    "network": {
-                        "resolve": goodfetch_memory_site::resolve([
-                            "stay.test",
-                            "moving.test",
-                            "stranger.test"
-                        ])
-                    },
-                    "politeness": {
-                        "sharing": "run",
-                        "domain": { "concurrency": 1, "delay": 0 }
                     }
+                },
+                "network": {
+                    "resolve": goodfetch_memory_site::resolve([
+                        "stay.test",
+                        "moving.test",
+                        "stranger.test"
+                    ])
+                },
+                "politeness": {
+                    "sharing": "run",
+                    "domain": { "concurrency": 1, "delay": 0 }
                 }
             }),
         )
         .await;
-        assert!(start.get("result").is_some(), "crawl.start failed: {start}");
 
-        let headers = BTreeMap::from([("x-handoff".to_owned(), "kept-5203".to_owned())]);
-        let secret_headers = BTreeMap::from([(
-            "Authorization".to_owned(),
-            SecretHeader::Value {
-                placeholder: "api_token".to_owned(),
-                prefix: Some("Bearer ".to_owned()),
-            },
-        )]);
-        let mut pending_req = forwarded_link("https://moving.test/retry-me", 1);
-        pending_req.headers.clone_from(&headers);
-        pending_req.secret_headers.clone_from(&secret_headers);
+        let mut pending_req =
+            link_with_headers("https://moving.test/retry-me", ("x-handoff", "kept-5203"));
         pending_req.attempts = 2;
         pending_req.retried_from = 0;
 
@@ -14072,7 +14066,7 @@ async fn domain_handoff_preserves_headers_secret_headers_retry_budget_and_scope_
                     sender_run_epoch: 1,
                     snapshot: DomainHandoffSnapshot {
                         domain_key: "moving.test".to_owned(),
-                        pending: vec![pending_req],
+                        pending: vec![pending_req.clone()],
                         seen_fingerprints: Vec::new(),
                         domain_state: BTreeMap::new(),
                         useful_identities: Vec::new(),
@@ -14111,27 +14105,21 @@ async fn domain_handoff_preserves_headers_secret_headers_retry_budget_and_scope_
             .await
             .unwrap();
 
-        // Wait for the handed-off item to be fetched and settle as `failed`
-        // without wall-clock sleeps (notify on fetch, then flush & check).
         tokio::time::timeout(Duration::from_secs(5), async {
+            retry_fetches.changed().await.unwrap();
+            let conn =
+                Connection::open_with_flags(&run_file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .unwrap();
             loop {
-                let notified = retry_fetch_notify.notified();
-                if *retry_fetches.lock() > 0 {
-                    break;
-                }
-                notified.await;
-            }
-            loop {
-                let _ = runtime.flush_run_state(&target_run_id).await;
-                let status: Option<String> = Connection::open(&run_file).ok().and_then(|c| {
-                    c.query_row(
-                        "SELECT status FROM work_items WHERE url = 'https://moving.test/retry-me'",
-                        [],
+                runtime.flush_run_state(&target_run_id).await.unwrap();
+                let status: String = conn
+                    .query_row(
+                        "SELECT status FROM work_items WHERE url = ?1",
+                        [&pending_req.url],
                         |r| r.get(0),
                     )
-                    .ok()
-                });
-                if status.as_deref() == Some("failed") {
+                    .unwrap();
+                if status == "failed" {
                     break;
                 }
                 tokio::task::yield_now().await;
@@ -14140,59 +14128,31 @@ async fn domain_handoff_preserves_headers_secret_headers_retry_budget_and_scope_
         .await
         .expect("handed-off item must settle as failed within 5s");
         assert_eq!(
-            *retry_fetches.lock(),
+            *retry_fetches.borrow(),
             1,
-            "handed-off attempts=2 with crawl.retry.max=2 must execute only 1 final attempt, not 3 fresh retries"
+            "attempts=2 with crawl.retry.max=2 allows just one final attempt"
         );
 
-        // Post-handoff non-seed links on moving.test are in scope; stranger.test is out of scope.
-        let moving_admitted = runtime
-            .admit_forwarded(
-                &target_run_id,
-                vec![forwarded_link("https://moving.test/child", 1)],
-            )
-            .await
-            .unwrap();
-        assert_eq!(moving_admitted, 1);
-        let _ = runtime
-            .admit_forwarded(
-                &target_run_id,
-                vec![forwarded_link("https://stranger.test/off", 1)],
-            )
-            .await
-            .unwrap();
+        let child = "https://moving.test/child";
+        let stranger = "https://stranger.test/off";
+        for url in [child, stranger] {
+            let forwarded = runtime
+                .admit_forwarded(&target_run_id, vec![forwarded_link(url, 1)])
+                .await
+                .unwrap();
+            assert_eq!(forwarded, 1, "{url} must reach Run-state admission");
+        }
 
-        let _ = send_rpc(
-            &mut writer,
-            &mut lines,
-            "3",
-            "run.abort",
-            json!({ "run_id": target_run_id.as_str() }),
-        )
-        .await;
-        let conn = Connection::open(&run_file).unwrap();
-        let child_present: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM work_items WHERE url = 'https://moving.test/child'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(
-            child_present, 1,
-            "handed-off scope_seeds must admit non-seed child on moving.test"
-        );
-        let stranger_present: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM work_items WHERE url = 'https://stranger.test/off'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(
-            stranger_present, 0,
-            "off-site non-seed link stranger.test/off must be refused as out_of_scope"
-        );
+        let conn = stopped_partition(writer, lines, &target_run_id, &run_file).await;
+        let stored: Vec<String> = conn
+            .prepare("SELECT url FROM work_items WHERE url IN (?1, ?2)")
+            .unwrap()
+            .query_map([child, stranger], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(stored, [child], "only the handed-off domain is in Scope");
+
         let (status, attempts, hdr_json, sec_json): (String, u32, Option<String>, Option<String>) =
             conn.query_row(
                 "SELECT status, attempts, headers, secret_headers FROM work_items WHERE url = 'https://moving.test/retry-me'",
@@ -14202,15 +14162,11 @@ async fn domain_handoff_preserves_headers_secret_headers_retry_budget_and_scope_
             .unwrap();
         assert_eq!(status, "failed");
         assert_eq!(attempts, 3);
-        assert_eq!(
-            serde_json::from_str::<BTreeMap<String, String>>(hdr_json.as_deref().unwrap()).unwrap(),
-            headers
-        );
-        let sec_raw = sec_json.as_deref().unwrap();
-        assert!(!sec_raw.contains("handoff-secret-5203"));
-        assert_eq!(
-            serde_json::from_str::<BTreeMap<String, SecretHeader>>(sec_raw).unwrap(),
-            secret_headers
+        assert_stored_headers(
+            &pending_req,
+            hdr_json.as_deref().unwrap(),
+            sec_json.as_deref().unwrap(),
+            HANDOFF_TOKEN,
         );
     };
 

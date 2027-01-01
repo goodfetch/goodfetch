@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use super::{LoadedCompetitor, MicroError};
-use crate::publish::{
+use crate::publication_inputs::{
     GitInspector, SystemGitInspector, competitor_config_digest_at_commit,
     compute_competitor_config_digest, normalize_git_rel_path,
 };

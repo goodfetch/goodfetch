@@ -18,7 +18,6 @@ mod builds;
 mod conclusions;
 mod evidence;
 mod four_level;
-mod git;
 mod lockfile;
 mod nutrition;
 mod pareto;
@@ -30,14 +29,15 @@ mod selection;
 mod types;
 mod validation;
 
+pub use crate::publication_inputs::{
+    GitInspector, SystemGitInspector, compute_competitor_config_digest,
+    compute_config_digest_from_parts, normalize_git_rel_path,
+};
 pub use assets::redact_trace_content;
 pub use four_level::{
     AxisSymmetry, BenchmarkMappingLevel, FOUR_LEVEL_SCHEMA_VERSION, FourLevelBenchmarkView,
     Level2CapabilityView, Level3EndToEndView, Level3JobAxisSummary, classify_cell_level,
 };
-pub use git::{GitInspector, SystemGitInspector, normalize_git_rel_path};
-pub(crate) use lockfile::competitor_config_digest_at_commit;
-pub use lockfile::{compute_competitor_config_digest, compute_config_digest_from_parts};
 pub use nutrition::{
     ACM_REPRODUCIBILITY_BUNDLE_SCHEMA_VERSION, AcmBuildInfo, AcmCalibrationProof, AcmExactCommands,
     AcmRawTrialData, AcmReproducibilityBundle, AcmReproducibilitySummary, AcmReviewWindowRecord,

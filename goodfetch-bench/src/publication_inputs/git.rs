@@ -1,5 +1,4 @@
-//! Git repository inspection seam and repository-relative Git path
-//! normalization for benchmark publication (ADRs 0025, 0032).
+//! Local Git inspection for benchmark measurement and publication (ADRs 0025, 0032).
 
 use std::path::Path;
 use std::process::Command as ProcessCommand;
@@ -105,6 +104,10 @@ impl SystemGitInspector {
         Ok(true)
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the synchronous benchmark CLI inspects local Git commits outside measured intervals"
+    )]
     fn run_git(repo_root: &Path, args: &[&str]) -> Result<std::process::Output, PublishError> {
         ProcessCommand::new("git")
             .current_dir(repo_root)

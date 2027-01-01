@@ -4019,11 +4019,14 @@ mod peak_memory_cost_and_pacing {
     use goodfetch_bench::stats::{
         PairedStatsConfig, PrimaryMetric, StandingVerdict, compare_paired_blocks,
     };
-    use goodfetch_bench::trial_schema::{InvalidationState, Layer3TrialRecord};
+    use goodfetch_bench::trial_schema::{
+        InvalidationState, Layer3TrialRecord, RedoInvalidationReason, apply_interleaved_redo,
+        parse_ndjson, serialize_ndjson,
+    };
     use goodfetch_bench::types::{CpuUsage, MemorySample, Metric, MissingReason, ProcessTreeUsage};
     use goodfetch_bench::views::{
-        ComputeRateCard, CostValue, OriginDispatchTimestamp, OriginPacingPolicy, build_views,
-        evaluate_fixed_rate_work,
+        ComputeRateCard, CostValue, FixedRateWorkSummary, OriginDispatchTimestamp,
+        OriginPacingPolicy, build_views, evaluate_fixed_rate_work,
     };
 
     use crate::common::TrialBuilder;
@@ -4746,6 +4749,29 @@ mod peak_memory_cost_and_pacing {
         let summary =
             evaluate_fixed_rate_work(&policies, &dispatches, &[work, failed], &known_rate_card());
 
+        assert_only_dispatch_observations(&summary);
+    }
+
+    #[rstest::rstest]
+    #[case::foreign_retry(0, Some("retryable 429".into()))]
+    #[case::foreign_delivery(4, None)]
+    fn fixed_rate_blocks_from_different_runs_leave_only_dispatch_observations(
+        #[case] results: u64,
+        #[case] failure: Option<String>,
+    ) {
+        let (policies, dispatches) = two_site_pacing_fixture();
+        let (work, mut foreign) = fixed_rate_trial_pair();
+        foreign.key.run_id = "another run".into();
+        foreign.verified_results = results;
+        foreign.failed_reason = failure;
+        let trials = parse_ndjson(&serialize_ndjson(&[work, foreign]).unwrap()).unwrap();
+
+        let summary = evaluate_fixed_rate_work(&policies, &dispatches, &trials, &known_rate_card());
+
+        assert_only_dispatch_observations(&summary);
+    }
+
+    fn assert_only_dispatch_observations(summary: &FixedRateWorkSummary) {
         assert!(matches!(
             summary.invalidation,
             InvalidationState::InvalidatedOracle { .. }
@@ -4755,14 +4781,111 @@ mod peak_memory_cost_and_pacing {
         assert_eq!(summary.achieved_verified_rate_per_sec, None);
         assert_eq!(summary.total_cpu_seconds.copied_value(), None);
         assert_eq!(summary.total_ram_gb_seconds.copied_value(), None);
+        assert_eq!(summary.cpu_seconds_per_1k_verified, None);
+        assert_eq!(summary.ram_gb_seconds_per_1k_verified, None);
+        assert_eq!(summary.compute_usd_per_1k_verified, CostValue::unknown());
+        assert_eq!(
+            summary.external_service_usd_per_1k_verified,
+            CostValue::unknown()
+        );
         assert_eq!(
             summary.dedicated_host_usd_per_1k_verified,
             CostValue::unknown()
         );
+        let alpha = &summary.per_origin["alpha.proving-ground.test"];
+        assert_eq!(alpha.verified_results, 2);
+        assert_eq!(alpha.achieved_rate_per_sec, None);
+        let beta = &summary.per_origin["beta.proving-ground.test"];
+        assert_eq!(beta.pacing_violations, 1);
+        assert_eq!(beta.verified_results, 2);
+        assert_eq!(beta.achieved_rate_per_sec, None);
+    }
+
+    fn interleaved_replacement() -> Vec<Layer3TrialRecord> {
+        let (work, retry) = fixed_rate_trial_pair();
+        let peer = cost_trial("polite", "spider", 1, "retry", 0, (0.5, 1.0, 250.0));
+        let mut replacements = [retry.clone(), peer.clone()];
+        for row in &mut replacements {
+            row.key.run_id = "replacement".into();
+            row.key.attempt_id.push_str("-redo");
+        }
+        apply_interleaved_redo(
+            &[work, retry, peer],
+            &replacements,
+            "2026-12-20T08:00:00Z",
+            19,
+            Some(RedoInvalidationReason::HostInvalidated),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn fixed_rate_replacement_keeps_its_original_source_and_charges_only_active_work() {
+        let (policies, dispatches) = two_site_pacing_fixture();
+        let trials = parse_ndjson(&serialize_ndjson(&interleaved_replacement()).unwrap()).unwrap();
+
+        let summary = evaluate_fixed_rate_work(&policies, &dispatches, &trials, &known_rate_card());
+
+        assert_eq!(summary.invalidation, InvalidationState::Valid);
+        assert_eq!(summary.verified_results, 4);
+        assert_eq!(summary.achieved_verified_rate_per_sec, Some(8.0));
+        assert_eq!(summary.total_cpu_seconds.copied_value(), Some(4.5));
+        assert_eq!(summary.total_ram_gb_seconds.copied_value(), Some(9.0));
+        assert_eq!(summary.compute_usd_per_1k_verified.as_usd(), Some(22.5));
         assert_eq!(
-            summary.per_origin["beta.proving-ground.test"].pacing_violations,
-            1
+            summary.dedicated_host_usd_per_1k_verified.as_usd(),
+            Some(0.4375)
         );
+    }
+
+    #[rstest::rstest]
+    #[case::active_only(|rows: &mut Vec<Layer3TrialRecord>| rows.retain(Layer3TrialRecord::is_active))]
+    #[case::single_invocation_without_source(|rows: &mut Vec<Layer3TrialRecord>| {
+        rows.retain(|row| row.is_active() && row.redo_generation > 0);
+    })]
+    #[case::foreign_original(|rows: &mut Vec<Layer3TrialRecord>| {
+        for row in rows.iter_mut().filter(|row| row.archived) {
+            row.key.run_id = "foreign".into();
+        }
+    })]
+    #[case::wrong_partition(|rows: &mut Vec<Layer3TrialRecord>| {
+        for row in rows.iter_mut().filter(|row| row.archived) {
+            row.key.arm.push_str("@previous");
+        }
+    })]
+    #[case::changed_task(|rows: &mut Vec<Layer3TrialRecord>| rows[1].key.task = "other".into())]
+    #[case::changed_build(|rows: &mut Vec<Layer3TrialRecord>| rows[1].key.commit = "changed".into())]
+    #[case::missing_arm(|rows: &mut Vec<Layer3TrialRecord>| { rows.remove(2); })]
+    #[case::generation_gap(|rows: &mut Vec<Layer3TrialRecord>| {
+        for row in rows.iter_mut().filter(|row| row.is_active() && row.key.block == 1) {
+            row.redo_generation = 2;
+        }
+    })]
+    fn fixed_rate_replacement_requires_a_complete_source_history(
+        #[case] change: fn(&mut Vec<Layer3TrialRecord>),
+    ) {
+        let (policies, dispatches) = two_site_pacing_fixture();
+        let mut trials = interleaved_replacement();
+        change(&mut trials);
+
+        let summary = evaluate_fixed_rate_work(&policies, &dispatches, &trials, &known_rate_card());
+
+        assert_only_dispatch_observations(&summary);
+    }
+
+    #[test]
+    fn fixed_rate_dispatches_alone_keep_their_own_counts_and_span() {
+        let (policies, dispatches) = two_site_pacing_fixture();
+
+        let summary = evaluate_fixed_rate_work(&policies, &dispatches, &[], &known_rate_card());
+
+        assert_eq!(summary.invalidation, InvalidationState::Valid);
+        assert_eq!(summary.total_attempts, 6);
+        assert_eq!(summary.verified_results, 4);
+        assert_eq!(summary.achieved_verified_rate_per_sec, Some(8.0));
+        assert_eq!(summary.total_cpu_seconds.copied_value(), None);
+        assert_eq!(summary.total_ram_gb_seconds.copied_value(), None);
+        assert_eq!(summary.compute_usd_per_1k_verified, CostValue::unknown());
     }
 
     #[test]

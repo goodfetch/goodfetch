@@ -505,10 +505,7 @@ pub(crate) fn validate_active_identities(
     for row in trials.iter().filter(|row| row.is_active()) {
         validate_product(row)?;
         let invocation = row.key.run_id.as_str();
-        let historical = row.key.arm.ends_with("@previous");
-        let first = invocations
-            .entry((redo_block_key(row), historical))
-            .or_insert(invocation);
+        let first = invocations.entry(history_key(row)).or_insert(invocation);
         if invocation.trim().is_empty() || invocation != *first {
             return Err(TrialLedgerError::InvalidHistory {
                 detail: format!(
@@ -564,28 +561,63 @@ fn validate_product(row: &Layer3TrialRecord) -> Result<(), TrialLedgerError> {
 /// current release to a historical source. Historical sources can carry a
 /// different run ID even when their campaign names coincide.
 pub(crate) fn validate_history(trials: &[Layer3TrialRecord]) -> Result<(), TrialLedgerError> {
+    validated_origins(trials.iter()).map(drop)
+}
+
+/// Dispatch timestamps describe one invocation. A redo may change the
+/// active run ID, so recover its original source before charging any work.
+/// Archives outside the contributing blocks do not belong to this window.
+pub(crate) fn validate_fixed_rate_source<'a>(
+    trials: &'a [Layer3TrialRecord],
+    contributing: impl Iterator<Item = &'a Layer3TrialRecord>,
+) -> Result<(), TrialLedgerError> {
+    let active = contributing.map(history_key).collect::<BTreeSet<_>>();
+    let histories = trials
+        .iter()
+        .filter(|row| active.contains(&history_key(row)));
+    if validated_origins(histories)?.len() > 1 {
+        return Err(TrialLedgerError::InvalidHistory {
+            detail: "fixed-rate window mixes original invocations".into(),
+        });
+    }
+    Ok(())
+}
+
+fn history_key(row: &Layer3TrialRecord) -> (RedoBlockKey<'_>, bool) {
+    (redo_block_key(row), row.key.arm.ends_with("@previous"))
+}
+
+fn validated_origins<'a>(
+    trials: impl Iterator<Item = &'a Layer3TrialRecord>,
+) -> Result<BTreeSet<&'a str>, TrialLedgerError> {
     let mut groups = BTreeMap::<_, BTreeMap<u32, Vec<&Layer3TrialRecord>>>::new();
     for row in trials {
         validate_product(row)?;
-        let historical = row.key.arm.ends_with("@previous");
         groups
-            .entry((redo_block_key(row), historical))
+            .entry(history_key(row))
             .or_default()
             .entry(row.redo_generation)
             .or_default()
             .push(row);
     }
+    let mut origins = BTreeSet::new();
     for ((key, _), generations) in groups {
-        check_generations(&generations).map_err(|detail| TrialLedgerError::InvalidHistory {
-            detail: format!("{} block {}: {detail}", key.family, key.block),
-        })?;
+        let origin =
+            check_generations(&generations).map_err(|detail| TrialLedgerError::InvalidHistory {
+                detail: format!("{} block {}: {detail}", key.family, key.block),
+            })?;
+        origins.insert(origin);
     }
-    Ok(())
+    Ok(origins)
 }
 
-fn check_generations(
-    generations: &BTreeMap<u32, Vec<&Layer3TrialRecord>>,
-) -> Result<(), &'static str> {
+fn check_generations<'a>(
+    generations: &BTreeMap<u32, Vec<&'a Layer3TrialRecord>>,
+) -> Result<&'a str, &'static str> {
+    let origin = generations
+        .get(&0)
+        .and_then(|rows| rows.first())
+        .ok_or("missing original invocation")?;
     let mut seen = BTreeSet::new();
     let mut original = None;
     let mut prior_reason = None;
@@ -638,7 +670,7 @@ fn check_generations(
             original = Some(tasks);
         }
     }
-    Ok(())
+    Ok(&origin.key.run_id)
 }
 
 /// Serializes [`Layer3TrialRecord`] rows as deterministic NDJSON (one record per line).

@@ -1183,6 +1183,8 @@ fn fixed_rate_totals(
     dispatch_verified: u64,
 ) -> Result<FixedRateTotals, MicroError> {
     let cells = group_cells(trials, |r| !r.is_descriptive())?;
+    crate::trial_schema::validate_fixed_rate_source(trials, cells.values().flatten().copied())
+        .map_err(|error| MicroError::InvalidArgument(error.to_string()))?;
     let mut totals = FixedRateTotals::default();
     if cells.is_empty() {
         totals.verified_results = dispatch_verified;
@@ -1208,7 +1210,8 @@ fn fixed_rate_totals(
 ///
 /// Charges all attempts (including failures, retries, and client processes) in
 /// CPU seconds, integrated memory, host wall time, and external service charges,
-/// while dividing strictly by verified deliveries.
+/// while dividing strictly by verified deliveries. Include the complete history
+/// of each replaced block. Ambiguous sources retain only dispatch observations.
 #[must_use]
 #[expect(
     clippy::cast_precision_loss,

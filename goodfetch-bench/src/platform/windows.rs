@@ -37,21 +37,25 @@ pub struct WindowsJobSnapshot {
     pub peak_job_memory_bytes: Option<u64>,
 }
 
-impl WindowsJobSnapshot {
-    #[cfg(any(target_os = "windows", test))]
-    fn read_working_sets(&mut self, mut read: impl FnMut(u32) -> Option<u64>) {
-        self.sum_private_working_set_bytes = 0;
-        self.unreadable_working_sets = 0;
-        for &pid in &self.live_pids {
+#[cfg(any(target_os = "windows", test))]
+mod sampling {
+    use super::WindowsJobSnapshot;
+
+    pub(super) fn observe(job: &mut WindowsJobSnapshot, mut read: impl FnMut(u32) -> Option<u64>) {
+        job.sum_private_working_set_bytes = 0;
+        job.unreadable_working_sets = 0;
+        for &pid in &job.live_pids {
             if let Some(bytes) = read(pid) {
-                self.sum_private_working_set_bytes =
-                    self.sum_private_working_set_bytes.saturating_add(bytes);
+                job.sum_private_working_set_bytes =
+                    job.sum_private_working_set_bytes.saturating_add(bytes);
             } else {
-                self.unreadable_working_sets = self.unreadable_working_sets.saturating_add(1);
+                job.unreadable_working_sets = job.unreadable_working_sets.saturating_add(1);
             }
         }
     }
+}
 
+impl WindowsJobSnapshot {
     fn working_set(&self) -> Metric<u64> {
         let listed = u32::try_from(self.live_pids.len()).unwrap_or(u32::MAX);
         let bytes = self.sum_private_working_set_bytes;
@@ -901,7 +905,7 @@ mod native {
         }
         snap.peak_job_memory_bytes = query_job_peak_memory(job);
         snap.live_pids = query_job_pids(job);
-        snap.read_working_sets(read_pid_private_working_set);
+        super::sampling::observe(&mut snap, read_pid_private_working_set);
         (snap, total_processes)
     }
 
@@ -953,40 +957,75 @@ pub(crate) use native::{
 mod tests {
     use super::*;
 
-    #[test]
-    fn windows_per_pid_read_failure_is_not_a_zero_byte_child() {
-        let mut job = WindowsJobSnapshot {
+    fn two_process_job() -> WindowsJobSnapshot {
+        WindowsJobSnapshot {
             live_pids: vec![100, 200],
             active_processes: 2,
             ..WindowsJobSnapshot::default()
-        };
-        job.read_working_sets(|pid| (pid == 100).then_some(1_000_000_000));
+        }
+    }
+
+    #[test]
+    fn unreadable_windows_pids_cannot_reuse_a_previous_working_set() {
+        let mut job = two_process_job();
+        sampling::observe(&mut job, |pid| (pid == 100).then_some(1_000_000_000));
+        sampling::observe(&mut job, |_| None);
+        let mut tracker = WindowsWarmTrialTracker::default();
+        tracker.record_snapshot(&job, 1.0);
+        let usage = tracker.into_usage(1.0);
+        assert_eq!(job.unreadable_working_sets, 2);
+        assert_eq!(usage.memory_samples, 0);
         assert!(matches!(
-            job.working_set(),
+            usage.memory_sample.private_working_set_bytes,
+            Metric::Missing(_)
+        ));
+        assert!(matches!(usage.ram_gb_seconds, Metric::Missing(_)));
+    }
+
+    #[test]
+    fn windows_per_pid_read_failure_is_not_a_zero_byte_child() {
+        let mut job = two_process_job();
+        sampling::observe(&mut job, |pid| (pid == 100).then_some(1_000_000_000));
+        let mut tracker = WindowsWarmTrialTracker::default();
+        tracker.record_snapshot(&job, 1.0);
+        let usage = tracker.into_usage(1.0);
+        assert_eq!(job.unreadable_working_sets, 1);
+        assert_eq!(usage.memory_samples, 1);
+        assert!(matches!(
+            usage.memory_sample.private_working_set_bytes,
             Metric::Partial {
                 value: 1_000_000_000,
                 ..
             }
         ));
-        job.read_working_sets(|_| None);
-        assert!(matches!(job.working_set(), Metric::Missing(_)));
+        assert!(matches!(
+            usage.ram_gb_seconds,
+            Metric::Partial { value: 1.0, .. }
+        ));
     }
 
-    #[test]
-    fn windows_job_with_a_missing_child_or_only_a_baseline_cannot_price_memory() {
-        let baseline = WindowsJobSnapshot {
+    fn windows_baseline() -> WindowsJobSnapshot {
+        WindowsJobSnapshot {
             active_processes: 1,
             live_pids: vec![100],
             sum_private_working_set_bytes: 1_000_000_000,
             ..WindowsJobSnapshot::default()
-        };
-        let mut tracker = WindowsWarmTrialTracker::with_baseline(&baseline);
+        }
+    }
+
+    #[test]
+    fn windows_baseline_alone_cannot_price_memory() {
+        let mut tracker = WindowsWarmTrialTracker::with_baseline(&windows_baseline());
         tracker.record_snapshot(&WindowsJobSnapshot::default(), 0.25);
         assert!(matches!(
             tracker.into_usage(0.25).ram_gb_seconds,
             Metric::Missing(_)
         ));
+    }
 
+    #[test]
+    fn windows_missing_child_keeps_cost_partial_after_a_complete_sample() {
+        let baseline = windows_baseline();
         let mut tracker = WindowsWarmTrialTracker::with_baseline(&baseline);
         let partial = WindowsJobSnapshot {
             active_processes: 2,

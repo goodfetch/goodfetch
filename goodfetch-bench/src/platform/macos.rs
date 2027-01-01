@@ -791,10 +791,17 @@ pub(crate) use native::{collect_descendants, read_pid_rusage, read_timebase};
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use rstest::rstest;
 
-    #[test]
-    fn macos_missing_footprints_must_not_reuse_an_old_child_sample() {
+    use super::*;
+    use crate::competitor::LifecycleKind;
+
+    #[rstest]
+    #[case::warm(LifecycleKind::Warm)]
+    #[case::cold(LifecycleKind::Cold)]
+    fn macos_missing_footprints_must_not_reuse_an_old_child_sample(
+        #[case] lifecycle: LifecycleKind,
+    ) {
         let live = &[100, 200];
         let sample = |bytes| MacOsRusageSample {
             user_ns: 1,
@@ -803,25 +810,31 @@ mod tests {
         };
         let first = &[(100, sample(1_000_000_000)), (200, sample(2_000_000_000))];
         let later = &[(100, sample(4_000_000_000))];
-        let mut warm = MacOsWarmTrialTracker::with_baseline(live, first);
-        let mut cold = MacOsTreeAccumulator::default();
-        warm.record_sample(live, first, 1.0);
-        cold.record_sample(live, first, 1.0);
-        warm.record_sample(live, later, 1.0);
-        cold.record_sample(live, later, 1.0);
-        for usage in [cold.into_usage(2.0), warm.into_usage(2.0)] {
-            assert!(matches!(
-                usage.ram_gb_seconds,
-                Metric::Partial { value: 7.0, .. }
-            ));
-            assert!(matches!(
-                usage.peak_memory_bytes,
-                Metric::Partial {
-                    value: 4_000_000_000,
-                    ..
-                }
-            ));
-        }
+        let usage = match lifecycle {
+            LifecycleKind::Warm => {
+                let mut warm = MacOsWarmTrialTracker::with_baseline(live, first);
+                warm.record_sample(live, first, 1.0);
+                warm.record_sample(live, later, 1.0);
+                warm.into_usage(2.0)
+            }
+            LifecycleKind::Cold => {
+                let mut cold = MacOsTreeAccumulator::default();
+                cold.record_sample(live, first, 1.0);
+                cold.record_sample(live, later, 1.0);
+                cold.into_usage(2.0)
+            }
+        };
+        assert!(matches!(
+            usage.ram_gb_seconds,
+            Metric::Partial { value: 7.0, .. }
+        ));
+        assert!(matches!(
+            usage.peak_memory_bytes,
+            Metric::Partial {
+                value: 4_000_000_000,
+                ..
+            }
+        ));
     }
 
     #[test]

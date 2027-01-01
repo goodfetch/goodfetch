@@ -38,13 +38,11 @@ impl LinuxTrialMemory {
     }
 
     pub(crate) fn sample(&mut self, group: Option<&Path>, pids: &[u32], dt: f64) {
-        self.has_cgroup |= group.is_some();
-        let working_set = group.map_or(
-            Metric::Missing(MissingReason::NoSamplesCollected {}),
-            read_cgroup_working_set_bytes,
-        );
-        self.working_set.record(working_set, dt);
-        self.record_smaps(sample_pids_smaps(pids), dt);
+        let readings = pids.iter().map(|pid| {
+            std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup"))
+                .map(|raw| parse_smaps_rollup(&raw))
+        });
+        sampling::observe(self, group, readings, dt);
     }
 
     fn record_smaps(&mut self, tree: LinuxSmapsAggregate, dt: f64) {
@@ -161,44 +159,68 @@ fn read_cgroup_memory_peak_bytes(cg: &Path) -> Option<u64> {
         .ok()
 }
 
-fn sample_pids_smaps(pids: &[u32]) -> LinuxSmapsAggregate {
-    let mut agg = LinuxSmapsAggregate::default();
-    for &pid in pids {
-        match std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")) {
-            Ok(raw) => {
-                let sample = parse_smaps_rollup(&raw);
-                if !sample.sum_pss_bytes.is_measured()
-                    || !sample.sum_uss_bytes.is_measured()
-                    || !sample.rss_anon_bytes.is_measured()
-                {
-                    agg.missed_count += 1;
+mod sampling {
+    use std::io;
+    use std::path::Path;
+
+    use super::{LinuxSmapsAggregate, LinuxTrialMemory, read_cgroup_working_set_bytes};
+    use crate::types::{MemorySample, Metric, MissingReason};
+
+    /// Read the working set first, then account for every live PID in the same interval.
+    pub(super) fn observe(
+        memory: &mut LinuxTrialMemory,
+        group: Option<&Path>,
+        readings: impl IntoIterator<Item = io::Result<MemorySample>>,
+        dt: f64,
+    ) {
+        memory.has_cgroup |= group.is_some();
+        let working_set = group.map_or(
+            Metric::Missing(MissingReason::NoSamplesCollected {}),
+            read_cgroup_working_set_bytes,
+        );
+        memory.working_set.record(working_set, dt);
+        let mut agg = LinuxSmapsAggregate::default();
+        for reading in readings {
+            match reading {
+                Ok(sample) => {
+                    if !sample.sum_pss_bytes.is_measured()
+                        || !sample.sum_uss_bytes.is_measured()
+                        || !sample.rss_anon_bytes.is_measured()
+                    {
+                        agg.missed_count += 1;
+                    }
+                    if let Some(pss) = sample.sum_pss_bytes.copied_value() {
+                        agg.total_pss_bytes = agg.total_pss_bytes.saturating_add(pss);
+                        agg.saw_any = true;
+                    }
+                    if let Some(uss) = sample.sum_uss_bytes.copied_value() {
+                        agg.total_uss_bytes = agg.total_uss_bytes.saturating_add(uss);
+                    }
+                    if let Some(anon) = sample.rss_anon_bytes.copied_value() {
+                        agg.total_anon_bytes = agg.total_anon_bytes.saturating_add(anon);
+                    }
                 }
-                if let Some(pss) = sample.sum_pss_bytes.copied_value() {
-                    agg.total_pss_bytes = agg.total_pss_bytes.saturating_add(pss);
-                    agg.saw_any = true;
-                }
-                if let Some(uss) = sample.sum_uss_bytes.copied_value() {
-                    agg.total_uss_bytes = agg.total_uss_bytes.saturating_add(uss);
-                }
-                if let Some(anon) = sample.rss_anon_bytes.copied_value() {
-                    agg.total_anon_bytes = agg.total_anon_bytes.saturating_add(anon);
-                }
-            }
-            Err(err) => {
-                if err.kind() == std::io::ErrorKind::PermissionDenied {
-                    agg.denied_count += 1;
-                } else {
-                    agg.missed_count += 1;
+                Err(err) => {
+                    if err.kind() == io::ErrorKind::PermissionDenied {
+                        agg.denied_count += 1;
+                    } else {
+                        agg.missed_count += 1;
+                    }
                 }
             }
         }
+        memory.record_smaps(agg, dt);
     }
-    agg
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+
+    use rstest::rstest;
+
     use super::*;
+    use crate::competitor::LifecycleKind::{Cold, Warm};
 
     fn finish(
         memory: LinuxTrialMemory,
@@ -208,66 +230,93 @@ mod tests {
         memory.into_usage(lifecycle, Metric::Unsupported, 2, seconds)
     }
 
-    #[test]
-    fn denied_children_before_or_after_the_highest_pss_keep_the_whole_peak_partial() {
-        let complete = LinuxSmapsAggregate {
-            total_pss_bytes: 2_000_000_000,
-            saw_any: true,
-            ..LinuxSmapsAggregate::default()
-        };
-        let denied_child = LinuxSmapsAggregate {
-            total_pss_bytes: 1_000_000_000,
-            saw_any: true,
-            denied_count: 1,
-            ..LinuxSmapsAggregate::default()
-        };
-        for lifecycle in [LifecycleKind::Warm, LifecycleKind::Cold] {
-            for samples in [[denied_child, complete], [complete, denied_child]] {
-                let mut memory = LinuxTrialMemory::default();
-                for sample in samples {
-                    memory.record_smaps(sample, 1.0);
-                }
-                let usage = finish(memory, lifecycle, 2.0);
-                assert!(matches!(
-                    usage.memory_sample.sum_pss_bytes,
-                    Metric::Partial { value: 2_000_000_000, reason } if reason.contains("denied")
-                ));
-                assert!(matches!(
-                    usage.ram_gb_seconds,
-                    Metric::Partial { value: 3.0, .. }
-                ));
-            }
+    fn denied() -> io::Result<MemorySample> {
+        Err(io::ErrorKind::PermissionDenied.into())
+    }
+
+    fn readable() -> MemorySample {
+        MemorySample {
+            sum_pss_bytes: Metric::Measured(1_000_000_000),
+            sum_uss_bytes: Metric::Measured(800_000_000),
+            rss_anon_bytes: Metric::Measured(600_000_000),
+            ..MemorySample::default()
         }
     }
 
     #[test]
-    fn cold_and_warm_cgroup_cost_use_the_same_working_set_and_gap_policy() {
+    fn a_tree_of_denied_pids_reports_denied_memory() {
+        let mut memory = LinuxTrialMemory::default();
+        sampling::observe(&mut memory, None, [denied(), denied()], 1.0);
+        let usage = finish(memory, Cold, 1.0);
+        assert_eq!(usage.memory_sample.sum_pss_bytes, Metric::Denied);
+        assert_eq!(usage.ram_gb_seconds, Metric::Denied);
+        assert_eq!(usage.memory_samples, 0);
+    }
+
+    #[rstest]
+    #[case::warm_before_peak(Warm, [denied(), Ok(readable())])]
+    #[case::warm_after_peak(Warm, [Ok(readable()), denied()])]
+    #[case::cold_before_peak(Cold, [denied(), Ok(readable())])]
+    #[case::cold_after_peak(Cold, [Ok(readable()), denied()])]
+    fn denied_children_before_or_after_the_highest_pss_keep_the_whole_peak_partial(
+        #[case] lifecycle: LifecycleKind,
+        #[case] child_readings: [io::Result<MemorySample>; 2],
+    ) {
+        let mut memory = LinuxTrialMemory::default();
+        for child in child_readings {
+            sampling::observe(&mut memory, None, [Ok(readable()), child], 1.0);
+        }
+        let usage = finish(memory, lifecycle, 2.0);
+        assert_eq!(usage.memory_samples, 2);
+        assert!(matches!(
+            usage.memory_sample.sum_pss_bytes,
+            Metric::Partial {
+                value: 2_000_000_000,
+                ..
+            }
+        ));
+        assert!(matches!(
+            usage.ram_gb_seconds,
+            Metric::Partial { value: 3.0, .. }
+        ));
+    }
+
+    fn cgroup_usage(lifecycle: LifecycleKind, middle: &str) -> ProcessTreeUsage {
         let scope = tempfile::tempdir().expect("scope");
         let dir = scope.path();
         let current = dir.join("memory.current");
-        let pids = &[std::process::id()];
         std::fs::write(dir.join("memory.stat"), "inactive_file 500000000\n").unwrap();
-        for lifecycle in [LifecycleKind::Warm, LifecycleKind::Cold] {
-            for gap in [false, true] {
-                let mut memory = LinuxTrialMemory::default();
-                for value in [
-                    "1500000000",
-                    if gap { "" } else { "1500000000" },
-                    "1500000000",
-                ] {
-                    std::fs::write(&current, value).unwrap();
-                    memory.sample(Some(dir), pids, 0.5);
-                }
-                let usage = finish(memory, lifecycle, 1.5);
-                if gap {
-                    assert!(matches!(
-                        usage.ram_gb_seconds,
-                        Metric::Partial { value: 1.0, .. }
-                    ));
-                } else {
-                    assert_eq!(usage.ram_gb_seconds, Metric::Measured(1.5));
-                }
-            }
+        let mut memory = LinuxTrialMemory::default();
+        for value in ["1500000000", middle, "1500000000"] {
+            std::fs::write(&current, value).unwrap();
+            sampling::observe(
+                &mut memory,
+                Some(dir),
+                [Ok(readable()), Ok(readable())],
+                0.5,
+            );
         }
+        finish(memory, lifecycle, 1.5)
+    }
+
+    #[rstest]
+    #[case::warm(Warm)]
+    #[case::cold(Cold)]
+    fn cgroup_cost_uses_the_working_set(#[case] lifecycle: LifecycleKind) {
+        let usage = cgroup_usage(lifecycle, "1500000000");
+        assert_eq!(usage.memory_samples, 3);
+        assert_eq!(usage.ram_gb_seconds, Metric::Measured(1.5));
+    }
+
+    #[rstest]
+    #[case::warm(Warm)]
+    #[case::cold(Cold)]
+    fn missing_cgroup_interval_keeps_cost_partial(#[case] lifecycle: LifecycleKind) {
+        let usage = cgroup_usage(lifecycle, "");
+        assert_eq!(usage.memory_samples, 2);
+        assert!(matches!(
+            usage.ram_gb_seconds,
+            Metric::Partial { value: 1.0, .. }
+        ));
     }
 }

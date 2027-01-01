@@ -18,7 +18,7 @@ use goodfetch_protocol::connection::{CancelledBy, cancelled_call};
 use goodfetch_protocol::jsonrpc::{ErrorObject, Message, RequestId};
 use goodfetch_protocol::mcp::ContinuationUnsupportedReason;
 use rmcp::model::{CallToolRequestParams, CallToolResult, ProtocolVersion};
-use rmcp::service::{RoleClient, ServiceExt as _};
+use rmcp::service::ServiceExt as _;
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use secrecy::SecretString;
@@ -48,7 +48,8 @@ use crate::resources::ResourceStore;
 use crate::server::{McpServer, ServerOptions};
 use crate::sync::{AtomicUsize, Mutex, Ordering};
 use crate::test_harness::{
-    hello_ok_value, link_config, multi_thread_runtime as test_runtime,
+    InMemoryServer, expect_tool_cancel, hello_ok_value, link_config,
+    multi_thread_runtime as test_runtime, read_tool_request_from_lines, server_options,
     try_read_json_message as read_message,
     try_read_tool_request_from_lines as read_next_tool_request, write_json_line as write_line,
 };
@@ -97,45 +98,19 @@ fn hello_ok(id: &RequestId, timeouts: &Value) -> Value {
     )
 }
 
-async fn start_in_memory_continuation<F, Fut>(
+async fn start_in_memory_continuation<Fut>(
     profile: ResolvedProfile,
     continuation: Option<ContinuationConfig>,
-    engine_fn: F,
-) -> (rmcp::service::RunningService<RoleClient, ()>, TaskTracker)
+    engine_fn: impl FnOnce(DuplexStream) -> Fut,
+) -> InMemoryServer<()>
 where
-    F: FnOnce(DuplexStream) -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
-    let tasks = TaskTracker::new();
-    let (mcp_engine_side, fake_engine_side) = tokio::io::duplex(64 * 1024);
-    tasks.spawn(engine_fn(fake_engine_side));
-
-    let config = link_config(Product::Collie);
-    let (link, _hello) = EngineLink::connect(mcp_engine_side, config)
-        .await
-        .expect("engine link hello succeeded");
-
-    let server = McpServer::new(
-        ServerOptions {
-            product: Product::Collie,
-            version: "0.1.0".to_owned(),
-            profile,
-            resources: ResourceStore::default(),
-            continuation,
-        },
-        link,
-    );
-
-    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-    let (server_read, server_write) = tokio::io::split(server_io);
-    tasks.spawn(async move {
-        let _ = transports::serve_io(server, server_read, server_write).await;
-    });
-
-    let (client_read, client_write) = tokio::io::split(client_io);
-    let client = ().serve((client_read, client_write)).await.expect("rmcp client initialized");
-
-    (client, tasks)
+    let options = ServerOptions {
+        continuation,
+        ..server_options(Product::Collie, profile)
+    };
+    InMemoryServer::start((), options, None, engine_fn).await
 }
 
 #[test]
@@ -175,27 +150,27 @@ fn disabled_by_default_adds_zero_tools_and_refuses_before_engine() {
         let engine_calls_bg = Arc::clone(&engine_calls);
 
         let profile = ResolvedProfile::for_product(Product::Collie, ProfileName::Browser);
-        let (client, tasks) =
-            start_in_memory_continuation(profile, None, move |engine_io| async move {
-                let (r, mut w) = tokio::io::split(engine_io);
-                let mut lines = BufReader::new(r).lines();
-                if let Some(Message::Request(hello)) = read_message(&mut lines).await {
-                    write_line(&mut w, &hello_ok(&hello.id, &json!([]))).await;
-                }
-                while let Some(req) = read_next_tool_request(&mut lines).await {
-                    engine_calls_bg.fetch_add(1, Ordering::SeqCst);
-                    write_line(
-                        &mut w,
-                        &json!({
-                            "jsonrpc": "2.0",
-                            "id": req.id,
-                            "result": { "url": "https://ordinary.test", "status": 200 }
-                        }),
-                    )
-                    .await;
-                }
-            })
-            .await;
+        let session = start_in_memory_continuation(profile, None, move |engine_io| async move {
+            let (r, mut w) = tokio::io::split(engine_io);
+            let mut lines = BufReader::new(r).lines();
+            if let Some(Message::Request(hello)) = read_message(&mut lines).await {
+                write_line(&mut w, &hello_ok(&hello.id, &json!([]))).await;
+            }
+            while let Some(req) = read_next_tool_request(&mut lines).await {
+                engine_calls_bg.fetch_add(1, Ordering::SeqCst);
+                write_line(
+                    &mut w,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": req.id,
+                        "result": { "url": "https://ordinary.test", "status": 200 }
+                    }),
+                )
+                .await;
+            }
+        })
+        .await;
+        let client = &session.client;
 
         // 1. Discovery omits experimental["goodfetch/continuation"] when disabled.
         let info = client.peer_info().expect("server info");
@@ -296,9 +271,7 @@ fn disabled_by_default_adds_zero_tools_and_refuses_before_engine() {
         assert_eq!(structured(&ordinary)["url"], "https://ordinary.test");
         assert_eq!(engine_calls.load(Ordering::SeqCst), 1);
 
-        let _ = client.cancel().await;
-        tasks.close();
-        tasks.wait().await;
+        session.shutdown().await;
     });
 }
 
@@ -332,7 +305,7 @@ fn enabled_discovery_schemas_and_tools_list_caps_stay_within_ceilings() {
         let profile =
             ResolvedProfile::for_product(Product::Collie, ProfileName::Browser).with_continuation();
 
-        let (client, tasks) =
+        let session =
             start_in_memory_continuation(profile, Some(config), move |engine_io| async move {
                 let (r, mut w) = tokio::io::split(engine_io);
                 let mut lines = BufReader::new(r).lines();
@@ -366,6 +339,7 @@ fn enabled_discovery_schemas_and_tools_list_caps_stay_within_ceilings() {
                 }
             })
             .await;
+        let client = &session.client;
 
         let info = client.peer_info().expect("server info");
         let discovery = info
@@ -408,9 +382,7 @@ fn enabled_discovery_schemas_and_tools_list_caps_stay_within_ceilings() {
             recorded[0]
         );
 
-        let _ = client.cancel().await;
-        tasks.close();
-        tasks.wait().await;
+        session.shutdown().await;
     });
 }
 
@@ -739,7 +711,7 @@ fn delayed_call_observes_running_progress_idempotent_cursor_repeat_and_zero_inli
         let release_shot = CancellationToken::new();
         let release_shot_bg = release_shot.clone();
 
-        let (client, tasks) =
+        let session =
             start_in_memory_continuation(profile, Some(config), move |engine_io| async move {
                 let (r, mut w) = tokio::io::split(engine_io);
                 let mut lines = BufReader::new(r).lines();
@@ -811,6 +783,7 @@ fn delayed_call_observes_running_progress_idempotent_cursor_repeat_and_zero_inli
                 }
             })
             .await;
+        let client = &session.client;
 
         // 1. Delayed page_goto returns bounded partial progress-only page when wait_ms elapses.
         let initial = client
@@ -841,7 +814,6 @@ fn delayed_call_observes_running_progress_idempotent_cursor_repeat_and_zero_inli
         let execution_deadline = page0["execution_deadline"].as_str().unwrap().to_owned();
         assert_ne!(expires_at, execution_deadline);
 
-        // Wait until first progress item is recorded (progress-only while still running).
         let read0 = client
             .call_tool(
                 CallToolRequestParams::new(CONTINUATION_READ_TOOL_NAME).with_arguments(obj(
@@ -978,9 +950,7 @@ fn delayed_call_observes_running_progress_idempotent_cursor_repeat_and_zero_inli
             "continued screenshot must carry ContentBlock::image"
         );
 
-        let _ = client.cancel().await;
-        tasks.close();
-        tasks.wait().await;
+        session.shutdown().await;
     });
 }
 
@@ -1283,11 +1253,7 @@ fn cancel_distinguishes_confirmed_cancelled_completed_before_cancel_and_owner_lo
         let profile =
             ResolvedProfile::for_product(Product::Collie, ProfileName::Browser).with_continuation();
 
-        // Case A & B & C over in-memory engine:
-        // 1st call: engine confirms `$/cancel` with `call_cancelled` (-32006 Unavailable).
-        // 2nd call: engine answers normal completion when `$/cancel` arrives (AV 1 cancel-vs-delivery race!).
-        // 3rd call: engine drops connection mid-call -> `continuation_owner_lost` with `uncertain_effect: true`.
-        let (client, tasks) =
+        let session =
             start_in_memory_continuation(profile, Some(config), move |engine_io| async move {
                 let (r, mut w) = tokio::io::split(engine_io);
                 let mut lines = BufReader::new(r).lines();
@@ -1295,53 +1261,39 @@ fn cancel_distinguishes_confirmed_cancelled_completed_before_cancel_and_owner_lo
                     write_line(&mut w, &hello_ok(&hello.id, &json!([]))).await;
                 }
 
-                // Call 1: wait for $/cancel, reply with canonical call_cancelled (-32006 Unavailable).
-                let req1 = read_next_tool_request(&mut lines).await.expect("req 1");
-                loop {
-                    if let Some(Message::Notification(n)) = read_message(&mut lines).await
-                        && n.method == "$/cancel"
-                    {
-                        let err = cancelled_call(CancelledBy::Client, "cancelled by caller");
-                        write_line(
-                            &mut w,
-                            &json!({
-                                "jsonrpc": "2.0",
-                                "id": req1.id,
-                                "error": err
-                            }),
-                        )
-                        .await;
-                        break;
-                    }
-                }
+                let first = read_tool_request_from_lines(&mut lines).await;
+                expect_tool_cancel(&mut lines, &first.id).await;
+                write_line(
+                    &mut w,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": first.id,
+                        "error": cancelled_call(CancelledBy::Client, "cancelled by caller"),
+                    }),
+                )
+                .await;
 
-                // Call 2 (AV 1): wait for $/cancel, deliver normal completion instead (winning race).
-                let req2 = read_next_tool_request(&mut lines).await.expect("req 2");
-                loop {
-                    if let Some(Message::Notification(n)) = read_message(&mut lines).await
-                        && n.method == "$/cancel"
-                    {
-                        write_line(
-                            &mut w,
-                            &json!({
-                                "jsonrpc": "2.0",
-                                "id": req2.id,
-                                "result": { "url": "https://effect-won-race.test", "status": 200 }
-                            }),
-                        )
-                        .await;
-                        break;
-                    }
-                }
+                // Completion can win the race with a cancellation already sent.
+                let second = read_tool_request_from_lines(&mut lines).await;
+                expect_tool_cancel(&mut lines, &second.id).await;
+                write_line(
+                    &mut w,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": second.id,
+                        "result": { "url": "https://effect-won-race.test", "status": 200 },
+                    }),
+                )
+                .await;
 
-                // Call 3: accept request and immediately drop stream (owner / engine connection lost).
-                let _req3 = read_next_tool_request(&mut lines).await.expect("req 3");
+                let third = read_tool_request_from_lines(&mut lines).await;
+                assert_eq!(third.method, "page.goto");
                 drop(w);
                 drop(lines);
             })
             .await;
+        let client = &session.client;
 
-        // 1. Confirmed cancellation -> `call_cancelled` (`Unavailable`, `-32006`).
         let init1 = client
             .call_tool(
                 CallToolRequestParams::new("page_goto").with_arguments(obj(json!({
@@ -1375,7 +1327,6 @@ fn cancel_distinguishes_confirmed_cancelled_completed_before_cancel_and_owner_lo
         assert_eq!(page1["error"]["code"], "call_cancelled");
         assert_eq!(page1["error"]["group"], "unavailable");
 
-        // 2. Cancel-vs-delivery race on an Effect -> normal completion wins atomically (AV 1)!
         let init2 = client
             .call_tool(
                 CallToolRequestParams::new("page_goto").with_arguments(obj(json!({
@@ -1407,7 +1358,6 @@ fn cancel_distinguishes_confirmed_cancelled_completed_before_cancel_and_owner_lo
         assert_eq!(page2["cancellation"]["state"], "completed_before_cancel");
         assert_eq!(page2["result"]["url"], "https://effect-won-race.test");
 
-        // 3. Engine connection lost -> `continuation_owner_lost` with `uncertain_effect: true`.
         let init3 = client
             .call_tool(
                 CallToolRequestParams::new("page_goto").with_arguments(obj(json!({
@@ -1440,7 +1390,7 @@ fn cancel_distinguishes_confirmed_cancelled_completed_before_cancel_and_owner_lo
         assert_eq!(page3["error"]["code"], "continuation_owner_lost");
         assert_eq!(page3["cancellation"]["uncertain_effect"], true);
 
-        // 4. Unconfirmed cancel on an Effect (`wait_ms: 0`) preserves `uncertain_effect: true`.
+        // An unconfirmed cancellation leaves the Effect outcome uncertain.
         let (_, clock2) = step_clock(1_700_000_000_000);
         let store = ContinuationStore::new(ContinuationConfig {
             limits: default_limits(),
@@ -1483,9 +1433,7 @@ fn cancel_distinguishes_confirmed_cancelled_completed_before_cancel_and_owner_lo
             .expect_err("unknown handle");
         assert_eq!(unknown.data.code, "continuation_not_found");
 
-        let _ = client.cancel().await;
-        tasks.close();
-        tasks.wait().await;
+        session.shutdown().await;
     });
 }
 
@@ -2461,7 +2409,7 @@ fn screenshot_retention_bound_and_read_byte_caps_enforced_with_explicit_truncati
             clock,
         };
         let profile = ResolvedProfile::for_product(Product::Collie, ProfileName::Browser);
-        let (client, tasks) = start_in_memory_continuation(
+        let session = start_in_memory_continuation(
             profile,
             Some(unconfigured),
             move |engine_io| async move {
@@ -2474,6 +2422,7 @@ fn screenshot_retention_bound_and_read_byte_caps_enforced_with_explicit_truncati
             },
         )
         .await;
+        let client = &session.client;
         let info = client.peer_info().expect("server info");
         assert!(
             info.capabilities
@@ -2482,9 +2431,7 @@ fn screenshot_retention_bound_and_read_byte_caps_enforced_with_explicit_truncati
                 .is_none_or(|exp| !exp.contains_key("goodfetch/continuation")),
             "unconfigured limits must not advertise goodfetch/continuation"
         );
-        let _ = client.cancel().await;
-        tasks.close();
-        tasks.wait().await;
+        session.shutdown().await;
     });
 }
 

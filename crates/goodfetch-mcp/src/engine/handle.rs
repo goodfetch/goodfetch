@@ -935,7 +935,6 @@ mod tests {
                     .await
             });
 
-            // Wait for gen 2 to open and answer `run.report`.
             let mut eng2 = engines.recv().await.expect("connected peer");
             let mut req = eng2.read_request_blocking().await;
             if req.method == "events.subscribe" {

@@ -8,6 +8,7 @@ use std::task::Poll;
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::jsonrpc::{ErrorObject, Message, Request, RequestId};
+use rmcp::service::{RoleClient, RunningService, Service, ServiceExt as _};
 use serde_json::{Map, Value, json};
 use tokio::io::{
     AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader, DuplexStream,
@@ -17,6 +18,78 @@ use tokio::task::JoinHandle;
 use tokio_util::task::TaskTracker;
 
 use crate::engine::{EngineLink, EngineLinkBounds, EngineLinkConfig};
+use crate::profiles::ResolvedProfile;
+use crate::resources::ResourceStore;
+use crate::server::{McpServer, ServerOptions};
+use crate::transports;
+
+const PRODUCT_VERSION: &str = "0.1.0";
+
+pub(crate) fn server_options(product: Product, profile: ResolvedProfile) -> ServerOptions {
+    ServerOptions {
+        product,
+        profile,
+        version: PRODUCT_VERSION.to_owned(),
+        resources: ResourceStore::default(),
+        continuation: None,
+    }
+}
+
+/// Hold both test tasks until their results have been checked. A dropped
+/// engine task can otherwise turn a failed assertion into an expected EOF.
+pub(crate) struct InMemoryServer<C: Service<RoleClient>> {
+    pub(crate) client: RunningService<RoleClient, C>,
+    engine: JoinHandle<()>,
+    server: JoinHandle<Result<(), transports::TransportError>>,
+}
+
+impl<C: Service<RoleClient>> InMemoryServer<C> {
+    pub(crate) async fn start<Fut>(
+        handler: C,
+        options: ServerOptions,
+        live_view_base_url: Option<String>,
+        engine_fn: impl FnOnce(DuplexStream) -> Fut,
+    ) -> Self
+    where
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let tasks = TaskTracker::new();
+        let (engine_io, peer) = tokio::io::duplex(DUPLEX_BUF_BYTES);
+        let engine = tasks.spawn(engine_fn(peer));
+        let config = EngineLinkConfig {
+            live_view_base_url,
+            ..link_config(options.product)
+        };
+        let (link, _) = EngineLink::connect(engine_io, config)
+            .await
+            .expect("engine link hello succeeded");
+
+        let (client_io, server_io) = tokio::io::duplex(DUPLEX_BUF_BYTES);
+        let (read, write) = tokio::io::split(server_io);
+        let server = tasks.spawn(transports::serve_io(
+            McpServer::new(options, link),
+            read,
+            write,
+        ));
+        tasks.close();
+        let client = handler
+            .serve(tokio::io::split(client_io))
+            .await
+            .expect("rmcp client initialized");
+        Self {
+            client,
+            engine,
+            server,
+        }
+    }
+
+    pub(crate) async fn shutdown(self) {
+        self.client.cancel().await.expect("client task");
+        let (engine, server) = tokio::join!(self.engine, self.server);
+        engine.expect("scripted engine task");
+        server.expect("MCP server task").expect("MCP transport");
+    }
+}
 
 /// Default duplex buffer size for in-memory MCP <-> `FakeEngine` connections.
 pub(crate) const DUPLEX_BUF_BYTES: usize = 64 * 1024;
@@ -78,7 +151,7 @@ pub(crate) fn hello_ok_value(
     let mut result = Map::new();
     result.insert("protocol_version".to_owned(), json!("0.1"));
     result.insert("product".to_owned(), json!(product.as_str()));
-    result.insert("product_version".to_owned(), json!("0.1.0"));
+    result.insert("product_version".to_owned(), json!(PRODUCT_VERSION));
     result.insert("engine_instance".to_owned(), json!(engine_instance));
     if let Some(cap) = max_calls_in_flight {
         result.insert("max_calls_in_flight".to_owned(), json!(cap));
@@ -122,6 +195,23 @@ pub(crate) async fn read_json_message<R: AsyncRead + Unpin>(
         .expect("duplex read succeeds")
         .expect("expected JSON-RPC message before EOF");
     serde_json::from_str(&line).expect("valid JSON-RPC message")
+}
+
+/// Credits can still arrive for the call before its cancellation.
+pub(crate) async fn expect_tool_cancel<R: AsyncRead + Unpin>(
+    lines: &mut tokio::io::Lines<BufReader<R>>,
+    expected: &RequestId,
+) {
+    loop {
+        match read_json_message(lines).await {
+            Message::Notification(n) if n.method == "$/credit" => {}
+            Message::Notification(n) if n.method == "$/cancel" => {
+                assert_eq!(n.params.expect("$/cancel params")["id"], json!(expected));
+                return;
+            }
+            other => panic!("expected $/cancel notification, got {other:?}"),
+        }
+    }
 }
 
 /// Reads messages from `lines` until a non-subscription JSON-RPC request arrives.
@@ -414,7 +504,7 @@ impl FakeEngine {
 pub(crate) fn link_config(product: Product) -> EngineLinkConfig {
     EngineLinkConfig {
         product,
-        product_version: ProductVersion::parse("0.1.0").unwrap(),
+        product_version: ProductVersion::parse(PRODUCT_VERSION).unwrap(),
         token: None,
         live_view_base_url: None,
         redirect_dialer: None,

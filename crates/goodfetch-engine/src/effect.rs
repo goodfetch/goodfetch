@@ -36,7 +36,6 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
 
 use goodfetch_protocol::audit::Actor;
-use goodfetch_protocol::connection::{CALL_CANCELLED, CallCancelledDetails, CancelledBy};
 use goodfetch_protocol::effect::{
     EFFECT_KEY_INVALID, EFFECT_KEY_REUSED, EFFECT_OUTPUT_INVALID, EFFECT_OUTPUT_MAX_SIZE,
     EFFECT_RECONCILED, EFFECT_UNCERTAIN, EffectAttempt, EffectCloseParams, EffectClosed,
@@ -55,7 +54,7 @@ use self::journal::{
 };
 use self::lifecycle::{EffectEvent, EffectState, InvalidEffectTransition, Next, apply};
 use crate::audit::{AuditError, Origin};
-use crate::call_error::CallError;
+use crate::call_error::{CallError, cancelled_by_client};
 use crate::client::Client;
 use crate::composition::{CallContext, Handler};
 use crate::lease::LeaseCheck;
@@ -963,8 +962,8 @@ impl Effects {
                 CloseClaim::Wait => {
                     tokio::select! {
                         () = judged => {}
-                        () = context.cancelled() => return Err(cancelled()),
-                        () = context.client().gone() => return Err(cancelled()),
+                        () = context.cancelled() => return Err(cancelled_by_client()),
+                        () = context.client().gone() => return Err(cancelled_by_client()),
                     }
                 }
                 CloseClaim::Absent | CloseClaim::AbandonedSettle => {
@@ -1163,8 +1162,8 @@ impl Effects {
                 ReconcileClaim::Wait => {
                     tokio::select! {
                         () = judged => {}
-                        () = context.cancelled() => return Err(cancelled()),
-                        () = context.client().gone() => return Err(cancelled()),
+                        () = context.cancelled() => return Err(cancelled_by_client()),
+                        () = context.client().gone() => return Err(cancelled_by_client()),
                     }
                 }
                 ReconcileClaim::Claimed(ticket) => {
@@ -1421,14 +1420,14 @@ impl Shelf {
                     () = judged => {}
                     () = other.gone() => {}
                     () = clock.sleep(hold_check) => {}
-                    () = &mut cancel => return Err(cancelled()),
-                    () = &mut client_gone => return Err(cancelled()),
+                    () = &mut cancel => return Err(cancelled_by_client()),
+                    () = &mut client_gone => return Err(cancelled_by_client()),
                 }
             } else {
                 tokio::select! {
                     () = judged => {}
-                    () = &mut cancel => return Err(cancelled()),
-                    () = &mut client_gone => return Err(cancelled()),
+                    () = &mut cancel => return Err(cancelled_by_client()),
+                    () = &mut client_gone => return Err(cancelled_by_client()),
                 }
             }
         }
@@ -2285,18 +2284,6 @@ fn refusal(refused: InvalidEffectTransition) -> CallError {
     CallError::protocol(
         ProtocolFailure::InternalError,
         format!("the Effect journal refused a transition: {message}"),
-    )
-}
-
-fn cancelled() -> CallError {
-    CallError::new(
-        &CALL_CANCELLED,
-        "The call was cancelled by its Client.",
-        &CallCancelledDetails {
-            by: CancelledBy::Client,
-            closed: None,
-            person: None,
-        },
     )
 }
 

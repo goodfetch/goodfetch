@@ -15,7 +15,6 @@ use goodfetch_engine::run::{run_error, through_owner};
 use goodfetch_engine::run_state::run_row;
 use goodfetch_engine::runs::RunError;
 use goodfetch_engine::{CallContext, CallError, Handler};
-use goodfetch_protocol::connection::{CALL_CANCELLED, CallCancelledDetails, CancelledBy};
 use goodfetch_protocol::foxhound::dataset::{DATASET_UNKNOWN, DatasetUnknownDetails};
 use goodfetch_protocol::foxhound::outcomes::RESPONSE_UNAVAILABLE;
 use goodfetch_protocol::foxhound::quality_compare::{
@@ -76,10 +75,10 @@ async fn compare_quality(
         return Ok(answer);
     }
 
-    check_cancelled(&context)?;
+    context.check_cancelled()?;
     let caller = CallerAuthority::from_context(&context);
     let (dataset, current_scan) = inspect_current_run(&context, &params, &caller).await?;
-    check_cancelled(&context)?;
+    context.check_cancelled()?;
     let mut reads_performed = 1_u64;
 
     let expected_eligibility = params
@@ -98,7 +97,7 @@ async fn compare_quality(
 
     let mut history_scans = Vec::with_capacity(unique_history.len());
     for hist_id in unique_history {
-        check_cancelled(&context)?;
+        context.check_cancelled()?;
         if hist_id == &params.run_id {
             history_scans.push(excluded_entry(
                 hist_id.clone(),
@@ -167,25 +166,6 @@ fn validate_params(params: &RunCompareQualityParams) -> Result<(), CallError> {
                 ));
             }
         }
-    }
-    Ok(())
-}
-
-fn cancelled_error() -> CallError {
-    CallError::new(
-        &CALL_CANCELLED,
-        "The call was cancelled by its Client.",
-        &CallCancelledDetails {
-            by: CancelledBy::Client,
-            closed: None,
-            person: None,
-        },
-    )
-}
-
-fn check_cancelled(context: &CallContext) -> Result<(), CallError> {
-    if context.is_cancelled() {
-        return Err(cancelled_error());
     }
     Ok(())
 }
@@ -745,11 +725,12 @@ const fn has_any_threshold(thresholds: &QualityThresholds) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use goodfetch_engine::call_error::cancelled_by_client;
+    use goodfetch_protocol::connection::CALL_CANCELLED;
 
     #[test]
     fn cancellation_returns_typed_call_cancelled_error() {
-        let err = cancelled_error();
+        let err = cancelled_by_client();
         assert_eq!(err.code(), CALL_CANCELLED.name);
     }
 }

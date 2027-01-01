@@ -8,7 +8,7 @@ use std::fmt;
 
 use goodfetch_protocol::catalog::ErrorCodeDefinition;
 use goodfetch_protocol::checkpoint::{FORMAT_VERSION_UNSUPPORTED, FormatVersionUnsupportedDetails};
-use goodfetch_protocol::connection::Form;
+use goodfetch_protocol::connection::{CALL_CANCELLED, CallCancelledDetails, CancelledBy, Form};
 use goodfetch_protocol::formats::{Compatibility, Format};
 use goodfetch_protocol::jsonrpc::{ErrorData, ErrorObject, ProtocolFailure};
 use goodfetch_protocol::naming;
@@ -317,6 +317,20 @@ impl fmt::Display for CallError {
 }
 
 impl std::error::Error for CallError {}
+
+/// A call cancelled directly by its Client, without a person or a closed value (ADR 0113).
+#[must_use]
+pub fn cancelled_by_client() -> CallError {
+    CallError::new(
+        &CALL_CANCELLED,
+        "The call was cancelled by its Client.",
+        &CallCancelledDetails {
+            by: CancelledBy::Client,
+            closed: None,
+            person: None,
+        },
+    )
+}
 
 /// The refusal of a file of `format` at the version `found`, which this
 /// engine, reading `format`'s own version, makes `compatibility` of: what

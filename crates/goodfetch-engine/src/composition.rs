@@ -40,7 +40,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::accounts::{NamedTokenGrant, Principal, TokenScope};
 use crate::admission::Gates;
-use crate::call_error::CallError;
+use crate::call_error::{CallError, cancelled_by_client};
 use crate::client::Client;
 use crate::control_state::ControlStateRegistry;
 use crate::controls::{Controls, Recorded};
@@ -694,6 +694,18 @@ impl CallContext {
     /// Whether the call has been cancelled.
     pub fn is_cancelled(&self) -> bool {
         self.token.is_cancelled()
+    }
+
+    /// Checks for cancellation at a cooperative stopping point.
+    ///
+    /// # Errors
+    ///
+    /// Returns `call_cancelled` when the Client has stopped the call.
+    pub fn check_cancelled(&self) -> Result<(), CallError> {
+        if self.is_cancelled() {
+            return Err(cancelled_by_client());
+        }
+        Ok(())
     }
 
     /// A child token that is cancelled when the call is, without exposing the

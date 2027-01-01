@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use goodfetch_counted_work::CountedWork;
+use goodfetch_engine::call_error::cancelled_by_client;
 use goodfetch_engine::response_limits::Decoding;
 use goodfetch_engine::run::{run_error, state_unavailable, through_owner};
 use goodfetch_engine::run_files::export_file;
@@ -28,7 +29,6 @@ use goodfetch_engine::run_trace::CommittedWarcFile;
 use goodfetch_engine::runs::RunError;
 use goodfetch_engine::warc::{self, HttpRequest, HttpResponse, Record, RecordType};
 use goodfetch_engine::{CallContext, CallError, Handler};
-use goodfetch_protocol::connection::{CALL_CANCELLED, CallCancelledDetails, CancelledBy};
 use goodfetch_protocol::foxhound::export::ExportId;
 use goodfetch_protocol::foxhound::static_export::{
     RUN_EXPORT_STATIC, RunExportStaticParams, STATIC_EXPORT_SAVE_AS, StaticExport,
@@ -144,9 +144,7 @@ async fn export_static(
     {
         return Ok(answer);
     }
-    if context.is_cancelled() {
-        return Err(cancelled_error());
-    }
+    context.check_cancelled()?;
 
     let failed = |error: RunError| run_error(error, &context);
     let run_folder = context
@@ -173,9 +171,7 @@ async fn export_static(
         .await
         .map_err(failed)?;
 
-    if context.is_cancelled() {
-        return Err(cancelled_error());
-    }
+    context.check_cancelled()?;
 
     let token = context.child_cancellation();
     let work = context.runs().counted_work();
@@ -195,9 +191,7 @@ async fn export_static(
         .await
         .map_err(|failure| build_failure_to_call_error(failure, &params.run_id))?;
 
-    if context.is_cancelled() {
-        return Err(cancelled_error());
-    }
+    context.check_cancelled()?;
 
     let kept = context
         .runs()
@@ -839,7 +833,7 @@ fn no_static_export(export_id: &ExportId) -> CallError {
 
 fn build_failure_to_call_error(failure: BuildFailure, run_id: &RunId) -> CallError {
     match failure {
-        BuildFailure::Cancelled => cancelled_error(),
+        BuildFailure::Cancelled => cancelled_by_client(),
         BuildFailure::Empty => CallError::new(
             &RECORDING_INVALID,
             format!(
@@ -859,18 +853,6 @@ fn build_failure_to_call_error(failure: BuildFailure, run_id: &RunId) -> CallErr
             },
         ),
     }
-}
-
-fn cancelled_error() -> CallError {
-    CallError::new(
-        &CALL_CANCELLED,
-        "The call was cancelled by its Client.",
-        &CallCancelledDetails {
-            by: CancelledBy::Client,
-            closed: None,
-            person: None,
-        },
-    )
 }
 
 #[cfg(test)]

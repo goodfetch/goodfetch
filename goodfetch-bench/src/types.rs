@@ -1259,6 +1259,59 @@ pub fn is_first_party_arm_name(arm: &str) -> bool {
     ArmProductKind::from_arm(arm) != ArmProductKind::Competitor
 }
 
+/// Layer 3 adapter scenarios shared by validation and trial replay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KnownScenario {
+    Raw,
+    Polite,
+    Realistic,
+    Handled,
+    Auto,
+    Rendered,
+    Extraction,
+    Browser,
+    Collie,
+    W8Antibot,
+}
+
+impl KnownScenario {
+    pub(crate) fn parse(name: &str) -> Option<Self> {
+        match name {
+            "raw" => Some(Self::Raw),
+            "polite" => Some(Self::Polite),
+            "realistic" => Some(Self::Realistic),
+            "handled" => Some(Self::Handled),
+            "auto" => Some(Self::Auto),
+            "rendered" => Some(Self::Rendered),
+            "extraction" => Some(Self::Extraction),
+            "browser" => Some(Self::Browser),
+            "collie" => Some(Self::Collie),
+            "w8-antibot" | "w8" => Some(Self::W8Antibot),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn is_known_scenario(name: &str) -> bool {
+    KnownScenario::parse(name).is_some()
+}
+
+pub(crate) const EXECUTABLE_PAGE_CACHE: &str = "executable_page_cache";
+pub(crate) const COLD_EXECUTABLE_CACHE_METHOD: &str = "posix_fadvise_dontneed";
+
+impl TrialProvenance {
+    /// An advisory establishes conditioning only if the request, applied
+    /// mode and Linux method agree with the launcher contract.
+    pub(crate) fn verified_cold_executable_cache(&self) -> bool {
+        self.requested_executable_cache == Some(PageCacheMode::Cold)
+            && matches!(
+                &self.executable_cache_evidence,
+                ExecutableCacheEvidence::Verified { applied: PageCacheMode::Cold, method }
+                    if method == COLD_EXECUTABLE_CACHE_METHOD
+            )
+    }
+}
+
 /// Scenarios governed by the raw-visit witness (`#4776`).
 pub(crate) fn is_raw_visit_scenario(scenario: &str) -> bool {
     matches!(scenario, "raw" | "polite" | "realistic")

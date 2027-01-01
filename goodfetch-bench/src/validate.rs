@@ -54,44 +54,11 @@ use crate::container_pod::{
 use crate::proving_ground::{ProvingGroundHandle, ProvingGroundLaunchOptions};
 use crate::schema::MicroError;
 use crate::session::native_backend;
-use crate::types::{PageCacheMode, RenderedLifetimeEvidence, RunTermination};
+use crate::types::{
+    EXECUTABLE_PAGE_CACHE, KnownScenario, PageCacheMode, RenderedLifetimeEvidence, RunTermination,
+};
 use crate::witness::action::{ActionTrialInput, evaluate_action_trial};
 use crate::witness::raw_visit::PoliteSession;
-
-/// Canonical Layer 3 scenarios recognized by `goodfetch-bench validate`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum KnownScenario {
-    Raw,
-    Polite,
-    Realistic,
-    Handled,
-    Auto,
-    Rendered,
-    Extraction,
-    Browser,
-    Collie,
-    W8Antibot,
-}
-
-impl KnownScenario {
-    fn parse(name: &str) -> Option<Self> {
-        match name {
-            "raw" => Some(Self::Raw),
-            "polite" => Some(Self::Polite),
-            "realistic" => Some(Self::Realistic),
-            "handled" => Some(Self::Handled),
-            "auto" => Some(Self::Auto),
-            "rendered" => Some(Self::Rendered),
-            "extraction" => Some(Self::Extraction),
-            "browser" => Some(Self::Browser),
-            "collie" => Some(Self::Collie),
-            "w8-antibot" | "w8" => Some(Self::W8Antibot),
-            _ => None,
-        }
-    }
-}
-
-pub(crate) const EXECUTABLE_PAGE_CACHE: &str = "executable_page_cache";
 
 /// Effective task controls that both validation and the trial ledger disclose.
 pub(crate) fn shared_controls(spec: &AdapterTrialSpec) -> BTreeMap<String, Value> {
@@ -118,10 +85,6 @@ pub(crate) fn shared_controls(spec: &AdapterTrialSpec) -> BTreeMap<String, Value
             .map(|value| (key.to_owned(), value.clone()))
     })
     .collect()
-}
-
-pub(crate) fn is_known_scenario(name: &str) -> bool {
-    KnownScenario::parse(name).is_some()
 }
 
 /// Both validation and comparison use compact Proving ground observations

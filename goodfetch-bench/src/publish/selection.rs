@@ -167,7 +167,7 @@ pub(super) fn verified_unsupported_profiles(
         if !report
             .axes
             .contains(&(profile.compile_axis, profile.guarantee_axis))
-            || !crate::validate::is_known_scenario(&profile.family)
+            || !crate::types::is_known_scenario(&profile.family)
             || profile.family == "w8"
         {
             return Err(invalid(profile, "unknown scenario or unrequested axes"));

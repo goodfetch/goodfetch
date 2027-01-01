@@ -167,10 +167,10 @@ pub(crate) fn verify_recorded(
     let control = workload
         .inputs
         .controls
-        .get(crate::validate::EXECUTABLE_PAGE_CACHE);
+        .get(crate::types::EXECUTABLE_PAGE_CACHE);
     if trial.family == "raw" && trial.lifecycle == LifecycleKind::Cold {
         if control.and_then(Value::as_str) != Some(crate::types::PageCacheMode::Cold.label())
-            || !super::cache::verified_cold(proof)
+            || !proof.verified_cold_executable_cache()
         {
             return Err(format!(
                 "trial {} lacks direct cold executable cache evidence",

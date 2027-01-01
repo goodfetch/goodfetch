@@ -180,7 +180,7 @@ fn validate_claim_scopes(plan: &ClaimsManifest) -> Result<BTreeSet<(&str, &str)>
                 claim.family
             ));
         }
-        if !crate::validate::is_known_scenario(family) {
+        if !crate::types::is_known_scenario(family) {
             let component = is_first_party_arm(candidate)
                 && rival.strip_suffix("@previous") == Some(candidate)
                 && crate::bricks::resolve_target(family).is_ok();
@@ -253,7 +253,7 @@ fn validate_confirmatory_plan(
                 row.key.arm
             )));
         }
-        if !crate::validate::is_known_scenario(family) {
+        if !crate::types::is_known_scenario(family) {
             if !internal.contains(&(family, row.key.arm.as_str()))
                 || row
                     .provenance
@@ -293,7 +293,7 @@ fn validate_confirmatory_plan(
     // Both arms can be within their own caps yet below the requested common
     // ceiling. The digest already binds the request, family and task size.
     for claim in &plan.claims {
-        if !crate::validate::is_known_scenario(&claim.family) {
+        if !crate::types::is_known_scenario(&claim.family) {
             continue;
         }
         let digest = claim

@@ -13,8 +13,6 @@ use crate::adapter::resolve_competitor_run_command;
 use crate::competitor::{Ecosystem, ProfileMapping};
 use crate::types::{ExecutableCacheEvidence, RenderedLifetimeEvidence, TrialProvenance};
 
-pub(crate) const METHOD: &str = "posix_fadvise_dontneed";
-
 #[derive(Clone)]
 pub(super) enum CachePlan {
     Unchanged,
@@ -45,7 +43,7 @@ impl CachePlan {
             shipped.map(|bin| bin.path.clone())
         };
         spec.extra.insert(
-            crate::validate::EXECUTABLE_PAGE_CACHE.to_owned(),
+            crate::types::EXECUTABLE_PAGE_CACHE.to_owned(),
             PageCacheMode::Cold.label().into(),
         );
         Ok(Self::Cold { auxiliary })
@@ -70,20 +68,10 @@ impl CachePlan {
             proof.requested_executable_cache = Some(PageCacheMode::Cold);
             proof.executable_cache_evidence = ExecutableCacheEvidence::Verified {
                 applied: PageCacheMode::Cold,
-                method: METHOD.to_owned(),
+                method: crate::types::COLD_EXECUTABLE_CACHE_METHOD.to_owned(),
             };
         }
     }
-}
-
-/// An advisory is evidence of conditioning only when the request, actual
-/// mode and Linux method agree with the launcher contract.
-pub(super) fn verified_cold(proof: &TrialProvenance) -> bool {
-    proof.requested_executable_cache == Some(PageCacheMode::Cold)
-        && matches!(
-            &proof.executable_cache_evidence,
-            ExecutableCacheEvidence::Verified { applied: PageCacheMode::Cold, method } if method == METHOD
-        )
 }
 
 /// A host setting alone cannot verify per-trial conditioning.

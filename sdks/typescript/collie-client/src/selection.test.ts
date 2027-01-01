@@ -1,6 +1,6 @@
 // Multi-Run inspection, stopping with continuity & no-resend, and Needs you
 // ordering (#4833 AC1/AC2/AC3/AC4) over an in-memory controlled peer.
-import { describe, expect, onTestFinished, test, vi } from "vitest";
+import { assert, describe, expect, onTestFinished, test, vi } from "vitest";
 import { playedEngine, type PlayedEngine } from "../tests/helpers/played-engine.ts";
 import { ClientConnection } from "./client-connection.ts";
 import { BaseConnection } from "./connection.ts";
@@ -888,9 +888,44 @@ describe("RunSelection (#4832)", () => {
     await closing;
   });
 
-  test.each(["original", "replacement"])(
-    "cancels a queued Run before authorization when the %s signal aborts",
-    async (aborted) => {
+  test("NaN concurrency still returns one ordered decision per reviewed Run", async () => {
+    const { connection, engine } = await openPlayed();
+    const selection = new RunSelection();
+    selection.add({ kind: { kind: "run" } });
+    selection.add({ kind: { kind: "run" } });
+    const review = selection.review();
+
+    const outcomes = await selection.start(review, connection, {
+      maxConcurrency: Number.NaN,
+      authorize: () => ({
+        kind: "deny",
+        reason: { kind: "permissionRevoked", reason: "access expired" },
+      }),
+    });
+
+    expect(outcomes).toEqual([
+      {
+        position: 0,
+        runId: review.planned[0]?.runId,
+        kind: "unsent",
+        reason: { kind: "permissionRevoked", reason: "access expired" },
+      },
+      {
+        position: 1,
+        runId: review.planned[1]?.runId,
+        kind: "unsent",
+        reason: { kind: "permissionRevoked", reason: "access expired" },
+      },
+    ]);
+    expect(engine.written.map((msg) => msg["method"])).toEqual(["hello"]);
+  });
+
+  test.for([
+    { aborted: "original", outcome: "uncertain" },
+    { aborted: "replacement", outcome: "started" },
+  ] as const)(
+    "cancels a queued Run before authorization when the $aborted signal aborts",
+    async ({ aborted, outcome }) => {
       const { connection, engine } = await openPlayed();
       const selection = new RunSelection();
       selection.add({ kind: { kind: "run" } });
@@ -914,11 +949,13 @@ describe("RunSelection (#4832)", () => {
         original.abort();
       } else {
         replacement.abort();
-        engine.send({ id: first["id"], result: wireRunStarted(review.planned[0]?.runId ?? "") });
+        const planned = review.planned[0];
+        assert.isDefined(planned);
+        engine.send({ id: first["id"], result: wireRunStarted(planned.runId) });
       }
 
       expect(await starting).toMatchObject([
-        { position: 0, kind: aborted === "original" ? "uncertain" : "started" },
+        { position: 0, kind: outcome },
         { position: 1, kind: "unsent", reason: { kind: "cancelled" } },
       ]);
       expect(engine.written.filter((frame) => frame["method"] === "run.start")).toHaveLength(1);

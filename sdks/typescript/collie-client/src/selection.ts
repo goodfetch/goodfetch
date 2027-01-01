@@ -811,7 +811,8 @@ export abstract class BaseSelection<
     this.verifyReview(review);
     const entries = review.planned;
     const { maxConcurrency, signal: selectionSignal } = options;
-    const limit = Math.max(1, Math.trunc(maxConcurrency ?? 1));
+    const limit =
+      maxConcurrency !== undefined && maxConcurrency >= 1 ? Math.trunc(maxConcurrency) : 1;
     const outcomes = Array.from<StartEntryOutcome<TRun>>({ length: entries.length });
     let next = 0;
     const runSlot = async (): Promise<void> => {

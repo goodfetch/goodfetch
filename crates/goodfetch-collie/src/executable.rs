@@ -1,18 +1,9 @@
 //! The entry of both Products' executables (ADRs 0087 and 0090): one command
 //! line, which Foxhound's executable keeps with its names, flags and exit
 //! codes, and one start, from the composition and Product its `main` passes.
-//! Today the command line holds `--version`, the hidden Attached-engine
-//! entry, which an SDK starts, the hidden `command-line`, which prints the
-//! command line for `xtask codegen` (ADR 0072), `browser install`, `browser
-//! clean`, `config explain`,
-//! `daemon start|stop|restart|status|health|install|uninstall|rotate-token|http-listener-token|run`,
-//! with the hidden `daemon launched` a start or the installed service
-//! runs, `init`, `needs-you answer`, `runs reindex`, `skill install` and `upgrade-files`, beside the
-//! commands the `catalog_commands` module generates from the catalog for
-//! every other namespace, such as `run start` and `engine info`, and `--color
-//! auto|always|never` on every command. Every command but `daemon launched` and `command-line` first records the
-//! executable in the list of installed executables (ADR 0098);
-//! `command-line` runs before any of the executable's set-up.
+//! The hidden `command-line` prints the command tree for `xtask codegen`
+//! before executable setup (ADR 0072), including registration in the list
+//! of installed executables (ADR 0098).
 //!
 //! Run as `plugin-shim`, outside the command line, it is a process
 //! Plugin's launcher, which the engine's Plugin host starts (ADR 0033,
@@ -1110,8 +1101,6 @@ fn with_passed_variables(
     environment
 }
 
-/// Whether `parsed` records the executable in the list of installed
-/// executables: every command but `daemon launched`.
 fn records_the_executable(parsed: &Parsed) -> bool {
     !matches!(
         parsed,

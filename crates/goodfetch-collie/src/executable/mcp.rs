@@ -57,7 +57,6 @@ use goodfetch_protocol::mcp::{
 use goodfetch_protocol::settings::SettingsLayer;
 use secrecy::SecretString;
 use serde::Serialize;
-use signals::ShutdownSignals;
 use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
 
@@ -738,12 +737,7 @@ fn run_http(
             activate_http_tls(termination, bind, &audit, dependencies.clock, &audit_owner).await;
 
         let shutdown = CancellationToken::new();
-        let signals = ShutdownSignals::listening();
-        let signal_ct = shutdown.clone();
-        audit_owner.spawn(async move {
-            signals.wait(signal_ct.clone()).await;
-            signal_ct.cancel();
-        });
+        audit_owner.spawn(signals::shutdown_on_interrupt(shutdown.clone()));
 
         let result = serve_http_probed_engine(
             choice,

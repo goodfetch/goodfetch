@@ -240,17 +240,17 @@ async function runCollieActionabilityTrial(spec, started) {
 // Stagehand 4.4 sends Browser.close, then immediately signals Chrome's
 // process group. On Linux this can kill the zygote during shutdown. Let
 // Chrome stop its own children first, keeping the SDK close as a backstop.
-async function closeLinuxChrome(child, deadline) {
-  const remaining = Math.min(3000, Math.floor(deadline - performance.now()));
-  if (remaining <= 0) throw new Error("Stagehand job deadline expired before Chrome shutdown");
+async function closeLinuxChrome(child) {
   if (child.exitCode !== null || child.signalCode !== null || !child.kill("SIGTERM")) {
     throw new Error("Stagehand Chrome exited before shutdown");
   }
-  const [code, signal] = await once(child, "exit", { signal: AbortSignal.timeout(remaining) });
+  // Even an expired job needs the SDK's three-second termination grace.
+  // The job's own deadline still includes all cleanup.
+  const [code, signal] = await once(child, "exit", { signal: AbortSignal.timeout(3000) });
   if (code !== 0) throw new Error(`Stagehand Chrome exited with ${signal ?? code}`);
 }
 
-async function launchStagehandBrowser(localBrowser, options, deadline, cleanup) {
+async function launchStagehandBrowser(localBrowser, options, cleanup) {
   if (process.platform !== "linux") {
     return cleanup.adopt(await localBrowser.launch(options), (browser) => browser.close());
   }
@@ -284,7 +284,7 @@ async function launchStagehandBrowser(localBrowser, options, deadline, cleanup) 
   }
   cleanup.defer(() => browser.close());
   if (!child) throw new Error("Stagehand did not launch the selected Chrome with its own profile");
-  cleanup.defer(() => closeLinuxChrome(child, deadline));
+  cleanup.defer(() => closeLinuxChrome(child));
   return browser;
 }
 
@@ -298,6 +298,12 @@ async function runStagehandTrial(spec, started) {
   const seedOrigin = new URL(seedUrl).origin;
   const launchArgs = resolverArgsForSpec(spec);
   const viewport = requestedViewportForSpec(spec);
+
+  function elapsedWithinDeadline() {
+    const elapsedMs = performance.now() - started;
+    if (elapsedMs >= timeout) throw new Error("Stagehand job deadline expired");
+    return elapsedMs;
+  }
 
   let observed;
   let openElapsedMs;
@@ -314,7 +320,6 @@ async function runStagehandTrial(spec, started) {
         viewport,
         args: launchArgs,
       },
-      started + timeout,
       cleanup,
     );
     observed = observeChrome(chromeInfo);
@@ -328,7 +333,7 @@ async function runStagehandTrial(spec, started) {
     const initialPages = await ctx.pages();
     const firstPage = initialPages[0] ?? (await ctx.newPage());
 
-    openElapsedMs = performance.now() - started;
+    openElapsedMs = elapsedWithinDeadline();
     crawlResult = await runBoundedCrawl({
       seedUrl,
       seedOrigin,
@@ -351,7 +356,7 @@ async function runStagehandTrial(spec, started) {
     launched: true,
     firstResultMs: crawlResult.firstResultMs,
     lastConsumedMs: crawlResult.lastConsumedMs,
-    closeCompletedMs: performance.now() - started,
+    closeCompletedMs: elapsedWithinDeadline(),
     openElapsedMs,
     engineInstanceId,
     spec,

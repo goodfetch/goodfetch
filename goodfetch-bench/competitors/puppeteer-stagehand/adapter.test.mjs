@@ -222,7 +222,7 @@ void test("puppeteer and stagehand wait for full load completion instead of domc
   }
 });
 
-void test("a sandboxed Stagehand job releases its Chrome process and profile before completion", async (t) => {
+async function runSandboxedStagehand(t, timeoutMs) {
   const { cwd, env } = await adapterTestEnv(t);
   const server = await startFairnessServer();
   try {
@@ -236,7 +236,7 @@ void test("a sandboxed Stagehand job releases its Chrome process and profile bef
         expected_pages: 1,
         concurrency: 1,
         extra: { require_sandbox: true },
-        timeout_ms: 20000,
+        timeout_ms: timeoutMs,
       }),
     );
     await execFileAsync(
@@ -244,21 +244,32 @@ void test("a sandboxed Stagehand job releases its Chrome process and profile bef
       [ADAPTER, "--arm", "stagehand", "--spec", "spec.json", "--out", "out.json"],
       { cwd, env: { ...env, CHROME_BIN: findTestChromeBin() }, timeout: 20000 },
     );
-    const result = JSON.parse(fs.readFileSync(path.join(cwd, "out.json"), "utf8"));
-    assert.equal(result.ok, true, result.error);
-    if (process.platform === "linux") {
-      assert.equal(result.rendered_lifetime.sandbox.state, "full");
-      const [chrome] = result.rendered_lifetime.browser_processes;
-      assert.ok(chrome.start_time_ticks > 0);
-      assert.notEqual(readProcessIdentity(chrome.pid).start_time_ticks, chrome.start_time_ticks);
-    }
+    return JSON.parse(fs.readFileSync(path.join(cwd, "out.json"), "utf8"));
+  } finally {
+    await server.close();
     assert.deepEqual(
       fs.readdirSync(cwd).filter((name) => name.startsWith("stagehand-chrome-")),
       [],
     );
-  } finally {
-    await server.close();
   }
+}
+
+void test("a sandboxed Stagehand job releases its Chrome process and profile before completion", async (t) => {
+  const result = await runSandboxedStagehand(t, 20000);
+  assert.equal(result.ok, true, result.error);
+  if (process.platform === "linux") {
+    assert.equal(result.rendered_lifetime.sandbox.state, "full");
+    const [chrome] = result.rendered_lifetime.browser_processes;
+    assert.ok(chrome.start_time_ticks > 0);
+    assert.notEqual(readProcessIdentity(chrome.pid).start_time_ticks, chrome.start_time_ticks);
+  }
+});
+
+void test("an expired Stagehand job still shuts Chrome down cleanly", async (t) => {
+  await assert.rejects(runSandboxedStagehand(t, 1), {
+    code: 1,
+    stderr: /Stagehand job deadline expired/,
+  });
 });
 
 void test("puppeteer collie fill uses direct input parity without character-by-character typing", async (t) => {

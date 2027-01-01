@@ -32,12 +32,16 @@ async fn exchange(method: &str, seconds: u64, progress: bool) -> Result<Value, M
             .await
             .unwrap();
     };
-    tokio::join!(request, respond).0
+    // If both timers fire together the matching line is ready for the read.
+    tokio::join!(biased; respond, request).1
 }
 
 #[rstest::rstest]
 #[case::ordinary("run.finish", 90, 61, false, GuaranteeAxis::Matched, true)]
 #[case::many_pages("run.finish", 300, 299, false, GuaranteeAxis::Matched, true)]
+#[case::before("run.finish", 90, 89, false, GuaranteeAxis::Matched, true)]
+#[case::at("run.finish", 90, 90, false, GuaranteeAxis::Matched, true)]
+#[case::after("run.finish", 90, 91, false, GuaranteeAxis::Matched, false)]
 #[case::navigation("page.goto", 90, 61, false, GuaranteeAxis::Matched, true)]
 #[case::different_id("run.finish", 90, 91, true, GuaranteeAxis::Matched, false)]
 #[case::short_job("page.goto", 30, 31, false, GuaranteeAxis::Matched, false)]

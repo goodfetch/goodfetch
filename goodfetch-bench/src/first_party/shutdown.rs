@@ -128,13 +128,15 @@ impl Budget {
 
     fn session_end() -> Self {
         Self {
-            started: Instant::now(),
+            started: tokio::time::Instant::now().into_std(),
             limit: WARM_QUIT_GRACE,
         }
     }
 
     pub(super) fn remaining(self) -> Duration {
-        self.limit.saturating_sub(self.started.elapsed())
+        // Deduct work on the same clock that drives the shutdown timers.
+        let elapsed = tokio::time::Instant::from_std(self.started).elapsed();
+        self.limit.saturating_sub(elapsed)
     }
 
     fn grace(self) -> Duration {
@@ -342,11 +344,67 @@ impl Drop for FoxhoundWarmRunner {
 mod tests {
     use super::*;
 
+    #[rstest::rstest]
+    #[case::before(199, true)]
+    #[case::at(200, true)]
+    #[case::after(201, false)]
+    #[tokio::test(start_paused = true)]
+    async fn a_linked_exit_shares_the_remaining_job_time(
+        #[case] exit_ms: u64,
+        #[case] accepted: bool,
+    ) {
+        let start = tokio::time::Instant::now();
+        let budget = Budget::new(start.into_std(), 500);
+        // Spend 100 ms on delivery. Half of the remaining 400 ms is for exit.
+        tokio::time::advance(Duration::from_millis(100)).await;
+
+        let mut server = LinkedServer::new();
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let (finished, done) = tokio::sync::oneshot::channel();
+        server.spawn(async move {
+            wait.await.unwrap();
+            finished.send(()).unwrap();
+            Ok(())
+        });
+        let result = {
+            let exit = budget.join(&mut server, "linked test");
+            tokio::pin!(exit);
+            assert!(futures_util::poll!(&mut exit).is_pending());
+            if exit_ms <= 200 {
+                tokio::time::advance(Duration::from_millis(exit_ms)).await;
+                // At equality, make the completed task observable before
+                // polling the expired timer on this single-thread runtime.
+                release.send(()).unwrap();
+                done.await.unwrap();
+                exit.await
+            } else {
+                // Leave the task pending through expiry. A later exit must
+                // find it cancelled and already reaped.
+                let timeout = exit.await;
+                assert_eq!(start.elapsed(), Duration::from_millis(300));
+                tokio::time::advance(Duration::from_millis(exit_ms - 200)).await;
+                assert!(release.send(()).is_err());
+                timeout
+            }
+        };
+        if accepted {
+            result.unwrap();
+        } else {
+            let Err(MicroError::WorkerFailed { brick, detail }) = result else {
+                panic!("expected a shutdown timeout, got {result:?}");
+            };
+            assert_eq!(brick, "linked test");
+            assert_eq!(detail, "engine did not exit after shutdown");
+        }
+        assert_eq!(start.elapsed(), Duration::from_millis(100 + exit_ms));
+        assert!(server.is_empty());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_linked_server_stalled_after_delivery_is_cancelled() {
         let mut server = LinkedServer::new();
         server.spawn(std::future::pending());
-        let exit = Budget::new(Instant::now(), 500)
+        let exit = Budget::new(tokio::time::Instant::now().into_std(), 500)
             .join(&mut server, "stalled")
             .await;
         let mut failure = None;
@@ -373,7 +431,7 @@ mod tests {
                 brick: "rejected".to_owned(),
                 detail: "run.finish refused".to_owned(),
             }),
-            exit: Budget::new(Instant::now(), 500)
+            exit: Budget::new(tokio::time::Instant::now().into_std(), 500)
                 .join(&mut server, "linked test")
                 .await,
         };
@@ -389,13 +447,13 @@ mod tests {
         assert!(server.is_empty());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_linked_server_failure_reaches_the_driver_after_the_final_reply() {
         let mut server = LinkedServer::new();
         server.spawn(async { Err(goodfetch_engine::AttachedFailure::Panicked) });
         let reply = Reply {
             result: Ok("article"),
-            exit: Budget::new(Instant::now(), 500)
+            exit: Budget::new(tokio::time::Instant::now().into_std(), 500)
                 .join(&mut server, "linked test")
                 .await,
         };

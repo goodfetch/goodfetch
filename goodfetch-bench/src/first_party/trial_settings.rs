@@ -1,6 +1,7 @@
-//! Resolve Foxhound trial settings at the scopes consumed by the crawl and the Engine.
+//! Resolve first-party trial settings for each job, crawl and Engine.
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use goodfetch_engine::home::Home;
 use goodfetch_engine::settings::{catalog_value, nested};
@@ -27,6 +28,21 @@ use crate::types::{
     ViewportSize,
 };
 use crate::witness::rendered::{DEFAULT_RENDERED_VIEWPORT, build_rendered_identity_settings};
+
+/// Only ordinary Matched jobs replace the engine's per-reply timeout.
+pub(super) fn with_job_deadline<T>(
+    spec: &AdapterTrialSpec,
+    started: Instant,
+    work: impl FnOnce() -> T,
+) -> T {
+    if spec.guarantee_axis == GuaranteeAxis::Matched
+        && !crate::antibot_w8::is_w8_scenario(&spec.scenario)
+    {
+        crate::ablation::with_rpc_budget(started, Duration::from_millis(spec.timeout_ms), work)
+    } else {
+        work()
+    }
+}
 
 /// Align adjustable browser deadlines without changing the per-action limit.
 /// The controller still bounds the entire job, including setup and shutdown.

@@ -55,7 +55,7 @@ use crate::ablation::collie::{
     AD_HOSTS, ColliePageDelivery, ColliePageRead, CollieRow, PAGE_LOAD_HOST, collie_navigation,
     drive_collie_jsonrpc,
 };
-use crate::ablation::{check_rpc_ok, rpc_call, with_rpc_budget};
+use crate::ablation::{check_rpc_ok, rpc_call};
 use crate::adapter::{
     AdapterItem, AdapterTrialOutput, AdapterTrialSpec, DeliveryTiming, WARM_PROTOCOL_VERSION,
     WarmMessageIn, WarmMessageOut,
@@ -1167,7 +1167,7 @@ impl FoxhoundWarmRunner {
     /// A lost transport ends the session. A failed job still returns a trial output.
     pub fn run_trial(&mut self, spec: &AdapterTrialSpec) -> Result<AdapterTrialOutput, MicroError> {
         let mut trial = FoxhoundTrial::start(&spec.scenario, spec.timeout_ms);
-        let reply = with_rpc_budget(spec, trial.budget.started, || {
+        let reply = trial_settings::with_job_deadline(spec, trial.budget.started, || {
             self.execute_inner(spec, &mut trial)
         });
         let result = match reply {
@@ -1524,7 +1524,7 @@ fn execute_foxhound_trial(spec: &AdapterTrialSpec, output: &Path) -> Result<(), 
     if spec.scenario == "handled" {
         return handled::run_cold(spec, trial, output);
     }
-    let result = with_rpc_budget(spec, trial.budget.started, || {
+    let result = trial_settings::with_job_deadline(spec, trial.budget.started, || {
         execute_foxhound_inner(spec, &mut trial)
     });
     write_cold_output(output, &trial.finish(result))
@@ -2724,7 +2724,7 @@ fn execute_collie_trial(
 ) -> AdapterTrialOutput {
     let started = Instant::now();
     let mut teardown = None;
-    let reply = with_rpc_budget(spec, started, || {
+    let reply = trial_settings::with_job_deadline(spec, started, || {
         execute_collie_inner(spec, started, chrome, &mut teardown)
     });
     let mut output = match reply {

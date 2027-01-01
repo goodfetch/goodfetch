@@ -616,9 +616,12 @@ fn format_run_progress(progress: &RunProgress) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use goodfetch_protocol::catalog::Product;
     use goodfetch_protocol::connection::{CancelledBy, cancelled_call};
     use goodfetch_protocol::jsonrpc::TraceContext;
+    use goodfetch_rpc_client::deadline::Deadline;
     use serde_json::{Map, json};
 
     use super::*;
@@ -651,11 +654,11 @@ mod tests {
             panic!("expected run.records request");
         };
         assert_eq!(req.id, RequestId::Number(id));
-        let _ = engine.read_message_blocking().await; // initial $/credit
+        engine.expect_credit(&req.id, 32).await;
         engine
             .send_record(&RequestId::Number(id), json!({ "number": 1 }))
             .await;
-        let _ = engine.read_message_blocking().await; // replenish $/credit
+        engine.expect_credit(&req.id, 1).await;
         (id, rx)
     }
 
@@ -666,15 +669,10 @@ mod tests {
             let tasks = TaskTracker::new();
             let (admission, mut engine) = start_actor(&tasks).await;
 
-            // Case 1: Caller cancels (AwaitTerminal) BEFORE local cap; a subsequent buffered
-            // record crosses the cap without emitting a second $/cancel, and call_cancelled propagates.
+            // A buffered record can cross the cap after the caller cancelled.
             let (id1, rx1) = submit_records_cap_one(&admission, &mut engine).await;
             admission.cancel(id1, CancelReply::AwaitTerminal);
-            let Message::Notification(cancel1) = engine.read_message_blocking().await else {
-                panic!("expected $/cancel for id1");
-            };
-            assert_eq!(cancel1.method, "$/cancel");
-            assert_eq!(cancel1.params.unwrap()["id"], id1);
+            engine.expect_cancel(&RequestId::Number(id1)).await;
 
             engine
                 .send_record(&RequestId::Number(id1), json!({ "number": 2 }))
@@ -692,22 +690,23 @@ mod tests {
             assert_eq!(err1.error.data.code, "call_cancelled");
             assert!(err1.sequence_items_received);
 
-            // Case 2: Local truncation fires FIRST, then concurrent AwaitTerminal caller cancel
-            // arrives -> no duplicate $/cancel, and call_cancelled settles with truncated records.
+            // Once the cap wins, a caller cancellation cannot discard the retained record.
             let (id2, rx2) = submit_records_cap_one(&admission, &mut engine).await;
             engine
                 .send_record(&RequestId::Number(id2), json!({ "number": 2 }))
                 .await;
-            let Message::Notification(cancel2) = engine.read_message_blocking().await else {
-                panic!("expected local $/cancel for id2");
-            };
-            assert_eq!(cancel2.method, "$/cancel");
-            assert_eq!(cancel2.params.unwrap()["id"], id2);
-
+            engine.expect_cancel(&RequestId::Number(id2)).await;
             admission.cancel(id2, CancelReply::AwaitTerminal);
-            for _ in 0..16 {
-                tokio::task::yield_now().await;
-            }
+
+            // The next command must reach the peer without a second cancel ahead of it.
+            let marker = commit_info(
+                &admission,
+                admission.reserve_slot().unwrap(),
+                CallMeta::default(),
+                None,
+            );
+            expect_info(&mut engine, marker.0).await;
+            complete_info(&mut engine, marker).await;
             engine
                 .reply_error_object(
                     &RequestId::Number(id2),
@@ -809,7 +808,7 @@ mod tests {
                 .expect("explicit submit");
 
             // Advance 350 ms BEFORE yielding to the actor task.
-            tokio::time::advance(std::time::Duration::from_millis(350)).await;
+            tokio::time::advance(Duration::from_millis(350)).await;
 
             let err_def = rx_def
                 .await
@@ -851,7 +850,7 @@ mod tests {
             })
             .join()
             .expect("non-Tokio thread must not panic");
-            tokio::time::advance(std::time::Duration::from_micros(499_600)).await;
+            tokio::time::advance(Duration::from_micros(499_600)).await;
             let Message::Request(req_floor) = engine.read_message_blocking().await else {
                 panic!("expected floored page.goto");
             };
@@ -868,85 +867,66 @@ mod tests {
         });
     }
 
+    type PendingInfo = (i64, oneshot::Receiver<Result<CallOutcome, CallFailure>>);
+
+    fn commit_info(
+        admission: &Admission,
+        (id, permit): (i64, Permit),
+        meta: CallMeta,
+        deadline: Option<Deadline>,
+    ) -> PendingInfo {
+        let line = encode_request_line(id, "engine.info", &json!({})).unwrap();
+        let (committed, reply) = admission
+            .commit_submission(id, permit, line, meta, deadline, None, None, None)
+            .expect("commit reserved call");
+        assert_eq!(committed, id);
+        (id, reply)
+    }
+
+    async fn expect_info(engine: &mut FakeEngine, id: i64) {
+        let Message::Request(request) = engine.read_message_blocking().await else {
+            panic!("expected engine.info {id} next");
+        };
+        assert_eq!(request.id, RequestId::Number(id));
+        assert_eq!(request.method, "engine.info");
+    }
+
+    async fn complete_info(engine: &mut FakeEngine, (id, reply): PendingInfo) {
+        let result = json!({"instance": format!("engine-{id}")});
+        engine
+            .reply_ok(&RequestId::Number(id), result.clone())
+            .await;
+        assert_eq!(reply.await.unwrap().unwrap().into_value().unwrap(), result);
+    }
+
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "verifies free-slot and saturated commit-time FIFO ordering, queued cancel, and expiry"
-    )]
-    fn out_of_order_commit_submission_dispatches_in_commit_time_fifo_on_saturated_path() {
-        let rt = paused_runtime();
-        rt.block_on(async {
+    fn free_slots_dispatch_in_commit_order_even_when_ids_are_reversed() {
+        paused_runtime().block_on(async {
             let tasks = TaskTracker::new();
+            let (admission, mut engine) = start_actor(&tasks).await;
+            let low = admission.reserve_slot().unwrap();
+            let high = admission.reserve_slot().unwrap();
+            assert!(low.0 < high.0);
+            let first = commit_info(&admission, high, CallMeta::default(), None);
+            let second = commit_info(&admission, low, CallMeta::default(), None);
 
-            // 1) Free-slot path (`cap = 4`): higher ID committed first dispatches first.
-            {
-                let (admission, mut engine) = start_actor_with_cap(&tasks, 4, Vec::new()).await;
-                let (id_low, permit_low) = admission.reserve_slot().expect("reserve low");
-                let (id_high, permit_high) = admission.reserve_slot().expect("reserve high");
-                assert!(id_low < id_high);
-                let enc_high = goodfetch_rpc_client::wire::encode_line(
-                    &goodfetch_rpc_client::wire::BorrowedRequest::new(
-                        id_high,
-                        "engine.info",
-                        &json!({"which": "free_high"}),
-                    ),
-                )
-                .unwrap();
-                let enc_low = goodfetch_rpc_client::wire::encode_line(
-                    &goodfetch_rpc_client::wire::BorrowedRequest::new(
-                        id_low,
-                        "engine.info",
-                        &json!({"which": "free_low"}),
-                    ),
-                )
-                .unwrap();
-                let (_, rx_high) = admission
-                    .commit_submission(
-                        id_high,
-                        permit_high,
-                        enc_high,
-                        CallMeta::default(),
-                        None,
-                        None,
-                        None,
-                        None,
-                    )
-                    .expect("commit high first");
-                let (_, rx_low) = admission
-                    .commit_submission(
-                        id_low,
-                        permit_low,
-                        enc_low,
-                        CallMeta::default(),
-                        None,
-                        None,
-                        None,
-                        None,
-                    )
-                    .expect("commit low second");
+            expect_info(&mut engine, first.0).await;
+            expect_info(&mut engine, second.0).await;
+            complete_info(&mut engine, first).await;
+            complete_info(&mut engine, second).await;
 
-                let Message::Request(r1) = engine.read_message_blocking().await else {
-                    panic!("expected free-slot first");
-                };
-                let Message::Request(r2) = engine.read_message_blocking().await else {
-                    panic!("expected free-slot second");
-                };
-                assert_eq!(r1.id, RequestId::Number(id_high));
-                assert_eq!(r2.id, RequestId::Number(id_low));
-                engine
-                    .reply_ok(&RequestId::Number(id_high), json!({}))
-                    .await;
-                engine.reply_ok(&RequestId::Number(id_low), json!({})).await;
-                assert!(rx_high.await.unwrap().is_ok());
-                assert!(rx_low.await.unwrap().is_ok());
-                admission.close();
-            }
+            admission.close();
+            tasks.close();
+            tasks.wait().await;
+        });
+    }
 
-            // 2) Saturated path (`cap = 1`): FIFO dispatch, queued cancellation, and queued expiry.
+    #[test]
+    fn out_of_order_commit_submission_dispatches_in_commit_time_fifo_on_saturated_path() {
+        paused_runtime().block_on(async {
+            let tasks = TaskTracker::new();
             let (admission, mut engine) = start_actor_with_cap(&tasks, 1, Vec::new()).await;
-
-            // Occupy the single max_calls_in_flight=1 slot.
-            let (blocker_id, blocker_rx) = admission
+            let blocker = admission
                 .submit(
                     "engine.info",
                     &Map::new(),
@@ -956,141 +936,63 @@ mod tests {
                     None,
                 )
                 .expect("blocker submit");
-            let Message::Request(blocker_req) = engine.read_message_blocking().await else {
-                panic!("expected blocker");
-            };
-            assert_eq!(blocker_req.id, RequestId::Number(blocker_id));
+            expect_info(&mut engine, blocker.0).await;
 
-            // Reserve 4 slots in ascending ID order, commit in out-of-order commit sequence:
-            //   order 1: id_cancel (highest ID, will be cancelled while queued)
-            //   order 2: id_expire (3rd ID, 100ms timeout, will expire while queued)
-            //   order 3: id_high   (2nd ID, must dispatch before id_low)
-            //   order 4: id_low    (1st ID, dispatches last)
-            let (id_low, permit_low) = admission.reserve_slot().unwrap();
-            let (id_high, permit_high) = admission.reserve_slot().unwrap();
-            let (id_expire, permit_expire) = admission.reserve_slot().unwrap();
-            let (id_cancel, permit_cancel) = admission.reserve_slot().unwrap();
-            assert!(id_low < id_high && id_high < id_expire && id_expire < id_cancel);
+            let low = admission.reserve_slot().unwrap();
+            let high = admission.reserve_slot().unwrap();
+            let expires = admission.reserve_slot().unwrap();
+            let cancels = admission.reserve_slot().unwrap();
+            assert!(low.0 < high.0 && high.0 < expires.0 && expires.0 < cancels.0);
 
-            let encode = |id: i64, tag: &str| {
-                goodfetch_rpc_client::wire::encode_line(
-                    &goodfetch_rpc_client::wire::BorrowedRequest::new(
-                        id,
-                        "engine.info",
-                        &json!({"tag": tag}),
-                    ),
-                )
+            let (cancel_id, cancelled) = commit_info(
+                &admission,
+                cancels,
+                CallMeta {
+                    cancellable: true,
+                    timeout_setting: None,
+                },
+                None,
+            );
+            let after = Duration::from_millis(100);
+            let submitted = tokio::time::Instant::now();
+            let (_, expired) = commit_info(
+                &admission,
+                expires,
+                CallMeta {
+                    cancellable: true,
+                    timeout_setting: Some("timeout.navigation"),
+                },
+                Some(Deadline::ExplicitEngine {
+                    setting: "timeout.navigation",
+                    after,
+                }),
+            );
+            let first = commit_info(&admission, high, CallMeta::default(), None);
+            let second = commit_info(&admission, low, CallMeta::default(), None);
+
+            // Expiry also proves the actor has picked up the earlier cancellable call.
+            let error = tokio::time::timeout(Duration::from_millis(110), expired)
+                .await
+                .expect("the queued deadline must expire")
                 .unwrap()
-            };
-
-            let (_, rx_cancel) = admission
-                .commit_submission(
-                    id_cancel,
-                    permit_cancel,
-                    encode(id_cancel, "cancel"),
-                    CallMeta {
-                        cancellable: true,
-                        timeout_setting: None,
-                    },
-                    None,
-                    None,
-                    None,
-                    None,
-                )
-                .unwrap();
-            let (_, rx_expire) = admission
-                .commit_submission(
-                    id_expire,
-                    permit_expire,
-                    encode(id_expire, "expire"),
-                    CallMeta {
-                        cancellable: true,
-                        timeout_setting: Some("timeout.navigation"),
-                    },
-                    Some(goodfetch_rpc_client::deadline::Deadline::ExplicitEngine {
-                        setting: "timeout.navigation",
-                        after: std::time::Duration::from_millis(100),
-                    }),
-                    None,
-                    None,
-                    None,
-                )
-                .unwrap();
-            let (_, rx_high) = admission
-                .commit_submission(
-                    id_high,
-                    permit_high,
-                    encode(id_high, "high"),
-                    CallMeta::default(),
-                    None,
-                    None,
-                    None,
-                    None,
-                )
-                .unwrap();
-            let (_, rx_low) = admission
-                .commit_submission(
-                    id_low,
-                    permit_low,
-                    encode(id_low, "low"),
-                    CallMeta::default(),
-                    None,
-                    None,
-                    None,
-                    None,
-                )
-                .unwrap();
-
-            // Let the paused-clock current_thread runtime poll the actor task to idle
-            // (draining inbox into Actor.queued and arming id_expire's 100 ms timer)
-            // before advancing virtual time by 1 ms.
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-
-            // Cancel id_cancel while queued in Actor.queued (must not write a frame or $/cancel).
-            admission.cancel(id_cancel, CancelReply::AwaitTerminal);
-            let cancel_err = rx_cancel
+                .expect_err("the blocked request must never dispatch")
+                .error;
+            assert!(submitted.elapsed() >= after);
+            assert_eq!(error.data.code, "deadline_exceeded");
+            assert_eq!(error.data.details["waited_for"], "calls_in_flight");
+            admission.cancel(cancel_id, CancelReply::AwaitTerminal);
+            let error = cancelled
                 .await
                 .unwrap()
-                .expect_err("queued out-of-order cancel must fail unsent");
-            assert_eq!(cancel_err.error.data.code, "call_cancelled");
+                .expect_err("unsent cancellation")
+                .error;
+            assert_eq!(error.data.code, "call_cancelled");
 
-            // Expire id_expire while queued in Actor.queued.
-            tokio::time::advance(std::time::Duration::from_millis(110)).await;
-            let expire_err = rx_expire
-                .await
-                .unwrap()
-                .expect_err("queued out-of-order deadline must expire unsent");
-            assert_eq!(expire_err.error.data.code, "deadline_exceeded");
-            assert_eq!(
-                expire_err.error.data.details["waited_for"],
-                "calls_in_flight"
-            );
-
-            // Release blocker: remaining calls must dispatch in commit-time FIFO (id_high then id_low).
-            engine
-                .reply_ok(&RequestId::Number(blocker_id), json!({}))
-                .await;
-            assert!(blocker_rx.await.unwrap().is_ok());
-
-            let Message::Request(first_queued) = engine.read_message_blocking().await else {
-                panic!("expected first queued request");
-            };
-            assert_eq!(
-                first_queued.id,
-                RequestId::Number(id_high),
-                "higher request ID committed earlier must dispatch before lower request ID"
-            );
-            engine
-                .reply_ok(&RequestId::Number(id_high), json!({}))
-                .await;
-            assert!(rx_high.await.unwrap().is_ok());
-
-            let Message::Request(second_queued) = engine.read_message_blocking().await else {
-                panic!("expected second queued request");
-            };
-            assert_eq!(second_queued.id, RequestId::Number(id_low));
-            engine.reply_ok(&RequestId::Number(id_low), json!({})).await;
-            assert!(rx_low.await.unwrap().is_ok());
+            complete_info(&mut engine, blocker).await;
+            expect_info(&mut engine, first.0).await;
+            complete_info(&mut engine, first).await;
+            expect_info(&mut engine, second.0).await;
+            complete_info(&mut engine, second).await;
 
             admission.close();
             tasks.close();

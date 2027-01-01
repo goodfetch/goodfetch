@@ -47,6 +47,7 @@ mod capabilities;
 mod coverage;
 mod diagnostics;
 mod history;
+mod http_attempts;
 mod memory;
 mod previous;
 

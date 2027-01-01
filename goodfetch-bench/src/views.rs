@@ -1302,11 +1302,10 @@ fn descriptive_browser_results(row: &Layer3TrialRecord) -> Option<u64> {
         && row.failed_reason.is_none()
         && row.false_success_count == 0
         && row.surviving_children == 0
-        && row.invalidation.is_valid()
+        && row.delivery_invalidation().is_valid()
         && !row.has_action_witness_failure()
         && job.adapter_reported_success == Some(true)
         && job.adapter_reported_browser_launch == Some(true)
-        && job.verified_warmups == job.inputs.warmup_iterations
         && proof.observed_browser_sandbox.as_ref() == Some(&life.sandbox)
         && verify_browser_lifetime(&row.key.arm, row.lifecycle, &job.inputs.controls, life).is_ok()
         && confirms_job(job.traffic.as_ref()?, &row.family, size, &job.inputs.target))
@@ -1379,15 +1378,14 @@ impl<'a> CellBlockRollup<'a> {
             let mut delivered = true;
 
             for &rec in block_recs {
-                out.invalidation = out.invalidation.combine(&rec.invalidation);
+                out.invalidation = out.invalidation.combine(&rec.delivery_invalidation());
                 if rec.window_ms.is_finite() && rec.window_ms > block_window_ms {
                     block_window_ms = rec.window_ms;
                 }
-                if rec.is_failed_or_disqualified() {
-                    block_failed = true;
-                }
                 if rec.is_verified_delivery() {
                     block_verified = block_verified.saturating_add(rec.verified_results);
+                } else {
+                    block_failed = true;
                 }
                 if let Some(summary) = &mut out.descriptive_delivery {
                     if let Some(pages) = descriptive_browser_results(rec) {

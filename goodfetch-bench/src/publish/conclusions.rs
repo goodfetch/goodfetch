@@ -74,7 +74,7 @@ pub(super) fn build_published_cells(
                 hold_status,
                 hold_label: hold_status.display_label(),
                 views: (!hold_status.is_held()).then(|| cell.clone()),
-                completion_ci95: (!hold_status.is_held())
+                completion_ci95: (!hold_status.is_held() && cell.invalidation.is_valid())
                     .then(|| wilson_ci95(cell.blocks_completed, cell.blocks_total))
                     .flatten(),
             }

@@ -105,6 +105,11 @@ warm jobs and admits only lifecycle-compatible pairs.
 Every discarded warmup must complete its workload. The same deployment,
 image and service checks apply to warmups and recorded container jobs.
 A failed warmup invalidates the block even if the next job succeeds.
+Replay checks the recorded warmup counts again. For a descriptive cell,
+the report retains the invalidation, the later response and the measured
+window. It withholds the completion estimate, interval, feasibility and
+delivery rate for the invalid cell. A failed job after valid preparation
+still counts against completion.
 An incompatible browser profile can warm its own descriptive row only
 when the site and client both confirm delivery.
 
@@ -146,6 +151,10 @@ pairs prevent confirmation.
   against completion and consume their measured windows. A cold timeout
   without output, launch or site traffic earns zero delivery credit and
   counts as a missed block. HTTP requires a complete, empty site log.
+  A cold process exiting with an error before any reply or activity also
+  has no observed response cache. Its measured window, executable cache
+  condition and correctness failure still count. Two different observed
+  response caches always disqualify the pair.
   Contradictory claims, unobserved work and surviving descendants still
   fail verification.
 

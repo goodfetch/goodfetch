@@ -425,7 +425,7 @@ pub struct PublishedCellRow {
     /// Full ADR 0025 3+1 views (`None` while the competitor row is held).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub views: Option<CellThreePlusOneViews>,
-    /// Wilson 95% score confidence interval for unconditional completion rate (`None` while held).
+    /// Wilson 95% score interval for completion, withheld for held or invalidated cells.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completion_ci95: Option<WilsonInterval>,
 }

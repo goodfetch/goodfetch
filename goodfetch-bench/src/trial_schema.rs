@@ -191,6 +191,23 @@ impl InvalidationState {
         }
     }
 
+    /// Recheck warmup evidence on replay even if the stored invalidation
+    /// was lost. Keep the first cause when the host already rejected a job.
+    pub(crate) fn with_preparation(&self, job: Option<&TrialWorkload>) -> Self {
+        if self.is_valid()
+            && let Some(job) = job
+            && job.verified_warmups != job.inputs.warmup_iterations
+        {
+            return Self::InvalidatedOracle {
+                reason: format!(
+                    "verified {} of {} warmup jobs",
+                    job.verified_warmups, job.inputs.warmup_iterations
+                ),
+            };
+        }
+        self.clone()
+    }
+
     /// Stable machine-readable label.
     #[must_use]
     pub const fn label(&self) -> &'static str {
@@ -439,11 +456,10 @@ impl Layer3TrialRecord {
         .then_some(work)
     }
 
-    /// Keep a measured timeout as a missed delivery, with both verification
-    /// flags false. HTTP needs a witnessed empty log to establish no activity.
-    pub(crate) fn unanswered_cold_timeout(&self) -> bool {
-        self.timed_out
-            && self.lifecycle == LifecycleKind::Cold
+    /// No response cache can be observed if the process failed before
+    /// answering or making a request. HTTP requires a witnessed empty log.
+    pub(crate) fn unanswered_cold_failure(&self) -> bool {
+        self.lifecycle == LifecycleKind::Cold
             && self.surviving_children == 0
             && self.invalidation.is_valid()
             && self.has_measured_window()
@@ -461,6 +477,11 @@ impl Layer3TrialRecord {
                     && (matches!(family, "browser" | "rendered")
                         || (http && work.traffic.is_some()))
             })
+    }
+
+    // A non-timeout exit without a response still fails correctness.
+    fn unanswered_cold_timeout(&self) -> bool {
+        self.timed_out && self.unanswered_cold_failure()
     }
 
     pub(crate) fn has_oracle_failure(&self) -> bool {
@@ -509,12 +530,18 @@ impl Layer3TrialRecord {
         })
     }
 
-    /// Returns `true` when this trial passed correctness, witness, and teardown
+    pub(crate) fn delivery_invalidation(&self) -> InvalidationState {
+        self.invalidation
+            .with_preparation(self.provenance.as_ref().and_then(|p| p.workload.as_ref()))
+    }
+
+    /// Returns `true` when this trial passed preparation, correctness, witness, and teardown
     /// checks without failing or timing out, so its `verified_results` may enter
     /// the verified delivery divisor (`#4789`).
     #[must_use]
     pub fn is_verified_delivery(&self) -> bool {
         !self.timed_out
+            && self.delivery_invalidation().is_valid()
             && self.same_work_ok
             && self.oracle_ok
             && self.witness_eligibility.is_eligible()

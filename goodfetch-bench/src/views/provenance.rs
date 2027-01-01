@@ -631,7 +631,7 @@ impl<'a> AuditAccumulator<'a> {
             caches.executables.insert(prov.requested_executable_cache);
             // Launch conditioning still applies when an unanswered process
             // never delivered a page or reported a response cache.
-            if !rec.unanswered_cold_timeout() {
+            if !rec.unanswered_cold_failure() {
                 caches.documents.insert(prov.document_cache_state);
             }
         }

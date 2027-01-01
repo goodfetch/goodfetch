@@ -202,6 +202,11 @@ fn render_unsupported_profiles(md: &mut String, profiles: &[UnsupportedRivalReco
 
 fn cell_status(cell: &PublishedCellRow) -> String {
     let mut label = cell.hold_label.clone();
+    if let Some(view) = &cell.views
+        && !view.invalidation.is_valid()
+    {
+        let _ = write!(label, " · {}", view.invalidation.label());
+    }
     if cell.is_descriptive() {
         label.push_str(" · descriptive");
         for reason in &cell.descriptive_reasons {
@@ -292,6 +297,9 @@ fn render_report_cells_header(md: &mut String, cells: &[PublishedCellRow]) {
 /// Completion, feasibility, verified rate and verified count. A descriptive
 /// delivery has its own interval and no comparative figures.
 fn delivery_columns(views: &CellThreePlusOneViews, ci95: Option<WilsonInterval>) -> String {
+    if !views.invalidation.is_valid() {
+        return "— | — | — | —".to_owned();
+    }
     if let Some(delivery) = &views.descriptive_delivery {
         let completion = format_completion_with_ci(
             delivery.blocks_completed,

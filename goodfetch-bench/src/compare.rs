@@ -2829,18 +2829,7 @@ fn build_trial_record_with_allocator(
         allocator_override,
     );
     provenance.workload = Some(workload::capture(req, spec, exec, evidence));
-    let invalidation = if req.lifecycle == LifecycleKind::Warm
-        && evidence.verified_warmups != req.warmup_iterations
-    {
-        invalidation.combine(&InvalidationState::InvalidatedOracle {
-            reason: format!(
-                "verified {} of {} warmup jobs",
-                evidence.verified_warmups, req.warmup_iterations
-            ),
-        })
-    } else {
-        invalidation.clone()
-    };
+    let invalidation = invalidation.with_preparation(provenance.workload.as_ref());
     Layer3TrialRecord {
         schema_version: LAYER3_TRIAL_SCHEMA_VERSION.to_owned(),
         key,

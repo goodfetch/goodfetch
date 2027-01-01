@@ -11,13 +11,14 @@
 // and serializes the delivery result inside Node so Node,
 // serialization, the Attached engine, and any Chrome descendants are all
 // charged in the trial's process tree. The Rust adapter adds the HTTP
-// controls only for jobs the SDK dispatched to the engine.
+// controls only for jobs the engine confirmed receiving.
 import { writeFileSync } from "node:fs";
 import { performance } from "node:perf_hooks";
 import process from "node:process";
 import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
 
+import { isEngineReplyError } from "../../../sdks/typescript/collie-client/src/goodfetch-error.ts";
 import {
   Crawl,
   EngineExitedError,
@@ -469,12 +470,13 @@ export async function runHandledCrawlOnConnection(
       seeds: [seed(args.url, page)],
       runId: args.runId,
       settings: args.settings,
-      onDispatch() {
-        crawlDispatched = true;
-      },
     });
+    crawlDispatched = true;
     outcome = { report: await run.finish() };
   } catch (err: unknown) {
+    // The SDK's onDispatch runs before the transport write. Only a reply
+    // confirms receipt, including an engine refusal of crawl.start.
+    crawlDispatched ||= isEngineReplyError(err);
     outcome = { error: handledFailure(err, lifecycle) };
   }
   return finishHandledTrial({
@@ -589,12 +591,26 @@ async function runHandledCrawl(args: HandledArgs): Promise<HandledTrialOutput> {
   const startedMs = performance.now();
   const foxhound = await Foxhound.connect(CONNECTION_OPTIONS);
   let output: HandledTrialOutput;
+  let closeError: string | undefined;
   try {
     output = await runHandledCrawlOnConnection(foxhound, args, startedMs);
   } finally {
-    await foxhound.close();
+    try {
+      await foxhound.close();
+    } catch (err: unknown) {
+      // A failed cleanup after run.finish must not discard the job's evidence.
+      closeError = handledFailure(err, "cold");
+    }
   }
   const closeCompletedMs = performance.now() - startedMs;
+  if (closeError !== undefined) {
+    const detail = `Foxhound close failed (${closeError})`;
+    output = {
+      ...output,
+      ok: false,
+      error: output.error === null ? detail : `${output.error}. ${detail}`,
+    };
+  }
   return {
     ...output,
     elapsed_ms: closeCompletedMs,

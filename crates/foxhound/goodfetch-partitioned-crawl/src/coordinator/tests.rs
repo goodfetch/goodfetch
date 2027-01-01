@@ -1461,14 +1461,9 @@ async fn run_resume_guard_caches_settings_without_spawning_duplicate_forwarder_a
         );
 
         assert_resumed_budget(&state_driver, &live_record.crawl_id, 17).await;
-        // Prior forwarder MUST have been cancelled by `attach_forwarder` on resume.
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while !first_handle.is_finished() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("prior forwarder handle must exit after attach_forwarder cancels it on resume");
+        tokio::time::timeout(Duration::from_secs(2), first_handle.wait_for_exit())
+            .await
+            .expect("prior forwarder handle must exit after attach_forwarder cancels it on resume");
 
         let second_handle = state_driver
             .registry
@@ -2981,10 +2976,13 @@ async fn run_resume_replaces_forwarder_with_pending_outbox_without_poisoning_inc
             .cloned()
             .expect("initial forwarder must be attached");
 
-        // Wait until `stay.test/1` has discovered all 3 `beta.test` links
-        // and the first forwarder has persisted + attempted delivery.
+        let expected = BTreeSet::from([
+            "https://beta.test/1".to_owned(),
+            "https://beta.test/2".to_owned(),
+            "https://beta.test/3".to_owned(),
+        ]);
         tokio::time::timeout(Duration::from_secs(3), async {
-            while *failed_attempts.lock() == 0 || first_handle.pending_count() < 3 {
+            while *failed_attempts.lock() == 0 || first_handle.pending_count() < expected.len() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
@@ -3050,13 +3048,9 @@ async fn run_resume_replaces_forwarder_with_pending_outbox_without_poisoning_inc
         );
         assert_resumed_budget(&state_driver, &crawl_id, 0).await;
 
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while !first_handle.is_finished() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("replaced forwarder must exit promptly");
+        tokio::time::timeout(Duration::from_secs(3), first_handle.wait_for_exit())
+            .await
+            .expect("replaced forwarder must exit promptly");
 
         *allow_delivery.lock() = true;
 
@@ -3069,14 +3063,14 @@ async fn run_resume_replaces_forwarder_with_pending_outbox_without_poisoning_inc
         assert!(!Arc::ptr_eq(&first_handle, &second_handle));
 
         tokio::time::timeout(Duration::from_secs(3), async {
-            while delivered.lock().len() < 3 || second_handle.pending_count() > 0 {
+            while delivered.lock().len() < expected.len() || second_handle.pending_count() > 0 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
         .expect("replacement forwarder must recover and deliver all 3 outbox links");
 
-        assert_eq!(delivered.lock().len(), 3);
+        assert_eq!(*delivered.lock(), expected);
         assert!(
             first_handle.status().incomplete.is_none(),
             "replaced forwarder must not record a cancelled terminal error: {:?}",

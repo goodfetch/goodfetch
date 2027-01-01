@@ -306,6 +306,26 @@ impl PartitionSession {
             .unwrap();
     }
 
+    async fn assert_finished(&mut self, run_id: &RunId) {
+        let reply = tokio::time::timeout(
+            Duration::from_secs(5),
+            send_rpc(
+                &mut self.writer,
+                &mut self.lines,
+                "report",
+                "run.report",
+                json!({ "run_id": run_id.as_str() }),
+            ),
+        )
+        .await;
+        let Ok(report) = reply else {
+            self.abort_run(run_id).await;
+            panic!("emptied Partition {run_id} never finished");
+        };
+        assert_eq!(report["result"]["lifecycle"], "finished", "{report}");
+        assert!(!self.runtime.is_live(run_id).await, "{report}");
+    }
+
     async fn wait_for_moving_fetch(&self) -> bool {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -6000,21 +6020,7 @@ async fn commit_drained_domain_clears_held_incoming_so_emptied_partition_finishe
             let resp: DrainDomainsResponse = serde_json::from_value(raw).unwrap();
             assert_eq!(resp.handed_off, vec!["moving.test".to_owned()]);
 
-            let mut finished = false;
-            for _ in 0..40_u32 {
-                if !session.runtime.is_live(&source_run_id).await {
-                    finished = true;
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(15)).await;
-            }
-            if !finished {
-                session.abort_run(&source_run_id).await;
-            }
-            assert!(
-                finished,
-                "emptied Partition stayed live because commit_drained_domain did not clear invariants.held_incoming"
-            );
+            session.assert_finished(&source_run_id).await;
         },
     )
     .await;
@@ -6074,14 +6080,7 @@ async fn rollback_drained_domains_unfences_surviving_source_when_sqlite_write_fa
                     .is_err()
             );
 
-            let mut fetched = false;
-            for _ in 0..40_u32 {
-                if *session.moving_fetches.lock() > 0 {
-                    fetched = true;
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(15)).await;
-            }
+            let fetched = session.wait_for_moving_fetch().await;
             session.abort_run(&source_run_id).await;
             assert!(
                 fetched,
@@ -6141,7 +6140,11 @@ async fn dropped_fence_futures_keep_live_partition_delivery_and_completion_consi
                     .mark_draining_out_durable(&run_id, "moving.test".to_owned()),
             )
             .await;
-            let _ = session.runtime.seal_and_list_domains(&run_id).await.unwrap();
+            let _ = session
+                .runtime
+                .seal_and_list_domains(&run_id)
+                .await
+                .unwrap();
             let err = session
                 .runtime
                 .admit_forwarded(&run_id, vec![forwarded_seed("https://moving.test/fwd-1")])
@@ -6180,25 +6183,7 @@ async fn dropped_fence_futures_keep_live_partition_delivery_and_completion_consi
             )
             .await;
 
-            let finished = tokio::time::timeout(
-                Duration::from_secs(5),
-                send_rpc(
-                    &mut session.writer,
-                    &mut session.lines,
-                    "report",
-                    "run.report",
-                    json!({ "run_id": run_id.as_str() }),
-                ),
-            )
-            .await
-            .is_ok();
-            if !finished {
-                session.abort_run(&run_id).await;
-            }
-            assert!(
-                finished && !session.runtime.is_live(&run_id).await,
-                "dropped commit_drained_domain must still wake delivery so emptied Partition finishes"
-            );
+            session.assert_finished(&run_id).await;
         },
     )
     .await;

@@ -54,40 +54,6 @@ use crate::serving::{self, Crawls, Opened, OpeningGuard};
 use crate::tier_choice::{self, Sampling, TierChoices};
 use crate::work_items::{self, Changed, Failure};
 
-/// Builds the Run's shared HTTP tier on `interface`, returning `Err` with the
-/// built error when the tier cannot start.
-async fn build_http_tier(
-    tiers: &FetchTiers,
-    run: &CrawlRun,
-    context: &CallContext,
-    settings: &Resolved,
-    interface: Option<&String>,
-) -> Result<HttpTier, goodfetch_fetch_tier::BuiltError> {
-    let local =
-        run_source(settings, interface).map_err(goodfetch_fetch_tier::BuiltError::Unavailable)?;
-    tiers.built(run.browser(), context, settings, local).await
-}
-
-async fn open_http_tier(
-    tiers: &FetchTiers,
-    run: &CrawlRun,
-    context: &CallContext,
-    settings: &Resolved,
-    interface: Option<&String>,
-    crawls: &Crawls,
-) -> Option<HttpTier> {
-    match build_http_tier(tiers, run, context, settings, interface).await {
-        Ok(http) => Some(http),
-        // Every request may take the `http` tier, forced or by the engine's
-        // choice: the Run cannot go on.
-        Err(error) => {
-            run.end(built_failed(run.identity(), error)).await;
-            crawls.close(run.identity().id()).await;
-            None
-        }
-    }
-}
-
 /// Shared runtime handles and per-Run declarations handed from `start` into
 /// crawl delivery for both fresh starts and resumed Runs.
 pub(crate) struct Launch {
@@ -97,6 +63,24 @@ pub(crate) struct Launch {
     pub(crate) crawls: Crawls,
     pub(crate) tiers: FetchTiers,
     pub(crate) feed_row_source: crate::feed_staging::FeedRowSource,
+}
+
+impl Launch {
+    async fn build_http_tier(
+        &self,
+    ) -> Result<(HttpTier, Option<String>), goodfetch_fetch_tier::BuiltError> {
+        let settings = self.settings.resolved();
+        // robots.txt and sitemap fetches use the first Session's local
+        // addresses and share the Run's HTTP connections (ADR 0044).
+        let interface = local_interface(settings);
+        let local = run_source(settings, interface.as_ref())
+            .map_err(goodfetch_fetch_tier::BuiltError::Unavailable)?;
+        let http = self
+            .tiers
+            .built(self.run.browser(), &self.context, settings, local)
+            .await?;
+        Ok((http, interface))
+    }
 }
 
 /// Opened crawl state assembled directly on a fresh start or recovered from
@@ -222,41 +206,19 @@ async fn open_runtime_tier(
     if crawl.code_free.as_ref().is_none_or(CodeFree::reads_formats) {
         launch.tiers.prepare_served_formats(launch.run.browser());
     }
-    // One HTTP tier for the Run, so its hops share connections (#763); the
-    // navigation gate fetches robots.txt on it too, from the first
-    // Session's local addresses under `egress.local_addresses` (ADR 0044).
-    let interface = local_interface(resolved);
-    let http = open_http_tier(
-        &launch.tiers,
-        &launch.run,
-        &launch.context,
-        resolved,
-        interface.as_ref(),
-        &launch.crawls,
-    )
-    .await?;
-    let of_run = prepare_delivery_run(
-        &launch.run,
-        resolved,
-        &crawl.arrivals,
-        &crawl.labels,
-        Some(&http),
-    )
-    .await;
-    Some((http, interface, of_run))
-}
-
-/// Prepares per-Run indexes, warnings, invariants, and shared hand-over state
-/// once before entering the delivery loop.
-async fn prepare_delivery_run(
-    run: &std::sync::Arc<CrawlRun>,
-    resolved: &Resolved,
-    arrivals: &Opened,
-    labels: &labels::Declared,
-    http: Option<&HttpTier>,
-) -> std::sync::Arc<RunHandOver> {
+    let run = &launch.run;
+    let (http, interface) = match launch.build_http_tier().await {
+        Ok(tier) => tier,
+        // Even a crawl with no forced HTTP requests can select that tier.
+        Err(error) => {
+            run.end(built_failed(run.identity(), error)).await;
+            launch.crawls.close(run.identity().id()).await;
+            return None;
+        }
+    };
     warm_search_index(run).await;
-    warn_all_switched_off(run, resolved, labels).await;
+    warn_all_switched_off(run, resolved, &crawl.labels).await;
+    let arrivals = &crawl.arrivals;
     arrivals
         .invariants
         .prepare((run.identity(), run.state()), &work_items::SITEMAP_READ)
@@ -264,7 +226,8 @@ async fn prepare_delivery_run(
     // What every attempt hands over alike, built once (ADR 0138), with
     // how its redirect hops ask the loop (ADR 0142).
     let hops: std::sync::Arc<dyn HopChecks> = std::sync::Arc::new(arrivals.asking.clone());
-    run_hand_over(run, resolved, http, &arrivals.egress, hops).await
+    let of_run = run_hand_over(run, resolved, Some(&http), &arrivals.egress, hops).await;
+    Some((http, interface, of_run))
 }
 
 /// Pre-warms `record_search`'s lazy FTS5 merge statements on `run`'s writer
@@ -413,9 +376,9 @@ fn built_failed(run: &RunIdentity, error: goodfetch_fetch_tier::BuiltError) -> E
 /// it, counts as `handler_lost` against `crawl.retry.max` and is retried or
 /// failed, then delivery goes on from the committed state, so the work
 /// since that state is redone. Its domain policy is read again from its
-/// settings; one that cannot be read admits no seed or enqueue. Its Hooks
-/// in code are `launch.hooks`, those the start that resumed it declared, never
-/// kept in its run file (ADR 0104).
+/// settings. An unreadable policy admits no seed or enqueue. The resuming
+/// caller supplies `hooks` because the run file stores no Hooks in code
+/// (ADR 0104).
 ///
 /// # Cancel safety
 ///

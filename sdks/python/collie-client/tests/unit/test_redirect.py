@@ -85,6 +85,14 @@ class _PlayedEngine(ByteStream):
                 return cursor, msg
             cursor += 1
 
+    async def credited_subscription(
+        self, *, credits: int, start: int = 0
+    ) -> dict[str, object]:
+        index, request = await self.next_method("events.subscribe", start=start)
+        _, grant = await self.next_method("$/credit", start=index + 1)
+        assert _params_of(grant) == {"id": request["id"], "credits": credits}
+        return request
+
     async def receive(self, max_bytes: int = 65536) -> bytes:
         del max_bytes
         try:
@@ -99,7 +107,7 @@ class _PlayedEngine(ByteStream):
         self._arrived.set()
 
     async def send_eof(self) -> None:
-        pass
+        self.end()
 
     async def aclose(self) -> None:
         self.end()
@@ -467,9 +475,7 @@ async def test_run_moved_preserves_timeout_clamps_handshake_and_keeps_defaults()
                     inv_req = await primary.next_message(6)
                     primary.reply(_run_moved_reply(inv_req["id"], "ws://10.0.0.5:7700"))
             finally:
-                primary.end()
-                with contextlib.suppress(Exception):
-                    await connection.close()
+                await connection.close()
         finally:
             await target.stop()
             await slow_target.stop()
@@ -480,8 +486,8 @@ async def test_run_moved_preserves_timeout_clamps_handshake_and_keeps_defaults()
 async def test_events_subscribe_stream_redirect_resync_and_guardrails() -> None:
     """Follows single-hop StreamRedirect, carries after, closes WS, fails loops."""
     target_mode = "deliver"
-    target_subscribe_params: list[dict[str, object]] = []
-    target_credits: list[int] = []
+    target_subscriptions: list[dict[str, object]] = []
+    target_credits: list[dict[str, object]] = []
     credit_arrived = anyio.Event()
 
     async def handle_target(msg: dict[str, object], peer: _WsPeerHandle) -> None:
@@ -490,13 +496,11 @@ async def test_events_subscribe_stream_redirect_resync_and_guardrails() -> None:
             await peer.send_json(_hello_reply(msg["id"], engine_instance="eng-b"))
             return
         if method == "$/credit":
-            credits_val = _params_of(msg).get("credits")
-            if isinstance(credits_val, int):
-                target_credits.append(credits_val)
-                credit_arrived.set()
+            target_credits.append(_params_of(msg))
+            credit_arrived.set()
             return
         if method == "events.subscribe":
-            target_subscribe_params.append(_params_of(msg))
+            target_subscriptions.append(msg)
             if target_mode == "second-redirect":
                 await peer.send_json(
                     {
@@ -589,11 +593,8 @@ async def test_events_subscribe_stream_redirect_resync_and_guardrails() -> None:
                         two_pages.set()
 
                 sub = session.on("page", on_page)
-                sub_idx, primary_sub = await primary.next_method("events.subscribe")
+                primary_sub = await primary.credited_subscription(credits=16)
                 assert _params_of(primary_sub) == {"run_id": "run-sr-1"}
-
-                # Wait for initial $/credit so credit accounting stays exact.
-                await primary.next_method("$/credit", start=sub_idx + 1)
                 primary.reply(
                     {
                         "method": "$/events",
@@ -631,14 +632,17 @@ async def test_events_subscribe_stream_redirect_resync_and_guardrails() -> None:
                     PageId("page-from-a"),
                     PageId("page-from-b"),
                 ]
-                assert target_subscribe_params[0] == {
+                assert _params_of(target_subscriptions[0]) == {
                     "run_id": "run-sr-1",
                     "after": {"engine_instance": "eng-a", "position": 7},
                 }
                 # 16 granted - 1 received on primary = 15 outstanding granted on target.
                 with anyio.fail_after(1.0):
                     await credit_arrived.wait()
-                assert target_credits[0] == 15
+                assert target_credits[0] == {
+                    "id": target_subscriptions[0]["id"],
+                    "credits": 15,
+                }
 
                 # Closing the last listener closes the temporary redirected WebSocket.
                 sub.close()
@@ -733,9 +737,27 @@ async def test_events_subscribe_stream_redirect_resync_and_guardrails() -> None:
                     )
                 assert target.accepted_connections == accepted_before + 1
             finally:
-                primary.end()
-                with contextlib.suppress(Exception):
-                    await connection.close()
+
+                async def answer_abort() -> None:
+                    _, abort = await primary.next_method("run.abort")
+                    primary.reply(
+                        {
+                            "id": abort["id"],
+                            "result": {
+                                "run_id": "run-sr-1",
+                                "lifecycle": "stopped",
+                                "verdict": "verified",
+                                "completeness": "incomplete",
+                                "started_at": "2026-01-01T00:00:00Z",
+                                "ended_at": "2026-01-01T00:00:01Z",
+                                "usage": {},
+                                "warnings": [],
+                            },
+                        }
+                    )
+
+                servers.start_soon(answer_abort)
+                await connection.close()
         finally:
             await target.stop()
             servers.cancel_scope.cancel()
@@ -780,9 +802,7 @@ async def test_stream_redirect_handshake_timeout_fails_closed() -> None:
                 assert len(timed_out) == 1
                 assert timed_out[0].details.get("waited_for") == "hello"
             finally:
-                primary.end()
-                with contextlib.suppress(Exception):
-                    await connection.close()
+                await connection.close()
         finally:
             await stalled.stop()
             servers.cancel_scope.cancel()
@@ -848,10 +868,8 @@ async def test_redirected_events_reissues_on_primary_after_mid_stream_drop() -> 
                     await connection.notify(
                         "$/credit", {"id": sent_ids[0], "credits": 16}
                     )
-                    sub1_idx, sub1 = await primary.next_method("events.subscribe")
-                    await primary.next_method("$/credit", start=sub1_idx + 1)
+                    sub1 = await primary.credited_subscription(credits=16)
 
-                    # Redirect primary -> target.
                     primary.reply(
                         {
                             "id": sub1["id"],
@@ -865,7 +883,6 @@ async def test_redirected_events_reissues_on_primary_after_mid_stream_drop() -> 
                         await target_sub_received.wait()
                     target_call_id, target_peer = target_peer_holder[0]
 
-                    # Deliver event position 9 on target, then drop target abruptly!
                     await target_peer.send_json(
                         {
                             "method": "$/events",
@@ -887,21 +904,12 @@ async def test_redirected_events_reissues_on_primary_after_mid_stream_drop() -> 
                     cursor = len(primary.written)
                     await target_peer.close_abruptly()
 
-                    # Primary must receive re-issued events.subscribe with run_id,
-                    # after=eng-target:9, and 15 remaining credits (16 - 1).
-                    re_idx, reissued = await primary.next_method(
-                        "events.subscribe", start=cursor
+                    reissued = await primary.credited_subscription(
+                        credits=15, start=cursor
                     )
                     assert _params_of(reissued) == {
                         "run_id": "run-reissue",
                         "after": {"engine_instance": "eng-target", "position": 9},
-                    }
-                    _, re_credit = await primary.next_method(
-                        "$/credit", start=re_idx + 1
-                    )
-                    assert _params_of(re_credit) == {
-                        "id": reissued["id"],
-                        "credits": 15,
                     }
 
                     primary.reply(
@@ -923,9 +931,7 @@ async def test_redirected_events_reissues_on_primary_after_mid_stream_drop() -> 
 
                 assert received_positions == [9, 10]
             finally:
-                primary.end()
-                with contextlib.suppress(Exception):
-                    await connection.close()
+                await connection.close()
         finally:
             await target.stop()
             servers.cancel_scope.cancel()
@@ -997,8 +1003,7 @@ async def test_primary_relink_preserves_run_id_alongside_after() -> None:
             tg.start_soon(run_sub)
             await sent_ready.wait()
             await connection.notify("$/credit", {"id": sent_ids[0], "credits": 16})
-            sub_idx, sub_req = await first.next_method("events.subscribe")
-            await first.next_method("$/credit", start=sub_idx + 1)
+            sub_req = await first.credited_subscription(credits=16)
 
             first.reply(
                 {
@@ -1018,24 +1023,20 @@ async def test_primary_relink_preserves_run_id_alongside_after() -> None:
             with anyio.fail_after(2.0):
                 await got_pos4.wait()
 
-            # Drop link 1 -> link 2 greets and resumes with run_id + after.
             first.end()
             with anyio.fail_after(3.0):
                 hello2 = await second.next_message(0)
             second.reply(_hello_reply(hello2["id"], engine_instance="eng-relink"))
 
             with anyio.fail_after(3.0):
-                _, resumed_req = await second.next_method("events.subscribe", start=1)
+                resumed_req = await second.credited_subscription(credits=15, start=1)
             assert _params_of(resumed_req) == {
                 "run_id": "run-relink-1",
                 "after": {"engine_instance": "eng-relink", "position": 4},
             }
             second.reply({"id": resumed_req["id"], "result": {}})
     finally:
-        first.end()
-        second.end()
-        with contextlib.suppress(Exception):
-            await connection.close()
+        await connection.close()
 
 
 @pytest.mark.anyio
@@ -1081,7 +1082,6 @@ async def test_connection_close_cancels_active_redirected_events_stream() -> Non
                 with anyio.fail_after(3.0):
                     await target_subscribed.wait()
 
-                primary.end()
                 await connection.close()
 
             assert len(caught) == 1
@@ -1162,9 +1162,7 @@ async def test_client_kept_dispatch_timeout_budget_and_expiry() -> None:
                 await run_expired()
                 assert target.accepted_connections == accepted_after_partial
             finally:
-                primary.end()
-                with contextlib.suppress(Exception):
-                    await connection.close()
+                await connection.close()
         finally:
             await target.stop()
             servers.cancel_scope.cancel()
@@ -1213,7 +1211,6 @@ async def test_connection_close_cancels_in_flight_redirect_dial() -> None:
                 with anyio.fail_after(3.0):
                     await hello_received.wait()
 
-                primary.end()
                 await connection.close()
 
             elapsed = anyio.current_time() - started_at

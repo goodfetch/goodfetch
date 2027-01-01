@@ -11136,7 +11136,6 @@ async fn concurrent_run_resume_never_steals_opening_ticket_and_is_not_displaced_
             assert_eq!(paused["result"]["stop_reason"]["kind"], "pause", "{paused}");
             assert_eq!(paused["result"]["usage"]["requests"], 1, "{paused}");
 
-            let seq_before_resume = state.forwarder_seq();
             client.prepare(slot, &map, "t1").await;
             write_rpc(
                 &mut client.writer,
@@ -11188,6 +11187,7 @@ async fn concurrent_run_resume_never_steals_opening_ticket_and_is_not_displaced_
                 &ticket,
                 &mut opening,
             );
+            let seq_before_resume = state.forwarder_seq();
 
             let resume_reply = read_rpc_id(&mut client.lines, "raced_resume").await;
             assert_eq!(resume_reply["result"]["lifecycle"], "running", "{resume_reply}");

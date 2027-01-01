@@ -211,7 +211,10 @@ pairs prevent confirmation.
   no delivery credit. A discarded warmup never creates a measured attempt.
   `validate` keeps the checked jobs and stops before the next dispatch.
   A missing or malformed warm reply ends the session. A complete negative
-  reply with successful cleanup allows another job.
+  reply with successful cleanup allows another job. A cold driver that
+  fails after returning a valid reply stops dispatch even when the reply
+  was negative. A failed warm quit write fails shutdown even if the driver
+  exits successfully.
 - An adapter can return a complete reply before its worker exits. If
   the worker then fails to close, the adapter preserves the job evidence
   and sets the optional `teardown_error` string on that reply. The
@@ -219,12 +222,23 @@ pairs prevent confirmation.
   warm shutdown applies to all measured jobs from that session. It does
   not change a different allocator's results. Validation reports the
   combined cleanup diagnostics in `teardown_error`.
+- First-party workers that close after each job get up to two seconds
+  to exit after the final RPC or a complete handled output file. Each
+  shutdown step gets at most half the remaining job timeout to leave time
+  to reap the worker and return its evidence. Active work before delivery
+  still has the original job timeout. A persistent warm engine closes
+  when its session ends.
 - Cold drivers report survivors after process cleanup. At warm quit the
   controller also counts a driver that needs a forced stop and descendants
   still present after the grace period. A later successful cleanup does
   not erase those counts. The controller checks the service label after
-  each cold attempt or warm session. An unavailable runtime or a failed
-  inspection stops dispatch without adding an unobserved survivor.
+  each cold attempt or warm session. The driver and the independent
+  inspection can observe the same services. The controller adds the
+  larger service count to the process count once per cleanup scope.
+  Inspection continues across independent lookups after an error and
+  attempts removal of every known container and pod. An unavailable
+  runtime or a failed inspection stops dispatch and preserves the known
+  survivors without adding an unobserved one.
 - Ordinary failed results count against completion and consume their
   measured windows. A cold timeout
   without output, launch or site traffic earns zero delivery credit and

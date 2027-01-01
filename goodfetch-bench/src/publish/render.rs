@@ -240,6 +240,34 @@ fn job_label(cell: &PublishedCellRow) -> String {
             }
         }
     }
+    if let Some(view) = &cell.views
+        && let Some(client) = &view.http_client
+    {
+        for (field, count) in [
+            ("page_attempts", &client.page_attempts),
+            ("budget_rejections", &client.budget_rejections),
+            ("site_requests", &client.site_requests),
+            ("case_requests", &client.case_requests),
+        ] {
+            let value = count
+                .total
+                .map_or_else(|| "unknown".to_owned(), |v| v.to_string());
+            let _ = write!(
+                label,
+                " · {field}={value} ({}/{} jobs)",
+                count.reported_jobs, view.blocks_total
+            );
+        }
+        let _ = write!(
+            label,
+            " · HTTP settings ({}/{} jobs)",
+            client.jobs_with_settings, view.blocks_total
+        );
+        for settings in &client.settings {
+            let controls = serde_json::to_string(settings).unwrap_or_else(|_| "unknown".to_owned());
+            let _ = write!(label, " `{controls}`");
+        }
+    }
     table_text(&label)
 }
 

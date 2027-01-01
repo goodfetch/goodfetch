@@ -69,6 +69,85 @@ fn descriptive_trials_must_match_the_frozen_schedule(
 
 /// Covers: story:2-20
 #[test]
+fn public_http_counts_keep_unknown_attempts_and_redirects_distinct() {
+    let tmp = tempfile::tempdir().unwrap();
+    let run = tmp.path().join("run");
+    let root = tmp.path().join("repo");
+    let git = setup_repo_competitors(&root, FakeGitInspector::standard(), VERSION_COMMIT);
+    let (mut report, mut trials) = build_synthetic_run(
+        &run,
+        VERSION_COMMIT,
+        3,
+        sample_host("Hetzner CCX53", ExecutionClass::StrictExclusive),
+        true,
+    );
+    trials.retain(|row| row.key.arm == "spider" && row.key.compile_axis == CompileAxis::Base);
+    assert_eq!(trials.len(), 3);
+    for row in &mut trials {
+        row.key.settings_profile = Some("descriptive/matched".into());
+        let proof = row.provenance.as_mut().unwrap();
+        proof.descriptive_reason = Some(NO_PEER.into());
+        let work = proof.workload.as_mut().unwrap();
+        work.http_client = Some(
+            serde_json::from_value(json!({
+                "page_attempts": 1000,
+                "budget_rejections": 0,
+                "settings": {
+                    "worker_limit": row.key.concurrency,
+                    "page_budget": 1000,
+                    "retry_limit": 0,
+                    "client_scope": "job",
+                    "policy_scope": "disabled"
+                }
+            }))
+            .unwrap(),
+        );
+    }
+    let missing = trials[2]
+        .provenance
+        .as_mut()
+        .unwrap()
+        .workload
+        .as_mut()
+        .unwrap();
+    missing.http_client.as_mut().unwrap().page_attempts = None;
+    report.claims_manifest = None;
+    report.total_trial_records = trials.len();
+    write_campaign(&run, &report, &trials);
+    let mut req = PublishRequest::new(run, root);
+    req.version = Some("0.2.0".into());
+    req.publish_date = Some(super::IsoDate::parse("2026-12-20").unwrap());
+
+    let held = publish_run_with_git(&req, &git).unwrap();
+    assert!(held.summary.cells[0].views.is_none());
+    let held_report = std::fs::read_to_string(held.compare_dir.join("report.md")).unwrap();
+    assert!(!held_report.contains("page_attempts="));
+
+    super::write_announced_spider_and_crawlee(&req.repo_root);
+    let published = publish_run_with_git(&req, &git).unwrap();
+    let cell = serde_json::to_value(&published.summary.cells[0]).unwrap();
+    let http = &cell["views"]["http_client"];
+    assert_eq!(http["jobs_with_settings"], 3);
+    assert_eq!(http["settings"][0]["client_scope"], "job");
+    assert_eq!(
+        http["page_attempts"],
+        json!({"reported_jobs":2, "total":2000})
+    );
+    assert_eq!(
+        http["budget_rejections"],
+        json!({"reported_jobs":3, "total":0})
+    );
+    assert_eq!(
+        http["site_requests"],
+        json!({"reported_jobs":3, "total":3300})
+    );
+    let report = std::fs::read_to_string(published.compare_dir.join("report.md")).unwrap();
+    assert!(report.contains("page_attempts=2000 (2/3 jobs)"));
+    assert!(report.contains("site_requests=3300 (3/3 jobs)"));
+}
+
+/// Covers: story:2-20
+#[test]
 fn the_reviewed_adapter_must_match_the_measured_program_even_at_the_same_version() {
     let tmp = tempfile::tempdir().unwrap();
     let run = tmp.path().join("run");

@@ -15,12 +15,14 @@
 //! external service charges, and per-origin fixed-rate work accounting
 //! (with provenance auditing isolated in [`provenance`]).
 
+mod http;
 mod provenance;
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+pub use http::{HttpClientSummary, ObservedCount};
 pub use provenance::{
     SPIDER_REQUIRED_HTTP_ALLOCATORS, audit_trials_provenance, is_spider_http_workload,
     spider_documented_primary_allocator,
@@ -440,6 +442,9 @@ pub struct CellThreePlusOneViews {
     /// Requested inputs alongside the effective workload size and concurrency.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_constraints: Option<JobConstraints>,
+    /// Client-side dispatches, actual settings and site observations, when reported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_client: Option<HttpClientSummary>,
     /// Allocation strategy (`system`, `jemalloc`, `mimalloc`, etc.).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allocator: Option<String>,
@@ -1435,6 +1440,7 @@ fn aggregate_cell_view(
             .filter_map(|record| record.provenance.as_ref()?.descriptive_reason.clone())
             .collect(),
         job_constraints: job_constraints(cell_records),
+        http_client: HttpClientSummary::from_trials(cell_records)?,
         settings_profile: key.settings_label(),
         allocator: key.allocator.map(str::to_owned),
         concurrency: key.concurrency,

@@ -1425,6 +1425,7 @@ mod tests {
             network_profile: NetworkLatencyProfile::None,
             descriptive_reasons: BTreeSet::new(),
             job_constraints: None,
+            http_client: None,
             arm: arm.to_owned(),
             blocks_total: 12,
             blocks_completed: 12,

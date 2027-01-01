@@ -9,7 +9,11 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 import { readProcessIdentity } from "../../scaffolds/node/runtime.mjs";
-import { adapterTestEnv } from "../../tests/adapter-test-env.mjs";
+import {
+  adapterTestEnv,
+  assertWarmVersionGuard,
+  observeAdapter,
+} from "../../tests/adapter-test-env.mjs";
 
 const execFileAsync = promisify(execFile);
 const DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -45,6 +49,7 @@ function startFairnessServer({ shadowForm = false } = {}) {
   let inFlight = 0;
   let maxInFlight = 0;
   let lastFillStats = null;
+  let loadChecks = 0;
 
   const server = http.createServer((req, res) => {
     const reqUrl = new URL(req.url || "/", "http://127.0.0.1");
@@ -62,6 +67,7 @@ function startFairnessServer({ shadowForm = false } = {}) {
       return;
     }
     if (reqPath === "/load-check") {
+      loadChecks += 1;
       res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
       res.end(`<!doctype html><img src="/slow.svg" alt="slow">
         <main id="content">Café<span hidden>hidden</span></main>
@@ -168,6 +174,7 @@ function startFairnessServer({ shadowForm = false } = {}) {
         port: addr.port,
         getMaxInFlight: () => maxInFlight,
         getLastFillStats: () => lastFillStats,
+        getLoadChecks: () => loadChecks,
         close: () => new Promise((done) => server.close(done)),
       });
     });
@@ -229,54 +236,77 @@ for (const arm of ["puppeteer", "stagehand"]) {
   });
 }
 
-async function runSandboxedStagehand(t, timeoutMs) {
+async function startSandboxedStagehand(t, timeoutMs) {
   const { cwd, env } = await adapterTestEnv(t);
   const server = await startFairnessServer();
-  try {
-    const address = `127.0.0.1:${server.port}`;
-    fs.writeFileSync(
-      path.join(cwd, "spec.json"),
-      JSON.stringify({
-        scenario: "browser",
-        seed_url: `http://${address}/load-check`,
-        proving_ground_addr: address,
-        expected_pages: 1,
-        concurrency: 1,
-        extra: { require_sandbox: true },
-        timeout_ms: timeoutMs,
-      }),
-    );
-    await execFileAsync(
-      process.execPath,
-      [ADAPTER, "--arm", "stagehand", "--spec", "spec.json", "--out", "out.json"],
-      { cwd, env: { ...env, CHROME_BIN: findTestChromeBin() }, timeout: 20000 },
-    );
-    return JSON.parse(fs.readFileSync(path.join(cwd, "out.json"), "utf8"));
-  } finally {
-    await server.close();
-    assert.deepEqual(
-      fs.readdirSync(cwd).filter((name) => name.startsWith("stagehand-chrome-")),
-      [],
-    );
+  t.after(server.close);
+  const address = `127.0.0.1:${server.port}`;
+  fs.writeFileSync(
+    path.join(cwd, "spec.json"),
+    JSON.stringify({
+      scenario: "browser",
+      seed_url: `http://${address}/load-check`,
+      proving_ground_addr: address,
+      expected_pages: 1,
+      concurrency: 1,
+      extra: { require_sandbox: true },
+      timeout_ms: timeoutMs,
+    }),
+  );
+  const chromeBin = findTestChromeBin();
+  const out = path.join(cwd, "out.json");
+  const trial = observeAdapter(
+    [ADAPTER, "--arm", "stagehand", "--spec", "spec.json", "--out", out],
+    { cwd, env: { ...env, CHROME_BIN: chromeBin }, timeout: 20000 },
+  );
+  return { ...trial, cwd, server, chromeBin, out };
+}
+
+function assertStagehandClosed({ launches, cwd, chromeBin }) {
+  const records = launches().filter((launch) => launch.executable === chromeBin);
+  assert.equal(records.length, 1);
+  const [chrome] = records;
+  assert.ok(chrome.profile, "expected a connection to Chrome with a live profile");
+  assert.equal(path.dirname(chrome.profile), fs.realpathSync(cwd));
+  assert.equal(fs.existsSync(chrome.profile), false);
+  assert.ok(chrome.exitCode !== null || chrome.signal !== null);
+  assert.deepEqual(
+    fs.readdirSync(cwd).filter((name) => name.startsWith("stagehand-chrome-")),
+    [],
+  );
+  if (process.platform === "linux") {
+    assert.equal(chrome.exitCode, 0);
+    assert.equal(chrome.signal, null);
+    assert.ok(chrome.identities.length > 1);
+    assert.equal(chrome.identities[0].pid, chrome.pid);
+    for (const { pid, start_time_ticks: ticks } of chrome.identities) {
+      assert.notEqual(readProcessIdentity(pid).start_time_ticks, ticks, `live PID ${pid}`);
+    }
   }
+  return chrome.identities[0];
 }
 
 void test("a sandboxed Stagehand job releases its Chrome process and profile before completion", async (t) => {
-  const result = await runSandboxedStagehand(t, 20000);
+  const trial = await startSandboxedStagehand(t, 20000);
+  await trial.run;
+  const observed = assertStagehandClosed(trial);
+  assert.equal(trial.server.getLoadChecks(), 1);
+  const result = JSON.parse(fs.readFileSync(trial.out, "utf8"));
   assert.equal(result.ok, true, result.error);
   if (process.platform === "linux") {
     assert.equal(result.rendered_lifetime.sandbox.state, "full");
     const [chrome] = result.rendered_lifetime.browser_processes;
     assert.ok(chrome.start_time_ticks > 0);
-    assert.notEqual(readProcessIdentity(chrome.pid).start_time_ticks, chrome.start_time_ticks);
+    assert.deepEqual(chrome, observed);
   }
 });
 
 void test("an expired Stagehand job still shuts Chrome down cleanly", async (t) => {
-  await assert.rejects(runSandboxedStagehand(t, 1), {
-    code: 1,
-    stderr: /Stagehand job deadline expired/,
-  });
+  const trial = await startSandboxedStagehand(t, 1);
+  await assert.rejects(trial.run, { code: 1, killed: false, signal: null, stdout: "" });
+  assertStagehandClosed(trial);
+  assert.equal(trial.server.getLoadChecks(), 0);
+  assert.equal(fs.existsSync(trial.out), false);
 });
 
 async function checkPuppeteerForm(t, options) {
@@ -360,22 +390,7 @@ void test("puppeteer collie fills, selects and clicks through an open shadow roo
 
 for (const arm of ["puppeteer", "stagehand"]) {
   void test(`${arm} warm startup fails closed on Chrome version mismatch`, async (t) => {
-    const { cwd, env } = await adapterTestEnv(t);
-    const chromeBin = findTestChromeBin();
-    await assert.rejects(
-      execFileAsync(process.execPath, [ADAPTER, "--arm", arm, "--warm"], {
-        cwd,
-        env: {
-          ...env,
-          CHROME_BIN: chromeBin,
-          GOODFETCH_EXPECTED_CHROME_VERSION: "Google Chrome for Testing 999.0.0.0",
-        },
-        timeout: 5000,
-        killSignal: "SIGKILL",
-      }),
-      { killed: false, code: 1, stderr: /version/i },
-      `${arm} warm startup must fail closed immediately`,
-    );
+    await assertWarmVersionGuard(t, [ADAPTER, "--arm", arm], findTestChromeBin());
   });
 }
 

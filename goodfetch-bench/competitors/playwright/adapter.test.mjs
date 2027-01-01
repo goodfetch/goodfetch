@@ -8,7 +8,11 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { chromium } from "playwright";
 
-import { adapterTestEnv } from "../../tests/adapter-test-env.mjs";
+import {
+  adapterTestEnv,
+  assertWarmVersionGuard,
+  observeAdapter,
+} from "../../tests/adapter-test-env.mjs";
 
 const execFileAsync = promisify(execFile);
 const DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -17,12 +21,19 @@ const ADAPTER = path.join(DIR, "adapter.mjs");
 function startRenderedGraphServer({ pageCount, delayMs }) {
   let inFlight = 0;
   let maxInFlight = 0;
+  let plainVisits = 0;
 
   const server = http.createServer((req, res) => {
     const reqPath = new URL(req.url || "/", "http://127.0.0.1").pathname;
     if (reqPath === "/favicon.ico") {
       res.writeHead(404);
       res.end();
+      return;
+    }
+    if (reqPath === "/plain") {
+      plainVisits += 1;
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end('<main id="content"><p id="load-proof">page-load-ready-plain</p></main>');
       return;
     }
     inFlight += 1;
@@ -57,6 +68,7 @@ function startRenderedGraphServer({ pageCount, delayMs }) {
       resolve({
         port: addr.port,
         getMaxInFlight: () => maxInFlight,
+        getPlainVisits: () => plainVisits,
         close: () => new Promise((done) => server.close(done)),
       });
     });
@@ -65,14 +77,16 @@ function startRenderedGraphServer({ pageCount, delayMs }) {
 
 void test("playwright fails closed when injected CHROME_BIN does not exist", async (t) => {
   const { cwd, env } = await adapterTestEnv(t);
+  const server = await startRenderedGraphServer({ pageCount: 1, delayMs: 0 });
+  t.after(server.close);
+  const address = `127.0.0.1:${server.port}`;
   const specPath = path.join(cwd, "spec.json");
-  const outPath = path.join(cwd, "out.json");
   fs.writeFileSync(
     specPath,
     JSON.stringify({
       scenario: "browser",
-      seed_url: "http://127.0.0.1:1/",
-      proving_ground_addr: "127.0.0.1:1",
+      seed_url: `http://${address}/plain`,
+      proving_ground_addr: address,
       expected_pages: 1,
       concurrency: 1,
       render_js: true,
@@ -80,41 +94,32 @@ void test("playwright fails closed when injected CHROME_BIN does not exist", asy
     }),
   );
 
-  try {
-    await execFileAsync(process.execPath, [ADAPTER, "--spec", specPath, "--out", outPath], {
+  const start = (chromeBin, out) =>
+    observeAdapter([ADAPTER, "--spec", specPath, "--out", out], {
       cwd,
-      env: { ...env, CHROME_BIN: path.join(cwd, "does-not-exist-chrome") },
+      env: { ...env, CHROME_BIN: chromeBin },
       timeout: 10000,
     });
-  } catch (error) {
-    assert.equal(error.code, 1);
-    assert.match(error.stderr, /CHROME_BIN/i);
-    return;
-  }
+  const chromeBin = path.resolve(process.env.CHROME_BIN || chromium.executablePath());
+  const control = start(chromeBin, "control.json");
+  await control.run;
+  assert.equal(JSON.parse(fs.readFileSync(path.join(cwd, "control.json"), "utf8")).ok, true);
+  assert.ok(control.launches().some((launch) => launch.executable === chromeBin));
+  assert.equal(server.getPlainVisits(), 1);
 
-  const result = JSON.parse(fs.readFileSync(outPath, "utf8"));
-  assert.equal(result.ok, false, "must fail closed when CHROME_BIN does not exist");
-  assert.match(String(result.error || ""), /CHROME_BIN/i);
+  const missing = path.join(cwd, "does-not-exist-chrome");
+  assert.equal(fs.existsSync(missing), false);
+  const trial = start(missing, "out.json");
+  await assert.rejects(trial.run, { code: 1, killed: false, signal: null, stdout: "" });
+  assert.deepEqual(trial.launches(), []);
+  assert.equal(server.getPlainVisits(), 1);
+  assert.equal(fs.existsSync(path.join(cwd, "out.json")), false);
 });
 
 void test("playwright warm startup fails closed on Chrome version mismatch", async (t) => {
-  const { cwd, env } = await adapterTestEnv(t);
   const chromeBin = path.resolve(process.env.CHROME_BIN || chromium.executablePath());
   assert.ok(fs.existsSync(chromeBin), `expected Chromium binary at ${chromeBin}`);
-
-  await assert.rejects(
-    execFileAsync(process.execPath, [ADAPTER, "--warm"], {
-      cwd,
-      env: {
-        ...env,
-        CHROME_BIN: chromeBin,
-        GOODFETCH_EXPECTED_CHROME_VERSION: "Google Chrome for Testing 999.0.0.0",
-      },
-      timeout: 5000,
-      killSignal: "SIGKILL",
-    }),
-    { killed: false, code: 1, stderr: /version/i },
-  );
+  await assertWarmVersionGuard(t, [ADAPTER], chromeBin);
 });
 
 void test("playwright drives rendered scenario concurrently with bounded page pool", async (t) => {

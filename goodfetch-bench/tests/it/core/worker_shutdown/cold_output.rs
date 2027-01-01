@@ -85,7 +85,7 @@ fn an_invalid_first_frame_cannot_establish_delivery(#[case] reply: Exchange) {
         assert!(output.error.is_some());
         assert_eq!(output.teardown_error, None);
         assert_eq!(output.pages_fetched, 0);
-        assert!(output.items.is_empty());
+        assert_eq!(output.items, []);
         assert_eq!(output.handler_calls, None);
         let timing = output.delivery_timing.unwrap();
         assert_eq!(timing.first_result_ms, None);

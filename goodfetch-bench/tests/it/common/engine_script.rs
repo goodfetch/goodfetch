@@ -140,7 +140,10 @@ pub(crate) fn controller_driver(
         &workspace,
     )
     .unwrap();
-    driver.manifest.run_cmd.default[0] = crate::bench_bin().to_str().unwrap().to_owned();
+    crate::bench_bin()
+        .to_str()
+        .unwrap()
+        .clone_into(&mut driver.manifest.run_cmd.default[0]);
     let mut profile = driver
         .manifest
         .profiles

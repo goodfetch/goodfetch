@@ -49,16 +49,29 @@ def finish() -> None:
     sys.exit(quit_code)
 
 
-if "--out" in sys.argv:
-    output = Path(sys.argv[sys.argv.index("--out") + 1])
+if "--url" in sys.argv:
     [(command, payload)] = script
     if command != "read":
         raise RuntimeError("expected a handled trial")
+    line = json.dumps(payload)
     if (root / "slow").exists():
         # Active work can legitimately take longer than the shutdown grace.
-        output.write_text('{"ok":', encoding="utf-8")
+        sys.stdout.write(line[:6])
+        sys.stdout.flush()
         time.sleep(2.5)
-    output.write_text(json.dumps(payload), encoding="utf-8")
+        line = line[6:]
+    sys.stdout.write(line + "\n")
+    sys.stdout.flush()
+    if (root / "observe-delivery").exists():
+        # The controller's verified result must be visible while we still own
+        # the worker. A partial write will fail decoding in the parent test.
+        signal.signal(signal.SIGALRM, safety_exit)
+        signal.alarm(12)
+        published = Path(os.environ["TMPDIR"]) / "out.json"
+        while not published.exists():
+            time.sleep(0.01)
+        (root / "observed.json").write_bytes(published.read_bytes())
+        signal.alarm(0)
     finish()
 
 # Opening once prevents a replacement child from replaying the warmup.

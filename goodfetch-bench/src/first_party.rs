@@ -15,6 +15,7 @@
 
 mod browser_process;
 mod collie_actions;
+mod handled;
 mod shutdown;
 mod trial_settings;
 mod w8_antibot;
@@ -565,12 +566,11 @@ pub fn run_foxhound_competitor_cli(
 ) -> Result<(), MicroError> {
     if warm {
         let mut runner = FoxhoundWarmRunner::new();
-        let jobs = run_competitor_loop(spec_path, out_path, true, |spec| runner.run_trial(spec));
+        let jobs = run_warm_loop(|spec| runner.run_trial(spec));
         return jobs.and(runner.close());
     }
-    run_competitor_loop(spec_path, out_path, false, |spec| {
-        Ok(execute_foxhound_trial(spec))
-    })
+    let (spec, output) = cold_request(spec_path, out_path)?;
+    execute_foxhound_trial(&spec, output)
 }
 
 /// Runs the first-party Collie competitive adapter (`--spec`/`--out` or `--warm`).
@@ -584,73 +584,72 @@ pub fn run_collie_competitor_cli(
     warm: bool,
 ) -> Result<(), MicroError> {
     let mut chrome = ChromeVersionCache::default();
-    run_competitor_loop(spec_path, out_path, warm, |spec| {
-        Ok(execute_collie_trial(spec, &mut chrome))
-    })
+    if warm {
+        return run_warm_loop(|spec| Ok(execute_collie_trial(spec, &mut chrome)));
+    }
+    let (spec, output) = cold_request(spec_path, out_path)?;
+    write_cold_output(output, &execute_collie_trial(&spec, &mut chrome))
 }
 
-fn run_competitor_loop<F>(
-    spec_path: Option<&Path>,
-    out_path: Option<&Path>,
-    warm: bool,
-    mut executor: F,
-) -> Result<(), MicroError>
-where
-    F: FnMut(&AdapterTrialSpec) -> Result<AdapterTrialOutput, MicroError>,
-{
-    if warm {
-        let ready = WarmMessageOut::Ready {
-            protocol: WARM_PROTOCOL_VERSION,
-            pid: Some(std::process::id()),
-        };
-        write_ndjson_stdout(&ready)?;
+fn run_warm_loop(
+    mut executor: impl FnMut(&AdapterTrialSpec) -> Result<AdapterTrialOutput, MicroError>,
+) -> Result<(), MicroError> {
+    let ready = WarmMessageOut::Ready {
+        protocol: WARM_PROTOCOL_VERSION,
+        pid: Some(std::process::id()),
+    };
+    write_ndjson_stdout(&ready)?;
 
-        let stdin = std::io::stdin();
-        let mut teardown_failed = false;
-        for line in stdin.lock().lines() {
-            let raw = line.map_err(|source| MicroError::Io {
-                context: "reading warm stdin line".to_owned(),
+    let stdin = std::io::stdin();
+    let mut teardown_failed = false;
+    for line in stdin.lock().lines() {
+        let raw = line.map_err(|source| MicroError::Io {
+            context: "reading warm stdin line".to_owned(),
+            source,
+        })?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let msg: WarmMessageIn =
+            serde_json::from_str(trimmed).map_err(|source| MicroError::Json {
+                context: format!("parsing warm NDJSON request `{trimmed}`"),
                 source,
             })?;
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                continue;
+        match msg {
+            WarmMessageIn::Quit => break,
+            WarmMessageIn::Run { id, .. } if teardown_failed => {
+                return write_ndjson_stdout(&WarmMessageOut::Error {
+                    id: Some(id),
+                    message: "session ended after a failed job shutdown".to_owned(),
+                });
             }
-            let msg: WarmMessageIn =
-                serde_json::from_str(trimmed).map_err(|source| MicroError::Json {
-                    context: format!("parsing warm NDJSON request `{trimmed}`"),
-                    source,
+            WarmMessageIn::Run { id, spec } => {
+                let result = match executor(&spec) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        // Never replace a lost engine behind an already primed driver.
+                        return write_ndjson_stdout(&WarmMessageOut::Error {
+                            id: Some(id),
+                            message: error.to_string(),
+                        });
+                    }
+                };
+                teardown_failed = result.teardown_error.is_some();
+                write_ndjson_stdout(&WarmMessageOut::Done {
+                    id,
+                    result: Box::new(result),
                 })?;
-            match msg {
-                WarmMessageIn::Quit => break,
-                WarmMessageIn::Run { id, .. } if teardown_failed => {
-                    return write_ndjson_stdout(&WarmMessageOut::Error {
-                        id: Some(id),
-                        message: "session ended after a failed job shutdown".to_owned(),
-                    });
-                }
-                WarmMessageIn::Run { id, spec } => {
-                    let result = match executor(&spec) {
-                        Ok(result) => result,
-                        Err(error) => {
-                            // Never replace a lost engine behind an already primed driver.
-                            return write_ndjson_stdout(&WarmMessageOut::Error {
-                                id: Some(id),
-                                message: error.to_string(),
-                            });
-                        }
-                    };
-                    teardown_failed = result.teardown_error.is_some();
-                    write_ndjson_stdout(&WarmMessageOut::Done {
-                        id,
-                        result: Box::new(result),
-                    })?;
-                }
             }
         }
-        return Ok(());
     }
+    Ok(())
+}
 
+fn cold_request<'a>(
+    spec_path: Option<&Path>,
+    out_path: Option<&'a Path>,
+) -> Result<(AdapterTrialSpec, &'a Path), MicroError> {
     let (Some(spec_file), Some(out_file)) = (spec_path, out_path) else {
         return Err(MicroError::InvalidArgument(
             "expected `--spec <path> --out <path>` or `--warm`".to_owned(),
@@ -664,15 +663,24 @@ where
         context: "decoding AdapterTrialSpec".to_owned(),
         source,
     })?;
-    let result = executor(&spec)?;
-    let encoded = serde_json::to_vec_pretty(&result).map_err(|source| MicroError::Json {
+    Ok((spec, out_file))
+}
+
+fn write_cold_output(out_file: &Path, result: &AdapterTrialOutput) -> Result<(), MicroError> {
+    let encoded = serde_json::to_vec_pretty(result).map_err(|source| MicroError::Json {
         context: "encoding AdapterTrialOutput".to_owned(),
         source,
     })?;
-    std::fs::write(out_file, encoded).map_err(|source| MicroError::Io {
+    let fail = |source| MicroError::Io {
         context: format!("writing output `{}`", out_file.display()),
         source,
-    })
+    };
+    // A kill while adding a shutdown failure must leave the complete original reply.
+    let mut tmp = tempfile::NamedTempFile::new_in(out_file.parent().unwrap_or(Path::new(".")))
+        .map_err(fail)?;
+    tmp.write_all(&encoded).map_err(fail)?;
+    tmp.persist(out_file).map_err(|error| fail(error.error))?;
+    Ok(())
 }
 
 fn write_ndjson_stdout(msg: &WarmMessageOut) -> Result<(), MicroError> {
@@ -959,33 +967,12 @@ impl PersistentWarmHandledNode {
             context: "creating persistent temp home for warm handled Node client".to_owned(),
             source,
         })?;
-        let script_path = resolve_handled_ts_script(label)?;
-        let node_bin = crate::competitor::resolve_executable_on_path("node")
-            .unwrap_or_else(|| PathBuf::from("node"));
-        let mut cmd = std::process::Command::new(&node_bin);
-        cmd.arg(&script_path)
-            .arg("--warm")
+        let mut cmd = handled::command(foxhound_bin, home.path(), browsers_path, label)?;
+        cmd.arg("--warm")
             .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null());
-        let inherited_goodfetch: Vec<OsString> = std::env::vars_os()
-            .filter_map(|(k, _)| is_goodfetch_env_key(&k).then_some(k))
-            .collect();
-        for key in inherited_goodfetch {
-            cmd.env_remove(key);
-        }
-        cmd.env(HOME_VARIABLE, home.path());
-        cmd.env(FOXHOUND_ENGINE_PATH_ENV, foxhound_bin);
-        cmd.env(
-            BROWSERS_PATH_VARIABLE,
-            isolated_browsers_path(home.path(), browsers_path),
-        );
         let mut child = cmd.spawn().map_err(|source| MicroError::Io {
-            context: format!(
-                "spawning warm TypeScript handled client `{} {} --warm`",
-                node_bin.display(),
-                script_path.display()
-            ),
+            context: format!("spawning warm TypeScript handled client for {label}"),
             source,
         })?;
         let stdin = child.stdin.take().ok_or_else(|| MicroError::WorkerFailed {
@@ -1533,10 +1520,13 @@ fn build_foxhound_lifetime_evidence(
 }
 
 /// Executes one real `goodfetch-foxhound` crawl trial against the local Proving ground.
-fn execute_foxhound_trial(spec: &AdapterTrialSpec) -> AdapterTrialOutput {
+fn execute_foxhound_trial(spec: &AdapterTrialSpec, output: &Path) -> Result<(), MicroError> {
     let mut trial = FoxhoundTrial::start(&spec.scenario, spec.timeout_ms);
+    if spec.scenario == "handled" {
+        return handled::run_cold(spec, trial, output);
+    }
     let result = execute_foxhound_inner(spec, &mut trial);
-    trial.finish(result)
+    write_cold_output(output, &trial.finish(result))
 }
 
 fn run_foxhound_cold_transport(
@@ -1617,24 +1607,6 @@ fn execute_foxhound_inner(
         context: "creating temp home for Foxhound competitive trial".to_owned(),
         source,
     })?;
-    if spec.scenario == "handled" {
-        let settings = &prep.settings.crawl.settings_json;
-        let reply = run_foxhound_ts_handled_crawl(
-            prep.shipped_bin.as_deref(),
-            home.path(),
-            prep.browsers_path.as_deref(),
-            &spec.seed_url,
-            settings,
-            &prep.label,
-            trial.budget,
-        )?;
-        return Ok(verify_handled_delivery(
-            reply,
-            spec.expected_pages,
-            settings,
-            trial,
-        ));
-    }
     let driver_process = current_driver_process_identity();
     let run =
         run_foxhound_cold_transport(&prep, home.path(), &spec.seed_url, &driver_process, trial)?;
@@ -2364,75 +2336,6 @@ fn resolve_handled_ts_script(label: &str) -> Result<PathBuf, MicroError> {
             default_path.display()
         ),
     })
-}
-
-fn run_foxhound_ts_handled_crawl(
-    explicit_bin: Option<&Path>,
-    home_dir: &Path,
-    browsers_path: Option<&Path>,
-    start_url: &str,
-    settings: &Value,
-    label: &str,
-    budget: shutdown::Budget,
-) -> Result<HandledTrialOutput, MicroError> {
-    let foxhound_bin = resolve_foxhound_engine_bin(explicit_bin, label)?;
-    let script_path = resolve_handled_ts_script(label)?;
-    let node_bin = crate::competitor::resolve_executable_on_path("node")
-        .unwrap_or_else(|| PathBuf::from("node"));
-    let settings_text = serde_json::to_string(settings).map_err(|source| MicroError::Json {
-        context: "serializing Foxhound handled settings".to_owned(),
-        source,
-    })?;
-    let out_path = home_dir.join("handled-output.json");
-
-    let mut cmd = tokio::process::Command::new(&node_bin);
-    cmd.arg(&script_path)
-        .arg("--url")
-        .arg(start_url)
-        .arg("--settings")
-        .arg(&settings_text)
-        .arg("--run")
-        .arg("compare-handled")
-        .arg("--dataset")
-        .arg("pages")
-        .arg("--out")
-        .arg(&out_path)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped());
-
-    let inherited_goodfetch: Vec<OsString> = std::env::vars_os()
-        .filter_map(|(k, _)| is_goodfetch_env_key(&k).then_some(k))
-        .collect();
-    for key in inherited_goodfetch {
-        cmd.env_remove(key);
-    }
-    cmd.env(HOME_VARIABLE, home_dir);
-    cmd.env(FOXHOUND_ENGINE_PATH_ENV, &foxhound_bin);
-    cmd.env(
-        BROWSERS_PATH_VARIABLE,
-        isolated_browsers_path(home_dir, browsers_path),
-    );
-
-    let exit_error = budget.handled(cmd, &out_path, label).err();
-    let reply = std::fs::read_to_string(&out_path)
-        .map_err(|source| MicroError::Io {
-            context: format!("reading handled output `{}`", out_path.display()),
-            source,
-        })
-        .and_then(|raw| {
-            serde_json::from_str::<HandledTrialOutput>(&raw).map_err(|source| MicroError::Json {
-                context: format!("decoding handled output `{}`", out_path.display()),
-                source,
-            })
-        });
-    match reply {
-        Ok(mut parsed) => {
-            shutdown::annotate(&mut parsed.output, exit_error);
-            Ok(parsed)
-        }
-        Err(error) => Err(exit_error.unwrap_or(error)),
-    }
 }
 
 fn verify_handled_delivery(

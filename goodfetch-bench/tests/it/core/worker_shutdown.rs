@@ -15,6 +15,9 @@ use crate::common::engine_script::{
     ARTICLE, Exchange, RAW, cold, crawl_for, handled, hello, scripted_driver, warm,
 };
 
+#[cfg(target_os = "linux")]
+mod cold_output;
+
 const COLLIE: &str = "__competitor-collie";
 const FOXHOUND: &str = "__competitor-foxhound";
 

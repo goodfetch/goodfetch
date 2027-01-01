@@ -12,7 +12,6 @@
 // serialization, the Attached engine, and any Chrome descendants are all
 // charged in the trial's process tree. The Rust adapter adds the HTTP
 // controls only for jobs the engine confirmed receiving.
-import { writeFileSync } from "node:fs";
 import { performance } from "node:perf_hooks";
 import process from "node:process";
 import { createInterface } from "node:readline";
@@ -45,11 +44,7 @@ interface HandledJobArgs {
   readonly mode: typeof HANDLED_MODE_READ;
 }
 
-interface HandledArgs extends HandledJobArgs {
-  readonly outPath: string;
-}
-
-type CliMode = { readonly kind: "cold"; readonly args: HandledArgs } | { readonly kind: "warm" };
+type CliMode = { readonly kind: "cold"; readonly args: HandledJobArgs } | { readonly kind: "warm" };
 
 type HandledConnectionLike = Pick<Foxhound, "startCrawl" | "call">;
 
@@ -356,7 +351,6 @@ function parseCliArgs(argv: readonly string[]): CliMode {
       settings: { type: "string" },
       run: { type: "string" },
       dataset: { type: "string" },
-      out: { type: "string" },
       mode: { type: "string", default: HANDLED_MODE_READ },
     },
     strict: true,
@@ -364,16 +358,15 @@ function parseCliArgs(argv: readonly string[]): CliMode {
   if (values.warm) {
     return { kind: "warm" };
   }
-  const { url, settings, run: runId, dataset: datasetName, out: outPath, mode } = values;
+  const { url, settings, run: runId, dataset: datasetName, mode } = values;
   if (
     url === undefined ||
     settings === undefined ||
     runId === undefined ||
-    datasetName === undefined ||
-    outPath === undefined
+    datasetName === undefined
   ) {
     throw new Error(
-      "usage: node handled.ts --warm | --url <url> --settings <json> --run <run id> --dataset <name> --out <out.json> [--mode read]",
+      "usage: node handled.ts --warm | --url <url> --settings <json> --run <run id> --dataset <name> [--mode read]",
     );
   }
   const validatedMode = validateHandledMode(mode);
@@ -388,7 +381,6 @@ function parseCliArgs(argv: readonly string[]): CliMode {
       settings: parsed,
       runId,
       datasetName,
-      outPath,
       mode: validatedMode,
     },
   };
@@ -589,7 +581,7 @@ async function finishHandledTrial({
   };
 }
 
-async function runHandledCrawl(args: HandledArgs): Promise<HandledTrialOutput> {
+async function runHandledCrawl(args: HandledJobArgs): Promise<HandledTrialOutput> {
   const startedMs = performance.now();
   const foxhound = await Foxhound.connect(CONNECTION_OPTIONS);
   let output: HandledTrialOutput;
@@ -667,6 +659,6 @@ if (isEntrypoint) {
     await runWarmHandledMain();
   } else {
     const result = await runHandledCrawl(cli.args);
-    writeFileSync(cli.args.outPath, `${JSON.stringify(result)}\n`, "utf8");
+    process.stdout.write(`${JSON.stringify(result)}\n`);
   }
 }

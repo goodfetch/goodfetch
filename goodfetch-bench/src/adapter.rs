@@ -181,17 +181,18 @@ pub struct AdapterTrialOutput {
 
 /// One complete NDJSON reply, including the delimiter. The comparison's
 /// largest article task has 10,000 pages of up to eight short paragraphs.
+pub(crate) const MAX_REPLY_BYTES: usize = 64 * 1024 * 1024;
+
 /// Bound input before allocation, including when a producer never flushes LF.
 pub(crate) fn read_warm_reply(reader: &mut impl std::io::BufRead) -> std::io::Result<String> {
     use std::io::{BufRead as _, Error, ErrorKind, Read as _};
 
-    const MAX_FRAME: usize = 64 * 1024 * 1024;
     let mut line = String::new();
-    let bytes = reader.take(MAX_FRAME as u64).read_line(&mut line)?;
+    let bytes = reader.take(MAX_REPLY_BYTES as u64).read_line(&mut line)?;
     if line.ends_with('\n') {
         return Ok(line);
     }
-    if bytes == MAX_FRAME {
+    if bytes == MAX_REPLY_BYTES {
         return Err(Error::new(
             ErrorKind::InvalidData,
             "warm NDJSON reply exceeds 64 MiB",

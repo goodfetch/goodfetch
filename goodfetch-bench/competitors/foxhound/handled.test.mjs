@@ -67,7 +67,6 @@ void test("a cold handled connection ignores the ambient project", async (t) => 
     "--settings={}",
     "--run=cold",
     "--dataset=pages",
-    "--out=result.json",
   ]);
   assert.equal(error, "engine_not_found");
 });
@@ -86,19 +85,13 @@ async function scriptedHandledClient(t) {
 }
 
 function coldTrial(options) {
-  execFileSync(
+  const line = execFileSync(
     process.execPath,
-    [
-      script,
-      "--url=http://article.localhost/a",
-      "--settings={}",
-      "--run=cold",
-      "--dataset=pages",
-      "--out=result.json",
-    ],
+    [script, "--url=http://article.localhost/a", "--settings={}", "--run=cold", "--dataset=pages"],
     options,
   );
-  return JSON.parse(readFileSync(join(options.cwd, "result.json"), "utf8"));
+  assert.match(line, /^[^\n]+\n$/u);
+  return JSON.parse(line);
 }
 
 void test("a cold handled trial keeps its confirmed start when finish and close both fail", async (t) => {

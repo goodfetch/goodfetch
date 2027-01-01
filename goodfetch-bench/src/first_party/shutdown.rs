@@ -122,7 +122,7 @@ impl Budget {
         }
     }
 
-    fn remaining(self) -> Duration {
+    pub(super) fn remaining(self) -> Duration {
         self.limit.saturating_sub(self.started.elapsed())
     }
 
@@ -165,71 +165,26 @@ impl Budget {
         }
     }
 
+    pub(super) fn exit_deadline(self) -> tokio::time::Instant {
+        tokio::time::Instant::now() + self.grace()
+    }
+
     pub(super) async fn wait(self, child: &mut Child, label: &str) -> Result<(), MicroError> {
-        if let Ok(status) = timeout(self.grace(), child.wait()).await {
+        self.wait_until(child, label, self.exit_deadline()).await
+    }
+
+    pub(super) async fn wait_until(
+        self,
+        child: &mut Child,
+        label: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), MicroError> {
+        if let Ok(status) = tokio::time::timeout_at(deadline, child.wait()).await {
             check_exit(status, label)
         } else {
             self.terminate(child).await;
             Err(timed_out(label))
         }
-    }
-
-    /// The cold consumer signals delivery through a file. Wake immediately
-    /// on exit. Only a complete reply starts the shorter shutdown grace.
-    async fn wait_for_output(
-        self,
-        child: &mut Child,
-        path: &std::path::Path,
-        label: &str,
-    ) -> Result<(), MicroError> {
-        loop {
-            let interval = self.remaining().min(Duration::from_millis(250));
-            if interval.is_zero() {
-                self.terminate(child).await;
-                return Err(timed_out(label));
-            }
-            if let Ok(status) = timeout(interval, child.wait()).await {
-                return check_exit(status, label);
-            }
-            if std::fs::read(path)
-                .is_ok_and(|bytes| serde_json::from_slice::<serde::de::IgnoredAny>(&bytes).is_ok())
-            {
-                return self.wait(child, label).await;
-            }
-        }
-    }
-
-    pub(super) fn handled(
-        self,
-        mut command: tokio::process::Command,
-        output: &std::path::Path,
-        label: &str,
-    ) -> Result<(), MicroError> {
-        // Only pipe and process supervision run here. The consumer owns its engine.
-        self.drive(super::build_runtime(label, 1, 1)?, async {
-            let mut child =
-                command
-                    .kill_on_drop(true)
-                    .spawn()
-                    .map_err(|source| MicroError::Io {
-                        context: format!("spawning TypeScript handled program for {label}"),
-                        source,
-                    })?;
-            let stderr = child.stderr.take().map(StderrTail::start);
-            let result = self.wait_for_output(&mut child, output, label).await;
-            if let Err(error) = result {
-                let bytes = match stderr {
-                    Some(tail) => tail.finish(self).await,
-                    None => Vec::new(),
-                };
-                let tail = String::from_utf8_lossy(&bytes);
-                return Err(MicroError::WorkerFailed {
-                    brick: label.to_owned(),
-                    detail: format!("TypeScript handled program: {error}: {}", tail.trim()),
-                });
-            }
-            Ok(())
-        })
     }
 }
 

@@ -812,7 +812,7 @@ pub(crate) async fn handle_ask(
                                     invariants: &invariants,
                                     work: &work,
                                 },
-                                &seed,
+                                seed,
                                 Some(&attempt),
                             )
                         },
@@ -852,8 +852,8 @@ pub(crate) async fn handle_ask(
                                     work: &work,
                                 },
                                 seeds,
+                                None,
                             )
-                            .map(Some)
                         },
                     )
                 })
@@ -885,7 +885,7 @@ pub(crate) async fn handle_ask(
                                 invariants: &invariants,
                                 work: &work,
                             },
-                            &seed,
+                            seed,
                             None,
                         )
                     })
@@ -916,8 +916,8 @@ pub(crate) async fn handle_ask(
                                 work: &work,
                             },
                             seeds,
+                            None,
                         )
-                        .map(Some)
                     })
                 })
                 .await

@@ -152,27 +152,17 @@ pub(crate) fn seed(
     connection: &Connection,
     positions: &mut Positions,
     ctx: AdmissionContext<'_>,
-    seed: &Seed,
+    seed: Seed,
     attempt: Option<&SeedAttempt>,
 ) -> Answered<Enqueued> {
-    if let Some(attempt) = attempt
-        && work_items::attempt(
-            connection,
-            AttemptKey::new(&attempt.crawl_request_id, attempt.lease_epoch),
-        )?
-        .is_none()
-    {
+    let Some(result) = seeds(connection, positions, ctx, [seed], attempt)? else {
         return Ok(None);
-    }
-    let checked =
-        match work_items::check_seeds(ctx.invariants, std::iter::once(seed.clone()), ctx.work) {
-            Ok(checked) => checked,
-            Err(refused) => return Ok(Some(Err(refused))),
-        };
-    let mut answers = admit_seeds(connection, positions, ctx.egress, ctx.invariants, &checked)?;
-    Ok(Some(Ok(answers
-        .pop()
-        .expect("invariant: the Frontier answers each seed"))))
+    };
+    Ok(Some(result.map(|mut answers| {
+        answers
+            .pop()
+            .expect("invariant: the Frontier answers each seed")
+    })))
 }
 
 /// Admits transferred Crawl requests received on their owning Partition
@@ -196,40 +186,22 @@ pub(crate) fn transferred(
     Ok(Ok(answers))
 }
 
-/// Admits each of `seeds` within the Run's `invariants` and under its
-/// domain policy `egress`, at its position from `positions`, and answers
-/// each one's answer in order; none is admitted, with `label_unknown`,
-/// when one names a Label the crawl does not declare, or with
-/// `payload_invalid`, when one's Payload does not fit its Label's schema
-/// or the cap.
+/// Checks the entire batch before admitting any seed and returns answers
+/// in input order. An ended attempt takes precedence over a validation
+/// error because it can no longer stage the batch.
 pub(crate) fn seeds(
     connection: &Connection,
     positions: &mut Positions,
     ctx: AdmissionContext<'_>,
-    seeds: Vec<Seed>,
-) -> rusqlite::Result<Result<Vec<Enqueued>, CallError>> {
-    let checked = match work_items::check_seeds(ctx.invariants, seeds, ctx.work) {
-        Ok(checked) => checked,
-        Err(refused) => return Ok(Err(refused)),
-    };
-    admit_seeds(connection, positions, ctx.egress, ctx.invariants, &checked).map(Ok)
-}
-
-/// Admits each of `seeds` within the Run's `invariants` and under its
-/// domain policy `egress`, at its position from `positions`, while
-/// `attempt` holds its lease; `None` once that attempt ended.
-pub(crate) fn staged_seeds(
-    connection: &Connection,
-    positions: &mut Positions,
-    ctx: AdmissionContext<'_>,
-    seeds: Vec<Seed>,
-    attempt: &SeedAttempt,
+    seeds: impl IntoIterator<Item = Seed>,
+    attempt: Option<&SeedAttempt>,
 ) -> Answered<Vec<Enqueued>> {
-    if work_items::attempt(
-        connection,
-        AttemptKey::new(&attempt.crawl_request_id, attempt.lease_epoch),
-    )?
-    .is_none()
+    if let Some(attempt) = attempt
+        && work_items::attempt(
+            connection,
+            AttemptKey::new(&attempt.crawl_request_id, attempt.lease_epoch),
+        )?
+        .is_none()
     {
         return Ok(None);
     }

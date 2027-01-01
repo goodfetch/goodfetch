@@ -42,7 +42,6 @@ use goodfetch_frontier::queue_position::QueuePosition;
 use goodfetch_frontier::revisit::{self, DueKey, DueWindow};
 use goodfetch_frontier::{Lookup, SharedBudget, queue_position};
 use goodfetch_protocol::foxhound::batch::InputPosition;
-use goodfetch_protocol::foxhound::crawl::Seed;
 use goodfetch_protocol::foxhound::frontier::{Enqueued, SeedAttempt};
 use goodfetch_protocol::foxhound::outcomes::OutcomeKind;
 use goodfetch_protocol::run::RunId;
@@ -288,22 +287,22 @@ impl Stored {
         let this = self.clone();
         match ask {
             Ask::Seed { seed, answer } => {
-                let written = self
-                    .writer
-                    .write_one_off(move |connection| this.admit_seed(connection, &seed));
-                return Some(answered(answer, written.await));
+                let job = this.live_admission(move |conn, positions, ctx| {
+                    admission::seed(conn, positions, ctx, seed, None)
+                });
+                return Some(answered(answer, self.writer.write_one_off(job).await));
             }
             Ask::Seeds { seeds, answer } => {
-                let written = self
-                    .writer
-                    .write_one_off(move |connection| this.admit_seeds(connection, seeds));
-                return Some(answered(answer, written.await));
+                let job = this.live_admission(move |conn, positions, ctx| {
+                    admission::seeds(conn, positions, ctx, seeds, None)
+                });
+                return Some(answered(answer, self.writer.write_one_off(job).await));
             }
             Ask::Forwarded { requests, answer } => {
-                let written = self
-                    .writer
-                    .write_one_off(move |connection| this.admit_forwarded(connection, requests));
-                return Some(answered(answer, written.await));
+                let job = this.live_admission(move |conn, positions, ctx| {
+                    admission::transferred(conn, positions, ctx, requests).map(Some)
+                });
+                return Some(answered(answer, self.writer.write_one_off(job).await));
             }
             Ask::Readmit { blocked, answer } => {
                 let written = self
@@ -342,13 +341,17 @@ impl Stored {
                 // Made inside a handler, it rides its attempt's batch: a
                 // crash that takes it takes the outcome after it, so the
                 // page makes it again (ADR 0142; synced at `full`).
-                self.stage_seed(seed, attempt, answer).await;
+                self.queue_staged(answer, attempt, seed, admission::seed)
+                    .await;
             }
             Ask::StagedSeeds {
                 seeds,
                 attempt,
                 answer,
-            } => self.stage_seeds(seeds, attempt, answer).await,
+            } => {
+                self.queue_staged(answer, attempt, seeds, admission::seeds)
+                    .await;
+            }
             Ask::Enqueue { enqueue, answer } => {
                 self.queue(answer, STAGED, move |connection| {
                     this.enqueue(connection, &enqueue)
@@ -407,73 +410,31 @@ impl Stored {
         drop(answer.send(queued));
     }
 
-    /// Queues an attempt-staged single seed admission while intake is open.
-    async fn stage_seed(
-        &self,
-        seed: Seed,
-        attempt: SeedAttempt,
-        answer: Answering<Option<StagedAnswer<Enqueued>>>,
-    ) {
-        self.queue_staged(
-            answer,
-            attempt,
-            move |connection, positions, state, attempt| {
-                admission::seed(
-                    connection,
-                    positions,
-                    AdmissionContext {
-                        egress: &state.egress,
-                        invariants: &state.invariants,
-                        work: &state.work,
-                    },
-                    &seed,
-                    Some(attempt),
-                )
-            },
-        )
-        .await;
+    fn admission_context(&self) -> AdmissionContext<'_> {
+        AdmissionContext {
+            egress: &self.egress,
+            invariants: &self.invariants,
+            work: &self.work,
+        }
     }
 
-    /// Queues an attempt-staged batch of seeds while intake is open.
-    async fn stage_seeds(
-        &self,
-        seeds: Vec<Seed>,
-        attempt: SeedAttempt,
-        answer: Answering<Option<StagedAnswer<Vec<Enqueued>>>>,
-    ) {
-        self.queue_staged(
-            answer,
-            attempt,
-            move |connection, positions, state, attempt| {
-                admission::staged_seeds(
-                    connection,
-                    positions,
-                    AdmissionContext {
-                        egress: &state.egress,
-                        invariants: &state.invariants,
-                        work: &state.work,
-                    },
-                    seeds,
-                    attempt,
-                )
-            },
-        )
-        .await;
-    }
-
-    /// Queues an attempt-staged admission job while intake is open.
-    async fn queue_staged<T, F>(
+    /// The outer option tracks the crawl's intake. The inner option
+    /// tracks whether the attempt still owns the lease.
+    async fn queue_staged<T, I, F>(
         &self,
         answer: Answering<Option<StagedAnswer<T>>>,
         attempt: SeedAttempt,
+        input: I,
         admit: F,
     ) where
         T: Send + 'static,
+        I: Send + 'static,
         F: FnOnce(
                 &Connection,
-                &mut crate::work_items::Positions,
-                &Self,
-                &SeedAttempt,
+                &mut Positions,
+                AdmissionContext<'_>,
+                I,
+                Option<&SeedAttempt>,
             ) -> crate::staging::Answered<T>
             + Send
             + 'static,
@@ -485,7 +446,15 @@ impl Stored {
                     connection,
                     &attempt.crawl_request_id,
                     attempt.lease_epoch,
-                    |connection, positions| admit(connection, positions, &this, &attempt),
+                    |connection, positions| {
+                        admit(
+                            connection,
+                            positions,
+                            this.admission_context(),
+                            input,
+                            Some(&attempt),
+                        )
+                    },
                 )
             })
         })
@@ -577,69 +546,25 @@ impl Stored {
         Ok((count, (rows, changed)))
     }
 
-    fn admit_seed(
-        &self,
-        connection: &Connection,
-        seed: &Seed,
-    ) -> rusqlite::Result<(StagedAnswer<Enqueued>, Given)> {
-        let mut positions = Positions::keying(connection, self.keys.clone())?;
-        let admitted = self.intake.admitting(|| {
-            admission::seed(
-                connection,
-                &mut positions,
-                AdmissionContext {
-                    egress: &self.egress,
-                    invariants: &self.invariants,
-                    work: &self.work,
-                },
-                seed,
-                None,
-            )
-        })?;
-        // With no attempt, none ended: it always answers.
-        Ok((admitted.flatten(), given(connection, &mut positions)?))
-    }
-
-    fn admit_seeds(
-        &self,
-        connection: &Connection,
-        seeds: Vec<Seed>,
-    ) -> rusqlite::Result<(StagedAnswer<Vec<Enqueued>>, Given)> {
-        let mut positions = Positions::keying(connection, self.keys.clone())?;
-        let admitted = self.intake.admitting(|| {
-            admission::seeds(
-                connection,
-                &mut positions,
-                AdmissionContext {
-                    egress: &self.egress,
-                    invariants: &self.invariants,
-                    work: &self.work,
-                },
-                seeds,
-            )
-        })?;
-        Ok((admitted, given(connection, &mut positions)?))
-    }
-
-    fn admit_forwarded(
-        &self,
-        connection: &Connection,
-        requests: Vec<crate::partition::TransferredCrawlRequest>,
-    ) -> rusqlite::Result<(StagedAnswer<Vec<Enqueued>>, Given)> {
-        let mut positions = Positions::keying(connection, self.keys.clone())?;
-        let admitted = self.intake.admitting(|| {
-            admission::transferred(
-                connection,
-                &mut positions,
-                AdmissionContext {
-                    egress: &self.egress,
-                    invariants: &self.invariants,
-                    work: &self.work,
-                },
-                requests,
-            )
-        })?;
-        Ok((admitted, given(connection, &mut positions)?))
+    fn live_admission<T>(
+        self,
+        admit: impl FnOnce(
+            &Connection,
+            &mut Positions,
+            AdmissionContext<'_>,
+        ) -> crate::staging::Answered<T>
+        + Send
+        + 'static,
+    ) -> impl FnOnce(&Connection) -> rusqlite::Result<(StagedAnswer<T>, Given)> + Send + 'static
+    {
+        move |connection| {
+            let mut positions = Positions::keying(connection, self.keys.clone())?;
+            let admitted = self
+                .intake
+                .admitting(|| admit(connection, &mut positions, self.admission_context()))?;
+            // These admissions have no attempt. Only a closed intake can withhold an answer.
+            Ok((admitted.flatten(), given(connection, &mut positions)?))
+        }
     }
 
     /// Appends inputs to a live batch Run inside `Intake::admitting`.
@@ -731,7 +656,7 @@ impl Stored {
         &self,
         connection: &Connection,
         enqueue: &Enqueue,
-    ) -> crate::staging::Answered<goodfetch_protocol::foxhound::frontier::Enqueued> {
+    ) -> crate::staging::Answered<Enqueued> {
         let request = &enqueue.request;
         self.staging.admit(
             connection,
@@ -741,11 +666,7 @@ impl Stored {
                 admission::enqueue(
                     connection,
                     positions,
-                    AdmissionContext {
-                        egress: &self.egress,
-                        invariants: &self.invariants,
-                        work: &self.work,
-                    },
+                    self.admission_context(),
                     EnqueueInput {
                         params: request,
                         payload: enqueue.payload.as_ref(),

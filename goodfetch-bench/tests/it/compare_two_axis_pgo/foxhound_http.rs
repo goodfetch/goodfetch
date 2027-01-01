@@ -59,7 +59,7 @@ fn foxhound_http_failure_reports_applied_controls_on_a_reused_engine() {
             "settings": {
                 "worker_limit": 1,
                 "page_budget": null,
-                "request_timeout_ms": 30_000,
+                "request_timeout_ms": 10_000,
                 "retry_limit": 0,
                 "transport_retry_limit": null,
                 "client_scope": "job",
@@ -68,11 +68,23 @@ fn foxhound_http_failure_reports_applied_controls_on_a_reused_engine() {
             }
         })
     );
-    let mut expected = first["http_client"].clone();
-    expected["settings"]["worker_limit"] = json!(4);
-    expected["settings"]["retry_limit"] = json!(2);
-    expected["settings"]["policy_scope"] = json!("shared");
-    assert_eq!(second["http_client"], expected);
+    assert_eq!(
+        second["http_client"],
+        json!({
+            "page_attempts": null,
+            "budget_rejections": null,
+            "settings": {
+                "worker_limit": 4,
+                "page_budget": null,
+                "request_timeout_ms": 30_000,
+                "retry_limit": 2,
+                "transport_retry_limit": null,
+                "client_scope": "job",
+                "policy_scope": "shared",
+                "document_cache": "bypassed"
+            }
+        })
+    );
 }
 
 #[test]
@@ -109,6 +121,7 @@ fn foxhound_http_cold_extraction_discloses_controls_separately_from_deliveries()
         proving_ground_addr: pg.address().to_string(),
         extract_main_content: true,
         concurrency: 4,
+        timeout_ms: 41_500,
         ..foxhound_http_spec()
     };
     let dir = TempDir::new().expect("trial directory");
@@ -123,6 +136,10 @@ fn foxhound_http_cold_extraction_discloses_controls_separately_from_deliveries()
     assert_eq!(trial["ok"], true, "{trial}");
     assert_eq!(trial["pages_fetched"], 1);
     assert_eq!(trial["http_client"]["settings"]["worker_limit"], 4);
+    assert_eq!(
+        trial["http_client"]["settings"]["request_timeout_ms"],
+        41_500
+    );
     assert_eq!(trial["http_client"]["settings"]["page_budget"], Value::Null);
     assert_eq!(trial["http_client"]["page_attempts"], Value::Null);
 }

@@ -63,6 +63,7 @@ pub(super) fn validate_task(row: &Layer3TrialRecord, work: &TrialWorkload) -> Re
         let job = HttpJob {
             pages: size,
             concurrency: row.key.concurrency,
+            timeout_ms: work.inputs.timeout_ms,
             respect_robots: robots,
             guarantee: row.key.guarantee_axis,
         };

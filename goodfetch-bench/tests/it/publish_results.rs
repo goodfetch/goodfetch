@@ -461,6 +461,7 @@ fn publication_binds_machine_campaign_and_seed_to_measured_work(#[case] mismatch
 /// Covers: story:2-20, story:2-22
 #[rstest::rstest]
 #[case::different_workers(|c: &mut HttpClientEvidence| c.settings.worker_limit = Some(8), None)]
+#[case::short_deadline(|c: &mut HttpClientEvidence| c.settings.request_timeout_ms = Some(60), None)]
 #[case::unreported_warm_cache(|c: &mut HttpClientEvidence| {
     c.settings.document_cache = Some(DocumentCacheState::Bypassed);
 }, Some(DocumentCacheState::Warm))]

@@ -52,6 +52,11 @@ impl TrialSettings {
             spec.concurrency,
             transport,
         );
+        if spec.guarantee_axis == GuaranteeAxis::Matched
+            && crate::types::is_http_scenario(&spec.scenario)
+        {
+            crawl.settings_json["timeout"]["navigation"] = json!(spec.timeout_ms);
+        }
         let rendered_identity = if spec.scenario == "rendered" {
             Some(rendered_identity_from_spec(spec, &mut crawl.settings_json)?)
         } else {

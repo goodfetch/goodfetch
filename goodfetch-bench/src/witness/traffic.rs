@@ -16,6 +16,7 @@ use crate::types::{DocumentCacheState, HttpClientEvidence, HttpScope, SiteTraffi
 pub(crate) struct HttpJob {
     pub(crate) pages: u64,
     pub(crate) concurrency: u32,
+    pub(crate) timeout_ms: u64,
     pub(crate) respect_robots: bool,
     pub(crate) guarantee: GuaranteeAxis,
 }
@@ -25,6 +26,7 @@ impl From<&AdapterTrialSpec> for HttpJob {
         Self {
             pages: spec.expected_pages,
             concurrency: spec.concurrency,
+            timeout_ms: spec.timeout_ms,
             respect_robots: spec.respect_robots,
             guarantee: spec.guarantee_axis,
         }
@@ -48,6 +50,18 @@ impl HttpJob {
         }
         if self.guarantee != GuaranteeAxis::Matched {
             return None;
+        }
+        if config
+            .request_timeout_ms
+            .is_some_and(|n| n != self.timeout_ms)
+        {
+            return Some("matched HTTP request timeout differs from the job deadline");
+        }
+        if matches!(
+            config.client_scope,
+            Some(HttpScope::Process | HttpScope::Shared)
+        ) {
+            return Some("matched HTTP client state extends beyond the job");
         }
         if delivered && client.page_attempts.is_some_and(|n| n != self.pages) {
             return Some("matched HTTP delivery requires one page dispatch per requested page");

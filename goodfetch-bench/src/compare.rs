@@ -7058,7 +7058,7 @@ done\n",
             settings: HttpClientSettings {
                 worker_limit: Some(1),
                 page_budget: Some(2),
-                request_timeout_ms: Some(1_500),
+                request_timeout_ms: Some(10_000),
                 retry_limit: Some(0),
                 transport_retry_limit: None,
                 client_scope: Some(HttpScope::Job),
@@ -7076,6 +7076,10 @@ done\n",
         c.budget_rejections = None;
     }, true)]
     #[case::parallelism(|c: &mut HttpClientEvidence| c.settings.worker_limit = Some(2), false)]
+    #[case::timeout(|c: &mut HttpClientEvidence| c.settings.request_timeout_ms = Some(9_000), false)]
+    #[case::retained_transport(|c: &mut HttpClientEvidence| {
+        c.settings.client_scope = Some(crate::types::HttpScope::Process);
+    }, false)]
     #[case::insufficient_budget(|c: &mut HttpClientEvidence| c.settings.page_budget = Some(1), false)]
     #[case::budget_exceeded(|c: &mut HttpClientEvidence| c.page_attempts = Some(3), false)]
     #[case::too_few_dispatches(|c: &mut HttpClientEvidence| c.page_attempts = Some(1), false)]

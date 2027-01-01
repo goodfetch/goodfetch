@@ -39,7 +39,7 @@ from websockets.server import ServerProtocol
 from websockets.typing import Subprotocol
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Coroutine, Mapping
+    from collections.abc import AsyncGenerator, Callable, Coroutine, Mapping
     from pathlib import Path
 
 _UNLOGGED = logging.Logger("test-redirect-ws")
@@ -220,6 +220,16 @@ class _LoopbackWsServer:
         finally:
             self.closed_connections += 1
             self._closed_event.set()
+
+    @contextlib.asynccontextmanager
+    async def running(self) -> AsyncGenerator[_LoopbackWsServer, None]:
+        async with anyio.create_task_group() as servers:
+            await self.start(servers)
+            try:
+                yield self
+            finally:
+                await self.stop()
+                servers.cancel_scope.cancel()
 
     async def stop(self) -> None:
         self._scope.cancel()
@@ -482,12 +492,36 @@ async def test_run_moved_preserves_timeout_clamps_handshake_and_keeps_defaults()
             servers.cancel_scope.cancel()
 
 
+@contextlib.asynccontextmanager
+async def _subscription_client(
+    tmp_path: Path, name: str, url: str
+) -> AsyncGenerator[ClientConnection, None]:
+    source = CORPUS / "sdk-python/page" / name
+    script = tmp_path / source.name
+    script.write_text(
+        source.read_text(encoding="utf-8").replace("ws://127.0.0.1:7901", url),
+        encoding="utf-8",
+    )
+    primary = play_script(script)
+    connection = await ClientConnection.open(
+        primary.transport,
+        needs="collie",
+        error_classes=ERROR_CLASSES,
+        reached=Reached("remote", None, "ws://127.0.0.1:7900"),
+        connect_timeout=5_000,
+    )
+    try:
+        yield connection
+    finally:
+        await connection.close()
+    assert primary.done() == Finished()
+
+
 @pytest.mark.anyio
-async def test_events_subscribe_stream_redirect_resync_and_guardrails(
+async def test_redirected_session_resumes_at_the_cursor_until_the_last_listener_closes(
     tmp_path: Path,
 ) -> None:
-    """Follows single-hop StreamRedirect, carries after, closes WS, fails loops."""
-    target_mode = "deliver"
+    """A redirected listener retains both its cursor and its unused credits."""
     target_subscriptions: list[dict[str, object]] = []
     target_credits: list[dict[str, object]] = []
     credit_arrived = anyio.Event()
@@ -503,19 +537,7 @@ async def test_events_subscribe_stream_redirect_resync_and_guardrails(
             return
         if method == "events.subscribe":
             target_subscriptions.append(msg)
-            if target_mode == "second-redirect":
-                await peer.send_json(
-                    {
-                        "id": msg["id"],
-                        "result": {
-                            "redirect": {
-                                "owner": "member-c",
-                                "url": "ws://127.0.0.1:19999",
-                            }
-                        },
-                    }
-                )
-                return
+            await credit_arrived.wait()
             resync_data: dict[str, object] = {}
             await peer.send_json(
                 {
@@ -542,97 +564,120 @@ async def test_events_subscribe_stream_redirect_resync_and_guardrails(
                 }
             )
 
-    target = _LoopbackWsServer(handle_target)
-    async with anyio.create_task_group() as servers:
-        await target.start(servers)
-        try:
-            source = CORPUS / "sdk-python/page/session-redirect.json"
-            script = tmp_path / source.name
-            script.write_text(
-                source.read_text(encoding="utf-8").replace(
-                    "ws://127.0.0.1:7901", target.url
-                ),
-                encoding="utf-8",
-            )
-            primary = play_script(script)
-            connection = await ClientConnection.open(
-                primary.transport,
-                needs="collie",
-                error_classes=ERROR_CLASSES,
-                reached=Reached("remote", None, "ws://127.0.0.1:7900"),
-                connect_timeout=5_000,
-            )
-            try:
-                run = await connection.start()
-                session = await run.new_session()
-                seen_pages: list[AsyncPage] = []
-                two_pages = anyio.Event()
+    async with (
+        _LoopbackWsServer(handle_target).running() as target,
+        _subscription_client(
+            tmp_path, "session-redirect.json", target.url
+        ) as connection,
+    ):
+        run = await connection.start()
+        session = await run.new_session()
+        seen_pages: list[AsyncPage] = []
+        two_pages = anyio.Event()
 
-                def on_page(page: AsyncPage) -> None:
-                    seen_pages.append(page)
-                    if len(seen_pages) >= 2:
-                        two_pages.set()
+        def on_page(page: AsyncPage) -> None:
+            seen_pages.append(page)
+            if len(seen_pages) >= 2:
+                two_pages.set()
 
-                sub = session.on("page", on_page)
-                with anyio.fail_after(3.0):
-                    await two_pages.wait()
+        sub = session.on("page", on_page)
+        with anyio.fail_after(3.0):
+            await two_pages.wait()
 
-                assert len(seen_pages) == 2
-                assert all(isinstance(p, AsyncPage) for p in seen_pages)
-                assert [carried_id(p) for p in seen_pages] == [
-                    PageId("page-from-a"),
-                    PageId("page-from-b"),
-                ]
-                assert _params_of(target_subscriptions[0]) == {
-                    "run_id": "run-sr-1",
-                    "after": {"engine_instance": "eng-a", "position": 7},
+        assert len(seen_pages) == 2
+        assert all(isinstance(p, AsyncPage) for p in seen_pages)
+        assert [carried_id(p) for p in seen_pages] == [
+            PageId("page-from-a"),
+            PageId("page-from-b"),
+        ]
+        assert len(target_subscriptions) == 1
+        assert _params_of(target_subscriptions[0]) == {
+            "run_id": "run-sr-1",
+            "after": {"engine_instance": "eng-a", "position": 7},
+        }
+        # 16 granted - 1 received on primary = 15 outstanding granted on target.
+        assert target_credits[0] == {
+            "id": target_subscriptions[0]["id"],
+            "credits": 15,
+        }
+
+        sub.close()
+        with anyio.fail_after(2.0):
+            await target.wait_closed(1)
+        assert target.closed_connections == target.accepted_connections == 1
+
+
+@pytest.mark.anyio
+async def test_global_subscription_refuses_a_redirect_without_dialing(
+    tmp_path: Path,
+) -> None:
+    """Only a subscription bound to a single Run can follow its owner."""
+    async with (
+        _LoopbackWsServer(_stall_hello).running() as target,
+        _subscription_client(
+            tmp_path, "global-redirect.json", target.url
+        ) as connection,
+    ):
+        with pytest.raises(RunMovedError) as error:
+            await connection.stream_events({}, lambda _m, _p: None)
+        assert error.value.details.get("owner") == "member-b"
+        assert target.accepted_connections == 0
+
+
+@pytest.mark.anyio
+async def test_second_stream_redirect_closes_the_first_target_without_redialing(
+    tmp_path: Path,
+) -> None:
+    """A second hop ends the first link and reports the new owner to the caller."""
+
+    async def handle_target(msg: dict[str, object], peer: _WsPeerHandle) -> None:
+        if msg.get("method") == "hello":
+            await peer.send_json(_hello_reply(msg["id"], engine_instance="eng-b"))
+        elif msg.get("method") == "events.subscribe":
+            await peer.send_json(
+                {
+                    "id": msg["id"],
+                    "result": {"redirect": {"owner": "member-c", "url": target.url}},
                 }
-                # 16 granted - 1 received on primary = 15 outstanding granted on target.
-                with anyio.fail_after(1.0):
-                    await credit_arrived.wait()
-                assert target_credits[0] == {
-                    "id": target_subscriptions[0]["id"],
-                    "credits": 15,
-                }
+            )
 
-                # Closing the last listener closes the temporary redirected WebSocket.
-                sub.close()
-                with anyio.fail_after(2.0):
-                    await target.wait_closed(1)
-                assert target.closed_connections >= 1
+    async with (
+        _LoopbackWsServer(handle_target).running() as target,
+        _subscription_client(
+            tmp_path, "subscription-redirect.json", target.url
+        ) as connection,
+    ):
+        with pytest.raises(RunMovedError) as error:
+            await connection.stream_events({"run_id": "run-sr-1"}, lambda _m, _p: None)
+        assert error.value.details.get("owner") == "member-c"
+        with anyio.fail_after(2.0):
+            await target.wait_closed(1)
+        assert target.accepted_connections == 1
 
-                accepted_before = target.accepted_connections
-                with pytest.raises(RunMovedError) as global_error:
-                    await connection.stream_events({}, lambda _m, _p: None)
-                assert global_error.value.details.get("owner") == "member-b"
-                assert target.accepted_connections == accepted_before
 
-                target_mode = "second-redirect"
-                closed_before = target.closed_connections
-                with pytest.raises(RunMovedError) as loop_error:
-                    await connection.stream_events(
-                        {"run_id": "run-sr-1"}, lambda _m, _p: None
-                    )
-                assert loop_error.value.details.get("owner") == "member-c"
-                with anyio.fail_after(2.0):
-                    await target.wait_closed(closed_before + 1)
-                assert target.accepted_connections == accepted_before + 1
-
-                with pytest.raises(RunMovedError) as invalid_url:
-                    await connection.stream_events(
-                        {"run_id": "run-sr-1"}, lambda _m, _p: None
-                    )
-                assert (
-                    invalid_url.value.details.get("advertise_url")
-                    == "ws://10.0.0.9:7700"
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "address",
+    [
+        pytest.param("ws://10.0.0.9:7700", id="non-loopback"),
+        pytest.param("{target}/unexpected", id="path"),
+    ],
+)
+async def test_subscription_rejects_an_invalid_redirect_without_dialing(
+    tmp_path: Path, address: str
+) -> None:
+    """The refusal keeps the advertised address available for diagnostics."""
+    async with _LoopbackWsServer(_stall_hello).running() as target:
+        url = address.format(target=target.url)
+        async with _subscription_client(
+            tmp_path, "subscription-redirect.json", url
+        ) as connection:
+            with pytest.raises(RunMovedError) as error:
+                await connection.stream_events(
+                    {"run_id": "run-sr-1"}, lambda _m, _p: None
                 )
-                assert target.accepted_connections == accepted_before + 1
-            finally:
-                await connection.close()
-                assert primary.done() == Finished()
-        finally:
-            await target.stop()
-            servers.cancel_scope.cancel()
+            assert error.value.details.get("advertise_url") == url
+            assert target.accepted_connections == 0
 
 
 @pytest.mark.anyio

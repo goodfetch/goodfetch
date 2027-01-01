@@ -1,5 +1,5 @@
 {
-  "description": "A session listener follows one redirect after a page event. Global, repeated and non-loopback redirects fail. The Client aborts its Run on close.",
+  "description": "A session listener follows one redirect after a page event. Closing the Client aborts the Run.",
   "steps": [
     {
       "expect": {
@@ -117,58 +117,6 @@
         "method": "$/cancel",
         "params": {
           "id": 4
-        }
-      }
-    },
-    {
-      "expect": {
-        "method": "events.subscribe",
-        "params": {}
-      }
-    },
-    {
-      "reply": {
-        "result": {
-          "redirect": {
-            "owner": "member-b",
-            "url": "ws://127.0.0.1:7901"
-          }
-        }
-      }
-    },
-    {
-      "expect": {
-        "method": "events.subscribe",
-        "params": {
-          "run_id": "run-sr-1"
-        }
-      }
-    },
-    {
-      "reply": {
-        "result": {
-          "redirect": {
-            "owner": "member-b",
-            "url": "ws://127.0.0.1:7901"
-          }
-        }
-      }
-    },
-    {
-      "expect": {
-        "method": "events.subscribe",
-        "params": {
-          "run_id": "run-sr-1"
-        }
-      }
-    },
-    {
-      "reply": {
-        "result": {
-          "redirect": {
-            "owner": "member-bad",
-            "url": "ws://10.0.0.9:7700"
-          }
         }
       }
     },

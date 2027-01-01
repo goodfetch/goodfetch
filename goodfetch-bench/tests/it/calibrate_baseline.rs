@@ -898,18 +898,36 @@ fn baseline_0_dry_run_orchestrates_layers_release_gate_archive_checkpoint_and_br
     let archived_trials = parse_ndjson(&archived_trials_raw).expect("parse archived trials");
     for row in &archived_trials {
         assert_eq!(row.key.allocator.as_deref(), Some("mimalloc"));
-        assert_eq!(
-            row.provenance.as_ref().and_then(|p| p.execution_class),
-            Some(report.execution_class)
-        );
+        let proof = row.provenance.as_ref().expect("dry-run provenance");
+        assert_eq!(proof.execution_class, Some(report.execution_class));
+        assert!(proof.shipped_build.is_none());
+        let work = proof.workload.as_ref().expect("assigned dry-run job");
+        assert_eq!(work.inputs.requested_pages, 10);
+        assert_eq!(work.inputs.requested_concurrency, 4);
+        assert_eq!(work.inputs.warmup_iterations, 0);
+        assert_eq!(work.verified_warmups, 0);
+        assert!(work.traffic.is_none());
+        assert!(work.http_client.is_none());
+        assert!(work.adapter_reported_success.is_none());
+        assert!(work.adapter_reported_browser_launch.is_none());
+        assert!(row.is_verified_delivery());
         assert_eq!(
             row.lifecycle,
             goodfetch_bench::competitor::LifecycleKind::Cold
         );
         if row.family == "browser" {
+            assert_eq!(work.inputs.target, "page-load.test/plain");
+            assert!(work.inputs.render_js);
             assert_eq!(row.key.concurrency, 1);
             assert_eq!(row.key.workload_size, Some(1));
             assert_eq!(row.verified_results, 1);
+        } else {
+            assert_eq!(row.family, "raw");
+            assert_eq!(work.inputs.target, "realistic.localhost/sites/10/1");
+            assert!(!work.inputs.render_js);
+            assert_eq!(row.key.concurrency, 4);
+            assert_eq!(row.key.workload_size, Some(10));
+            assert_eq!(row.verified_results, 10);
         }
     }
     let archived_views =
@@ -2068,6 +2086,7 @@ fn r2_checkpoint_metric_extraction_separates_multi_allocator_spider_and_lifecycl
     let _report = run_baseline_0_with_backend(
         &Baseline0Request {
             dry_run: true,
+            lifecycle: goodfetch_bench::competitor::LifecycleKind::Warm,
             lock_path: Some(dir.path().join("b0-r2.lock")),
             archive_dir: Some(archive_dir.clone()),
             ..Baseline0Request::default()
@@ -2079,6 +2098,16 @@ fn r2_checkpoint_metric_extraction_separates_multi_allocator_spider_and_lifecycl
         &std::fs::read_to_string(archive_dir.join("trials.ndjson")).expect("read trials.ndjson"),
     )
     .expect("parse trials");
+    for row in &trials {
+        let work = row
+            .provenance
+            .as_ref()
+            .and_then(|p| p.workload.as_ref())
+            .expect("warm dry-run job");
+        assert_eq!(work.inputs.warmup_iterations, 1);
+        assert_eq!(work.verified_warmups, 1);
+        assert!(row.is_verified_delivery());
+    }
     let template = build_views(&trials, &ComputeRateCard::default_public())
         .expect("build views")
         .into_iter()

@@ -60,9 +60,9 @@ use crate::trial_schema::{
     serialize_ndjson,
 };
 use crate::types::{
-    ComparisonVersionTrack, CpuUsage, ExecutableCacheEvidence, ExecutionClass, MemorySample,
-    Metric, MissingReason, NetworkLatencyProfile, NetworkShaperMode, PageCacheMode,
-    ProcessTreeUsage, SHIPPED_LINUX_MUSL_TARGET, TrialProvenance,
+    ComparisonVersionTrack, CpuUsage, ExecutableCacheEvidence, ExecutionClass, JobInputs,
+    MemorySample, Metric, MissingReason, NetworkLatencyProfile, NetworkShaperMode, PageCacheMode,
+    ProcessTreeUsage, SHIPPED_LINUX_MUSL_TARGET, TrialProvenance, TrialWorkload,
 };
 use crate::valgrind::ValgrindPolicy;
 use crate::views::{CellThreePlusOneViews, ComputeRateCard, build_views};
@@ -77,6 +77,11 @@ pub const EDIVISIVE_CHECKPOINT_SCHEMA_VERSION: u32 = 1;
 /// [`crate::compare::DEFAULT_COMPARE_SCENARIOS`] and [`baseline_0_required_families`]
 /// (including Collie's required `"browser"` scenario).
 pub const BASELINE_0_LAYER3_SCENARIOS: [&str; 4] = crate::compare::DEFAULT_COMPARE_SCENARIOS;
+
+// Requested limits precede scenario-specific limits, such as a single browser navigation.
+const LAYER3_REQUESTED_PAGES: u64 = 10;
+const LAYER3_REQUESTED_CONCURRENCY: u32 = 4;
+const LAYER3_TIMEOUT_MS: u64 = 60_000;
 
 /// Default Layer 1 smoke reproduction command embedded in Baseline 0 reports,
 /// targeting a registered non-opt-in brick (`parse-extract/dom-query-tree`).
@@ -708,7 +713,7 @@ pub fn run_baseline_0_with_backend(
                 &commit,
                 &session.host_identity,
                 &plan,
-            ),
+            )?,
             layer3_claims_manifest: None,
         }
     } else {
@@ -859,7 +864,7 @@ pub fn run_baseline_0_self_checks(
             trial.key.arm,
             trial.family,
             trial.key.block,
-            trial.invalidation.label(),
+            trial.delivery_invalidation().label(),
             trial.surviving_children
         ));
     }
@@ -1579,8 +1584,8 @@ pub fn build_baseline_0_layer3_compare_requests(
             scenarios,
             blocks: plan.layer3_blocks,
             warmup_iterations: crate::compare::DEFAULT_COMPARE_WARMUP_ITERATIONS,
-            pages: 10,
-            concurrency: 4,
+            pages: LAYER3_REQUESTED_PAGES,
+            concurrency: LAYER3_REQUESTED_CONCURRENCY,
             lifecycle: plan.layer3_lifecycle,
             include_base_default: false,
             allow_dev_slot: req.allow_dev_slot,
@@ -1589,7 +1594,7 @@ pub fn build_baseline_0_layer3_compare_requests(
             network_profile: profile,
             netem: !req.allow_userspace_shaper,
             seed: DEFAULT_COMPARE_SEED,
-            trial_timeout: Duration::from_secs(60),
+            trial_timeout: Duration::from_millis(LAYER3_TIMEOUT_MS),
             redo_ledger: None,
             redo_reason: None,
             collie_ablation: None,
@@ -1833,7 +1838,7 @@ fn synthesize_baseline_0_layer3_trials(
     commit: &str,
     host: &HostIdentity,
     plan: &Baseline0CampaignPlan,
-) -> Vec<Layer3TrialRecord> {
+) -> Result<Vec<Layer3TrialRecord>, MicroError> {
     let mut records = Vec::new();
     let specs = [
         (
@@ -1853,9 +1858,48 @@ fn synthesize_baseline_0_layer3_trials(
             220_000_000_u64,
         ),
     ];
+    let warmup_iterations = match plan.layer3_lifecycle {
+        LifecycleKind::Cold => 0,
+        LifecycleKind::Warm => crate::compare::DEFAULT_COMPARE_WARMUP_ITERATIONS,
+    };
     for &(product, family, base_wall, base_cpu, base_sys, peak_mem) in &specs {
-        let (pages, concurrency) = if family == "browser" { (1, 1) } else { (10, 4) };
+        let (url, pages, respect_robots, render_js, extract_main_content) =
+            crate::validate::smoke_spec_defaults(family, 80, LAYER3_REQUESTED_PAGES, 0);
+        let concurrency =
+            crate::validate::scenario_concurrency(family, LAYER3_REQUESTED_CONCURRENCY, None);
+        // Simulate completed preparation without claiming any adapter or host observations.
+        let workload = TrialWorkload {
+            inputs: JobInputs {
+                requested_pages: LAYER3_REQUESTED_PAGES,
+                requested_concurrency: LAYER3_REQUESTED_CONCURRENCY,
+                seed: DEFAULT_COMPARE_SEED,
+                warmup_iterations,
+                target: crate::witness::raw_visit::NormalizedIdentity::parse_url(&url)
+                    .map_err(MicroError::InvalidArgument)?
+                    .display_key(),
+                timeout_ms: LAYER3_TIMEOUT_MS,
+                respect_robots,
+                render_js,
+                extract_main_content,
+                controls: BTreeMap::new(),
+            },
+            verified_warmups: warmup_iterations,
+            launch_unix_micros: None,
+            service_options: BTreeMap::new(),
+            http_client: None,
+            traffic: None,
+            adapter_reported_success: None,
+            adapter_reported_browser_launch: None,
+        };
         for &profile in &plan.layer3_network_profiles {
+            let workload_digest = workload.inputs.comparison_digest(
+                family,
+                pages,
+                concurrency,
+                profile,
+                plan.layer3_lifecycle,
+                GuaranteeAxis::Matched,
+            );
             let rtt_extra = f64::from(profile.rtt_ms()) / 1000.0;
             for block in 0..plan.layer3_blocks {
                 let jitter = (f64::from(block) - 2.0) * 0.002;
@@ -1869,10 +1913,7 @@ fn synthesize_baseline_0_layer3_trials(
                         commit: commit.to_owned(),
                         run_id: "baseline-0-dry-run".to_owned(),
                         host_id: host.host_hard_hash.clone(),
-                        workload_digest: format!(
-                            "baseline-0-{family}-{}",
-                            profile.proving_ground_arg()
-                        ),
+                        workload_digest: workload_digest.clone(),
                         workload_size: Some(pages),
                         allocator: Some("mimalloc".to_owned()),
                         settings_profile: Some(GuaranteeAxis::Matched.label().to_owned()),
@@ -1938,6 +1979,7 @@ fn synthesize_baseline_0_layer3_trials(
                     action_witness: None,
                     provenance: Some(TrialProvenance {
                         execution_class: Some(host.execution_class),
+                        workload: Some(workload.clone()),
                         binary_target_triple: Some(SHIPPED_LINUX_MUSL_TARGET.to_owned()),
                         binary_path: Some(format!("/opt/goodfetch/dry-run/{product}-base")),
                         binary_sha256: Some(format!("sha256:dry-run-{product}-base")),
@@ -1951,7 +1993,7 @@ fn synthesize_baseline_0_layer3_trials(
             }
         }
     }
-    records
+    Ok(records)
 }
 
 fn baseline_cell_key(view: &CellThreePlusOneViews) -> String {

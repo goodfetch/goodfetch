@@ -2033,6 +2033,7 @@ fn listener_queue_default_and_overflow_under_capped_connection() {
             tokio::join!(client, peer).0
         });
 
+    assert!(!lost_err.retryable());
     assert_eq!(
         (
             other_page.as_str(),

@@ -202,8 +202,10 @@ def build_scrapy_settings(
                 # replay of an idempotent request on a reused connection.
                 if matched:
                     self._pool.retryAutomatically = False
+                # Each redirect starts a new request with its own replay.
+                # The pool exposes no retry limit for the whole page dispatch.
                 crawler.stats.set_value(
-                    _TRANSPORT_RETRY_STAT, int(self._pool.retryAutomatically)
+                    _TRANSPORT_RETRY_STAT, None if self._pool.retryAutomatically else 0
                 )
 
         settings["DOWNLOAD_HANDLERS"] = {"http": TrialHTTPHandler}

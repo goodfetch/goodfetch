@@ -28,7 +28,7 @@ allocator = "system"
 row_class = "main"
 pgo = "none"
 symbol_ordering = false
-notes = "Scrapy 2.19.0 CrawlerRunner on a persistent AsyncioSelectorReactor with crawler retries and cookies disabled. Twisted retains its native stale connection policy."
+notes = "Scrapy 2.19.0 CrawlerRunner on a persistent AsyncioSelectorReactor with crawler retries and cookies disabled. Twisted can retry once per HTTP request when a reused connection fails. Each redirect starts a new request, so the pool sets no page-wide retry limit."
 
 [profiles.peak_matched]
 allocator = "system"

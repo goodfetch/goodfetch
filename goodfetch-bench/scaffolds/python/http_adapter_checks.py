@@ -51,6 +51,7 @@ class Fixture(BaseHTTPRequestHandler):
         host, _, port = self.headers["host"].partition(":")
         with self.lock:
             self.hits[host + self.path] += 1
+            attempt = self.hits[host + self.path]
             previous = getattr(self, "origin", host)
             if previous != host:
                 self.violations.append(f"socket shared by {previous} and {host}")
@@ -58,7 +59,13 @@ class Fixture(BaseHTTPRequestHandler):
             cookie = self.headers.get("Cookie", "")
             if "owner=" in cookie and f"owner={host}" not in cookie:
                 self.violations.append(f"{host} received {cookie}")
-        if self.path == "/robots.txt":
+        if (
+            host == "replay.localhost"
+            and self.path in {"/moved", "/final"}
+            and attempt == 1
+        ):
+            self.close_connection = True
+        elif self.path == "/robots.txt":
             status = {
                 "busy.localhost": 429,
                 "down.localhost": 503,
@@ -178,6 +185,8 @@ def trials(port: int) -> list[dict[str, Any]]:
     add("handled", "handled", "/article")
     add("handled-missing", "handled", "/status/404", host="article.localhost")
     add("handled-drop", "handled", "/drop", host="article.localhost")
+    if ADAPTER == "scrapy":
+        add("replay", "raw", "/raw", 2, "replay.localhost", workers=1, axis="default")
     if EXTRACTION:
         add("extraction", "extraction", "/article")
     if SESSION_POOL:
@@ -342,7 +351,7 @@ class HttpAdapterChecks(unittest.TestCase):
     def test_default_client_excludes_transport_replays(self) -> None:
         """A dropped connection can produce extra site visits within one dispatch."""
         hits, transport_retries = {
-            "scrapy": (2, 1),
+            "scrapy": (2, None),
             "crawlee-py": (1, None),
             "crawl4ai": (2, 1),
             "scrapling": (2, None),
@@ -358,6 +367,19 @@ class HttpAdapterChecks(unittest.TestCase):
         self.assertEqual(settings["request_timeout_ms"], 6250)
         self.assertEqual(settings["retry_limit"], 0)
         self.assertEqual(settings["transport_retry_limit"], transport_retries)
+
+    if ADAPTER == "scrapy":
+
+        def test_default_replays_each_hop_in_one_page_dispatch(self) -> None:
+            """Twisted can replay both the redirect and its destination."""
+            result = self.results["replay"]
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(Fixture.hits["replay.localhost/raw"], 1)
+            self.assertEqual(Fixture.hits["replay.localhost/moved"], 2)
+            self.assertEqual(Fixture.hits["replay.localhost/final"], 2)
+            client = result["http_client"]
+            self.assertEqual(client["page_attempts"], 2)
+            self.assertIsNone(client["settings"]["transport_retry_limit"])
 
     def test_handler_counts_responses_without_field_records(self) -> None:
         """A missing page still enters the handler, a lost connection does not."""

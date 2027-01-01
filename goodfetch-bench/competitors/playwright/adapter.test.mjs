@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
-import { execFile, spawn } from "node:child_process";
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
-import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { chromium } from "playwright";
+
+import { adapterTestEnv } from "../../tests/adapter-test-env.mjs";
 
 const execFileAsync = promisify(execFile);
 const DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -62,96 +63,69 @@ function startRenderedGraphServer({ pageCount, delayMs }) {
   });
 }
 
-void test("playwright fails closed when injected CHROME_BIN does not exist", async () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gf-pw-missing-bin-"));
+void test("playwright fails closed when injected CHROME_BIN does not exist", async (t) => {
+  const { cwd, env } = await adapterTestEnv(t);
+  const specPath = path.join(cwd, "spec.json");
+  const outPath = path.join(cwd, "out.json");
+  fs.writeFileSync(
+    specPath,
+    JSON.stringify({
+      scenario: "browser",
+      seed_url: "http://127.0.0.1:1/",
+      proving_ground_addr: "127.0.0.1:1",
+      expected_pages: 1,
+      concurrency: 1,
+      render_js: true,
+      timeout_ms: 10000,
+    }),
+  );
+
   try {
-    const specPath = path.join(tmp, "spec.json");
-    const outPath = path.join(tmp, "out.json");
-    fs.writeFileSync(
-      specPath,
-      JSON.stringify({
-        scenario: "browser",
-        seed_url: "http://127.0.0.1:1/",
-        proving_ground_addr: "127.0.0.1:1",
-        expected_pages: 1,
-        concurrency: 1,
-        render_js: true,
-        timeout_ms: 10000,
-      }),
-    );
-
-    let failed = false;
-    try {
-      await execFileAsync(process.execPath, [ADAPTER, "--spec", specPath, "--out", outPath], {
-        env: { ...process.env, CHROME_BIN: path.join(tmp, "does-not-exist-chrome") },
-        timeout: 10000,
-      });
-    } catch {
-      failed = true;
-    }
-
-    if (!failed && fs.existsSync(outPath)) {
-      const result = JSON.parse(fs.readFileSync(outPath, "utf8"));
-      assert.equal(result.ok, false, "must fail closed when CHROME_BIN does not exist");
-      assert.match(String(result.error || ""), /CHROME_BIN/i);
-    } else {
-      assert.equal(failed, true);
-    }
-  } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    await execFileAsync(process.execPath, [ADAPTER, "--spec", specPath, "--out", outPath], {
+      cwd,
+      env: { ...env, CHROME_BIN: path.join(cwd, "does-not-exist-chrome") },
+      timeout: 10000,
+    });
+  } catch (error) {
+    assert.equal(error.code, 1);
+    assert.match(error.stderr, /CHROME_BIN/i);
+    return;
   }
+
+  const result = JSON.parse(fs.readFileSync(outPath, "utf8"));
+  assert.equal(result.ok, false, "must fail closed when CHROME_BIN does not exist");
+  assert.match(String(result.error || ""), /CHROME_BIN/i);
 });
 
-void test("playwright warm startup fails closed on Chrome version mismatch", async () => {
-  const chromeBin = process.env.CHROME_BIN || chromium.executablePath();
+void test("playwright warm startup fails closed on Chrome version mismatch", async (t) => {
+  const { cwd, env } = await adapterTestEnv(t);
+  const chromeBin = path.resolve(process.env.CHROME_BIN || chromium.executablePath());
   assert.ok(fs.existsSync(chromeBin), `expected Chromium binary at ${chromeBin}`);
 
-  const child = spawn(process.execPath, [ADAPTER, "--warm"], {
-    env: {
-      ...process.env,
-      CHROME_BIN: chromeBin,
-      GOODFETCH_EXPECTED_CHROME_VERSION: "Google Chrome for Testing 999.0.0.0",
-    },
-    stdio: ["pipe", "pipe", "pipe"],
-  });
-
-  const outcome = await new Promise((resolve) => {
-    let stdout = "";
-    let stderr = "";
-    child.stdout.on("data", (chunk) => {
-      stdout += chunk.toString("utf8");
-    });
-    child.stderr.on("data", (chunk) => {
-      stderr += chunk.toString("utf8");
-    });
-    const timer = setTimeout(() => {
-      child.kill("SIGKILL");
-      resolve({ code: null, stdout, stderr, timedOut: true });
-    }, 5000);
-    child.on("close", (code) => {
-      clearTimeout(timer);
-      resolve({ code, stdout, stderr, timedOut: false });
-    });
-  });
-
-  assert.equal(
-    outcome.timedOut,
-    false,
-    `warm startup should fail closed immediately instead of hanging (stdout=${outcome.stdout})`,
+  await assert.rejects(
+    execFileAsync(process.execPath, [ADAPTER, "--warm"], {
+      cwd,
+      env: {
+        ...env,
+        CHROME_BIN: chromeBin,
+        GOODFETCH_EXPECTED_CHROME_VERSION: "Google Chrome for Testing 999.0.0.0",
+      },
+      timeout: 5000,
+      killSignal: "SIGKILL",
+    }),
+    { killed: false, code: 1, stderr: /version/i },
   );
-  assert.notEqual(outcome.code, 0, `expected non-zero exit on version mismatch, got 0`);
-  assert.match(outcome.stderr, /version/i);
 });
 
-void test("playwright drives rendered scenario concurrently with bounded page pool", async () => {
-  const chromeBin = process.env.CHROME_BIN || chromium.executablePath();
+void test("playwright drives rendered scenario concurrently with bounded page pool", async (t) => {
+  const { cwd, env } = await adapterTestEnv(t);
+  const chromeBin = path.resolve(process.env.CHROME_BIN || chromium.executablePath());
   assert.ok(fs.existsSync(chromeBin), `expected Chromium binary at ${chromeBin}`);
 
   const srv = await startRenderedGraphServer({ pageCount: 9, delayMs: 120 });
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gf-pw-pool-"));
   try {
-    const specPath = path.join(tmp, "spec.json");
-    const outPath = path.join(tmp, "out.json");
+    const specPath = path.join(cwd, "spec.json");
+    const outPath = path.join(cwd, "out.json");
     fs.writeFileSync(
       specPath,
       JSON.stringify({
@@ -167,7 +141,8 @@ void test("playwright drives rendered scenario concurrently with bounded page po
     );
 
     await execFileAsync(process.execPath, [ADAPTER, "--spec", specPath, "--out", outPath], {
-      env: { ...process.env, CHROME_BIN: chromeBin },
+      cwd,
+      env: { ...env, CHROME_BIN: chromeBin },
       timeout: 20000,
     });
 
@@ -194,7 +169,6 @@ void test("playwright drives rendered scenario concurrently with bounded page po
       `expected bounded concurrent page pool (concurrency=4), observed maxInFlight=${srv.getMaxInFlight()}`,
     );
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
     await srv.close();
   }
 });

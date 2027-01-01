@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
-import { execFile, spawn } from "node:child_process";
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
-import os from "node:os";
 import path from "node:path";
+import { createInterface } from "node:readline";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
+import { adapterTestEnv } from "../../tests/adapter-test-env.mjs";
 import {
   StdioMcpClient,
   assertLaunchedBrowserParity,
@@ -68,82 +69,57 @@ void test("parseDisallowRules and isDisallowed enforce wildcard and prefix rules
   assert.equal(isDisallowed("/public/page", rules), false);
 });
 
-void test("resolveCanonicalChrome validates existence, version parity, and fallback", () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gf-node-rt-chrome-"));
-  try {
-    const fakeBin = path.join(tmp, "chrome");
-    fs.writeFileSync(
-      fakeBin,
-      "#!/bin/sh\nprintf x >> \"$0.probes\"\necho 'Google Chrome for Testing 159.0.8154.6'\n",
-    );
-    fs.chmodSync(fakeBin, 0o755);
+void test("resolveCanonicalChrome validates existence, version parity, and fallback", async (t) => {
+  const launch = await adapterTestEnv(t);
+  const fakeBin = path.join(launch.cwd, "chrome");
+  fs.writeFileSync(
+    fakeBin,
+    "#!/bin/sh\nprintf x >> \"$0.probes\"\necho 'Google Chrome for Testing 159.0.8154.6'\n",
+  );
+  fs.chmodSync(fakeBin, 0o755);
 
-    const infoFull = resolveCanonicalChrome(
+  // The runtime starts the executable for --version with the probing
+  // process's environment. Keep all probes in one isolated process so
+  // the cache is exercised across full, numeric and fallback lookups.
+  const checks = `
+    import assert from "node:assert/strict";
+    import { resolveCanonicalChrome } from ${JSON.stringify(RUNTIME_URL)};
+    const env = { CHROME_BIN: process.argv[1] };
+    const byVersion = (version) => resolveCanonicalChrome(
       {},
-      {
-        env: {
-          CHROME_BIN: fakeBin,
-          GOODFETCH_EXPECTED_CHROME_VERSION: "Google Chrome for Testing 159.0.8154.6",
-        },
-      },
+      { env: { ...env, GOODFETCH_EXPECTED_CHROME_VERSION: version } },
     );
-    assert.equal(infoFull.executablePath, fakeBin);
-    assert.equal(infoFull.numericVersion, "159.0.8154.6");
+    const full = byVersion("Google Chrome for Testing 159.0.8154.6");
+    const numeric = resolveCanonicalChrome({ extra: { expected_chrome_version: "159.0.8154.6" } }, { env });
+    const fallback = resolveCanonicalChrome({}, { env: {}, fallbackExecutable: () => env.CHROME_BIN });
+    assert.throws(() => byVersion("155.0.0.1"), /CHROME_BIN version mismatch/);
+    assert.throws(() => byVersion("Chromium 159.0.8154.6"), /CHROME_BIN version mismatch/);
+    process.stdout.write(JSON.stringify({ full, numeric, fallback }));
+  `;
+  const { stdout } = await execFileAsync(
+    process.execPath,
+    ["--input-type=module", "-e", checks, fakeBin],
+    launch,
+  );
+  const { full, numeric, fallback } = JSON.parse(stdout);
+  assert.equal(full.executablePath, fakeBin);
+  assert.equal(full.numericVersion, "159.0.8154.6");
+  assert.equal(numeric.versionString, "Google Chrome for Testing 159.0.8154.6");
+  assert.equal(fallback.executablePath, fakeBin);
+  assertLaunchedBrowserParity("159.0.8154.6", full, "TestArm");
+  assert.throws(
+    () => assertLaunchedBrowserParity("158.0.0.1", full, "TestArm"),
+    /does not match CHROME_BIN/,
+  );
 
-    const infoNum = resolveCanonicalChrome(
-      { extra: { expected_chrome_version: "159.0.8154.6" } },
-      { env: { CHROME_BIN: fakeBin } },
-    );
-    assert.equal(infoNum.versionString, "Google Chrome for Testing 159.0.8154.6");
+  assert.throws(
+    () => resolveCanonicalChrome({}, { env: { CHROME_BIN: path.join(launch.cwd, "missing") } }),
+    /injected CHROME_BIN does not exist/,
+  );
 
-    const infoFallback = resolveCanonicalChrome({}, { env: {}, fallbackExecutable: () => fakeBin });
-    assert.equal(infoFallback.executablePath, fakeBin);
-
-    assertLaunchedBrowserParity("159.0.8154.6", infoFull, "TestArm");
-    assert.throws(
-      () => assertLaunchedBrowserParity("158.0.0.1", infoFull, "TestArm"),
-      /does not match CHROME_BIN/,
-    );
-
-    assert.throws(
-      () =>
-        resolveCanonicalChrome(
-          {},
-          {
-            env: {
-              CHROME_BIN: fakeBin,
-              GOODFETCH_EXPECTED_CHROME_VERSION: "155.0.0.1",
-            },
-          },
-        ),
-      /CHROME_BIN version mismatch/,
-    );
-
-    assert.throws(
-      () =>
-        resolveCanonicalChrome(
-          {},
-          {
-            env: {
-              CHROME_BIN: fakeBin,
-              GOODFETCH_EXPECTED_CHROME_VERSION: "Chromium 159.0.8154.6",
-            },
-          },
-        ),
-      /CHROME_BIN version mismatch/,
-    );
-
-    assert.throws(
-      () => resolveCanonicalChrome({}, { env: { CHROME_BIN: path.join(tmp, "missing") } }),
-      /injected CHROME_BIN does not exist/,
-    );
-
-    assert.throws(() => resolveCanonicalChrome({}, { env: {} }), /CHROME_BIN must be set/);
-    if (process.platform !== "win32") {
-      assert.equal(fs.readFileSync(fakeBin + ".probes", "utf8"), "x");
-    }
-  } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+  assert.throws(() => resolveCanonicalChrome({}, { env: {} }), /CHROME_BIN must be set/);
+  if (process.platform !== "win32") {
+    assert.equal(fs.readFileSync(fakeBin + ".probes", "utf8"), "x");
   }
 });
 
@@ -275,89 +251,87 @@ function buildSyntheticPe64Bomb(entriesPerLevel) {
   return buf;
 }
 
-void test("warm Chrome version checks notice a replacement with the same path, size and mtime", () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gf-node-chrome-replace-"));
-  try {
-    const executable = path.join(tmp, "chrome.exe");
-    const replacement = path.join(tmp, "next.exe");
-    const options = { env: { CHROME_BIN: executable } };
-    const spec = { extra: { expected_chrome_version: "159.0.8154.6" } };
-    fs.writeFileSync(executable, buildSyntheticPe64(159, 0, 8154, 6));
-    fs.writeFileSync(replacement, buildSyntheticPe64(160, 0, 8154, 6));
-    for (const file of [executable, replacement]) {
-      fs.utimesSync(file, 1700000000, 1700000000);
-    }
-    assert.equal(resolveCanonicalChrome(spec, options).numericVersion, "159.0.8154.6");
-    fs.renameSync(replacement, executable);
-    assert.throws(() => resolveCanonicalChrome(spec, options), { constructor: Error });
-    assert.equal(resolveCanonicalChrome({}, options).numericVersion, "160.0.8154.6");
-  } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+void test("warm Chrome version checks notice a replacement with the same path, size and mtime", async (t) => {
+  const { cwd: tmp } = await adapterTestEnv(t);
+  const executable = path.join(tmp, "chrome.exe");
+  const replacement = path.join(tmp, "next.exe");
+  const options = { env: { CHROME_BIN: executable } };
+  const spec = { extra: { expected_chrome_version: "159.0.8154.6" } };
+  fs.writeFileSync(executable, buildSyntheticPe64(159, 0, 8154, 6));
+  fs.writeFileSync(replacement, buildSyntheticPe64(160, 0, 8154, 6));
+  for (const file of [executable, replacement]) {
+    fs.utimesSync(file, 1700000000, 1700000000);
   }
+  assert.equal(resolveCanonicalChrome(spec, options).numericVersion, "159.0.8154.6");
+  fs.renameSync(replacement, executable);
+  assert.throws(() => resolveCanonicalChrome(spec, options), { constructor: Error });
+  assert.equal(resolveCanonicalChrome({}, options).numericVersion, "160.0.8154.6");
 });
 
-void test("resolveCanonicalChrome reads PE VS_VERSIONINFO without spawning or creating sibling files", () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gf-node-rt-pe-"));
-  try {
-    const binDir = path.join(tmp, "files", "chrome-win64");
-    fs.mkdirSync(binDir, { recursive: true });
-    const fakeExe = path.join(binDir, "chrome.exe");
-    fs.writeFileSync(fakeExe, buildSyntheticPe64(159, 0, 8154, 6));
+void test("resolveCanonicalChrome reads PE VS_VERSIONINFO without spawning or creating sibling files", async (t) => {
+  const { cwd: tmp } = await adapterTestEnv(t);
+  const binDir = path.join(tmp, "files", "chrome-win64");
+  fs.mkdirSync(binDir, { recursive: true });
+  const fakeExe = path.join(binDir, "chrome.exe");
+  fs.writeFileSync(fakeExe, buildSyntheticPe64(159, 0, 8154, 6));
 
-    const info = resolveCanonicalChrome(
-      { extra: { expected_chrome_version: "159.0.8154.6" } },
-      { env: { CHROME_BIN: fakeExe } },
-    );
-    assert.equal(info.executablePath, fakeExe);
-    assert.equal(info.versionString, "159.0.8154.6");
-    assert.equal(info.numericVersion, "159.0.8154.6");
-    const prefixedInfo = resolveCanonicalChrome(
-      {},
-      {
-        env: {
-          CHROME_BIN: fakeExe,
-          GOODFETCH_EXPECTED_CHROME_VERSION: "Google Chrome for Testing 159.0.8154.6",
-        },
+  const info = resolveCanonicalChrome(
+    { extra: { expected_chrome_version: "159.0.8154.6" } },
+    { env: { CHROME_BIN: fakeExe } },
+  );
+  assert.equal(info.executablePath, fakeExe);
+  assert.equal(info.versionString, "159.0.8154.6");
+  assert.equal(info.numericVersion, "159.0.8154.6");
+  const prefixedInfo = resolveCanonicalChrome(
+    {},
+    {
+      env: {
+        CHROME_BIN: fakeExe,
+        GOODFETCH_EXPECTED_CHROME_VERSION: "Google Chrome for Testing 159.0.8154.6",
       },
-    );
-    assert.equal(prefixedInfo.numericVersion, "159.0.8154.6");
-    assert.throws(
-      () =>
-        resolveCanonicalChrome(
-          {},
-          {
-            env: {
-              CHROME_BIN: fakeExe,
-              GOODFETCH_EXPECTED_CHROME_VERSION: "Google Chrome for Testing 158.0.0.1",
-            },
+    },
+  );
+  assert.equal(prefixedInfo.numericVersion, "159.0.8154.6");
+  assert.throws(
+    () =>
+      resolveCanonicalChrome(
+        {},
+        {
+          env: {
+            CHROME_BIN: fakeExe,
+            GOODFETCH_EXPECTED_CHROME_VERSION: "Google Chrome for Testing 158.0.0.1",
           },
-        ),
-      /CHROME_BIN version mismatch/,
-    );
-    assert.deepEqual(fs.readdirSync(binDir), ["chrome.exe"]);
-  } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
-  }
+        },
+      ),
+    /CHROME_BIN version mismatch/,
+  );
+  assert.deepEqual(fs.readdirSync(binDir), ["chrome.exe"]);
 });
 
-void test("resolveCanonicalChrome fails closed quickly on a self-aliasing 4096x4096 PE resource bomb", () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gf-node-rt-pe-bomb-"));
-  try {
-    const bombExe = path.join(tmp, "bomb.exe");
-    fs.writeFileSync(bombExe, buildSyntheticPe64Bomb(4096));
+void test("resolveCanonicalChrome fails closed quickly on a self-aliasing 4096x4096 PE resource bomb", async (t) => {
+  const launch = await adapterTestEnv(t);
+  const bombExe = path.join(launch.cwd, "bomb.exe");
+  fs.writeFileSync(bombExe, buildSyntheticPe64Bomb(4096));
+  const probe = `
+    import assert from "node:assert/strict";
+    import { resolveCanonicalChrome } from ${JSON.stringify(RUNTIME_URL)};
     const started = performance.now();
     assert.throws(
-      () => resolveCanonicalChrome({}, { env: { CHROME_BIN: bombExe } }),
+      () => resolveCanonicalChrome({}, { env: { CHROME_BIN: process.argv[1] } }),
       /failed to probe Chrome version/,
     );
-    const elapsedMs = performance.now() - started;
-    assert.ok(
-      elapsedMs < 1000,
-      `4096x4096 self-aliasing PE bomb must fail closed within 1000ms, took ${elapsedMs.toFixed(1)}ms`,
-    );
-  } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
-  }
+    process.stdout.write(String(performance.now() - started));
+  `;
+  const { stdout } = await execFileAsync(
+    process.execPath,
+    ["--input-type=module", "-e", probe, bombExe],
+    launch,
+  );
+  const elapsedMs = Number(stdout);
+  assert.ok(
+    elapsedMs < 1000,
+    `4096x4096 self-aliasing PE bomb must fail closed within 1000ms, took ${elapsedMs.toFixed(1)}ms`,
+  );
 });
 
 for (const [state, args] of Object.entries({
@@ -484,13 +458,13 @@ void test("timing, viewport, lifetime, W8, and link helpers produce canonical sh
   assert.equal(parseW8TerminalReportBody('{"check":"ran","page":"/other"}', "/probe"), false);
 });
 
-void test("StdioMcpClient and extractJsonObjectFromText exchange JSON-RPC over stdio", async () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gf-node-rt-mcp-"));
-  try {
-    const serverScript = path.join(tmp, "echo-mcp.mjs");
-    fs.writeFileSync(
-      serverScript,
-      `
+void test("StdioMcpClient and extractJsonObjectFromText exchange JSON-RPC over stdio", async (t) => {
+  const launch = await adapterTestEnv(t);
+  const tmp = launch.cwd;
+  const serverScript = path.join(tmp, "echo-mcp.mjs");
+  fs.writeFileSync(
+    serverScript,
+    `
 import readline from "node:readline";
 const rl = readline.createInterface({ input: process.stdin });
 for await (const line of rl) {
@@ -505,40 +479,40 @@ for await (const line of rl) {
   }
 }
 `,
-    );
+  );
 
-    const client = new StdioMcpClient(process.execPath, [serverScript], process.env, {
-      serverLabel: "test-mcp",
-    });
-    try {
-      const okRes = await client.request("ping", { hello: "world" }, 5000);
-      assert.deepEqual(okRes, { echoed: { hello: "world" } });
-      client.notify("notifications/initialized");
-      await assert.rejects(() => client.request("fail", {}, 5000), /MCP error -32000: boom/);
-    } finally {
-      await client.close();
-    }
-    // Verify StdioMcpClient.close() does not leave an un-cleared 3s race timer
-    // keeping the Node event loop alive after the server exits cleanly.
-    const closeDriver = path.join(tmp, "close-fast.mjs");
-    fs.writeFileSync(
-      closeDriver,
-      `
-import { StdioMcpClient } from ${JSON.stringify(RUNTIME_URL)};
-const client = new StdioMcpClient(process.execPath, [${JSON.stringify(serverScript)}], process.env);
-await client.request("ping", {}, 5000);
-await client.close();
-`,
-    );
-    const closeStart = performance.now();
-    await execFileAsync(process.execPath, [closeDriver], { timeout: 5000 });
-    assert.ok(
-      performance.now() - closeStart < 2000,
-      "StdioMcpClient.close() must clear exit timers so Node exits immediately",
-    );
+  const client = new StdioMcpClient(process.execPath, [serverScript], launch.env, {
+    serverLabel: "test-mcp",
+  });
+  try {
+    const okRes = await client.request("ping", { hello: "world" }, 5000);
+    assert.deepEqual(okRes, { echoed: { hello: "world" } });
+    client.notify("notifications/initialized");
+    await assert.rejects(() => client.request("fail", {}, 5000), /MCP error -32000: boom/);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    await client.close();
   }
+  // Verify StdioMcpClient.close() does not leave an un-cleared 3s race timer
+  // keeping the Node event loop alive after the server exits cleanly.
+  const closeDriver = path.join(tmp, "close-fast.mjs");
+  fs.writeFileSync(
+    closeDriver,
+    `
+import { StdioMcpClient } from ${JSON.stringify(RUNTIME_URL)};
+const client = new StdioMcpClient(process.execPath, [${JSON.stringify(serverScript)}], ${JSON.stringify(launch.env)});
+try {
+  await client.request("ping", {}, 5000);
+} finally {
+  await client.close();
+}
+`,
+  );
+  const closeStart = performance.now();
+  await execFileAsync(process.execPath, [closeDriver], { ...launch, timeout: 5000 });
+  assert.ok(
+    performance.now() - closeStart < 2000,
+    "StdioMcpClient.close() must clear exit timers so Node exits immediately",
+  );
 
   assert.deepEqual(
     extractJsonObjectFromText('### Result\n```json\n{"ok":true,"n":3}\n```\n### Tail'),
@@ -640,13 +614,13 @@ void test("Collie proving-ground task fetch and oracle helpers work against HTTP
   }
 });
 
-void test("runAdapterCli drives cold --spec/--out and warm NDJSON lifecycles", async () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gf-node-rt-cli-"));
-  try {
-    const driver = path.join(tmp, "driver.mjs");
-    fs.writeFileSync(
-      driver,
-      `
+void test("runAdapterCli drives cold --spec/--out and warm NDJSON lifecycles", async (t) => {
+  const launch = await adapterTestEnv(t);
+  const tmp = launch.cwd;
+  const driver = path.join(tmp, "driver.mjs");
+  fs.writeFileSync(
+    driver,
+    `
 import { runAdapterCli } from ${JSON.stringify(RUNTIME_URL)};
 await runAdapterCli({
   parseExtraArgs: (args) => {
@@ -665,77 +639,56 @@ await runAdapterCli({
   },
 });
 `,
-    );
+  );
 
-    // Cold mode
-    const specPath = path.join(tmp, "spec.json");
-    const outPath = path.join(tmp, "out.json");
-    fs.writeFileSync(specPath, JSON.stringify({ expected_pages: 7 }));
-    await execFileAsync(process.execPath, [
-      driver,
-      "--tag",
-      "cold-tag",
-      "--spec",
-      specPath,
-      "--out",
-      outPath,
-    ]);
-    const coldOut = JSON.parse(fs.readFileSync(outPath, "utf8"));
-    assert.deepEqual(coldOut, { ok: true, pages_fetched: 7, tag: "cold-tag", warm: null });
+  // Cold mode
+  const specPath = path.join(tmp, "spec.json");
+  const outPath = path.join(tmp, "out.json");
+  fs.writeFileSync(specPath, JSON.stringify({ expected_pages: 7 }));
+  await execFileAsync(
+    process.execPath,
+    [driver, "--tag", "cold-tag", "--spec", specPath, "--out", outPath],
+    launch,
+  );
+  const coldOut = JSON.parse(fs.readFileSync(outPath, "utf8"));
+  assert.deepEqual(coldOut, { ok: true, pages_fetched: 7, tag: "cold-tag", warm: null });
 
-    // Missing flags -> exit 2
-    await assert.rejects(
-      () => execFileAsync(process.execPath, [driver]),
-      (err) => err.code === 2 && /usage:/.test(err.stderr),
-    );
+  // Missing flags -> exit 2
+  await assert.rejects(
+    () => execFileAsync(process.execPath, [driver], launch),
+    (err) => err.code === 2 && /usage:/.test(err.stderr),
+  );
 
-    // Warm mode
-    const child = spawn(process.execPath, [driver, "--tag", "warm-tag", "--warm"], {
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    const lines = [];
-    const donePromise = new Promise((resolve, reject) => {
-      let buf = "";
-      child.stdout.on("data", (chunk) => {
-        buf += chunk.toString("utf8");
-        let nl = buf.indexOf("\n");
-        while (nl !== -1) {
-          const line = buf.slice(0, nl).trim();
-          buf = buf.slice(nl + 1);
-          if (line) {
-            const msg = JSON.parse(line);
-            lines.push(msg);
-            if (msg.type === "ready") {
-              child.stdin.write(
-                `${JSON.stringify({ type: "run", id: "r1", spec: { expected_pages: 3 } })}\n`,
-              );
-              child.stdin.write(
-                `${JSON.stringify({ type: "run", id: "r2", spec: { fail: true } })}\n`,
-              );
-              child.stdin.write(`${JSON.stringify({ type: "quit" })}\n`);
-            }
-          }
-          nl = buf.indexOf("\n");
-        }
-      });
-      child.on("error", reject);
-      child.on("close", (code) => resolve(code));
-    });
-    const exitCode = await donePromise;
-    assert.equal(exitCode, 0);
-    assert.equal(lines[0].type, "ready");
-    assert.equal(lines[0].protocol, 1);
-    assert.deepEqual(lines[1], {
-      type: "done",
-      id: "r1",
-      result: { ok: true, pages_fetched: 3, tag: "warm-tag", warm: "warm-tag" },
-    });
-    assert.equal(lines[2].type, "error");
-    assert.equal(lines[2].id, "r2");
-    assert.match(lines[2].message, /boom-warm/);
-  } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
-  }
+  // Warm mode
+  const run = execFileAsync(process.execPath, [driver, "--tag", "warm-tag", "--warm"], {
+    ...launch,
+    timeout: 5000,
+  });
+  const replies = createInterface({ input: run.child.stdout });
+  replies.once("line", () => {
+    const commands = [
+      { type: "run", id: "r1", spec: { expected_pages: 3 } },
+      { type: "run", id: "r2", spec: { fail: true } },
+      { type: "quit" },
+    ];
+    run.child.stdin.end(commands.map((msg) => JSON.stringify(msg)).join("\n") + "\n");
+  });
+  const { stdout } = await run;
+  assert.equal(run.child.exitCode, 0);
+  const lines = stdout
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  assert.equal(lines[0].type, "ready");
+  assert.equal(lines[0].protocol, 1);
+  assert.deepEqual(lines[1], {
+    type: "done",
+    id: "r1",
+    result: { ok: true, pages_fetched: 3, tag: "warm-tag", warm: "warm-tag" },
+  });
+  assert.equal(lines[2].type, "error");
+  assert.equal(lines[2].id, "r2");
+  assert.match(lines[2].message, /boom-warm/);
 });
 
 function loadedPage(changes = {}) {
@@ -882,32 +835,55 @@ void test("an imported runtime is not the main module", () => {
   assert.equal(isMainModule(RUNTIME_URL), false);
 });
 
-void test("execToolFile trims successful output on request", async () => {
+void test("adapter tools run with isolated homes and no parent startup options", async (t) => {
+  const { cwd, env } = await adapterTestEnv(t);
+  const probe = `
+    const inherited = ["NODE_OPTIONS", "PYTHONPATH", "CRAWLEE_STORAGE_DIR", "GOODFETCH_TEST_TOOLS"];
+    const { HOME, USERPROFILE, GOODFETCH_HOME, XDG_CACHE_HOME, LANG, TZ } = process.env;
+    process.stdout.write(JSON.stringify({
+      inherited: inherited.filter((key) => key in process.env),
+      homes: [HOME, USERPROFILE, GOODFETCH_HOME, XDG_CACHE_HOME],
+      LANG, TZ,
+    }));
+  `;
+  const { stdout } = await execToolFile(process.execPath, "node-env", ["-e", probe], env, 5000);
+  const observed = JSON.parse(stdout);
+  assert.deepEqual(observed.inherited, []);
+  assert.equal(observed.LANG, "C.UTF-8");
+  assert.equal(observed.TZ, "UTC");
+  assert.match(path.basename(cwd), / /);
+  assert.match(path.basename(cwd), /[^\p{ASCII}]/u);
+  for (const home of observed.homes) assert.ok(home.startsWith(cwd + path.sep));
+});
+
+void test("execToolFile trims successful output on request", async (t) => {
+  const { env } = await adapterTestEnv(t);
   const okExec = await execToolFile(
     process.execPath,
     "node-echo",
     ["-e", "process.stdout.write('  hi\\n')"],
-    process.env,
+    env,
     5000,
     { trimOutput: true },
   );
   assert.equal(okExec.stdout, "hi");
 });
 
-void test("execToolFile preserves a failing tool's exit status", async () => {
+void test("execToolFile preserves a failing tool's exit status", async (t) => {
+  const { env } = await adapterTestEnv(t);
   await assert.rejects(
-    () => execToolFile(process.execPath, "node-fail", ["-e", "process.exit(3)"], process.env, 5000),
+    () => execToolFile(process.execPath, "node-fail", ["-e", "process.exit(3)"], env, 5000),
     (error) => error instanceof Error && error.cause?.code === 3,
   );
 });
 
-void test("an initialized MCP client delivers tool text and rejects tool errors", async () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gf-node-rt-mcp-tools-"));
-  try {
-    const serverScript = path.join(tmp, "tool-mcp.mjs");
-    fs.writeFileSync(
-      serverScript,
-      `
+void test("an initialized MCP client delivers tool text and rejects tool errors", async (t) => {
+  const launch = await adapterTestEnv(t);
+  const tmp = launch.cwd;
+  const serverScript = path.join(tmp, "tool-mcp.mjs");
+  fs.writeFileSync(
+    serverScript,
+    `
 import readline from "node:readline";
 const rl = readline.createInterface({ input: process.stdin });
 for await (const line of rl) {
@@ -924,22 +900,19 @@ for await (const line of rl) {
   }
 }
 `,
-    );
-    const client = new StdioMcpClient(process.execPath, [serverScript], process.env, {
-      serverLabel: "tool-mcp",
-    });
-    try {
-      await client.initialize(5000);
-      const res = await client.callTool("good_tool", { x: 1 }, 5000);
-      assert.equal(extractMcpText(res), "alpha\nbeta");
-      await assert.rejects(() => client.callTool("bad_tool", {}, 5000), { constructor: Error });
-      const afterFailure = await client.callTool("good_tool", { x: 2 }, 5000);
-      assert.equal(extractMcpText(afterFailure), "alpha\nbeta");
-    } finally {
-      await client.close();
-    }
+  );
+  const client = new StdioMcpClient(process.execPath, [serverScript], launch.env, {
+    serverLabel: "tool-mcp",
+  });
+  try {
+    await client.initialize(5000);
+    const res = await client.callTool("good_tool", { x: 1 }, 5000);
+    assert.equal(extractMcpText(res), "alpha\nbeta");
+    await assert.rejects(() => client.callTool("bad_tool", {}, 5000), { constructor: Error });
+    const afterFailure = await client.callTool("good_tool", { x: 2 }, 5000);
+    assert.equal(extractMcpText(afterFailure), "alpha\nbeta");
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    await client.close();
   }
 });
 

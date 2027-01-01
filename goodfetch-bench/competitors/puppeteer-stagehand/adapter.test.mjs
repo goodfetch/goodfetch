@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile, spawn } from "node:child_process";
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -8,6 +8,9 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
+import { readProcessIdentity } from "../../scaffolds/node/runtime.mjs";
+import { adapterTestEnv } from "../../tests/adapter-test-env.mjs";
+
 const execFileAsync = promisify(execFile);
 const DIR = path.dirname(fileURLToPath(import.meta.url));
 const ADAPTER = path.join(DIR, "adapter.mjs");
@@ -15,7 +18,7 @@ const COMPETITORS_DIR = path.dirname(DIR);
 
 function findTestChromeBin() {
   if (process.env.CHROME_BIN && fs.existsSync(process.env.CHROME_BIN)) {
-    return process.env.CHROME_BIN;
+    return path.resolve(process.env.CHROME_BIN);
   }
   const candidates = [
     "/ms-playwright/chromium-1255/chrome-linux64/chrome",
@@ -164,14 +167,14 @@ function startFairnessServer() {
   });
 }
 
-void test("puppeteer and stagehand wait for full load completion instead of domcontentloaded", async () => {
+void test("puppeteer and stagehand wait for full load completion instead of domcontentloaded", async (t) => {
+  const { cwd, env } = await adapterTestEnv(t);
   const chromeBin = findTestChromeBin();
   const srv = await startFairnessServer();
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gf-pup-load-"));
   try {
     for (const arm of ["puppeteer", "stagehand"]) {
-      const specPath = path.join(tmp, `spec-${arm}.json`);
-      const outPath = path.join(tmp, `out-${arm}.json`);
+      const specPath = path.join(cwd, `spec-${arm}.json`);
+      const outPath = path.join(cwd, `out-${arm}.json`);
       fs.writeFileSync(
         specPath,
         JSON.stringify({
@@ -190,7 +193,8 @@ void test("puppeteer and stagehand wait for full load completion instead of domc
         process.execPath,
         [ADAPTER, "--arm", arm, "--spec", specPath, "--out", outPath],
         {
-          env: { ...process.env, CHROME_BIN: chromeBin },
+          cwd,
+          env: { ...env, CHROME_BIN: chromeBin },
           timeout: 20000,
         },
       );
@@ -214,18 +218,56 @@ void test("puppeteer and stagehand wait for full load completion instead of domc
       assert.equal(result.items[0]?.rendered_page?.viewport?.height, 720);
     }
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
     await srv.close();
   }
 });
 
-void test("puppeteer collie fill uses direct input parity without character-by-character typing", async () => {
+void test("a sandboxed Stagehand job releases its Chrome process and profile before completion", async (t) => {
+  const { cwd, env } = await adapterTestEnv(t);
+  const server = await startFairnessServer();
+  try {
+    const address = `127.0.0.1:${server.port}`;
+    fs.writeFileSync(
+      path.join(cwd, "spec.json"),
+      JSON.stringify({
+        scenario: "browser",
+        seed_url: `http://${address}/load-check`,
+        proving_ground_addr: address,
+        expected_pages: 1,
+        concurrency: 1,
+        extra: { require_sandbox: true },
+        timeout_ms: 20000,
+      }),
+    );
+    await execFileAsync(
+      process.execPath,
+      [ADAPTER, "--arm", "stagehand", "--spec", "spec.json", "--out", "out.json"],
+      { cwd, env: { ...env, CHROME_BIN: findTestChromeBin() }, timeout: 20000 },
+    );
+    const result = JSON.parse(fs.readFileSync(path.join(cwd, "out.json"), "utf8"));
+    assert.equal(result.ok, true, result.error);
+    if (process.platform === "linux") {
+      assert.equal(result.rendered_lifetime.sandbox.state, "full");
+      const [chrome] = result.rendered_lifetime.browser_processes;
+      assert.ok(chrome.start_time_ticks > 0);
+      assert.notEqual(readProcessIdentity(chrome.pid).start_time_ticks, chrome.start_time_ticks);
+    }
+    assert.deepEqual(
+      fs.readdirSync(cwd).filter((name) => name.startsWith("stagehand-chrome-")),
+      [],
+    );
+  } finally {
+    await server.close();
+  }
+});
+
+void test("puppeteer collie fill uses direct input parity without character-by-character typing", async (t) => {
+  const { cwd, env } = await adapterTestEnv(t);
   const chromeBin = findTestChromeBin();
   const srv = await startFairnessServer();
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gf-pup-fill-"));
   try {
-    const specPath = path.join(tmp, "spec.json");
-    const outPath = path.join(tmp, "out.json");
+    const specPath = path.join(cwd, "spec.json");
+    const outPath = path.join(cwd, "out.json");
     fs.writeFileSync(
       specPath,
       JSON.stringify({
@@ -260,7 +302,8 @@ void test("puppeteer collie fill uses direct input parity without character-by-c
       process.execPath,
       [ADAPTER, "--arm", "puppeteer", "--spec", specPath, "--out", outPath],
       {
-        env: { ...process.env, CHROME_BIN: chromeBin },
+        cwd,
+        env: { ...env, CHROME_BIN: chromeBin },
         timeout: 20000,
       },
     );
@@ -279,41 +322,28 @@ void test("puppeteer collie fill uses direct input parity without character-by-c
       `direct fill must not type character-by-character (observed ${stats.keydowns} keydown events)`,
     );
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
     await srv.close();
   }
 });
 
-void test("puppeteer and stagehand warm startup fail closed on Chrome version mismatch", async () => {
+void test("puppeteer and stagehand warm startup fail closed on Chrome version mismatch", async (t) => {
+  const { cwd, env } = await adapterTestEnv(t);
   const chromeBin = findTestChromeBin();
   for (const arm of ["puppeteer", "stagehand"]) {
-    const child = spawn(process.execPath, [ADAPTER, "--arm", arm, "--warm"], {
-      env: {
-        ...process.env,
-        CHROME_BIN: chromeBin,
-        GOODFETCH_EXPECTED_CHROME_VERSION: "Google Chrome for Testing 999.0.0.0",
-      },
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-
-    const outcome = await new Promise((resolve) => {
-      let stderr = "";
-      child.stderr.on("data", (chunk) => {
-        stderr += chunk.toString("utf8");
-      });
-      const timer = setTimeout(() => {
-        child.kill("SIGKILL");
-        resolve({ code: null, stderr, timedOut: true });
-      }, 5000);
-      child.on("close", (code) => {
-        clearTimeout(timer);
-        resolve({ code, stderr, timedOut: false });
-      });
-    });
-
-    assert.equal(outcome.timedOut, false, `${arm} warm startup must fail closed immediately`);
-    assert.notEqual(outcome.code, 0, `${arm} must exit non-zero on version mismatch`);
-    assert.match(outcome.stderr, /version/i);
+    await assert.rejects(
+      execFileAsync(process.execPath, [ADAPTER, "--arm", arm, "--warm"], {
+        cwd,
+        env: {
+          ...env,
+          CHROME_BIN: chromeBin,
+          GOODFETCH_EXPECTED_CHROME_VERSION: "Google Chrome for Testing 999.0.0.0",
+        },
+        timeout: 5000,
+        killSignal: "SIGKILL",
+      }),
+      { killed: false, code: 1, stderr: /version/i },
+      `${arm} warm startup must fail closed immediately`,
+    );
   }
 });
 

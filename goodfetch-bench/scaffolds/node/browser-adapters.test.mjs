@@ -2,14 +2,18 @@
 // The fixtures are loopback-only. The CI regression cases require a working
 // Chromium sandbox. The other cases check an explicitly disabled launch.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 
+import { adapterTestEnv } from "../../tests/adapter-test-env.mjs";
+
+const execFileAsync = promisify(execFile);
 const competitors = fileURLToPath(new URL("../../competitors/", import.meta.url));
 
 function servePage(req, res) {
@@ -49,37 +53,63 @@ function servePage(req, res) {
     </script>`);
 }
 
-async function runWarm(driver, args, origin, cwd, python, strict) {
+function uvExecutable() {
+  const name = process.platform === "win32" ? "uv.exe" : "uv";
+  const executable = (process.env.PATH ?? "")
+    .split(path.delimiter)
+    .filter((entry) => path.isAbsolute(entry))
+    .map((entry) => path.join(entry, name))
+    .find((file) => fs.existsSync(file));
+  assert.ok(executable, "The browser adapter requires uv on PATH");
+  return executable;
+}
+
+// Camoufox would download a browser in an empty home. Expose only its
+// installed builds and let the pinned library select one offline.
+async function prepareCamoufox(uv, runtime, launch) {
+  const source =
+    process.platform === "win32"
+      ? path.join(os.homedir(), "AppData", "Local", "camoufox", "camoufox", "Cache")
+      : path.join(
+          process.env.XDG_CACHE_HOME ||
+            path.join(os.homedir(), process.platform === "darwin" ? "Library/Caches" : ".cache"),
+          "camoufox",
+        );
+  const prepare = `
+import sys
+from pathlib import Path
+from camoufox.multiversion import BROWSERS_DIR, COMPAT_FLAG
+from camoufox.pkgman import INSTALL_DIR, camoufox_path
+
+if not INSTALL_DIR.resolve().is_relative_to(Path.cwd()):
+    raise RuntimeError("Camoufox cache is outside the test directory")
+INSTALL_DIR.mkdir(parents=True, exist_ok=True)
+COMPAT_FLAG.touch()
+BROWSERS_DIR.symlink_to(Path(sys.argv[1]) / BROWSERS_DIR.name, target_is_directory=True)
+camoufox_path(download_if_missing=False)
+`;
+  await execFileAsync(uv, [...runtime, "-c", prepare, source], launch);
+}
+
+async function runWarm(driver, args, origin, { cwd, env }, python, strict) {
   const project = path.join(competitors, driver);
-  const command = python ? "uv" : process.execPath;
-  const argv = python
-    ? [
-        "run",
-        "--project",
-        project,
-        "--offline",
-        "--no-sync",
-        "python",
-        path.join(project, "adapter.py"),
-      ]
-    : [path.join(project, "adapter.mjs"), ...args];
-  const child = spawn(command, [...argv, "--warm"], {
+  const command = python ? uvExecutable() : process.execPath;
+  const runtime = python ? ["run", "--project", project, "--offline", "--no-sync", "python"] : [];
+  const chromeBin = process.env.CHROME_BIN;
+  const launch = {
     cwd,
-    env: { ...process.env, ANONYMIZED_TELEMETRY: "false", ...(strict ? { CI: "true" } : {}) },
+    env: {
+      ...env,
+      PATH: path.dirname(command),
+      ...(driver !== "camoufox" && chromeBin ? { CHROME_BIN: path.resolve(chromeBin) } : {}),
+      ...(python ? { ANONYMIZED_TELEMETRY: "false", PYTHONDONTWRITEBYTECODE: "1" } : {}),
+      ...(strict ? { CI: "true" } : {}),
+    },
     timeout: 60000,
-  });
-  let stdout = "";
-  let stderr = "";
-  child.stdout.on("data", (chunk) => {
-    stdout += chunk;
-  });
-  child.stderr.on("data", (chunk) => {
-    stderr += chunk;
-  });
-  const done = new Promise((resolve, reject) => {
-    child.once("error", reject);
-    child.once("close", resolve);
-  });
+  };
+  if (driver === "camoufox") await prepareCamoufox(command, runtime, launch);
+  const adapter = path.join(project, python ? "adapter.py" : "adapter.mjs");
+  const commands = [];
   for (const route of ["plain", "rendered", "missing"]) {
     const spec = {
       scenario: route === "rendered" ? "rendered" : "browser",
@@ -90,10 +120,13 @@ async function runWarm(driver, args, origin, cwd, python, strict) {
       timeout_ms: 10000,
       extra: { require_sandbox: strict, viewport: { width: 817, height: 578 } },
     };
-    child.stdin.write(JSON.stringify({ type: "run", id: route, spec }) + "\n");
+    commands.push({ type: "run", id: route, spec });
   }
-  child.stdin.end(JSON.stringify({ type: "quit" }) + "\n");
-  assert.equal(await done, 0, stderr);
+  commands.push({ type: "quit" });
+  const run = execFileAsync(command, [...runtime, adapter, ...args, "--warm"], launch);
+  run.child.stdin.end(commands.map((msg) => JSON.stringify(msg)).join("\n") + "\n");
+  const { stdout } = await run;
+  assert.equal(run.child.exitCode, 0);
   return stdout
     .trim()
     .split("\n")
@@ -134,20 +167,18 @@ for (const {
   { label: "camoufox", python: true, external: true },
 ]) {
   void test(`${label} warm trials read the loaded document and replace the browser`, async (t) => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gf-browser-"));
-    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    const launch = await adapterTestEnv(t);
     const server = http.createServer(servePage);
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-    t.after(() => new Promise((resolve) => server.close(resolve)));
     const origin = `http://127.0.0.1:${server.address().port}`;
     const [ready, browser, rendered, missing] = await runWarm(
       driver,
       args,
       origin,
-      tmp,
+      launch,
       python,
       strict,
-    );
+    ).finally(() => new Promise((resolve) => server.close(resolve)));
     assert.equal(ready.type, "ready");
     for (const reply of [browser, rendered]) {
       assert.equal(reply.type, "done", reply.message);

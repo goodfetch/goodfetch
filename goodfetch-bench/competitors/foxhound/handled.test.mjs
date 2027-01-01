@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import test from "node:test";
@@ -13,6 +12,7 @@ import {
   EngineExitedError,
   EngineOutputInvalidError,
 } from "../../../sdks/typescript/foxhound/src/index.ts";
+import { adapterTestEnv } from "../../tests/adapter-test-env.mjs";
 
 import {
   drainHandledSnapshot,
@@ -21,43 +21,33 @@ import {
   runWarmHandledLoop,
 } from "./handled.ts";
 
-function handledConnectionError(args) {
-  const dir = mkdtempSync(join(tmpdir(), "foxhound-handled-"));
-  try {
-    // Project loading precedes engine selection. A malformed project must
-    // not hide the deliberately missing engine in either CLI lifecycle.
-    writeFileSync(join(dir, "goodfetch.toml"), "[invalid\n");
-    const script = fileURLToPath(new URL("./handled.ts", import.meta.url));
-    const probe = `
-      import { pathToFileURL } from "node:url";
-      try {
-        await import(pathToFileURL(process.argv[1]));
-      } catch (error) {
-        process.stdout.write(error.code);
-      }
-    `;
-    return execFileSync(process.execPath, ["--input-type=module", "-e", probe, script, ...args], {
-      cwd: dir,
-      encoding: "utf8",
-      env: {
-        ...Object.fromEntries(
-          Object.entries(process.env).filter(([key]) => !key.startsWith("GOODFETCH_")),
-        ),
-        GOODFETCH_HOME: join(dir, "home"),
-        GOODFETCH_FOXHOUND_ENGINE_PATH: join(dir, "absent-engine"),
-      },
-    });
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+async function handledConnectionError(t, args) {
+  const { cwd, env } = await adapterTestEnv(t);
+  // Project loading precedes engine selection. A malformed project must
+  // not hide the deliberately missing engine in either CLI lifecycle.
+  writeFileSync(join(cwd, "goodfetch.toml"), "[invalid\n");
+  const script = fileURLToPath(new URL("./handled.ts", import.meta.url));
+  const probe = `
+    import { pathToFileURL } from "node:url";
+    try {
+      await import(pathToFileURL(process.argv[1]));
+    } catch (error) {
+      process.stdout.write(error.code);
+    }
+  `;
+  return execFileSync(process.execPath, ["--input-type=module", "-e", probe, script, ...args], {
+    cwd,
+    encoding: "utf8",
+    env: { ...env, GOODFETCH_FOXHOUND_ENGINE_PATH: join(cwd, "absent-engine") },
+  });
 }
 
-void test("a warm handled connection ignores the ambient project", () => {
-  assert.equal(handledConnectionError(["--warm"]), "engine_not_found");
+void test("a warm handled connection ignores the ambient project", async (t) => {
+  assert.equal(await handledConnectionError(t, ["--warm"]), "engine_not_found");
 });
 
-void test("a cold handled connection ignores the ambient project", () => {
-  const error = handledConnectionError([
+void test("a cold handled connection ignores the ambient project", async (t) => {
+  const error = await handledConnectionError(t, [
     "--url=http://article.localhost/sites/1/1",
     "--settings={}",
     "--run=cold",

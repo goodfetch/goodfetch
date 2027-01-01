@@ -2,23 +2,24 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
-import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
+import { adapterTestEnv } from "../../tests/adapter-test-env.mjs";
+
 const execFileAsync = promisify(execFile);
 const DIR = path.dirname(fileURLToPath(import.meta.url));
 const ADAPTER = path.join(DIR, "adapter.mjs");
 
-async function runPoliteTrial(handler, expectedPages, guaranteeAxis) {
+async function runPoliteTrial(t, handler, expectedPages, guaranteeAxis) {
+  const launch = await adapterTestEnv(t);
   const server = http.createServer(handler);
   // An alternate loopback address makes accidental system DNS observable.
   const peer = process.platform === "linux" ? "127.0.0.2" : "127.0.0.1";
   await new Promise((resolve) => server.listen(0, peer, resolve));
   const port = server.address().port;
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gf-crawlee-js-polite-"));
   try {
     const spec = {
       scenario: "polite",
@@ -30,20 +31,21 @@ async function runPoliteTrial(handler, expectedPages, guaranteeAxis) {
       respect_robots: true,
       timeout_ms: 5000,
     };
-    const specPath = path.join(tmp, "spec.json");
-    const outPath = path.join(tmp, "out.json");
+    const specPath = path.join(launch.cwd, "spec.json");
+    const outPath = path.join(launch.cwd, "out.json");
     fs.writeFileSync(specPath, JSON.stringify(spec));
     await execFileAsync(process.execPath, [ADAPTER, "--spec", specPath, "--out", outPath], {
+      ...launch,
       timeout: 15000,
     });
     return JSON.parse(fs.readFileSync(outPath, "utf8"));
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
     await new Promise((done) => server.close(done));
   }
 }
 
-void test("warm trials release page and robots connections before the next job", async () => {
+void test("warm trials release page and robots connections before the next job", async (t) => {
+  const launch = await adapterTestEnv(t);
   const sockets = [];
   const server = http.createServer((request, response) => {
     sockets.push(request.socket);
@@ -68,7 +70,10 @@ void test("warm trials release page and robots connections before the next job",
     timeout_ms: 5000,
   };
   try {
-    const run = execFileAsync(process.execPath, [ADAPTER, "--warm"], { timeout: 15_000 });
+    const run = execFileAsync(process.execPath, [ADAPTER, "--warm"], {
+      ...launch,
+      timeout: 15_000,
+    });
     const commands = [
       { type: "run", id: "first", spec },
       { type: "run", id: "second", spec: { ...spec, concurrency: 4 } },
@@ -106,32 +111,36 @@ void test("warm trials release page and robots connections before the next job",
   }
 });
 
-void test("polite coalesces concurrent rule reads and filters each origin independently", async () => {
+void test("polite coalesces concurrent rule reads and filters each origin independently", async (t) => {
   const hits = [];
-  const out = await runPoliteTrial((req, res) => {
-    const [host, port] = req.headers.host.split(":");
-    const domain = host === "polite-1.localhost" ? 1 : 2;
-    hits.push(`${domain}${req.url}`);
-    if (req.url === "/robots.txt") {
-      res.writeHead(200, { "content-type": "text/plain" });
-      setTimeout(
-        () => res.end(`User-agent: *\nDisallow: /sites/*/restricted-${domain}-only\n`),
-        100,
-      );
-      return;
-    }
-    res.writeHead(200, { "content-type": "text/html" });
-    if (req.url === "/sites/5/1") {
-      res.end(`<a href="/sites/5/2">two</a><a href="/sites/5/3">three</a>
+  const out = await runPoliteTrial(
+    t,
+    (req, res) => {
+      const [host, port] = req.headers.host.split(":");
+      const domain = host === "polite-1.localhost" ? 1 : 2;
+      hits.push(`${domain}${req.url}`);
+      if (req.url === "/robots.txt") {
+        res.writeHead(200, { "content-type": "text/plain" });
+        setTimeout(
+          () => res.end(`User-agent: *\nDisallow: /sites/*/restricted-${domain}-only\n`),
+          100,
+        );
+        return;
+      }
+      res.writeHead(200, { "content-type": "text/html" });
+      if (req.url === "/sites/5/1") {
+        res.end(`<a href="/sites/5/2">two</a><a href="/sites/5/3">three</a>
         <a href="/sites/5/restricted-1-only">blocked</a>`);
-    } else if (domain === 1) {
-      const base = `http://polite-2.localhost:${port}/sites/5`;
-      res.end(`<a href="${base}/restricted-2-only">blocked</a>
+      } else if (domain === 1) {
+        const base = `http://polite-2.localhost:${port}/sites/5`;
+        res.end(`<a href="${base}/restricted-2-only">blocked</a>
         <a href="${base}/restricted-1-only">allowed here</a><a href="${base}/5">five</a>`);
-    } else {
-      res.end("<p>end</p>");
-    }
-  }, 5);
+      } else {
+        res.end("<p>end</p>");
+      }
+    },
+    5,
+  );
   assert.equal(out.ok, true, out.error);
   assert.deepEqual(
     hits.toSorted((left, right) => left.localeCompare(right)),
@@ -147,25 +156,29 @@ void test("polite coalesces concurrent rule reads and filters each origin indepe
   );
 });
 
-void test("polite counts admitted navigations separately from redirects and budget refusals", async () => {
+void test("polite counts admitted navigations separately from redirects and budget refusals", async (t) => {
   const hits = [];
-  const out = await runPoliteTrial((req, res) => {
-    hits.push(req.url);
-    if (req.url === "/robots.txt") {
-      res.writeHead(200, { "content-type": "text/plain" });
-      res.end("User-agent: *\nDisallow: /private\n");
-    } else if (req.url === "/sites/5/1") {
-      res.writeHead(302, { location: "/index" });
-      res.end();
-    } else {
-      res.writeHead(200, { "content-type": "text/html" });
-      res.end(
-        req.url === "/index"
-          ? '<a href="/private">private</a><a href="/a">A</a><a href="/b">B</a>'
-          : "<p>done</p>",
-      );
-    }
-  }, 2);
+  const out = await runPoliteTrial(
+    t,
+    (req, res) => {
+      hits.push(req.url);
+      if (req.url === "/robots.txt") {
+        res.writeHead(200, { "content-type": "text/plain" });
+        res.end("User-agent: *\nDisallow: /private\n");
+      } else if (req.url === "/sites/5/1") {
+        res.writeHead(302, { location: "/index" });
+        res.end();
+      } else {
+        res.writeHead(200, { "content-type": "text/html" });
+        res.end(
+          req.url === "/index"
+            ? '<a href="/private">private</a><a href="/a">A</a><a href="/b">B</a>'
+            : "<p>done</p>",
+        );
+      }
+    },
+    2,
+  );
   assert.equal(out.ok, false);
   assert.deepEqual(hits.slice(0, 3), ["/robots.txt", "/sites/5/1", "/index"]);
   assert.equal(hits.length, 4);
@@ -186,18 +199,22 @@ void test("polite counts admitted navigations separately from redirects and budg
   });
 });
 
-void test("polite rejects a failed robots read without retrying or visiting a page", async () => {
+void test("polite rejects a failed robots read without retrying or visiting a page", async (t) => {
   const hits = [];
-  const out = await runPoliteTrial((req, res) => {
-    hits.push(req.url);
-    if (req.url === "/robots.txt") {
-      res.writeHead(429, { "content-type": "text/plain" });
-      res.end("Slow down");
-      return;
-    }
-    res.writeHead(200, { "content-type": "text/html" });
-    res.end("<p>should not be served</p>");
-  }, 1);
+  const out = await runPoliteTrial(
+    t,
+    (req, res) => {
+      hits.push(req.url);
+      if (req.url === "/robots.txt") {
+        res.writeHead(429, { "content-type": "text/plain" });
+        res.end("Slow down");
+        return;
+      }
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end("<p>should not be served</p>");
+    },
+    1,
+  );
   assert.deepEqual(hits, ["/robots.txt"]);
   assert.equal(out.ok, false);
   assert.equal(out.http_client.page_attempts, 0);
@@ -205,13 +222,17 @@ void test("polite rejects a failed robots read without retrying or visiting a pa
   assert.match(out.error, /429/);
 });
 
-void test("polite permits missing rules and records a page error without retrying", async () => {
+void test("polite permits missing rules and records a page error without retrying", async (t) => {
   const hits = [];
-  const out = await runPoliteTrial((req, res) => {
-    hits.push(req.url);
-    res.writeHead(req.url === "/robots.txt" ? 404 : 429, { "content-type": "text/html" });
-    res.end("<p>rate limited</p>");
-  }, 1);
+  const out = await runPoliteTrial(
+    t,
+    (req, res) => {
+      hits.push(req.url);
+      res.writeHead(req.url === "/robots.txt" ? 404 : 429, { "content-type": "text/html" });
+      res.end("<p>rate limited</p>");
+    },
+    1,
+  );
   assert.deepEqual(hits, ["/robots.txt", "/sites/5/1"]);
   assert.equal(out.ok, false);
   assert.equal(out.http_client.page_attempts, 1);
@@ -220,9 +241,10 @@ void test("polite permits missing rules and records a page error without retryin
 });
 
 for (const axis of ["default", "matched"]) {
-  void test(`polite never retries a dropped page with spare budget on the ${axis} axis`, async () => {
+  void test(`polite never retries a dropped page with spare budget on the ${axis} axis`, async (t) => {
     const hits = [];
     const out = await runPoliteTrial(
+      t,
       (req, res) => {
         hits.push(req.url);
         if (req.url === "/robots.txt") {
@@ -246,19 +268,23 @@ for (const axis of ["default", "matched"]) {
   });
 }
 
-void test("polite reports rules unavailable on a discovered origin", async () => {
+void test("polite reports rules unavailable on a discovered origin", async (t) => {
   const hits = [];
-  const out = await runPoliteTrial((req, res) => {
-    const [host, port] = req.headers.host.split(":");
-    hits.push(host + req.url);
-    if (req.url === "/robots.txt") {
-      res.writeHead(host === "polite-1.localhost" ? 404 : 503, { "content-type": "text/plain" });
-      res.end("");
-      return;
-    }
-    res.writeHead(200, { "content-type": "text/html" });
-    res.end(`<a href="http://polite-2.localhost:${port}/sites/5/2">next</a>`);
-  }, 2);
+  const out = await runPoliteTrial(
+    t,
+    (req, res) => {
+      const [host, port] = req.headers.host.split(":");
+      hits.push(host + req.url);
+      if (req.url === "/robots.txt") {
+        res.writeHead(host === "polite-1.localhost" ? 404 : 503, { "content-type": "text/plain" });
+        res.end("");
+        return;
+      }
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end(`<a href="http://polite-2.localhost:${port}/sites/5/2">next</a>`);
+    },
+    2,
+  );
   assert.deepEqual(hits, [
     "polite-1.localhost/robots.txt",
     "polite-1.localhost/sites/5/1",
@@ -315,12 +341,12 @@ function startDelayedGraphServer({ pageCount, delayMs }) {
   });
 }
 
-void test("crawlee-js sustains target concurrency immediately via minConcurrency + maxConcurrency", async () => {
+void test("crawlee-js sustains target concurrency immediately via minConcurrency + maxConcurrency", async (t) => {
+  const launch = await adapterTestEnv(t);
   const srv = await startDelayedGraphServer({ pageCount: 17, delayMs: 80 });
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gf-crawlee-js-test-"));
   try {
-    const specPath = path.join(tmp, "spec.json");
-    const outPath = path.join(tmp, "out.json");
+    const specPath = path.join(launch.cwd, "spec.json");
+    const outPath = path.join(launch.cwd, "out.json");
     const spec = {
       scenario: "raw",
       seed_url: `http://127.0.0.1:${srv.port}/`,
@@ -338,6 +364,7 @@ void test("crawlee-js sustains target concurrency immediately via minConcurrency
     fs.writeFileSync(specPath, JSON.stringify(spec));
 
     await execFileAsync(process.execPath, [ADAPTER, "--spec", specPath, "--out", outPath], {
+      ...launch,
       timeout: 15000,
     });
 
@@ -354,12 +381,12 @@ void test("crawlee-js sustains target concurrency immediately via minConcurrency
       `expected crawlee-js to reach target concurrency 16 immediately (minConcurrency), observed maxInFlight=${srv.getMaxInFlight()}`,
     );
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
     await srv.close();
   }
 });
 
-void test("one HTTP response can enter the handled callback twice but emit one item", async () => {
+void test("one HTTP response can enter the handled callback twice but emit one item", async (t) => {
+  const launch = await adapterTestEnv(t);
   let hits = 0;
   const server = http.createServer((_req, res) => {
     hits++;
@@ -368,10 +395,9 @@ void test("one HTTP response can enter the handled callback twice but emit one i
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = `127.0.0.1:${server.address().port}`;
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gf-crawlee-js-callback-"));
   try {
-    const spec = path.join(tmp, "spec.json");
-    const out = path.join(tmp, "out.json");
+    const spec = path.join(launch.cwd, "spec.json");
+    const out = path.join(launch.cwd, "out.json");
     fs.writeFileSync(
       spec,
       JSON.stringify({
@@ -406,7 +432,7 @@ void test("one HTTP response can enter the handled callback twice but emit one i
         "--out",
         out,
       ],
-      { timeout: 15000 },
+      { ...launch, timeout: 15000 },
     );
     const result = JSON.parse(fs.readFileSync(out, "utf8"));
     assert.equal(hits, 1);
@@ -416,12 +442,12 @@ void test("one HTTP response can enter the handled callback twice but emit one i
     assert.equal(result.http_client.page_attempts, 1);
     assert.equal(result.http_client.settings.policy_scope, "disabled");
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
     await new Promise((done) => server.close(done));
   }
 });
 
-void test("crawlee-js handled scenario extracts all twenty structured fields", async () => {
+void test("crawlee-js handled scenario extracts all twenty structured fields", async (t) => {
+  const launch = await adapterTestEnv(t);
   const html = `<!doctype html>
 <html>
 <head><title>  Oak Bench &amp; Co.  </title></head>
@@ -453,10 +479,9 @@ void test("crawlee-js handled scenario extracts all twenty structured fields", a
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const port = server.address().port;
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gf-crawlee-js-handled-"));
   try {
-    const specPath = path.join(tmp, "spec.json");
-    const outPath = path.join(tmp, "out.json");
+    const specPath = path.join(launch.cwd, "spec.json");
+    const outPath = path.join(launch.cwd, "out.json");
     fs.writeFileSync(
       specPath,
       JSON.stringify({
@@ -475,6 +500,7 @@ void test("crawlee-js handled scenario extracts all twenty structured fields", a
       }),
     );
     await execFileAsync(process.execPath, [ADAPTER, "--spec", specPath, "--out", outPath], {
+      ...launch,
       timeout: 15000,
     });
     const result = JSON.parse(fs.readFileSync(outPath, "utf8"));
@@ -508,8 +534,8 @@ void test("crawlee-js handled scenario extracts all twenty structured fields", a
     });
 
     // Extraction mode must emit `format: "text"` alongside `main_text`.
-    const extSpecPath = path.join(tmp, "ext-spec.json");
-    const extOutPath = path.join(tmp, "ext-out.json");
+    const extSpecPath = path.join(launch.cwd, "ext-spec.json");
+    const extOutPath = path.join(launch.cwd, "ext-out.json");
     fs.writeFileSync(
       extSpecPath,
       JSON.stringify({
@@ -528,6 +554,7 @@ void test("crawlee-js handled scenario extracts all twenty structured fields", a
       }),
     );
     await execFileAsync(process.execPath, [ADAPTER, "--spec", extSpecPath, "--out", extOutPath], {
+      ...launch,
       timeout: 15000,
     });
     const extResult = JSON.parse(fs.readFileSync(extOutPath, "utf8"));
@@ -537,7 +564,6 @@ void test("crawlee-js handled scenario extracts all twenty structured fields", a
     assert.equal(extResult.items[0]?.main_text, paragraphs.join("\n\n"));
     assert.equal(result.handler_calls, 1);
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
     await new Promise((done) => server.close(done));
   }
 });

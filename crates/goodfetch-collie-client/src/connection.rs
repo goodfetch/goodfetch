@@ -170,12 +170,7 @@ impl ClientConnection {
 
     /// The call of `method` with `params`, whose reply reads as `T`.
     pub fn call<T: DeserializeOwned>(&self, method: &str, params: &impl Serialize) -> Call<T> {
-        Call::new(
-            self.sender(),
-            self.redirect_slot(),
-            method,
-            typed_params(method, params),
-        )
+        self.0.call(method, params)
     }
 
     /// The raw call of `operation` (ADR 0099), its params and its result
@@ -216,14 +211,7 @@ impl ClientConnection {
         params: &impl Serialize,
         item: &'static str,
     ) -> EventStream<T> {
-        EventStream::open(
-            self.sender(),
-            self.redirect_slot(),
-            method,
-            typed_params(method, params),
-            item,
-            Box::new(|data| serde_json::from_value(data).map_err(Error::shape)),
-        )
+        self.0.stream(method, params, item)
     }
 
     /// Sends the call of `method` with `params`, a sequence whose items

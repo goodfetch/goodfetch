@@ -24,7 +24,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use goodfetch_protocol::formats::{Compatibility, KNOWN_CERTIFICATES};
 use goodfetch_protocol::run::RunId;
@@ -34,6 +34,7 @@ use rusqlite::{Connection, OptionalExtension as _};
 use sha2::{Digest as _, Sha256};
 
 use crate::home::Home;
+use crate::settings::{Settings, StoreConnections};
 use crate::sqlite_store::{
     self, Access, Durability, File, Folder, FormatRefusal, KeptStore, OpenError, Opening, Schema,
     StoreFile, Wait,
@@ -240,7 +241,7 @@ pub struct KnownCertificates {
 struct CertificatesFile {
     path: PathBuf,
     vfs: Option<String>,
-    settings: Option<crate::settings::Settings>,
+    settings: Option<Settings>,
 }
 
 /// One row as SQLite gives it, before it is read.
@@ -338,27 +339,23 @@ impl KnownCertificates {
     /// in production, ADR 0060), its writer an actor of `owner` and its
     /// lookups on `owner`'s blocking threads.
     pub fn of(home: &Home, vfs: Option<String>, owner: Arc<TaskOwner>) -> Self {
-        let file = CertificatesFile {
-            path: home.known_certificates(),
-            vfs,
-            settings: None,
-        };
-        Self {
-            store: Arc::new(KeptStore::of(file, "known-certificates-writer", owner)),
-            mirror: Arc::new(crate::sync::Mutex::new(None)),
-        }
+        Self::with_connections(home, StoreConnections::standalone(vfs, owner))
     }
 
-    /// Attaches the engine's settings so SQLite busy timeouts derive from
-    /// `timeout.hello` (ADR 0059).
-    #[must_use]
-    pub(crate) fn with_settings(mut self, settings: crate::settings::Settings) -> Self {
-        if let Some(store) = Arc::get_mut(&mut self.store)
-            && let Some(file) = store.file_mut()
-        {
-            file.settings = Some(settings);
+    pub(crate) fn with_connections(home: &Home, connections: StoreConnections) -> Self {
+        let file = CertificatesFile {
+            path: home.known_certificates(),
+            vfs: connections.vfs,
+            settings: connections.settings,
+        };
+        Self {
+            store: Arc::new(KeptStore::of(
+                file,
+                "known-certificates-writer",
+                connections.owner,
+            )),
+            mirror: Arc::new(crate::sync::Mutex::new(None)),
         }
-        self
     }
 
     /// Attaches a Browser host outgoing connection so first pins and changed
@@ -718,7 +715,7 @@ impl StoreFile for CertificatesFile {
             .open(&Opening {
                 folder: Folder::Make,
                 access: Access::Create,
-                wait: Wait::Busy(self.busy_timeout()),
+                wait: Wait::Busy(Settings::waits_or_default(self.settings.as_ref()).store_busy),
                 durability: Durability::SYNCED,
                 counting: None,
                 schema: Some(Schema {
@@ -770,13 +767,6 @@ impl StoreFile for CertificatesFile {
 }
 
 impl CertificatesFile {
-    fn busy_timeout(&self) -> Duration {
-        self.settings.as_ref().map_or_else(
-            || crate::waits::Waits::catalog_defaults().store_busy,
-            |settings| settings.waits_now().store_busy,
-        )
-    }
-
     /// A connection to the store opened with `access`, waiting up to the
     /// derived busy timeout where SQLite answers busy.
     fn connect(&self, access: Access) -> Result<Connection, KnownCertificatesError> {
@@ -785,7 +775,7 @@ impl CertificatesFile {
             .connect(access)
             .map_err(|error| failed(&error))?;
         connection
-            .busy_timeout(self.busy_timeout())
+            .busy_timeout(Settings::waits_or_default(self.settings.as_ref()).store_busy)
             .map_err(|error| failed(&error))?;
         Ok(connection)
     }

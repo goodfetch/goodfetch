@@ -94,6 +94,7 @@ pub use self::source::{
 };
 pub use self::upkeep::Clearing;
 use crate::governor::{Held, StorageSample};
+use crate::settings::{Settings, StoreConnections};
 use crate::sqlite_store::{
     self, Access, Durability, File, Folder, FormatRefusal, FullFsync, KeptStore, OpenError,
     Opening, Schema, StoreFile, Synchronous, Wait, WalOnClose,
@@ -372,7 +373,7 @@ struct CacheFile {
     partials: Mutex<u64>,
     /// The hits' uses not written yet.
     uses: Arc<Mutex<Uses>>,
-    settings: Option<crate::settings::Settings>,
+    settings: Option<Settings>,
 }
 
 /// The hits' uses not written yet, and whether a flush of them is on its
@@ -437,17 +438,26 @@ impl ResponseCache {
         owner: Arc<TaskOwner>,
         work: CountedWork,
     ) -> Self {
+        Self::with_connections(folder, StoreConnections::standalone(vfs, owner), work)
+    }
+
+    pub(crate) fn with_connections(
+        folder: PathBuf,
+        connections: StoreConnections,
+        work: CountedWork,
+    ) -> Self {
+        let owner = connections.owner;
         let state_owner = owner.state_owner();
         let uses = Arc::new(Mutex::owned(Uses::default(), state_owner.clone()));
         let file = CacheFile {
             index: folder.join(INDEX),
             folder,
-            vfs,
+            vfs: connections.vfs,
             work,
             bodies_made: OnceLock::new(),
             partials: Mutex::owned(0, state_owner),
             uses: Arc::clone(&uses),
-            settings: None,
+            settings: connections.settings,
         };
         Self {
             store: Arc::new(KeptStore::of(
@@ -464,18 +474,6 @@ impl ResponseCache {
             has_remote: Arc::new(AtomicBool::new(false)),
             remote: Arc::new(Mutex::new(None)),
         }
-    }
-
-    /// Attaches the engine's settings so SQLite busy timeouts derive from
-    /// `timeout.hello` (ADR 0059).
-    #[must_use]
-    pub(crate) fn with_settings(mut self, settings: crate::settings::Settings) -> Self {
-        if let Some(store) = Arc::get_mut(&mut self.store)
-            && let Some(file) = store.file_mut()
-        {
-            file.settings = Some(settings);
-        }
-        self
     }
 
     /// Attaches a Browser host reverse transport so cache reads and writes
@@ -1458,13 +1456,6 @@ impl CacheFile {
         Ok(())
     }
 
-    fn busy_timeout(&self) -> Duration {
-        self.settings.as_ref().map_or_else(
-            || crate::waits::Waits::catalog_defaults().store_busy,
-            |settings| settings.waits_now().store_busy,
-        )
-    }
-
     /// A connection to the index opened with `access`, waiting up to the
     /// derived busy timeout where SQLite answers busy.
     fn connect(&self, access: Access) -> Result<Connection, ResponseCacheError> {
@@ -1472,7 +1463,7 @@ impl CacheFile {
             .connect(access)
             .map_err(|error: rusqlite::Error| self.failed(&error))?;
         connection
-            .busy_timeout(self.busy_timeout())
+            .busy_timeout(Settings::waits_or_default(self.settings.as_ref()).store_busy)
             .map_err(|error: rusqlite::Error| self.failed(&error))?;
         Ok(connection)
     }
@@ -1500,7 +1491,7 @@ impl StoreFile for CacheFile {
             .open(&Opening {
                 folder: Folder::Make,
                 access: Access::Create,
-                wait: Wait::Busy(self.busy_timeout()),
+                wait: Wait::Busy(Settings::waits_or_default(self.settings.as_ref()).store_busy),
                 durability: DURABILITY,
                 counting: None,
                 schema: Some(Schema {

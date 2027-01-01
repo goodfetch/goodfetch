@@ -29,7 +29,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use goodfetch_protocol::catalog::ProtocolVersion;
 use goodfetch_protocol::connection::ProductVersion;
@@ -42,6 +42,7 @@ use tokio::sync::{broadcast, watch};
 use crate::lowest_minor::{self, Opener, SqliteOpener, Transaction, TransactionError};
 use crate::run_identity::RunIdentity;
 use crate::run_state::RunStateError;
+use crate::settings::{Settings, StoreConnections};
 use crate::sqlite_store::{
     self, Access, Durability, File, Folder, KeptStore, Opening, StoreFile, Wait,
 };
@@ -184,23 +185,26 @@ impl RunIndex {
         vfs: Option<String>,
         owner: Arc<TaskOwner>,
     ) -> Self {
-        let file = IndexFile::new(path, opener(engine), vfs);
+        Self::with_connections(path, engine, StoreConnections::standalone(vfs, owner))
+    }
+
+    pub(crate) fn with_connections(
+        path: PathBuf,
+        engine: &ProductVersion,
+        connections: StoreConnections,
+    ) -> Self {
+        let file = IndexFile {
+            settings: connections.settings,
+            ..IndexFile::new(path, opener(engine), connections.vfs)
+        };
         let (written, _) = broadcast::channel(WRITE_FEED_CAPACITY);
         let (consent_walls_changed, _) = watch::channel(0);
         Self {
-            store: Arc::new(KeptStore::of(file, "run-index-writer", owner)),
+            store: Arc::new(KeptStore::of(file, "run-index-writer", connections.owner)),
             written,
             consent_walls_changed: Arc::new(consent_walls_changed),
             mirror: Arc::new(crate::sync::Mutex::new(None)),
         }
-    }
-
-    /// Attaches the engine's settings so SQLite busy timeouts derive from
-    /// `timeout.hello` (ADR 0059).
-    #[must_use]
-    pub(crate) fn with_settings(mut self, settings: crate::settings::Settings) -> Self {
-        KeptStore::configure_file(&mut self.store, |file| file.settings = Some(settings));
-        self
     }
 
     /// Attaches a Browser host outgoing connection so consent walls encountered
@@ -649,7 +653,7 @@ pub(crate) struct IndexFile {
     path: PathBuf,
     opener: SqliteOpener,
     vfs: Option<String>,
-    settings: Option<crate::settings::Settings>,
+    settings: Option<Settings>,
 }
 
 impl StoreFile for IndexFile {
@@ -669,7 +673,9 @@ impl StoreFile for IndexFile {
             .open(&Opening {
                 folder: Folder::Make,
                 access: Access::Create,
-                wait: Wait::Busy(self.busy_timeout()),
+                wait: Wait::Busy(
+                    Settings::waits_or_default(self.settings.as_ref()).store_busy_short,
+                ),
                 durability: Durability::SYNCED,
                 counting: None,
                 schema: None,
@@ -711,13 +717,6 @@ impl IndexFile {
             vfs,
             settings: None,
         }
-    }
-
-    fn busy_timeout(&self) -> Duration {
-        self.settings.as_ref().map_or_else(
-            || crate::waits::Waits::catalog_defaults().store_busy_short,
-            |settings| settings.waits_now().store_busy_short,
-        )
     }
 
     fn in_transaction<T>(

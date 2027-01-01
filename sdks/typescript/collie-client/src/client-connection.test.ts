@@ -995,7 +995,6 @@ describe("Run raw handle abort signal forwarding", () => {
   });
 
   test("preserves Client-kept dispatchTimeout remaining wall budget on run_moved and fails closed when expired", async () => {
-    const targetReceived: Record<string, unknown>[] = [];
     let targetMode: "slow-call" | "slow-hello" = "slow-call";
     const target = await startWsPeer(async (msg, send) => {
       if (msg["method"] === "hello") {
@@ -1011,13 +1010,10 @@ describe("Run raw handle abort signal forwarding", () => {
             engine_instance: "eng-target-dispatch",
           },
         });
-        return;
       }
-      if (msg["method"] === "run.start") {
-        targetReceived.push(msg);
-      }
-      // Stall longer than the remaining Client-kept dispatchTimeout budget.
+      // Leave run.start pending until the Client's budget expires.
     });
+    const starts = () => target.received.filter((message) => message["method"] === "run.start");
     onTestFinished(async () => {
       await target.close();
     });
@@ -1033,10 +1029,7 @@ describe("Run raw handle abort signal forwarding", () => {
     });
     await answerGreeting(primary);
     const connection = await opening;
-    onTestFinished(async () => {
-      primary.end();
-      await connection.close().catch(() => undefined);
-    });
+    onTestFinished(() => connection.close());
 
     // The target inherits only what the primary leaves of dispatchTimeout.
     const starting1 = failure(connection.start({ dispatchTimeout: 250 }));
@@ -1048,8 +1041,8 @@ describe("Run raw handle abort signal forwarding", () => {
     expect(err1.limit?.key).toBe("timeout.run");
     expect(err1.limit?.value).toBeGreaterThan(0);
     expect(err1.limit?.value).toBeLessThan(200);
-    expect(targetReceived).toHaveLength(1);
-    expect(targetReceived.map((msg) => paramsOf(msg)["timeout"])).toEqual([undefined]);
+    await target.waitForDisconnect();
+    expect(starts().map((msg) => paramsOf(msg)["timeout"])).toEqual([undefined]);
 
     // Exhausting the budget during hello must leave the target without a second start.
     targetMode = "slow-hello";
@@ -1059,6 +1052,9 @@ describe("Run raw handle abort signal forwarding", () => {
     primary.send(runMovedReply(req2["id"], target.url));
     const err2 = await starting2;
     expect(err2).toBeInstanceOf(DeadlineExceededError);
-    expect(targetReceived).toHaveLength(1);
+    expect(err2).toMatchObject({ details: { waited_for: "hello" } });
+    await target.waitForDisconnect();
+    expect(target.received.filter((msg) => msg["method"] === "hello")).toHaveLength(2);
+    expect(starts()).toHaveLength(1);
   });
 });

@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { type InMemoryTransport, playScript } from "@goodfetch/test-support";
 import { afterEach, assert, beforeEach, describe, expect, onTestFinished, test } from "vitest";
 import { type PlayedEngine, playedEngine } from "../tests/helpers/played-engine.ts";
 import { startWsPeer } from "../tests/helpers/ws-peer.ts";
@@ -116,6 +117,27 @@ async function failure(promise: Promise<unknown>): Promise<unknown> {
   throw new Error("expected promise to reject");
 }
 
+function connectRemote(transport: InMemoryTransport, timeout?: number): Promise<ClientConnection> {
+  return ClientConnection.open({
+    transport,
+    needs: "collie",
+    errorClasses: collieErrorClasses,
+    operationNames: collieOperationNames,
+    timeout,
+    reached: { kind: "remote", home: null, url: "ws://127.0.0.1:7900" },
+  });
+}
+
+async function scriptedRemote(script: string): Promise<ClientConnection> {
+  const played = playScript(script);
+  const connection = await connectRemote(played.transport);
+  onTestFinished(async () => {
+    await connection.close();
+    expect(played.done()).toEqual({ kind: "finished" });
+  });
+  return connection;
+}
+
 async function openRemote(
   options: {
     readonly timeouts?: readonly Readonly<Record<string, unknown>>[] | undefined;
@@ -126,14 +148,7 @@ async function openRemote(
   readonly connection: ClientConnection;
 }> {
   const engine = playedEngine();
-  const opening = ClientConnection.open({
-    transport: engine.transport,
-    needs: "collie",
-    errorClasses: collieErrorClasses,
-    operationNames: collieOperationNames,
-    timeout: options.timeout,
-    reached: { kind: "remote", home: null, url: "ws://127.0.0.1:7900" },
-  });
+  const opening = connectRemote(engine.transport, options.timeout);
   const hello = await engine.next();
   engine.send({
     id: hello["id"],
@@ -621,17 +636,18 @@ describe("Response", () => {
   );
 
   const missingBodyId = "a".repeat(64);
-  const missingBodyError = {
-    code: -32004,
-    message: "body was evicted from run folder",
-    data: { code: "body_not_found", retryable: false, body: missingBodyId },
+
+  const missingBody = {
+    code: "body_not_found",
+    runId: "run-missing",
+    typedDetails: { body: missingBodyId },
   };
 
   test.for(["body", "text", "json"] as const)(
     "remote %s() normalizes body_not_found to body_unavailable, keeping message and cause",
     { tags: ["story:11-85"] },
     async (method) => {
-      const { engine, connection } = await openRemote();
+      const connection = await scriptedRemote("page/body-not-found.json");
       const handle: types.BodyHandle = {
         runId: "run-missing",
         body: missingBodyId,
@@ -640,33 +656,24 @@ describe("Response", () => {
         encoding: "UTF-8",
       };
       const response = new Response(fakeHost("page-1", [], handle, connection), pageResponse());
-      const reading = failure(response[method]());
-      const { id } = await readBodyRequest(engine);
-      engine.send({ id, error: missingBodyError });
-
-      const error = await reading;
+      const error = await failure(response[method]());
       assert.instanceOf(error, BodyUnavailableError);
       expect(error).toMatchObject({
         code: "body_unavailable",
         message: "body was evicted from run folder",
       });
       expect(error.cause).toBeInstanceOf(BodyNotFoundError);
-      expect(error.cause).toMatchObject({ code: "body_not_found" });
+      expect(error.cause).toMatchObject(missingBody);
     },
   );
 
   test("raw page.body calls preserve body_not_found", { tags: ["story:11-85"] }, async () => {
-    const { engine, connection } = await openRemote();
-    const reading = failure(
+    const connection = await scriptedRemote("page/raw-body-not-found.json");
+    const error = await failure(
       connection.call("page.body", { run_id: "run-missing", body: missingBodyId }),
     );
-    const request = await engine.next();
-    expect(request["method"]).toBe("page.body");
-    engine.send({ id: request["id"], error: missingBodyError });
-
-    const error = await reading;
     expect(error).toBeInstanceOf(BodyNotFoundError);
-    expect(error).toMatchObject({ code: "body_not_found" });
+    expect(error).toMatchObject(missingBody);
   });
 
   test.for([
@@ -889,7 +896,6 @@ describe("Response", () => {
     { tags: ["story:11-85"] },
     async () => {
       let targetMode: "stall-body" | "slow-hello" = "stall-body";
-      let targetBodyCalls = 0;
 
       const target = await startWsPeer(async (msg, send) => {
         if (msg["method"] === "hello") {
@@ -907,13 +913,11 @@ describe("Response", () => {
               timeouts: [{ key: "timeout.wait", value: 60_000, layer: "default" }],
             },
           });
-          return;
         }
-        if (msg["method"] === "page.body") {
-          targetBodyCalls += 1;
-          // Intentionally stall so remaining timeout.wait expires on redirected channel.
-        }
+        // Leave page.body pending until the Client's budget expires.
       });
+      const bodyCalls = () =>
+        target.received.filter((message) => message["method"] === "page.body");
       onTestFinished(() => target.close());
 
       const { engine, connection } = await openRemote({
@@ -950,7 +954,8 @@ describe("Response", () => {
         });
         expect(err.limit?.value).toBeGreaterThan(0);
         expect(err.limit?.value).toBeLessThan(190);
-        expect(targetBodyCalls).toBe(1);
+        await target.waitForDisconnect();
+        expect(bodyCalls()).toHaveLength(1);
       }
 
       // If hello consumes the remaining budget, the target cannot receive page.body.
@@ -974,8 +979,11 @@ describe("Response", () => {
         expect(err).toMatchObject({
           code: "deadline_exceeded",
           limit: { key: "timeout.wait" },
+          details: { waited_for: "hello" },
         });
-        expect(targetBodyCalls).toBe(1);
+        await target.waitForDisconnect();
+        expect(target.received.filter((msg) => msg["method"] === "hello")).toHaveLength(2);
+        expect(bodyCalls()).toHaveLength(1);
       }
     },
   );

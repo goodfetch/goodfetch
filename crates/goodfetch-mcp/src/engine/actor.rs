@@ -621,7 +621,7 @@ mod tests {
     use goodfetch_protocol::catalog::Product;
     use goodfetch_protocol::connection::{CancelledBy, cancelled_call};
     use goodfetch_protocol::jsonrpc::TraceContext;
-    use goodfetch_rpc_client::deadline::Deadline;
+    use goodfetch_rpc_client::deadline::{self, Deadline};
     use serde_json::{Map, json};
 
     use super::*;
@@ -954,8 +954,8 @@ mod tests {
                 None,
             );
             let after = Duration::from_millis(100);
-            let submitted = tokio::time::Instant::now();
-            let (_, expired) = commit_info(
+            let earliest_expiry = deadline::now() + after;
+            let (_, deadline_reply) = commit_info(
                 &admission,
                 expires,
                 CallMeta {
@@ -971,13 +971,13 @@ mod tests {
             let second = commit_info(&admission, low, CallMeta::default(), None);
 
             // Expiry also proves the actor has picked up the earlier cancellable call.
-            let error = tokio::time::timeout(Duration::from_millis(110), expired)
+            let error = tokio::time::timeout(Duration::from_millis(110), deadline_reply)
                 .await
                 .expect("the queued deadline must expire")
                 .unwrap()
                 .expect_err("the blocked request must never dispatch")
                 .error;
-            assert!(submitted.elapsed() >= after);
+            assert!(deadline::now() >= earliest_expiry);
             assert_eq!(error.data.code, "deadline_exceeded");
             assert_eq!(error.data.details["waited_for"], "calls_in_flight");
             admission.cancel(cancel_id, CancelReply::AwaitTerminal);

@@ -1620,6 +1620,15 @@ fn too_many_calls_is_returned_without_retry_and_distinct_from_connection_overloa
 /// future), allowing the next queued call to dispatch cleanly.
 #[test]
 fn cancel_and_engine_panicked_race_frees_cap_slot_without_retry() {
+    async fn request(lines: &mut PeerLines, method: &str, index: u64) -> String {
+        let line = lines.next_line().await.unwrap().expect("expected an RPC");
+        let request: Value = serde_json::from_str(&line).unwrap();
+        assert!(request["id"].is_number());
+        assert_eq!(request["method"], method);
+        assert_eq!(request["params"]["index"], index);
+        line
+    }
+
     let panicked = |line: &str| -> Vec<u8> {
         let request: Value = serde_json::from_str(line).unwrap();
         let mut answer = serde_json::to_vec(&json!({
@@ -1637,24 +1646,22 @@ fn cancel_and_engine_panicked_race_frees_cap_slot_without_retry() {
     };
 
     let (network, incoming) = scripted();
-    let ((err1, res2, res4), read_methods) = goodfetch_test_support::runtime().block_on(async {
+    let (err1, res2, res4) = goodfetch_test_support::runtime().block_on(async {
+        let (seen, reached_peer) = tokio::sync::oneshot::channel();
         let client = on_connection(&network, hello(), async |connection| {
-            // Part 1: in-flight call receives `engine_panicked`, freeing cap for call 2.
             let c1 = numbered(connection, 1);
             let c2 = numbered(connection, 2);
             let mut first_pair = all(vec![c1, c2]).await;
             let res2 = first_pair.pop().unwrap();
             let err1 = first_pair.pop().unwrap().unwrap_err();
 
-            // Part 2: cancelled in-flight call holds cap until engine replies `engine_panicked`.
             let mut c3 = connection
                 .call::<Value>(PAGE_GOTO.name, &json!({ "index": 3 }))
                 .into_future();
             let mut c4 = numbered(connection, 4);
             assert!(poll_once(&mut c3).await.is_pending());
             assert!(poll_once(&mut c4).await.is_pending());
-            // Let c3 reach the peer, then cancel c3 before peer replies.
-            tokio::time::sleep(IDLE).await;
+            reached_peer.await.expect("the peer received page.goto");
             drop(c3);
             let res4 = c4.await;
             (err1, res2, res4)
@@ -1667,72 +1674,41 @@ fn cancel_and_engine_panicked_race_frees_cap_slot_without_retry() {
                 .await
                 .unwrap();
 
-            let mut methods = Vec::new();
-            let l1 = lines.next_line().await.unwrap().unwrap();
-            methods.push(
-                serde_json::from_str::<Value>(&l1).unwrap()["method"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned(),
-            );
-            writer.write_all(&panicked(&l1)).await.unwrap();
+            let first = request(&mut lines, ENGINE_INFO.name, 1).await;
+            writer.write_all(&panicked(&first)).await.unwrap();
+            let second = request(&mut lines, ENGINE_INFO.name, 2).await;
+            writer
+                .write_all(&reply(&second, &json!({"index": 2})))
+                .await
+                .unwrap();
 
-            let l2 = lines.next_line().await.unwrap().unwrap();
-            methods.push(
-                serde_json::from_str::<Value>(&l2).unwrap()["method"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned(),
-            );
-            writer.write_all(&reply(&l2, &json!({}))).await.unwrap();
+            let third = request(&mut lines, PAGE_GOTO.name, 3).await;
+            let sent: Value = serde_json::from_str(&third).unwrap();
+            seen.send(()).unwrap();
+            let cancel = lines.next_line().await.unwrap().expect("expected a cancel");
+            let cancel: Value = serde_json::from_str(&cancel).unwrap();
+            assert_eq!(cancel["method"], CANCEL);
+            assert_eq!(cancel["params"]["id"], sent["id"]);
 
-            let l3 = lines.next_line().await.unwrap().unwrap();
-            methods.push(
-                serde_json::from_str::<Value>(&l3).unwrap()["method"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned(),
-            );
-            let cancel = lines.next_line().await.unwrap().unwrap();
-            methods.push(
-                serde_json::from_str::<Value>(&cancel).unwrap()["method"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned(),
-            );
-            // Slot stays held until engine answers the cancelled call.
+            // Cancellation alone cannot release the only slot.
             assert!(tokio::time::timeout(IDLE, lines.next_line()).await.is_err());
-            writer.write_all(&panicked(&l3)).await.unwrap();
+            writer.write_all(&panicked(&third)).await.unwrap();
 
-            let l4 = lines.next_line().await.unwrap().unwrap();
-            methods.push(
-                serde_json::from_str::<Value>(&l4).unwrap()["method"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned(),
-            );
-            writer.write_all(&reply(&l4, &json!({}))).await.unwrap();
-
+            let fourth = request(&mut lines, ENGINE_INFO.name, 4).await;
+            writer
+                .write_all(&reply(&fourth, &json!({"index": 4})))
+                .await
+                .unwrap();
             writer.shutdown().await.unwrap();
-            methods
         };
-        tokio::join!(client, peer)
+        let (outcomes, ()) = tokio::join!(client, peer);
+        outcomes
     });
 
     assert_eq!(err1.code(), ErrorCode::ENGINE_PANICKED);
     assert!(!err1.retryable());
-    assert!(res2.is_ok(), "{res2:?}");
-    assert!(res4.is_ok(), "{res4:?}");
-    assert_eq!(
-        read_methods,
-        vec![
-            ENGINE_INFO.name,
-            ENGINE_INFO.name,
-            PAGE_GOTO.name,
-            CANCEL,
-            ENGINE_INFO.name,
-        ]
-    );
+    assert_eq!(res2.unwrap(), json!({"index": 2}));
+    assert_eq!(res4.unwrap(), json!({"index": 4}));
 }
 
 /// Pure-std `Wake` + `thread::park` executor with zero Tokio context on the

@@ -1,5 +1,6 @@
 """Loopback HTTP conformance for each Python crawler's actual warm CLI.
 
+Set GOODFETCH_TEST_TOOLS to the manifest containing test_env.
 From competitors/{scrapy,crawlee-py,crawl4ai,scrapling}, run
 `uv run --no-sync python ../../scaffolds/python/http_adapter_checks.py`.
 """
@@ -7,6 +8,7 @@ From competitors/{scrapy,crawlee-py,crawl4ai,scrapling}, run
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -14,8 +16,12 @@ import unittest
 from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from runpy import run_path
 from typing import Any, ClassVar
 
+adapter_env = run_path(
+    str(Path(__file__).resolve().parents[2] / "tests/_adapter_env.py")
+)["adapter_env"]
 ADAPTER = Path.cwd().name
 if ADAPTER not in {"scrapy", "crawlee-py", "crawl4ai", "scrapling"}:
     raise RuntimeError(f"Unsupported directory for HTTP adapter checks: {ADAPTER}")
@@ -202,13 +208,18 @@ class HttpAdapterChecks(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         """Run this adapter's own process and preserve warm-job boundaries."""
-        with ThreadingHTTPServer((PEER, 0), Fixture) as server:
+        with (
+            adapter_env(f"{ADAPTER}-http", os.environ) as (folder, env),
+            ThreadingHTTPServer((PEER, 0), Fixture) as server,
+        ):
             thread = threading.Thread(target=server.serve_forever)
             thread.start()
             try:
                 commands = [*trials(server.server_port), {"type": "quit"}]
                 result = subprocess.run(
-                    [sys.executable, "adapter.py", "--warm"],
+                    [sys.executable, Path.cwd() / "adapter.py", "--warm"],
+                    cwd=folder,
+                    env=env,
                     input="".join(json.dumps(command) + "\n" for command in commands),
                     capture_output=True,
                     text=True,
@@ -440,8 +451,6 @@ class HttpAdapterChecks(unittest.TestCase):
 
 
 if ADAPTER == "crawl4ai":
-    from runpy import run_path
-
     from aiohttp import ClientTimeout, web
     from aiohttp.test_utils import TestServer
     from crawl4ai import CrawlerRunConfig

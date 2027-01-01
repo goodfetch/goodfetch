@@ -1,4 +1,8 @@
-"""Unit and integration tests for the Scrapy Layer 3 competitor adapter."""
+"""Unit and integration tests for the Scrapy Layer 3 competitor adapter.
+
+Set GOODFETCH_TEST_TOOLS to the manifest containing test_env and CHROME_BIN
+to the canonical Chrome executable. Run `uv run --no-sync python adapter_checks.py`.
+"""
 
 from __future__ import annotations
 
@@ -14,24 +18,29 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from runpy import run_path
 from typing import TYPE_CHECKING, ClassVar
 
 if TYPE_CHECKING:
     from types import ModuleType
 
+ADAPTER_PATH = Path(__file__).resolve().with_name("adapter.py")
+
 
 def _load_adapter() -> ModuleType:
     """Load the sibling `adapter.py` regardless of working directory."""
-    adapter_path = Path(__file__).resolve().parent / "adapter.py"
-    spec = importlib.util.spec_from_file_location("adapter", adapter_path)
+    spec = importlib.util.spec_from_file_location("adapter", ADAPTER_PATH)
     if spec is None or spec.loader is None:
-        raise RuntimeError(f"failed to load adapter module from {adapter_path}")
+        raise RuntimeError(f"failed to load adapter module from {ADAPTER_PATH}")
     module = importlib.util.module_from_spec(spec)
     sys.modules["adapter"] = module
     spec.loader.exec_module(module)
     return module
 
 
+adapter_env = run_path(
+    str(Path(__file__).resolve().parents[2] / "tests/_adapter_env.py")
+)["adapter_env"]
 adapter = _load_adapter()
 
 
@@ -108,25 +117,25 @@ class ScrapyAdapterTests(unittest.TestCase):
         class WarmSite(_FixtureHandler):
             requests_log: ClassVar[list[str]] = []
 
+        folder, env = self.enterContext(adapter_env(self.id(), os.environ))
         server = _ReuseThreadingServer(("127.0.0.1", 0), WarmSite)
         port = server.server_address[1]
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
-        adapter_path = Path(__file__).resolve().parent / "adapter.py"
         try:
-            with tempfile.TemporaryDirectory(prefix="gf-scrapy-ro-") as ro_tmp:
+            with tempfile.TemporaryDirectory(dir=folder, prefix="readonly-") as ro_tmp:
                 ro_path = Path(ro_tmp)
                 ro_path.chmod(0o500)
-                env = dict(os.environ)
                 env["TMPDIR"] = ro_tmp
                 # A host proxy must not change the route to this local site.
                 env.update(http_proxy="http://127.0.0.1:1", NO_PROXY="", no_proxy="")
                 with subprocess.Popen(
-                    [sys.executable, str(adapter_path), "--warm"],
+                    [sys.executable, ADAPTER_PATH, "--warm"],
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
+                    cwd=folder,
                     env=env,
                 ) as proc:
                     try:
@@ -208,6 +217,7 @@ class ScrapyAdapterTests(unittest.TestCase):
                         ro_path.chmod(0o700)
         finally:
             server.shutdown()
+            thread.join()
             server.server_close()
 
     def test_chrome_bin_version_parity_and_playwright_settings(self) -> None:
@@ -294,8 +304,11 @@ class ScrapyAdapterTests(unittest.TestCase):
 
     def test_rendered_jobs_share_one_context_only_within_the_trial(self) -> None:
         """Check storage, viewport and actual Chrome identities on two warm jobs."""
-        if not os.environ.get("CHROME_BIN", "").strip():
+        chrome = os.environ.get("CHROME_BIN", "").strip()
+        if not chrome:
             self.fail("Set CHROME_BIN to the canonical Chrome executable")
+        folder, env = self.enterContext(adapter_env(self.id(), os.environ))
+        env["CHROME_BIN"] = str(Path(chrome).resolve(strict=True))
         with _ReuseThreadingServer(("127.0.0.1", 0), _FixtureHandler) as server:
             thread = threading.Thread(target=server.serve_forever)
             thread.start()
@@ -317,12 +330,10 @@ class ScrapyAdapterTests(unittest.TestCase):
                 jobs = [{"type": "run", "id": str(i), "spec": spec} for i in range(2)]
                 jobs.append({"type": "quit"})
                 proc = subprocess.run(
-                    [
-                        sys.executable,
-                        str(Path(__file__).with_name("adapter.py")),
-                        "--warm",
-                    ],
+                    [sys.executable, ADAPTER_PATH, "--warm"],
                     input="".join(json.dumps(job) + "\n" for job in jobs),
+                    cwd=folder,
+                    env=env,
                     capture_output=True,
                     text=True,
                     timeout=60,

@@ -70,16 +70,19 @@ pub struct NutritionLabelArmSummary {
     /// Total cells published for this arm (`None` while held).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cells_count: Option<usize>,
-    /// Total verified deliveries across cells (`None` while held).
+    /// Total verified results across all cells, including descriptive cells.
+    /// Deliveries under an incompatible profile remain separate. Omitted while held.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verified_results: Option<u64>,
     /// Total false-success count across cells (`None` while held).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub false_success_count: Option<u64>,
-    /// Worst (minimum) cell completion rate across cells (`None` while held).
+    /// Minimum completion rate across comparative cells. Omitted while held or
+    /// when the arm has only descriptive observations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_completion_rate: Option<f64>,
-    /// Worst feasibility status observed across this arm's cells (`None` while held).
+    /// Worst feasibility across comparative cells. Omitted while held or
+    /// when the arm has only descriptive observations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worst_feasibility: Option<FeasibilityStatus>,
     /// Compute cost `$/1,000 verified` for one measured, comparable cell.
@@ -487,7 +490,7 @@ pub(crate) fn build_nutrition_label(inputs: &NutritionLabelInputs<'_>) -> Benchm
         let mut verified_sum = 0u64;
         let mut false_sum = 0u64;
         let mut min_completion: Option<f64> = None;
-        let mut worst_feas = FeasibilityStatus::MeetsFloor;
+        let mut worst_feas = None;
         let mut saw_view = false;
         // A multi-cell arm has no single workload or allocator price. Its
         // measured per-cell prices remain available in the results table.
@@ -501,10 +504,15 @@ pub(crate) fn build_nutrition_label(inputs: &NutritionLabelInputs<'_>) -> Benchm
                 saw_view = true;
                 verified_sum = verified_sum.saturating_add(views.view1_raw.verified_results);
                 false_sum = false_sum.saturating_add(views.view1_raw.false_success_count);
+                if cell.is_descriptive() {
+                    continue;
+                }
                 min_completion = Some(
                     min_completion.map_or(views.completion_rate, |m| m.min(views.completion_rate)),
                 );
-                worst_feas = worse_feasibility(worst_feas, views.feasibility);
+                worst_feas = Some(worst_feas.map_or(views.feasibility, |prior| {
+                    worse_feasibility(prior, views.feasibility)
+                }));
             }
         }
 
@@ -519,7 +527,7 @@ pub(crate) fn build_nutrition_label(inputs: &NutritionLabelInputs<'_>) -> Benchm
             verified_results: saw_view.then_some(verified_sum),
             false_success_count: saw_view.then_some(false_sum),
             min_completion_rate: min_completion,
-            worst_feasibility: saw_view.then_some(worst_feas),
+            worst_feasibility: worst_feas,
             compute_usd_per_1k_verified: single
                 .filter(|view| complete_compute_cost(view).is_some())
                 .map(|view| view.view4_compute_density.usd_per_1k_verified),
@@ -1430,6 +1438,7 @@ mod tests {
             blocks_total: 12,
             blocks_completed: 12,
             completion_rate: 1.0,
+            descriptive_delivery: None,
             feasibility: FeasibilityStatus::MeetsFloor,
             invalidation: InvalidationState::Valid,
             rate_card_version: price_table.version.clone(),

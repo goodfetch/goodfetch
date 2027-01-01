@@ -1,6 +1,6 @@
 //! Cross-check browser work at the consumer and the Proving ground.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use goodfetch_test_support::ReceivedRequests;
 use serde_json::Value;
@@ -50,6 +50,16 @@ pub(super) fn known_sandbox_difference(arm: &str, observed: &SandboxCondition) -
     }
 }
 
+/// Rendered Firecrawl can also deliver with its fixed viewport or isolated service pages.
+pub(crate) fn known_profile_difference(
+    arm: &str,
+    family: &str,
+    observed: &SandboxCondition,
+) -> bool {
+    known_sandbox_difference(arm, observed)
+        || (arm == "firecrawl" && family == "rendered" && observed.is_full())
+}
+
 pub(super) fn matches_browser_process(
     page: &RenderedPageEvidence,
     life: &RenderedLifetimeEvidence,
@@ -75,6 +85,16 @@ pub(crate) fn verify_browser_processes(
             "missing rendered_lifetime".into(),
         ));
     };
+    verify_browser_lifetime(arm, lifecycle, &spec.extra, life)
+}
+
+/// Check the same process, engine and version evidence during acquisition and replay.
+pub(crate) fn verify_browser_lifetime(
+    arm: &str,
+    lifecycle: crate::competitor::LifecycleKind,
+    controls: &BTreeMap<String, Value>,
+    life: &RenderedLifetimeEvidence,
+) -> Result<(), BrowserEvidenceError> {
     let expected = super::rendered::expected_lifetime_condition(arm, lifecycle);
     if matches!(arm, "lightpanda" | "camoufox")
         && (life.sandbox.is_full() || life.chrome_version.is_some())
@@ -87,10 +107,7 @@ pub(crate) fn verify_browser_processes(
     if !issues.mismatches.is_empty() {
         return Err(BrowserEvidenceError::Mismatch(issues.mismatches.join("; ")));
     }
-    if let Some(version) = spec
-        .extra
-        .get(crate::chrome::EXPECTED_CHROME_VERSION_SPEC_KEY)
-    {
+    if let Some(version) = controls.get(crate::chrome::EXPECTED_CHROME_VERSION_SPEC_KEY) {
         let Some(expected) = version.as_str().filter(|s| !s.trim().is_empty()) else {
             return Err(BrowserEvidenceError::Unavailable(
                 "missing expected Chrome version".into(),

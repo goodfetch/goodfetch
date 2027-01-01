@@ -408,6 +408,19 @@ pub enum JobConstraints {
     Inconsistent,
 }
 
+/// Browser delivery under the observed profile, excluded from comparison and cost divisors.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DescriptiveDelivery {
+    /// Blocks where every requested job delivered its full result.
+    pub blocks_completed: usize,
+    /// Fraction of all attempted blocks that completed.
+    pub completion_rate: f64,
+    /// Pages delivered by jobs that passed the independent delivery oracle.
+    pub delivered_results: u64,
+    /// Delivered pages divided by the full window, including failures.
+    pub delivered_per_sec: f64,
+}
+
 /// Complete ADR 0025 3+1 view bundle for one `(campaign, host_hard_hash, family,
 /// compile, guarantee, concurrency, network_profile, arm)` cell.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -460,6 +473,9 @@ pub struct CellThreePlusOneViews {
     pub blocks_completed: usize,
     /// Completion rate `k_ok / B`.
     pub completion_rate: f64,
+    /// Functional completion on a descriptive browser or rendered arm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub descriptive_delivery: Option<DescriptiveDelivery>,
     /// 95% completion feasibility status, reported separately from correctness and superiority (`#4788`).
     #[serde(default = "FeasibilityStatus::unavailable")]
     pub feasibility: FeasibilityStatus,
@@ -1262,9 +1278,45 @@ pub fn evaluate_fixed_rate_work(
     }
 }
 
+/// The delivery oracle can pass under an incompatible profile. Replay still
+/// requires the job's process and site observations, including every resource.
+fn descriptive_browser_results(row: &Layer3TrialRecord) -> Option<u64> {
+    use crate::witness::browser::{known_profile_difference, verify_browser_lifetime};
+    use crate::witness::traffic::confirms_job;
+
+    let size = row.key.workload_size.filter(|&n| n > 0)?;
+    if row.family == "browser" && size != 1 {
+        return None;
+    }
+    let proof = row.provenance.as_ref()?;
+    let job = proof.workload.as_ref()?;
+    let life = row.rendered_lifetime.as_ref()?;
+    let incompatible = !row.same_work_ok
+        && !row.witness_eligibility.is_eligible()
+        && row.verified_results == 0
+        && known_profile_difference(&row.key.arm, &row.family, &life.sandbox);
+    let matched = row.is_verified_delivery() && row.verified_results == size;
+    ((matched || incompatible)
+        && row.oracle_ok
+        && !row.timed_out
+        && row.failed_reason.is_none()
+        && row.false_success_count == 0
+        && row.surviving_children == 0
+        && row.invalidation.is_valid()
+        && !row.has_action_witness_failure()
+        && job.adapter_reported_success == Some(true)
+        && job.adapter_reported_browser_launch == Some(true)
+        && job.verified_warmups == job.inputs.warmup_iterations
+        && proof.observed_browser_sandbox.as_ref() == Some(&life.sandbox)
+        && verify_browser_lifetime(&row.key.arm, row.lifecycle, &job.inputs.controls, life).is_ok()
+        && confirms_job(job.traffic.as_ref()?, &row.family, size, &job.inputs.target))
+    .then_some(size)
+}
+
 struct CellBlockRollup<'a> {
     blocks_total: usize,
     blocks_completed: usize,
+    descriptive_delivery: Option<DescriptiveDelivery>,
     invalidation: InvalidationState,
     true_window_seconds: f64,
     total_verified: u64,
@@ -1296,7 +1348,7 @@ impl<'a> CellBlockRollup<'a> {
         clippy::cast_precision_loss,
         reason = "verified result counts fit well within f64 exact integer precision"
     )]
-    fn accumulate(cell_records: &[&'a Layer3TrialRecord]) -> Self {
+    fn accumulate(key: CellGroupKey<'_>, cell_records: &[&'a Layer3TrialRecord]) -> Self {
         let mut by_block: BTreeMap<u32, Vec<&'a Layer3TrialRecord>> = BTreeMap::new();
         for &rec in cell_records {
             by_block.entry(rec.key.block).or_default().push(rec);
@@ -1305,6 +1357,8 @@ impl<'a> CellBlockRollup<'a> {
         let mut out = Self {
             blocks_total: by_block.len(),
             blocks_completed: 0,
+            descriptive_delivery: (key.descriptive && matches!(key.family, "browser" | "rendered"))
+                .then(DescriptiveDelivery::default),
             invalidation: InvalidationState::Valid,
             true_window_seconds: 0.0,
             total_verified: 0,
@@ -1322,6 +1376,7 @@ impl<'a> CellBlockRollup<'a> {
             let mut block_window_ms = 0.0_f64;
             let mut block_verified = 0_u64;
             let mut block_failed = false;
+            let mut delivered = true;
 
             for &rec in block_recs {
                 out.invalidation = out.invalidation.combine(&rec.invalidation);
@@ -1333,6 +1388,13 @@ impl<'a> CellBlockRollup<'a> {
                 }
                 if rec.is_verified_delivery() {
                     block_verified = block_verified.saturating_add(rec.verified_results);
+                }
+                if let Some(summary) = &mut out.descriptive_delivery {
+                    if let Some(pages) = descriptive_browser_results(rec) {
+                        summary.delivered_results = summary.delivered_results.saturating_add(pages);
+                    } else {
+                        delivered = false;
+                    }
                 }
                 out.total_false_success = out
                     .total_false_success
@@ -1359,12 +1421,19 @@ impl<'a> CellBlockRollup<'a> {
             if !block_failed {
                 out.blocks_completed += 1;
             }
+            if let Some(summary) = &mut out.descriptive_delivery {
+                summary.blocks_completed += usize::from(delivered);
+            }
             if block_window_secs > 0.0 && block_verified > 0 {
                 out.block_rates.push((
                     block_verified as f64 / block_window_secs,
                     block_verified as f64,
                 ));
             }
+        }
+        if let Some(summary) = &mut out.descriptive_delivery {
+            summary.completion_rate = summary.blocks_completed as f64 / out.blocks_total as f64;
+            summary.delivered_per_sec = summary.delivered_results as f64 / out.true_window_seconds;
         }
         out
     }
@@ -1396,7 +1465,7 @@ fn aggregate_cell_view(
     let product = cell_records
         .first()
         .map_or_else(|| key.arm.to_owned(), |r| r.product.clone());
-    let rollup = CellBlockRollup::accumulate(cell_records);
+    let rollup = CellBlockRollup::accumulate(key, cell_records);
     let latency_quantiles = rollup.latency_quantiles(cell_records.len())?;
 
     let throughput_verified_per_sec = if rollup.true_window_seconds > 0.0 {
@@ -1449,6 +1518,7 @@ fn aggregate_cell_view(
         blocks_total: rollup.blocks_total,
         blocks_completed: rollup.blocks_completed,
         completion_rate,
+        descriptive_delivery: rollup.descriptive_delivery,
         feasibility: FeasibilityStatus::from_counts(rollup.blocks_completed, rollup.blocks_total),
         invalidation: rollup.invalidation,
         rate_card_version: rate_card.version.clone(),

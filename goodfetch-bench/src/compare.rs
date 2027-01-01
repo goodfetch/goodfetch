@@ -1558,11 +1558,11 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                             ..TrialEvidence::default()
                         },
                     );
-                    if outcome.same_work_ok
-                        && outcome.oracle_ok
-                        && outcome.verified > 0
-                        && discarded.output.as_ref().is_some_and(|o| o.ok)
-                    {
+                    if outcome.verifies_warmup(
+                        scenario,
+                        &discarded,
+                        row.descriptive_reason.is_some(),
+                    ) {
                         *verified_warmups.entry(key.clone()).or_default() += 1;
                         if row.spec.tracks_policy_origins(req.lifecycle) {
                             policies.entry(key).or_default().learn(&observations, began);
@@ -2489,6 +2489,27 @@ struct ScenarioWitnessResults {
     antibot_w8: Option<crate::antibot_w8::AntibotW8TrialEvidence>,
 }
 
+impl ScenarioWitnessResults {
+    fn verifies_warmup(
+        &self,
+        scenario: &str,
+        exec: &AdapterTrialExecution,
+        descriptive: bool,
+    ) -> bool {
+        let matched = self.same_work_ok && self.verified > 0;
+        // A discarded descriptive job warms the observed engine even if
+        // its profile cannot earn comparative credit.
+        let delivered_under_own_profile = descriptive
+            && matches!(scenario, "browser" | "rendered")
+            && !self.witness_eligibility.is_eligible()
+            && self.false_success == 0
+            && self.verification_err.is_none();
+        self.oracle_ok
+            && (matched || delivered_under_own_profile)
+            && exec.output.as_ref().is_some_and(|o| o.ok)
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct TrialEvidence<'a> {
     verified_warmups: u32,
@@ -2546,19 +2567,21 @@ fn browser_constraints(
             crate::types::WitnessEligibility::default,
             BrowserEvidenceError::eligibility,
         );
-        let delivered = adapter_ok && error.is_none();
+        let matched = adapter_ok && error.is_none();
+        let delivered = matched
+            || (adapter_ok && matches!(error, Some(BrowserEvidenceError::IncompatibleProfile(_))));
         return Some(ScenarioWitnessResults {
-            verified: if delivered { spec.expected_pages } else { 0 },
+            verified: if matched { spec.expected_pages } else { 0 },
             false_success: if adapter_ok && !delivered && eligible.is_eligible() {
                 adapter_reported
             } else {
                 0
             },
-            same_work_ok: delivered,
-            oracle_ok: delivered
-                || (adapter_ok
-                    && matches!(error, Some(BrowserEvidenceError::IncompatibleProfile(_)))),
-            verification_err: error.map(|err| err.to_string()),
+            same_work_ok: matched,
+            oracle_ok: delivered,
+            // A profile difference is recorded by witness_eligibility. Only
+            // delivery failures belong in the trial's failed_reason.
+            verification_err: error.filter(|_| !delivered).map(|err| err.to_string()),
             witness_eligibility: eligible,
             ..ScenarioWitnessResults::default()
         });
@@ -3204,7 +3227,7 @@ fn evaluate_trial_verification(
     }
     if let Some(v) = rendered_verdict {
         if v.delivery_ok && !v.ok() {
-            return (0, 0, false, true, v.failure_reason.clone());
+            return (0, 0, false, true, None);
         }
         return project_witness_verdict(
             adapter_ok,
@@ -6034,6 +6057,7 @@ done\n",
             blocks_total: 1,
             blocks_completed: 1,
             completion_rate: 1.0,
+            descriptive_delivery: None,
             feasibility: crate::views::FeasibilityStatus::MeetsFloor,
             invalidation,
             rate_card_version: "goodfetch-rate-card.v1".to_owned(),
@@ -6849,14 +6873,64 @@ done\n",
         (spec, exec, serde_json::json!({"requests": requests}))
     }
 
+    fn browser_pod(
+        manifest: &crate::competitor::ContainerScaffoldManifest,
+    ) -> crate::container_pod::ContainerPodEvidence {
+        use crate::container_pod::{
+            ContainerPodEvidence, ContainerResourceSummary, CpuAccountingSource,
+        };
+
+        let mut per_container = BTreeMap::new();
+        for service in &manifest.services {
+            let summary = ContainerResourceSummary {
+                name: service.name.clone(),
+                role: service.role,
+                executable: Some(service.executable.clone()),
+                image_digest: Some(service.image_digest.clone()),
+                peak_sum_pss_bytes: 1024,
+                peak_sum_uss_bytes: 512,
+                cpu_user_seconds: 0.01,
+                cpu_system_seconds: 0.0,
+                cpu_total_seconds: 0.01,
+                processes_observed: 1,
+                cpu_source: CpuAccountingSource::DedicatedCgroupV2,
+            };
+            per_container.insert(service.name.clone(), summary);
+        }
+        let processes = u32::try_from(per_container.len()).unwrap();
+        ContainerPodEvidence {
+            deployment_shape: manifest.deployment_shape.clone(),
+            pod_name: "browser-fixture".into(),
+            executable: manifest.executable.clone(),
+            image_digest: manifest.image_digest.clone(),
+            effective_options: manifest.effective_options.clone(),
+            unavailable_hosted_features: manifest.unavailable_hosted_features.clone(),
+            accounted_containers: per_container.keys().cloned().collect(),
+            omitted_children: Vec::new(),
+            missing_required_services: Vec::new(),
+            per_container,
+            total_peak_sum_pss_bytes: u64::from(processes) * 1024,
+            total_ram_gb_seconds: 0.01,
+            total_cpu_user_seconds: f64::from(processes) * 0.01,
+            total_cpu_system_seconds: 0.0,
+            total_cpu_total_seconds: f64::from(processes) * 0.01,
+            total_processes_observed: processes,
+            memory_samples: 2,
+            surviving_containers: 0,
+        }
+    }
+
     fn browser_record(
         arm: &str,
         spec: &AdapterTrialSpec,
-        exec: &AdapterTrialExecution,
+        mut exec: AdapterTrialExecution,
         observations: &serde_json::Value,
     ) -> Layer3TrialRecord {
         let ws = default_workspace_root();
         let comp = load_competitor_dir(&default_registry_dir(&ws).join(arm), &ws).unwrap();
+        if let Some(manifest) = &comp.manifest.container {
+            exec.output.as_mut().unwrap().container_pod = Some(browser_pod(manifest));
+        }
         let mut req = test_compare_request(ws, arm, &spec.scenario, spec.expected_pages, 91);
         req.lifecycle = exec.lifecycle;
         build_trial_record(
@@ -6871,7 +6945,7 @@ done\n",
             0,
             "job",
             spec,
-            exec,
+            &exec,
             Some(observations),
             None,
             &InvalidationState::Valid,
@@ -6895,7 +6969,7 @@ done\n",
         let output = exec.output.as_mut().unwrap();
         change(output.rendered_lifetime.as_mut().unwrap());
 
-        let mut row = browser_record("playwright", &spec, &exec, &obs);
+        let mut row = browser_record("playwright", &spec, exec, &obs);
         assert!(invalidate_mislabeled_lifecycle_records(
             std::slice::from_mut(&mut row)
         ));
@@ -6957,6 +7031,127 @@ done\n",
     }
 
     #[rstest::rstest]
+    #[case::camoufox_browser("camoufox", "browser", 1, 10.0)]
+    #[case::camoufox_rendered("camoufox", "rendered", 2, 5.0)]
+    #[case::lightpanda_browser("lightpanda", "browser", 1, 10.0)]
+    #[case::lightpanda_rendered("lightpanda", "rendered", 2, 5.0)]
+    #[case::service("firecrawl", "rendered", 2, 5.0)]
+    fn descriptive_browser_delivery_is_separate_from_comparison_credit(
+        #[case] arm: &str,
+        #[case] scenario: &str,
+        #[case] delivered: u64,
+        #[case] rate: f64,
+    ) {
+        let (spec, exec, obs) = alternative_browser_work(arm, scenario);
+        let mut row = browser_record(arm, &spec, exec, &obs);
+        row.key.settings_profile = Some("descriptive/matched".into());
+        assert!(row.oracle_ok && !row.same_work_ok);
+        assert!(!row.witness_eligibility.is_eligible());
+        assert!(!row.is_verified_delivery());
+        assert_eq!((row.verified_results, row.false_success_count), (0, 0));
+
+        let views = build_views(&[row], &ComputeRateCard::default_public()).unwrap();
+
+        let view = &views[0];
+        assert_eq!((view.blocks_completed, view.blocks_total), (0, 1));
+        assert_eq!(view.view1_raw.verified_results, 0);
+        assert!(view.view2_per_verified.wall_ms_per_verified.is_none());
+        assert_eq!(
+            serde_json::to_value(view).unwrap()["descriptive_delivery"],
+            serde_json::json!({
+                "blocks_completed": 1,
+                "completion_rate": 1.0,
+                "delivered_results": delivered,
+                "delivered_per_sec": rate,
+            })
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::missing_site(|job: &mut Layer3TrialRecord| {
+        let proof = job.provenance.as_mut().unwrap();
+        proof.workload.as_mut().unwrap().traffic = None;
+    })]
+    #[case::missing_process(|job: &mut Layer3TrialRecord| {
+        job.rendered_lifetime.as_mut().unwrap().browser_processes.clear();
+    })]
+    #[case::contradicted_engine(|job: &mut Layer3TrialRecord| {
+        let life = job.rendered_lifetime.as_mut().unwrap();
+        life.chrome_version = Some("159.0.8154.6".into());
+    })]
+    #[case::wrong_profile(|job: &mut Layer3TrialRecord| {
+        job.product = "playwright".into();
+        job.key.arm = "playwright".into();
+    })]
+    #[case::inflated_count(|job: &mut Layer3TrialRecord| job.key.workload_size = Some(2))]
+    #[case::timeout(|job: &mut Layer3TrialRecord| job.timed_out = true)]
+    #[case::survivor(|job: &mut Layer3TrialRecord| job.surviving_children = 1)]
+    #[case::ordinary_failure(|job: &mut Layer3TrialRecord| job.failed_reason = Some("aborted".into()))]
+    fn descriptive_delivery_requires_the_original_browser_proof(
+        #[case] change: fn(&mut Layer3TrialRecord),
+    ) {
+        let (spec, exec, obs) = alternative_browser_work("camoufox", "browser");
+        let mut row = browser_record("camoufox", &spec, exec, &obs);
+        row.key.settings_profile = Some("descriptive/matched".into());
+        change(&mut row);
+
+        let views = build_views(&[row], &ComputeRateCard::default_public()).unwrap();
+
+        let observation = views[0].descriptive_delivery.as_ref().unwrap();
+        assert_eq!(observation.blocks_completed, 0);
+        assert_eq!(observation.delivered_results, 0);
+    }
+
+    #[test]
+    fn service_profile_does_not_cover_an_unrecognized_browser_sandbox() {
+        let (spec, exec, obs) = alternative_browser_work("firecrawl", "rendered");
+        let mut row = browser_record("firecrawl", &spec, exec, &obs);
+        row.key.settings_profile = Some("descriptive/matched".into());
+        let sandbox = crate::types::SandboxCondition::Incompatible {
+            reason: "unsupported sandbox".into(),
+        };
+        row.rendered_lifetime.as_mut().unwrap().sandbox = sandbox.clone();
+        row.provenance.as_mut().unwrap().observed_browser_sandbox = Some(sandbox);
+
+        let views = build_views(&[row], &ComputeRateCard::default_public()).unwrap();
+
+        let observation = views[0].descriptive_delivery.as_ref().unwrap();
+        assert_eq!(observation.delivered_results, 0);
+    }
+
+    #[test]
+    fn missing_lightpanda_resources_count_against_descriptive_completion_and_rate() {
+        let (spec, mut exec, mut obs) = alternative_browser_work("lightpanda", "browser");
+        let mut first = browser_record("lightpanda", &spec, exec.clone(), &obs);
+        first.key.settings_profile = Some("descriptive/matched".into());
+        let life = exec
+            .output
+            .as_mut()
+            .unwrap()
+            .rendered_lifetime
+            .as_mut()
+            .unwrap();
+        life.browser_lifetime = crate::types::BrowserLifetimeScope::ReusedAcrossJobs;
+        obs["requests"].as_array_mut().unwrap().truncate(41);
+        let mut second = browser_record("lightpanda", &spec, exec, &obs);
+        second.key.settings_profile = Some("descriptive/matched".into());
+        second.key.block = 1;
+        second.key.attempt_id = "second".into();
+        let mut rows = [first, second];
+        assert!(!invalidate_mislabeled_lifecycle_records(&mut rows));
+
+        let views = build_views(&rows, &ComputeRateCard::default_public()).unwrap();
+
+        let view = &views[0];
+        let observation = view.descriptive_delivery.as_ref().unwrap();
+        assert_eq!((view.blocks_total, observation.blocks_completed), (2, 1));
+        assert_eq!(view.view1_raw.false_success_count, 1);
+        assert_eq!(observation.delivered_results, 1);
+        assert!((observation.completion_rate - 0.5).abs() < 1e-12);
+        assert!((observation.delivered_per_sec - 5.0).abs() < 1e-12);
+    }
+
+    #[rstest::rstest]
     #[case("lightpanda", "browser")]
     #[case("camoufox", "browser")]
     #[case("lightpanda", "rendered")]
@@ -6984,6 +7179,8 @@ done\n",
         assert!(!clean.same_work_ok);
         assert!(!clean.witness_eligibility.is_eligible());
         assert_eq!((clean.verified, clean.false_success), (0, 0));
+        assert!(!clean.verifies_warmup(scenario, &exec, false));
+        assert!(clean.verifies_warmup(scenario, &exec, true));
         exec.output
             .as_mut()
             .expect("output")
@@ -6993,6 +7190,7 @@ done\n",
             .script_marker = None;
         let broken = evaluate(&exec);
         assert!(!broken.oracle_ok);
+        assert!(!broken.verifies_warmup(scenario, &exec, true));
         assert!(broken.witness_eligibility.is_eligible());
         assert_eq!(broken.false_success, 1, "{:?}", broken.verification_err);
     }
@@ -7324,12 +7522,17 @@ done\n",
                 },
             )
         };
-        assert_eq!(evaluate(&exec, &observations).verified, 1);
+        let complete = evaluate(&exec, &observations);
+        assert_eq!(complete.verified, 1);
+        assert!(complete.verifies_warmup("browser", &exec, false));
+        assert!(complete.verifies_warmup("browser", &exec, true));
         let mut partial = observations.clone();
         partial["requests"][2] = partial["requests"][1].clone();
         let missing = evaluate(&exec, &partial);
         assert_eq!(missing.verified, 0);
         assert_eq!(missing.false_success, 1);
+        assert!(!missing.verifies_warmup("browser", &exec, false));
+        assert!(!missing.verifies_warmup("browser", &exec, true));
         let item = &mut exec.output.as_mut().expect("output").items[0];
         item.script_marker = None;
         assert!(!evaluate(&exec, &observations).same_work_ok);

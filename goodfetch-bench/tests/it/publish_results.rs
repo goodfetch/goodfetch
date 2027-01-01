@@ -41,6 +41,7 @@ use crate::common::{
 };
 
 mod coverage;
+mod diagnostics;
 mod history;
 mod memory;
 mod previous;

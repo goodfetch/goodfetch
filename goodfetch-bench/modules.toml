@@ -173,7 +173,7 @@ validate = [
     "witness",
 ]
 valgrind = ["schema", "types"]
-views = ["antibot_w8", "competitor", "open_loop", "schema", "trial_schema", "types"]
+views = ["antibot_w8", "competitor", "open_loop", "schema", "trial_schema", "types", "witness"]
 witness = ["adapter", "antibot_w8", "chrome", "collie_actions", "competitor", "extraction", "gate", "platform", "proving_ground", "schema", "types"]
 worker_freshness = ["schema"]
 workloads = ["schema"]

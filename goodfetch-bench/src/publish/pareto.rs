@@ -1030,6 +1030,7 @@ mod tests {
             blocks_total,
             blocks_completed: blocks_ok,
             completion_rate,
+            descriptive_delivery: None,
             feasibility: FeasibilityStatus::from_counts(blocks_ok, blocks_total),
             invalidation: InvalidationState::Valid,
             rate_card_version: "goodfetch-price-table.v1".to_owned(),

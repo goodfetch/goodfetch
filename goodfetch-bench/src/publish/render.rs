@@ -14,9 +14,9 @@ use super::schema::{
 use super::types::PublishError;
 use super::{BENCHMARKS_DOC_REL_PATH, CORRECTION_ISSUES_URL, write_text_file};
 use crate::compare::UnsupportedRivalRecord;
-use crate::stats::WilsonInterval;
+use crate::stats::{WilsonInterval, wilson_ci95};
 use crate::types::{ExcludedRecoveryTool, Metric};
-use crate::views::{FeasibilityStatus, JobConstraints};
+use crate::views::{CellThreePlusOneViews, FeasibilityStatus, JobConstraints};
 
 fn product_list(products: &[String]) -> String {
     if products.is_empty() {
@@ -289,6 +289,35 @@ fn render_report_cells_header(md: &mut String, cells: &[PublishedCellRow]) {
     );
 }
 
+/// Completion, feasibility, verified rate and verified count. A descriptive
+/// delivery has its own interval and no comparative figures.
+fn delivery_columns(views: &CellThreePlusOneViews, ci95: Option<WilsonInterval>) -> String {
+    if let Some(delivery) = &views.descriptive_delivery {
+        let completion = format_completion_with_ci(
+            delivery.blocks_completed,
+            views.blocks_total,
+            delivery.completion_rate,
+            wilson_ci95(delivery.blocks_completed, views.blocks_total),
+        );
+        return format!(
+            "{completion} · {} delivered ({:.2}/s) | — | — | —",
+            delivery.delivered_results, delivery.delivered_per_sec
+        );
+    }
+    let completion = format_completion_with_ci(
+        views.blocks_completed,
+        views.blocks_total,
+        views.completion_rate,
+        ci95,
+    );
+    format!(
+        "{completion} | {} | {:.2} | {}",
+        format_feasibility_label(views.feasibility),
+        views.view1_raw.throughput_verified_per_sec,
+        views.view1_raw.verified_results,
+    )
+}
+
 fn render_report_cells_table(md: &mut String, cells: &[PublishedCellRow]) {
     render_report_cells_header(md, cells);
     for cell in cells {
@@ -309,14 +338,6 @@ fn render_report_cells_table(md: &mut String, cells: &[PublishedCellRow]) {
         if !cell.hold_status.is_held()
             && let Some(views) = &cell.views
         {
-            let completion = format_completion_with_ci(
-                views.blocks_completed,
-                views.blocks_total,
-                views.completion_rate,
-                cell.completion_ci95,
-            );
-            let feasibility = format_feasibility_label(views.feasibility);
-            let rate = format!("{:.2}", views.view1_raw.throughput_verified_per_sec);
             let wall_ms = views
                 .view2_per_verified
                 .wall_ms_per_verified
@@ -341,7 +362,7 @@ fn render_report_cells_table(md: &mut String, cells: &[PublishedCellRow]) {
             };
             let _ = writeln!(
                 md,
-                "| {} | `{}` | `{}` | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                "| {} | `{}` | `{}` | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
                 cell.family,
                 cell.host_hard_hash,
                 cell.workload_digest,
@@ -353,10 +374,7 @@ fn render_report_cells_table(md: &mut String, cells: &[PublishedCellRow]) {
                 alloc_col,
                 cell.concurrency,
                 job_label(cell),
-                completion,
-                feasibility,
-                rate,
-                views.view1_raw.verified_results,
+                delivery_columns(views, cell.completion_ci95),
                 views.view1_raw.false_success_count,
                 wall_ms,
                 pss_col,

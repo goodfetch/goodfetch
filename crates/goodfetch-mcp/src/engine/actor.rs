@@ -31,7 +31,7 @@ use super::queue::{CallQueue, ReadyCall};
 use super::sequence::{CallOutcome, SequenceAction, SequenceCollector};
 use super::subscription::{ScopedEvents, SubscriptionKey, Subscriptions};
 use super::{
-    CHUNK_NOTIFICATION, EngineLink, EngineLinkConfig, EngineLinkError, ProgressUpdate,
+    CHUNK_NOTIFICATION, EngineLink, EngineLinkConfig, EngineLinkError, LinkGuard, ProgressUpdate,
     RECORD_NOTIFICATION, SEQUENCE_CREDITS, build_clean_link, format_human_pause, write_direct,
 };
 
@@ -127,14 +127,13 @@ impl Actor {
                 }
             };
             let (actor, link) = Self::pair(writer, config, bounds, &hello, &owner);
-            if let Err(Ok((link, _))) = send.send(Ok((link, hello))) {
-                link.close_now();
-            }
+            let _ = send.send(Ok((LinkGuard::new(link), hello)));
             actor.run(lines).await;
         });
-        receive.await.map_err(|_| {
+        let (link, hello) = receive.await.map_err(|_| {
             EngineLinkError::Transport("engine link stopped before hello".to_owned())
-        })?
+        })??;
+        Ok((link.into_link(), hello))
     }
 
     /// The handle, writer and actor must account for the same bytes and

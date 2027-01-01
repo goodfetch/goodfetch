@@ -955,6 +955,50 @@ fn opener_lifetime_preserved_vs_run_finish_bounded_and_absent_setting() {
 }
 
 #[test]
+fn dropping_connect_after_hello_before_receiving_the_link_closes_the_peer() {
+    struct Ready(tokio::sync::Notify);
+
+    impl std::task::Wake for Ready {
+        fn wake(self: Arc<Self>) {
+            self.0.notify_one();
+        }
+    }
+
+    paused_runtime().block_on(async {
+        let (client, peer) = tokio::io::duplex(8192);
+        let mut engine = FakeEngine::new(peer);
+        let config = EngineLinkConfig {
+            product: Product::Collie,
+            product_version: ProductVersion::parse("0.1.0").unwrap(),
+            token: None,
+            live_view_base_url: None,
+            redirect_dialer: None,
+            connect_timeout: None,
+        };
+        let mut connecting = Box::pin(EngineLink::connect(client, config));
+        let ready = Arc::new(Ready(tokio::sync::Notify::new()));
+        let waker = std::task::Waker::from(Arc::clone(&ready));
+        assert!(
+            connecting
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(&waker))
+                .is_pending()
+        );
+
+        engine
+            .accept_hello_blocking(Product::Collie, "01testengineinstance000000", None, &[])
+            .await;
+        // A caller can cancel after the handshake wakes it but before it polls again.
+        tokio::time::timeout(Duration::from_secs(1), ready.0.notified())
+            .await
+            .expect("hello completion wakes the caller");
+        drop(connecting);
+
+        engine.expect_eof().await;
+    });
+}
+
+#[test]
 fn invalid_bounds_rejected_with_setting_invalid() {
     let rt = paused_runtime();
     rt.block_on(async {

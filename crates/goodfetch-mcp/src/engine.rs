@@ -43,7 +43,7 @@ use goodfetch_rpc_client::redirect::{
 };
 pub(crate) use handle::{EngineLinkHandle, HandleCallError, LinkLossCallback};
 pub use redirect::{ExpiryBudget, SupervisedCancelHandle, SupervisedEngineCall};
-use redirect::{RedirectContext, SupervisedRedirectPayload, TempLinkGuard};
+use redirect::{RedirectContext, SupervisedRedirectPayload};
 use sequence::{CallOutcome, SequenceSpec};
 use serde_json::{Map, Value};
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _};
@@ -256,6 +256,40 @@ pub struct EngineLink {
     tasks: TaskTracker,
     hello_timeouts: TimeoutMap,
     redirect: Option<Arc<RedirectContext>>,
+}
+
+/// Owns a link until a caller accepts it or a redirected call finishes.
+/// A successful oneshot send can still be abandoned before the next poll.
+struct LinkGuard(Option<EngineLink>);
+
+impl LinkGuard {
+    fn new(link: EngineLink) -> Self {
+        Self(Some(link))
+    }
+
+    fn link(&self) -> &EngineLink {
+        self.0
+            .as_ref()
+            .expect("invariant: LinkGuard holds link until closed or dropped")
+    }
+
+    fn into_link(mut self) -> EngineLink {
+        self.0
+            .take()
+            .expect("invariant: LinkGuard owns the link until consumed")
+    }
+
+    async fn close(self) {
+        self.into_link().close().await;
+    }
+}
+
+impl Drop for LinkGuard {
+    fn drop(&mut self) {
+        if let Some(link) = self.0.take() {
+            link.close_now();
+        }
+    }
 }
 
 fn tool_cancelled() -> ErrorObject {
@@ -731,9 +765,9 @@ impl EngineLink {
             temp_tasks,
         );
         // Declared before `call_once` so dropping this future mid-redirect
-        // runs `CancelOnDrop` (queuing `$/cancel`) BEFORE `TempLinkGuard::drop`
+        // runs `CancelOnDrop` (queuing `$/cancel`) BEFORE `LinkGuard::drop`
         // closes the temporary link.
-        let temp_guard = TempLinkGuard::new(temp_link);
+        let temp_guard = LinkGuard::new(temp_link);
         let redirected = temp_guard
             .link()
             .call_once(
@@ -814,8 +848,7 @@ impl EngineLink {
     ///
     /// Safe to cancel; closing is idempotent.
     pub async fn close(&self) {
-        self.admission.close();
-        self.tasks.close();
+        self.close_now();
         self.tasks.wait().await;
     }
 

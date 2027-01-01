@@ -37,36 +37,6 @@ pub(super) struct RedirectContext {
     pub(super) bounds: CallBounds,
 }
 
-/// Closes a temporary redirected [`EngineLink`] on drop unless already closed
-/// asynchronously via [`Self::close`].
-pub(super) struct TempLinkGuard(Option<EngineLink>);
-
-impl TempLinkGuard {
-    pub(super) fn new(link: EngineLink) -> Self {
-        Self(Some(link))
-    }
-
-    pub(super) fn link(&self) -> &EngineLink {
-        self.0
-            .as_ref()
-            .expect("invariant: TempLinkGuard holds link until closed or dropped")
-    }
-
-    pub(super) async fn close(mut self) {
-        if let Some(link) = self.0.take() {
-            link.close().await;
-        }
-    }
-}
-
-impl Drop for TempLinkGuard {
-    fn drop(&mut self) {
-        if let Some(link) = self.0.take() {
-            link.close_now();
-        }
-    }
-}
-
 /// Closes a temporary dial [`TaskTracker`] if a redirect handshake future is
 /// dropped mid-dial before ownership transfers to a greeted [`EngineLink`].
 pub(super) struct TrackerCloseGuard(Option<TaskTracker>);

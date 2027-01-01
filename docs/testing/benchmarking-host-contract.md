@@ -228,7 +228,11 @@ request timeout applies to the client's request or hop. The controller also
 bounds the whole job, including redirects and processing. The same number
 of milliseconds does not make these intervals interchangeable.
 Foxhound applies the Matched budget to both the response head and the
-entire hop. Crawlee Python shares its navigation budget with the robots
+entire hop. Its HTTP controls stay unknown if preparation, process startup
+or connection setup fails before the crawl reaches the engine. A rejected
+seed after submission retains the settings for that job. A warm process
+cannot supply settings from an earlier job.
+Crawlee Python shares its navigation budget with the robots
 hook. Crawl4AI applies the full Matched request deadline without rounding
 or adding shorter connect and read limits. The originating job clock
 always limits the remaining time.
@@ -271,6 +275,22 @@ jobs, and the set of observed settings. A partial sum covers only those
 jobs. A client disclosure is not an independent site witness. A successful
 article check can coexist with incompatible client controls. This preserves
 the content verdict while excluding that attempt from comparative credit.
+
+### Isolated adapter tests
+
+The Node and Python adapter tests that launch processes use
+`goodfetch-test-env` to prepare a fresh home and a cleared child environment.
+From the workspace root, run `just _test-tools --tool test_env` and set
+`GOODFETCH_TEST_TOOLS` to the absolute path of `target/test-tools.json`.
+Use the frozen workspace and selected adapter installs. For browser tests,
+set `CHROME_BIN` to the canonical Chrome executable. Keep crash detection
+enabled during teardown.
+
+- Use Node 24 for the adapter checks. For example, run
+  `node --test goodfetch-bench/competitors/crawlee-js/adapter.test.mjs`.
+- In each of `goodfetch-bench/competitors/{crawl4ai,crawlee-py,scrapling,scrapy}`,
+  run `uv run --offline --no-sync python ../../scaffolds/python/http_adapter_checks.py`.
+  In the Scrapy directory, also run `uv run --offline --no-sync python adapter_checks.py`.
 
 ### Publishing benchmark and comparison runs
 

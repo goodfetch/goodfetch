@@ -417,7 +417,7 @@ pub(crate) mod shutdown {
 // A read-only profile containing a file prevents an ordinary Linux user
 // from removing the driver's scratch directory after the last page.
 #[cfg(target_os = "linux")]
-mod teardown {
+pub(crate) mod teardown {
     use std::fs;
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::Path;
@@ -460,17 +460,14 @@ mod teardown {
         .unwrap();
     }
 
-    type Reply = (Option<bool>, Option<u64>, Option<bool>);
-    const DELIVERED: Reply = (Some(true), Some(7), Some(false));
+    pub(crate) type Reply = (Option<bool>, Option<u64>, Option<bool>);
+    pub(crate) const DELIVERED: Reply = (Some(true), Some(7), Some(false));
     const DECLINED: Reply = (Some(false), Some(7), Some(true));
-    const UNANSWERED: Reply = (None, None, None);
 
     #[rstest]
     #[case::cold_reply(LifecycleKind::Cold, "none", &[DELIVERED])]
     #[case::cold_reported(LifecycleKind::Cold, "reported", &[DECLINED])]
     #[case::cold_reported_exit(LifecycleKind::Cold, "reported_exit", &[DECLINED])]
-    #[case::warm_timeout(LifecycleKind::Warm, "1", &[UNANSWERED])]
-    #[case::warm_second_timeout(LifecycleKind::Warm, "2", &[DELIVERED, UNANSWERED])]
     #[case::warm_quit(LifecycleKind::Warm, "none", &[DELIVERED, DELIVERED])]
     #[case::before_ready(LifecycleKind::Warm, "startup", &[])]
     fn failed_cleanup_retains_the_measured_job(
@@ -478,6 +475,10 @@ mod teardown {
         #[case] interrupt: &str,
         #[case] expected: &[Reply],
     ) {
+        check_failed_cleanup(life, interrupt, expected);
+    }
+
+    pub(crate) fn check_failed_cleanup(life: LifecycleKind, interrupt: &str, expected: &[Reply]) {
         if !crate::can_lock_trial_directory() {
             return;
         }

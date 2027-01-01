@@ -5,10 +5,21 @@ use std::io;
 use rstest::rstest;
 
 use super::{
-    AdapterError, PageCacheMode, RunTermination, TempDir, native_backend, python_controller,
-    run_cold_trial, scripted_competitor, start_warm, trial_spec,
+    AdapterError, LifecycleKind, PageCacheMode, RunTermination, TempDir, native_backend,
+    python_controller, run_cold_trial, scripted_competitor, start_warm, trial_spec,
 };
 use crate::common::shutdown::Inspection;
+use crate::validate_scaffolds::teardown::{DELIVERED, Reply, check_failed_cleanup};
+
+const UNANSWERED: Reply = (None, None, None);
+
+// Only these locked-profile cases wait for the real driver deadline.
+#[rstest]
+#[case::warm_timeout("1", &[UNANSWERED])]
+#[case::warm_second_timeout("2", &[DELIVERED, UNANSWERED])]
+fn failed_cleanup_retains_the_measured_job(#[case] interrupt: &str, #[case] expected: &[Reply]) {
+    check_failed_cleanup(LifecycleKind::Warm, interrupt, expected);
+}
 
 #[rstest]
 #[case::ignored_quit("ignore")]

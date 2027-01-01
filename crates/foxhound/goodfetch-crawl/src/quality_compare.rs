@@ -725,12 +725,43 @@ const fn has_any_threshold(thresholds: &QualityThresholds) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use goodfetch_engine::call_error::cancelled_by_client;
-    use goodfetch_protocol::connection::CALL_CANCELLED;
+    use goodfetch_engine::run_state::RunStateOptions;
+    use goodfetch_test_support::TestEnv;
+    use serde_json::json;
+
+    use crate::start::tests::{Reply, crawl, default_dependencies};
 
     #[test]
     fn cancellation_returns_typed_call_cancelled_error() {
-        let err = cancelled_by_client();
-        assert_eq!(err.code(), CALL_CANCELLED.name);
+        let env = TestEnv::new();
+        let reply = crawl(
+            || default_dependencies(&env, RunStateOptions::default()),
+            async |client| {
+                client
+                    .send(&json!({
+                        "jsonrpc": "2.0",
+                        "id": "compare",
+                        "method": "run.compare_quality",
+                        "params": { "run_id": "missing-run" },
+                    }))
+                    .await;
+                client
+                    .send(&json!({
+                        "jsonrpc": "2.0",
+                        "method": "$/cancel",
+                        "params": { "id": "compare" },
+                    }))
+                    .await;
+                client
+                    .wait_for_reply("compare", &mut |_| Reply::Silent)
+                    .await
+            },
+        );
+
+        let error = &reply["error"]["data"];
+        assert_eq!(error["code"], "call_cancelled", "{reply}");
+        assert_eq!(error["by"], "client", "{reply}");
+        assert!(error.get("closed").is_none(), "{reply}");
+        assert!(error.get("person").is_none(), "{reply}");
     }
 }

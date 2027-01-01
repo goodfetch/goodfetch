@@ -2,6 +2,7 @@
 //! strictly held-out PGO enforcement, `A1`-`A8` fixes, and validated first-party
 //! Foxhound and Collie competitive adapters (spec #4144, ticket #4174).
 
+mod foxhound_http;
 mod targets;
 #[cfg(unix)]
 mod warm_interruption;

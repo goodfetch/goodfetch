@@ -3,8 +3,15 @@
 use std::path::Path;
 
 use goodfetch_engine::home::Home;
+use goodfetch_engine::settings::{catalog_value, nested};
+use goodfetch_protocol::catalog::Setting;
 use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::formats::USER_CONFIGURATION;
+use goodfetch_protocol::foxhound::crawl::{CRAWL_HANDLER_CONCURRENCY, CRAWL_RETRY_MAX};
+use goodfetch_protocol::foxhound::settings::SITE_PREFERENCES_RESPECT_ROBOTS_TXT;
+use goodfetch_protocol::politeness::POLITENESS_SHARING;
+use goodfetch_protocol::response_cache::CACHE_MODE;
+use goodfetch_protocol::settings::TIMEOUT_NAVIGATION;
 use serde_json::{Value, json};
 
 use super::{
@@ -15,8 +22,9 @@ use crate::adapter::AdapterTrialSpec;
 use crate::competitor::GuaranteeAxis;
 use crate::schema::MicroError;
 use crate::types::{
-    BrowserCacheVerifyMode, RenderedIdentityEffectiveSettings, RenderedIdentityProfile,
-    SessionRotationSettings, ViewportSize,
+    BrowserCacheVerifyMode, DocumentCacheState, HttpClientSettings, HttpScope,
+    RenderedIdentityEffectiveSettings, RenderedIdentityProfile, SessionRotationSettings,
+    ViewportSize,
 };
 use crate::witness::rendered::{DEFAULT_RENDERED_VIEWPORT, build_rendered_identity_settings};
 
@@ -80,6 +88,40 @@ impl TrialSettings {
                 sandbox: identity.security_browser_sandbox,
                 cache_verify: identity.browser_cache_verify,
             })
+    }
+}
+
+/// Read the same overrides sent to `crawl.start`. Isolated homes and a clean
+/// environment leave the remaining controls at their catalog defaults. A job
+/// that failed before configuration cannot claim even those defaults.
+pub(super) fn http_settings(crawl: Option<&FoxhoundScenarioSettings>) -> HttpClientSettings {
+    let settings = crawl.and_then(|crawl| crawl.settings_json.as_object());
+    let value = |key: &Setting| match settings {
+        Some(settings) => nested(settings, key.name).unwrap_or_else(|| catalog_value(key)),
+        None => &Value::Null,
+    };
+    let count = |key: &Setting| u32::try_from(value(key).as_u64()?).ok();
+    let policy_scope = match (
+        value(&SITE_PREFERENCES_RESPECT_ROBOTS_TXT).as_bool(),
+        value(&POLITENESS_SHARING).as_str(),
+    ) {
+        (Some(false), _) => Some(HttpScope::Disabled),
+        (Some(true), Some("run")) => Some(HttpScope::Job),
+        (Some(true), Some("shared")) => Some(HttpScope::Shared),
+        _ => None,
+    };
+    HttpClientSettings {
+        worker_limit: count(&CRAWL_HANDLER_CONCURRENCY),
+        page_budget: None,
+        request_timeout_ms: value(&TIMEOUT_NAVIGATION).as_u64(),
+        retry_limit: count(&CRAWL_RETRY_MAX),
+        // ADR 0118 bounds resends per hop. The transport can also retry a
+        // cancelled checkout, so that bound cannot describe a whole dispatch.
+        transport_retry_limit: None,
+        // Foxhound opens one HTTP tier per Run, even on a reused engine.
+        client_scope: settings.map(|_| HttpScope::Job),
+        policy_scope,
+        document_cache: (value(&CACHE_MODE) == "off").then_some(DocumentCacheState::Bypassed),
     }
 }
 

@@ -69,12 +69,12 @@ use crate::competitor::{GuaranteeAxis, LifecycleKind};
 use crate::network::SharedFixtureDnsResolver;
 use crate::schema::MicroError;
 use crate::types::{
-    BrowserCacheVerifyMode, BrowserLifetimeScope, BrowserOpeningMetrics, LendingIsolationEvidence,
-    PageCacheMode, ProcessStartIdentity, RenderedIdentityEffectiveSettings,
-    RenderedIdentityProfile, RenderedLifetimeEvidence, RenderedPageEvidence, SandboxCondition,
-    SessionReuseScope,
+    BrowserCacheVerifyMode, BrowserLifetimeScope, BrowserOpeningMetrics, HttpClientEvidence,
+    LendingIsolationEvidence, PageCacheMode, ProcessStartIdentity,
+    RenderedIdentityEffectiveSettings, RenderedIdentityProfile, RenderedLifetimeEvidence,
+    RenderedPageEvidence, SandboxCondition, SessionReuseScope,
 };
-use crate::witness::raw_visit::RawOutcomesDrainState;
+use crate::witness::raw_visit::{RawOutcomesDrainState, is_raw_visit_scenario};
 use crate::witness::rendered::{DEFAULT_RENDERED_ACCOUNT, read_process_start_identity};
 use crate::witness::snapshot::{
     DATASET_PAGE_MAX_LIMIT, ExtractionFormat, SnapshotDrainState, SnapshotPayloadMode,
@@ -1167,9 +1167,44 @@ struct PreparedFoxhoundTrial {
     drain_mode: FoxhoundCrawlDrainMode,
 }
 
+// Keep disclosure on the job, outside the reusable engine and the transport
+// result. A failed RPC can still have applied the crawl's settings.
+struct FoxhoundTrial {
+    started: Instant,
+    http_client: Option<Box<HttpClientEvidence>>,
+}
+
+impl FoxhoundTrial {
+    fn start(spec: &AdapterTrialSpec) -> Self {
+        // Default handled jobs may escalate from HTTP. The auto workload is separate.
+        let native_http = is_raw_visit_scenario(&spec.scenario)
+            || matches!(spec.scenario.as_str(), "extraction" | "handled");
+        Self {
+            started: Instant::now(),
+            http_client: native_http.then(|| {
+                Box::new(HttpClientEvidence {
+                    // Counts describe outcomes. Usage can charge an unsent
+                    // request before the robots check or the final lease.
+                    page_attempts: None,
+                    budget_rejections: None,
+                    settings: trial_settings::http_settings(None),
+                })
+            }),
+        }
+    }
+
+    fn finish(self, result: Result<AdapterTrialOutput, FoxhoundTrialError>) -> AdapterTrialOutput {
+        let mut output =
+            trial_output_from_result(result, self.started.elapsed().as_secs_f64() * 1000.0);
+        output.http_client = self.http_client;
+        output
+    }
+}
+
 fn prepare_foxhound_trial(
     spec: &AdapterTrialSpec,
     chrome: &mut ChromeVersionCache,
+    trial: &mut FoxhoundTrial,
 ) -> Result<PreparedFoxhoundTrial, MicroError> {
     let pg_addr: SocketAddr = spec.proving_ground_addr.parse().map_err(|err| {
         MicroError::InvalidArgument(format!("invalid proving_ground_addr: {err}"))
@@ -1193,6 +1228,9 @@ fn prepare_foxhound_trial(
         (None, None)
     };
     let shipped_bin = spec_shipped_bin(spec, &label)?;
+    if let Some(client) = &mut trial.http_client {
+        client.settings = trial_settings::http_settings(Some(&settings.crawl));
+    }
     let drain_mode = if spec.scenario == "rendered" {
         FoxhoundCrawlDrainMode::RenderedMarker
     } else if settings.crawl.extraction_enabled
@@ -1236,16 +1274,13 @@ impl FoxhoundWarmRunner {
     ///
     /// A lost transport ends the session. A failed job still returns a trial output.
     pub fn run_trial(&mut self, spec: &AdapterTrialSpec) -> Result<AdapterTrialOutput, MicroError> {
-        let started = Instant::now();
-        let result = match self.execute_inner(spec, started) {
+        let mut trial = FoxhoundTrial::start(spec);
+        let result = match self.execute_inner(spec, &mut trial) {
             Ok(output) => Ok(output),
             Err(WarmTrialError::Job(error)) => Err(error),
             Err(WarmTrialError::Interrupted(source)) => return Err(source),
         };
-        Ok(trial_output_from_result(
-            result,
-            started.elapsed().as_secs_f64() * 1000.0,
-        ))
+        Ok(trial.finish(result))
     }
 
     fn run_warm_attached(
@@ -1387,12 +1422,13 @@ impl FoxhoundWarmRunner {
     fn execute_inner(
         &mut self,
         spec: &AdapterTrialSpec,
-        started: Instant,
+        trial: &mut FoxhoundTrial,
     ) -> Result<AdapterTrialOutput, WarmTrialError> {
+        let started = trial.started;
         if crate::antibot_w8::is_w8_scenario(&spec.scenario) {
             return self.run_warm_w8(spec, started);
         }
-        let prep = prepare_foxhound_trial(spec, &mut self.chrome)?;
+        let prep = prepare_foxhound_trial(spec, &mut self.chrome, trial)?;
         self.run_seq = self.run_seq.saturating_add(1);
         let run_id = format!("compare-layer3-warm-{}", self.run_seq);
         if spec.scenario == "handled" {
@@ -1606,9 +1642,9 @@ fn build_foxhound_lifetime_evidence(
 
 /// Executes one real `goodfetch-foxhound` crawl trial against the local Proving ground.
 fn execute_foxhound_trial(spec: &AdapterTrialSpec) -> AdapterTrialOutput {
-    let started = Instant::now();
-    let result = execute_foxhound_inner(spec, started);
-    trial_output_from_result(result, started.elapsed().as_secs_f64() * 1000.0)
+    let mut trial = FoxhoundTrial::start(spec);
+    let result = execute_foxhound_inner(spec, &mut trial);
+    trial.finish(result)
 }
 
 fn run_foxhound_cold_transport(
@@ -1670,15 +1706,16 @@ fn run_foxhound_cold_transport(
 
 fn execute_foxhound_inner(
     spec: &AdapterTrialSpec,
-    started: Instant,
+    trial: &mut FoxhoundTrial,
 ) -> Result<AdapterTrialOutput, FoxhoundTrialError> {
+    let started = trial.started;
     if crate::antibot_w8::is_w8_scenario(&spec.scenario) {
         let pg_addr: SocketAddr = spec.proving_ground_addr.parse().map_err(|err| {
             MicroError::InvalidArgument(format!("invalid proving_ground_addr: {err}"))
         })?;
         return w8_antibot::execute_foxhound_w8_cold(spec, pg_addr, started);
     }
-    let prep = prepare_foxhound_trial(spec, &mut ChromeVersionCache::default())?;
+    let prep = prepare_foxhound_trial(spec, &mut ChromeVersionCache::default(), trial)?;
     let home = TempDir::new().map_err(|source| MicroError::Io {
         context: "creating temp home for Foxhound competitive trial".to_owned(),
         source,

@@ -8,9 +8,10 @@
 // every committed Record through `#4775`'s fixed-snapshot `dataset.page`
 // (`through` pinned on page 1, `after` cursor advancing past 1,000 items),
 // closes the Attached engine cleanly before recording `close_completed_ms`,
-// and serializes the full `AdapterTrialOutput` JSON inside Node so Node,
+// and serializes the delivery result inside Node so Node,
 // serialization, the Attached engine, and any Chrome descendants are all
-// charged in the trial's process tree.
+// charged in the trial's process tree. The Rust adapter adds the HTTP
+// controls from the same settings it sends to Node.
 import { writeFileSync } from "node:fs";
 import { performance } from "node:perf_hooks";
 import process from "node:process";
@@ -31,6 +32,9 @@ import {
 const DATASET_PAGE_MAX_LIMIT = 1_000;
 const HANDLED_MODE_READ = "read";
 const HANDLED_MODE_GETTERS = "getters";
+// Match the other Foxhound trials. The working directory must not supply
+// another settings layer beneath the job's explicit crawl settings.
+const CONNECTION_OPTIONS = { project: null };
 
 interface HandledJobArgs {
   readonly url: string;
@@ -574,7 +578,7 @@ async function finishHandledTrial({
 
 async function runHandledCrawl(args: HandledArgs): Promise<HandledTrialOutput> {
   const startedMs = performance.now();
-  const foxhound = await Foxhound.connect();
+  const foxhound = await Foxhound.connect(CONNECTION_OPTIONS);
   let output: HandledTrialOutput;
   try {
     output = await runHandledCrawlOnConnection(foxhound, args, startedMs);
@@ -613,7 +617,7 @@ export async function runWarmHandledLoop(
 }
 
 async function runWarmHandledMain(): Promise<void> {
-  const foxhound = await Foxhound.connect();
+  const foxhound = await Foxhound.connect(CONNECTION_OPTIONS);
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
   try {
     await runWarmHandledLoop(foxhound, rl, (line) => {

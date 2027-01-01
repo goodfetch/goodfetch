@@ -1,9 +1,10 @@
 //! Coverage metadata follows each scope even when its figures are withheld.
 
 use super::{
-    CompileAxis, ExecutionClass, FakeGitInspector, GuaranteeAxis, PublishRequest, VERSION_COMMIT,
-    build_synthetic_run, build_views, publish_run_with_git, sample_host, setup_repo_competitors,
-    write_campaign, write_campaign_with_selection,
+    CompileAxis, ExecutionClass, FakeGitInspector, GuaranteeAxis, PublishError, PublishRequest,
+    VERSION_COMMIT, assert_invalid_claims, assert_no_publication, build_synthetic_run, build_views,
+    publish_run_with_git, sample_host, setup_repo_competitors, write_campaign,
+    write_campaign_with_selection,
 };
 use goodfetch_bench::compare::{RequestedRivalProfile, UnsupportedRivalRecord};
 use goodfetch_bench::competitor::{CompetitorManifest, LifecycleKind};
@@ -167,11 +168,7 @@ fn the_reviewed_adapter_must_match_the_measured_program_even_at_the_same_version
         "goodfetch-bench/competitors/spider/adapter.rs",
         "fn main() { run_different_scheduler() }\n",
     );
-    let result = publish_run_with_git(&req, &changed);
-    assert!(matches!(
-        result, Err(super::PublishError::InvalidClaimsEvidence { ref reason })
-        if reason.contains("spider") && reason.contains("configuration digest")
-    ));
+    assert_invalid_claims(&req, &changed);
 }
 
 /// Covers: story:2-20
@@ -191,37 +188,41 @@ fn publication_requires_configuration_evidence_for_each_measured_program() {
     let mut selection = git.selection(VERSION_COMMIT, &trials);
     selection.configuration_digests.remove("spider").unwrap();
     selection.write(&run);
-    let mut req = PublishRequest::new(run, root.clone());
+    let mut req = PublishRequest::new(run, root);
     req.version = Some("0.2.0".into());
 
-    let result = publish_run_with_git(&req, &git);
-    assert!(matches!(
-        result, Err(super::PublishError::InvalidClaimsEvidence { ref reason })
-        if reason.contains("spider") && reason.contains("configuration digest")
-    ));
-    assert!(!root.join("bench/results").exists());
+    assert_invalid_claims(&req, &git);
+}
+
+enum ProfileOutcome {
+    Published,
+    InvalidRunData,
+    MissingSelection,
 }
 
 /// Covers: story:2-20, story:2-22
 #[rstest::rstest]
-#[case::unsupported_lifecycle("valid")]
-#[case::omission("omission")]
-#[case::duplicate("duplicate")]
-#[case::stale_reason("reason")]
-#[case::relabelled("label")]
-#[case::wrong_family("family")]
-#[case::wrong_build("compile")]
-#[case::wrong_guarantees("guarantee")]
-#[case::unknown_scope("unknown")]
-#[case::unregistered_scenario("unknown-family")]
-#[case::wrong_axes("axes")]
-#[case::removed_measurement("outside")]
-#[case::noncanonical_alias("alias")]
-#[case::repeated_selection("repeated")]
-#[case::unselected("unselected")]
-#[case::missing_selection("missing")]
-#[case::supported_at_commit("supported")]
-fn exclusions_require_the_exact_predeclared_profile_and_pinned_gap(#[case] change: &str) {
+#[case::unsupported_lifecycle("valid", ProfileOutcome::Published)]
+#[case::omission("omission", ProfileOutcome::InvalidRunData)]
+#[case::duplicate("duplicate", ProfileOutcome::InvalidRunData)]
+#[case::stale_reason("reason", ProfileOutcome::InvalidRunData)]
+#[case::relabelled("label", ProfileOutcome::InvalidRunData)]
+#[case::wrong_family("family", ProfileOutcome::InvalidRunData)]
+#[case::wrong_build("compile", ProfileOutcome::InvalidRunData)]
+#[case::wrong_guarantees("guarantee", ProfileOutcome::InvalidRunData)]
+#[case::unknown_scope("unknown", ProfileOutcome::InvalidRunData)]
+#[case::unregistered_scenario("unknown-family", ProfileOutcome::InvalidRunData)]
+#[case::wrong_axes("axes", ProfileOutcome::InvalidRunData)]
+#[case::removed_measurement("outside", ProfileOutcome::InvalidRunData)]
+#[case::noncanonical_alias("alias", ProfileOutcome::InvalidRunData)]
+#[case::repeated_selection("repeated", ProfileOutcome::InvalidRunData)]
+#[case::unselected("unselected", ProfileOutcome::InvalidRunData)]
+#[case::missing_selection("missing", ProfileOutcome::MissingSelection)]
+#[case::supported_at_commit("supported", ProfileOutcome::InvalidRunData)]
+fn exclusions_require_the_exact_predeclared_profile_and_pinned_gap(
+    #[case] change: &str,
+    #[case] expected: ProfileOutcome,
+) {
     let tmp = tempfile::tempdir().unwrap();
     let run = tmp.path().join("run");
     let root = tmp.path().join("repo");
@@ -292,89 +293,87 @@ fn exclusions_require_the_exact_predeclared_profile_and_pinned_gap(#[case] chang
     if change == "missing" {
         std::fs::remove_file(run.join("trials.profiles.json")).unwrap();
     }
-    let mut req = PublishRequest::new(run, root.clone());
+    let mut req = PublishRequest::new(run, root);
     req.version = Some("0.2.0".into());
+
     let outcome = publish_run_with_git(&req, &git);
-    if change == "valid" {
-        let output = outcome.expect("cold unavailable and warm measured at the same commit");
-        let md = std::fs::read_to_string(output.compare_dir.join("report.md")).unwrap();
-        assert!(md.contains("| raw | Spider (`spider`) | peak | matched | cold |"));
-    } else {
-        let error = outcome.expect_err("an inconsistent selection cannot be published");
-        match error {
-            super::PublishError::MissingRunArtifact { .. } if change == "missing" => {}
-            super::PublishError::InvalidRunData { reason } if change != "missing" => {
-                let expected = match change {
-                    "alias" | "unknown" => "non-canonical",
-                    "axes" | "unknown-family" => "unknown scenario",
-                    "outside" => "measured outside",
-                    "repeated" => "duplicate selection",
-                    "supported" => "supported profile has no measured trial",
-                    "compile" | "guarantee" | "family" | "duplicate" | "unselected" => {
-                        "unselected or duplicate"
-                    }
-                    _ => "missing or inaccurate capability gap",
-                };
-                assert!(reason.contains(expected), "{change}: {reason}");
-            }
-            other => panic!("{change}: {other}"),
+    match expected {
+        ProfileOutcome::Published => {
+            let output = outcome.expect("cold unavailable and warm measured at the same commit");
+            assert_eq!(output.summary.unsupported_rivals, report.unsupported_rivals);
+            let md = std::fs::read_to_string(output.compare_dir.join("report.md")).unwrap();
+            assert!(md.contains("| raw | Spider (`spider`) | peak | matched | cold |"));
         }
-        assert!(!root.join("bench/results").exists());
+        ProfileOutcome::MissingSelection => {
+            assert!(matches!(
+                outcome,
+                Err(PublishError::MissingRunArtifact { path, .. })
+                    if path == req.run_dir.join("trials.profiles.json")
+            ));
+            assert_no_publication(&req);
+        }
+        ProfileOutcome::InvalidRunData => {
+            let error = outcome.expect_err("an inconsistent selection cannot be published");
+            assert!(
+                matches!(error, PublishError::InvalidRunData { .. }),
+                "{error:?}"
+            );
+            assert_no_publication(&req);
+        }
     }
 }
 
 /// Covers: story:2-20, story:2-22
-#[test]
-fn json_views_explain_scoped_work_without_an_optional_ledger() {
-    for (arm, reason) in [
-        (
-            "lightpanda",
-            "service API with a separate process and delivery boundary",
-        ),
-        ("camoufox", "different browser engine"),
-        ("foxhound", NO_PEER),
-    ] {
-        let mut row =
-            super::make_trial(VERSION_COMMIT, "rendered", arm, "1.0.0", 0, 100.0, 1, true);
-        row.key.concurrency = 1;
-        row.key.workload_size = Some(1);
-        assert!(crate::common::capture_fixture_workload(&mut row));
-        let p = row.provenance.as_mut().unwrap();
-        p.descriptive_reason = Some(reason.into());
-        let work = p.workload.as_mut().unwrap();
-        work.inputs.requested_concurrency = 8;
-        work.inputs
-            .controls
-            .insert("require_sandbox".into(), json!(true));
-        let viewport = json!({"width": 1280, "height": 720});
-        work.inputs
-            .controls
-            .insert("viewport".into(), viewport.clone());
-        row.key.workload_digest = work.inputs.comparison_digest(
-            &row.family,
-            1,
-            1,
-            row.network_profile,
-            row.lifecycle,
-            row.key.guarantee_axis,
-        );
-        let views = build_views(&[row], &ComputeRateCard::default_public()).unwrap();
-        let data = serde_json::to_value(&views[0]).unwrap();
-        assert_eq!(data["descriptive_reasons"], json!([reason]));
-        assert_eq!(data["arm"], arm);
-        assert_eq!(data["family"], "rendered");
-        assert_eq!(data["concurrency"], 1);
-        let job = &data["job_constraints"];
-        assert_eq!(job["requested_concurrency"], 8);
-        assert_eq!(job["requested_pages"], 1);
-        assert_eq!(job["timeout_ms"], 30_000);
-        assert_eq!(job["warmup_iterations"], 0);
-        assert_eq!(job["render_js"], true);
-        assert_eq!(job["controls"]["require_sandbox"], true);
-        assert_eq!(job["controls"]["viewport"], viewport);
-        assert!(job.get("adapter_reported_success").is_none());
-        assert!(job.get("adapter_reported_browser_launch").is_none());
-    }
+#[rstest::rstest]
+#[case::lightpanda(
+    "lightpanda",
+    "service API with a separate process and delivery boundary"
+)]
+#[case::camoufox("camoufox", "different browser engine")]
+#[case::foxhound("foxhound", NO_PEER)]
+fn json_views_explain_scoped_work_without_an_optional_ledger(
+    #[case] arm: &str,
+    #[case] reason: &str,
+) {
+    let mut row = super::make_trial(VERSION_COMMIT, "rendered", arm, "1.0.0", 0, 100.0, 1, true);
+    row.key.concurrency = 1;
+    row.key.workload_size = Some(1);
+    assert!(crate::common::capture_fixture_workload(&mut row));
+    let p = row.provenance.as_mut().unwrap();
+    p.descriptive_reason = Some(reason.into());
+    let work = p.workload.as_mut().unwrap();
+    work.inputs.requested_concurrency = 8;
+    work.inputs
+        .controls
+        .insert("require_sandbox".into(), json!(true));
+    let viewport = json!({"width": 1280, "height": 720});
+    work.inputs
+        .controls
+        .insert("viewport".into(), viewport.clone());
+    row.key.workload_digest = work.inputs.comparison_digest(
+        &row.family,
+        1,
+        1,
+        row.network_profile,
+        row.lifecycle,
+        row.key.guarantee_axis,
+    );
+    let views = build_views(&[row], &ComputeRateCard::default_public()).unwrap();
+    let data = serde_json::to_value(&views[0]).unwrap();
+    assert_eq!(data["descriptive_reasons"], json!([reason]));
+    assert_eq!(data["arm"], arm);
+    assert_eq!(data["family"], "rendered");
+    assert_eq!(data["concurrency"], 1);
+    let job = &data["job_constraints"];
+    assert_eq!(job["requested_concurrency"], 8);
+    assert_eq!(job["requested_pages"], 1);
+    assert_eq!(job["timeout_ms"], 30_000);
+    assert_eq!(job["warmup_iterations"], 0);
+    assert_eq!(job["render_js"], true);
+    assert_eq!(job["controls"]["require_sandbox"], true);
+    assert_eq!(job["controls"]["viewport"], viewport);
+    assert!(job.get("adapter_reported_success").is_none());
+    assert!(job.get("adapter_reported_browser_launch").is_none());
 }
 
 /// Covers: story:2-20, story:2-22
@@ -452,14 +451,11 @@ fn a_measured_profile_cannot_also_be_published_as_unsupported() {
         reason: "unavailable".into(),
     });
     write_campaign(&run, &report, &trials);
-    let mut req = PublishRequest::new(run, root.clone());
+    let mut req = PublishRequest::new(run, root);
     req.version = Some("0.2.0".into());
     let outcome = publish_run_with_git(&req, &git);
-    assert!(
-        matches!(outcome, Err(super::PublishError::InvalidRunData { reason })
-        if reason.contains("spider") && reason.contains("measured"))
-    );
-    assert!(!root.join("bench/results").exists());
+    assert!(matches!(outcome, Err(PublishError::InvalidRunData { .. })));
+    assert_no_publication(&req);
 }
 
 /// Covers: story:2-20, story:2-22

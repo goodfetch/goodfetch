@@ -60,10 +60,6 @@ from goodfetch_foxhound._attempt import (
 from goodfetch_foxhound._attempt import (
     handler_failed as handler_failed,
 )
-from goodfetch_foxhound._crawl_core import (
-    dispatch_add_seed_async,
-    dispatch_add_seed_sync,
-)
 from goodfetch_foxhound._crawl_reads import (
     CommittedRecordsReading,
     CrawlReadHost,
@@ -89,6 +85,7 @@ from goodfetch_foxhound.crawl import (
     Crawl,
     DatasetRecord,
     Label,
+    build_seed_for_crawl,
     check_startable,
     crawl_declaration,
     crawl_hooks,
@@ -347,9 +344,8 @@ class AsyncCrawlRun(AsyncRun):
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
-        return await dispatch_add_seed_async(
+        candidate = build_seed_for_crawl(
             self._crawl,
-            functools.partial(self._add_seed, attempt=None),
             seed_or_url,
             label,
             payload,
@@ -360,6 +356,7 @@ class AsyncCrawlRun(AsyncRun):
             forefront=forefront,
             key=key,
         )
+        return await self._add_seed(candidate, attempt=None)
 
     def add_seeds(
         self,
@@ -958,13 +955,8 @@ class CrawlRun(Run):
         """
         run = self._crawl_run
         internals = crawl_run_internals(run)
-        return dispatch_add_seed_sync(
+        candidate = build_seed_for_crawl(
             internals.crawl,
-            lambda candidate: call_sync(
-                self._loop,
-                "run.add_seed",
-                functools.partial(internals.add_seed, run, candidate, attempt=None),
-            ),
             seed_or_url,
             label,
             payload,
@@ -974,6 +966,11 @@ class CrawlRun(Run):
             priority=priority,
             forefront=forefront,
             key=key,
+        )
+        return call_sync(
+            self._loop,
+            "run.add_seed",
+            functools.partial(internals.add_seed, run, candidate, attempt=None),
         )
 
     def add_seeds(

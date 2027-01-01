@@ -1,4 +1,4 @@
-//! A failed inspection must retain and clean every member already identified.
+//! A failed inspection must retain its evidence and clean only eligible members.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -25,6 +25,7 @@ fn validate_service(env: &TestEnv) -> ValidateReport {
 }
 
 const CONTAINER: &str = "123456abcdef0000000000000000000000000000000000000000000000000000";
+const SAME_PREFIX: &str = "123456abcdef1111111111111111111111111111111111111111111111111111";
 const POD: &str = "1111111111110000000000000000000000000000000000000000000000000000";
 const NETWORK: &str = "dddddddddddd0000000000000000000000000000000000000000000000000000";
 
@@ -205,6 +206,87 @@ const NETWORK: &str = "dddddddddddd000000000000000000000000000000000000000000000
     1, &["list interrupted", "conflict", "skipped pod"],
     &["container inspect 123456abcdef", "rm -f --volumes -t 0 aaaaaaaaaaaa"]
 )]
+#[case::missing_parent_preserves_only_the_listed_pod(
+    ContainerRuntime::Podman,
+    json!({
+        "containers": {"stdout": "123456abcdef\n", "stderr": "list interrupted"},
+        "pods": ["111111111111", "222222222222"],
+        "pod=111111111111": [CONTAINER, "aaaaaaaaaaaa"],
+        "pod=222222222222": [SAME_PREFIX],
+        "container inspect 123456abcdef": [{
+            "Id": CONTAINER, "Config": {"Labels": {"goodfetch.bench.run": "other-run"}}
+        }],
+        (format!("rm -f --volumes -t 0 {SAME_PREFIX} aaaaaaaaaaaa")): "member removal failed",
+        "pod rm -f -t 0 222222222222": "pod removal failed"
+    }),
+    2, &["list interrupted", "conflict", "skipped pod 111111111111", "member removal failed", "pod removal failed"],
+    &[
+        "container inspect 123456abcdef",
+        "rm -f --volumes -t 0 123456abcdef1111111111111111111111111111111111111111111111111111 aaaaaaaaaaaa",
+        "pod rm -f -t 0 222222222222"
+    ]
+)]
+#[case::empty_parent_with_short_listed_member(
+    ContainerRuntime::Podman,
+    json!({
+        "containers": {"stdout": format!("{CONTAINER}\n"), "stderr": "list interrupted"},
+        "pods": [POD],
+        (format!("pod={POD}")): ["123456abcdef"],
+        (format!("container inspect {CONTAINER}")): [{
+            "Id": CONTAINER, "Pod": "", "Config": {"Labels": {"goodfetch.bench.run": "other-run"}}
+        }]
+    }),
+    1, &["list interrupted", "conflict", "skipped pod 111111111111"],
+    &["container inspect 123456abcdef0000000000000000000000000000000000000000000000000000"]
+)]
+#[case::invalid_parent_after_interrupted_membership(
+    ContainerRuntime::Podman,
+    json!({
+        "pods": ["111111111111", "222222222222"],
+        "pod=111111111111": {"stdout": "123456abcdef\n", "stderr": "members interrupted"},
+        "pod=222222222222": {"stdout": "123456abcdef", "stderr": "incomplete record"},
+        "container inspect 123456abcdef": [{
+            "Id": CONTAINER, "Pod": "invalid", "Config": {"Labels": {"goodfetch.bench.run": "other-run"}}
+        }]
+    }),
+    2, &["members interrupted", "incomplete record", "conflict", "skipped pod 111111111111"],
+    &["container inspect 123456abcdef", "pod rm -f -t 0 222222222222"]
+)]
+#[case::contradictory_parent_protects_both_implicated_pods(
+    ContainerRuntime::Podman,
+    json!({
+        "containers": {"stdout": "123456abcdef\n", "stderr": "list interrupted"},
+        "pods": ["111111111111", "222222222222", "333333333333"],
+        "pod=111111111111": [CONTAINER, "123456abcdef"],
+        "container inspect 123456abcdef": [{
+            "Id": CONTAINER, "Pod": "222222222222", "Config": {"Labels": {"goodfetch.bench.run": "other-run"}}
+        }]
+    }),
+    3, &["list interrupted", "conflict", "skipped pod 111111111111", "skipped pod 222222222222"],
+    &["container inspect 123456abcdef", "pod rm -f -t 0 333333333333"]
+)]
+#[case::full_candidate_does_not_confirm_a_different_short_candidate(
+    ContainerRuntime::Podman,
+    json!({
+        "containers": {"stdout": "123456abcdef\n", "stderr": "list interrupted"},
+        "pods": ["111111111111", "222222222222"],
+        "pod=111111111111": [CONTAINER],
+        "pod=222222222222": {"stdout": format!("{SAME_PREFIX}\n"), "stderr": "members interrupted"},
+        "container inspect 123456abcdef": [{
+            "Id": CONTAINER, "Config": {"Labels": {"goodfetch.bench.run": "other-run"}}
+        }],
+        (format!("container inspect {SAME_PREFIX}")): [{
+            "Id": SAME_PREFIX, "Config": {"Labels": {"goodfetch.bench.run": "this-run"}}
+        }]
+    }),
+    2, &["list interrupted", "members interrupted", "conflict", "skipped pod 111111111111"],
+    &[
+        "container inspect 123456abcdef",
+        "container inspect 123456abcdef1111111111111111111111111111111111111111111111111111",
+        "rm -f --volumes -t 0 123456abcdef1111111111111111111111111111111111111111111111111111",
+        "pod rm -f -t 0 222222222222"
+    ]
+)]
 fn guard_removes_only_confirmed_members(
     #[case] runtime: ContainerRuntime,
     #[case] responses: Value,
@@ -230,6 +312,14 @@ fn guard_removes_only_confirmed_members(
                 for diagnostic in diagnostics {
                     assert!(detail.contains(diagnostic), "{detail}");
                 }
+                assert_eq!(
+                    detail.matches("skipped pod ").count(),
+                    diagnostics
+                        .iter()
+                        .filter(|d| d.starts_with("skipped pod"))
+                        .count(),
+                    "{detail}"
+                );
                 assert!(!detail.contains("other-run") && !detail.contains("other-key"));
                 assert!(!detail.contains("other-value"));
             }

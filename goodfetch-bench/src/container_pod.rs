@@ -249,7 +249,8 @@ pub enum ContainerPodError {
     /// No supported container runtime (`podman` or `docker`) is installed.
     #[error("no container runtime (`podman` or `docker`) found on PATH")]
     RuntimeUnavailable,
-    /// Run-label inspection or cleanup failed. Every known member received a removal attempt.
+    /// Run-label inspection or cleanup failed. Cleanup attempts removal only
+    /// for verified, eligible resources.
     #[error("incomplete inspection with {survivors} known survivor(s): {detail}")]
     InspectionFailed {
         /// Lower bound observed before cleanup.
@@ -633,17 +634,17 @@ pub fn count_surviving_containers_by_label(
     discovery.count_containers()
 }
 
-/// Counts containers (and on Podman, pods) matching `label_key=label_value`,
-/// then force-removes every matched container (with `--volumes`) and pod/network
-/// so leaked benchmark containers never linger on the host.
+/// Counts survivors for `label_key=label_value` before cleanup. On Podman the
+/// count is the larger of the container and pod counts, including protected pods.
 ///
-/// Returns the pre-cleanup leaked count so callers still fail the trial or
-/// validation check whenever `leaked > 0`.
+/// Attempts to remove eligible containers (with `--volumes`) and pods or
+/// networks. A conflicting run label protects the container and every known
+/// pod implicated by membership listings or inspection.
 ///
 /// # Errors
 ///
-/// Returns [`ContainerPodError::InspectionFailed`] with the known count if
-/// any query or removal fails. Only verified members receive a removal attempt.
+/// Returns [`ContainerPodError::InspectionFailed`] with the pre-cleanup count
+/// on a conflict or a failed query or removal.
 pub fn count_and_cleanup_surviving_containers_by_label(
     runtime: ContainerRuntime,
     label_key: &str,
@@ -669,11 +670,9 @@ fn count_and_cleanup_surviving_containers_by_label_with_binary(
 /// RAII teardown guard for containers/pods stamped with
 /// `goodfetch.bench.run=<run_label>`.
 ///
-/// Guarantees that leaked containers, pods, and anonymous volumes are
-/// force-removed even when the enclosing validation or comparison scope exits
-/// early via `?`, timeout, or panic. Call [`Self::verify_and_cleanup`] on the
-/// normal path to both remove survivors and observe the leaked count so the
-/// caller still fails closed when `leaked > 0`.
+/// Attempts cleanup of verified, eligible resources even on early return,
+/// timeout, or panic. Call [`Self::verify_and_cleanup`] on the normal path
+/// to observe the pre-cleanup count and any failures.
 #[derive(Debug)]
 pub struct ContainerRunLabelGuard {
     runtime: Option<ContainerRuntime>,
@@ -698,13 +697,13 @@ impl ContainerRunLabelGuard {
         &self.run_label
     }
 
-    /// Counts surviving containers/pods for this run label, force-removes any
-    /// survivors (including anonymous volumes), and disarms the [`Drop`] hook
-    /// so teardown runs exactly once.
+    /// Counts survivors before attempting removal of eligible resources and
+    /// disarms the [`Drop`] hook so teardown runs exactly once.
     ///
     /// # Errors
     ///
-    /// Returns [`ContainerPodError`] if the runtime is missing or cannot be inspected.
+    /// Returns [`ContainerPodError`] if the runtime is missing, a run label
+    /// conflicts, or inspection or removal fails.
     pub fn verify_and_cleanup(mut self) -> Result<u32, ContainerPodError> {
         self.cleaned = true;
         let runtime = self.runtime.ok_or(ContainerPodError::RuntimeUnavailable)?;

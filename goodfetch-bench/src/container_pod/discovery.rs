@@ -1,6 +1,6 @@
 //! Discover run members even when a runtime fails part way through a listing.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::process::Command;
 
@@ -31,7 +31,7 @@ impl Kind {
     }
 }
 
-#[derive(Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
 struct MemberId(String);
 
 impl MemberId {
@@ -56,6 +56,7 @@ impl MemberId {
 }
 
 type Ids = BTreeSet<MemberId>;
+type Pods = BTreeMap<MemberId, Ids>;
 
 struct Reply {
     stdout: Vec<u8>,
@@ -74,6 +75,15 @@ struct Members {
 }
 
 impl Members {
+    // Both kinds of complete record can identify a parent to protect. Only
+    // successful listings authorize removal without an independent inspection.
+    fn include_pod(&mut self, listed: Self) -> Ids {
+        let ids = listed.known.union(&listed.candidates).cloned().collect();
+        self.known.extend(listed.known);
+        self.candidates.extend(listed.candidates);
+        ids
+    }
+
     fn unique(mut self) -> Ids {
         // Keep distinct full IDs, but never pass their abbreviated forms too.
         if self.known.iter().all(|id| id.0.len() == MemberId::FULL) {
@@ -138,22 +148,28 @@ impl<'a> Discovery<'a> {
             ContainerRuntime::Docker => Kind::Network,
         };
         self.discover(kind, &filter, &mut groups);
-        let mut groups = self.resolve(kind, groups, &Ids::new());
+        let groups = self.resolve(kind, groups, &Pods::new());
         let known = match self.runtime {
             ContainerRuntime::Podman => {
-                for pod in &groups {
-                    self.discover(Kind::Container, &format!("pod={}", pod.0), &mut containers);
+                let mut pods = Pods::new();
+                for pod in groups {
+                    let mut listed = Members::default();
+                    self.discover(Kind::Container, &format!("pod={}", pod.0), &mut listed);
+                    pods.insert(pod, containers.include_pod(listed));
                 }
-                let containers = self.resolve(Kind::Container, containers, &groups);
-                let known = containers.len().max(groups.len());
+                let containers = self.resolve(Kind::Container, containers, &pods);
+                let known = containers.len().max(pods.len());
                 // Force-removing a pod would also remove its foreign member.
-                groups.retain(|pod| !self.protected_pods.iter().any(|other| pod.overlaps(other)));
+                let eligible = pods
+                    .into_keys()
+                    .filter(|pod| !self.protected_pods.contains(pod))
+                    .collect();
                 self.remove(&["rm", "-f", "--volumes", "-t", "0"], &containers);
-                self.remove(&["pod", "rm", "-f", "-t", "0"], &groups);
+                self.remove(&["pod", "rm", "-f", "-t", "0"], &eligible);
                 known
             }
             ContainerRuntime::Docker => {
-                let containers = self.resolve(Kind::Container, containers, &Ids::new());
+                let containers = self.resolve(Kind::Container, containers, &Pods::new());
                 self.remove(&["rm", "-f", "--volumes"], &containers);
                 self.remove(&["network", "rm"], &groups);
                 containers.len()
@@ -248,26 +264,33 @@ impl<'a> Discovery<'a> {
         out.status
     }
 
-    fn resolve(&mut self, kind: Kind, mut members: Members, pods: &Ids) -> Ids {
-        // A successful pod query establishes membership but cannot rule out a
-        // conflicting run label. Inspect partial results even when lists overlap.
-        while let Some(candidate) = members.candidates.pop_last() {
+    fn resolve(&mut self, kind: Kind, mut members: Members, pods: &Pods) -> Ids {
+        // Inspect partial results even when a successful pod query lists the
+        // same member. A prefix sorts before every full ID it could denote.
+        // Only the exact ID returned by inspection can be deduplicated.
+        while let Some(candidate) = members.candidates.pop_first() {
             match self.confirm(kind, &candidate, pods) {
                 Ok(Verification::Owned(id)) => {
-                    members.candidates.remove(&id.short());
+                    members.candidates.remove(&id);
                     members.known.insert(id);
                 }
                 Ok(Verification::Conflict { id, pod }) => {
-                    members.candidates.remove(&id.short());
-                    members.known.retain(|member| !member.overlaps(&id));
+                    let short = id.short();
+                    members.candidates.remove(&id);
+                    members.known.remove(&short);
+                    members.known.remove(&id);
                     self.failures
                         .push(format!("container {} has a conflicting run label", id.0));
-                    if let Some(pod) = pod {
-                        self.failures.push(format!(
-                            "skipped pod {} to preserve its conflicting member",
-                            pod.0
-                        ));
-                        self.protected_pods.insert(pod);
+                    for (parent, listed) in pods {
+                        let implicated = listed.contains(&id)
+                            || listed.contains(&short)
+                            || pod.as_ref().is_some_and(|p| parent.overlaps(p));
+                        if implicated && self.protected_pods.insert(parent.clone()) {
+                            self.failures.push(format!(
+                                "skipped pod {} to preserve its conflicting member",
+                                parent.0
+                            ));
+                        }
                     }
                 }
                 Err(error) => self.failures.push(error.to_string()),
@@ -280,7 +303,7 @@ impl<'a> Discovery<'a> {
         &self,
         kind: Kind,
         candidate: &MemberId,
-        pods: &Ids,
+        pods: &Pods,
     ) -> Result<Verification, ContainerPodError> {
         // Generic inspect can resolve a name or an object of a different kind.
         let command = [kind.name(), "inspect", &candidate.0];
@@ -306,13 +329,10 @@ impl<'a> Discovery<'a> {
                 if let Some(label) = labels[self.label_key].as_str()
                     && label != self.label_value
                 {
-                    return Ok(Verification::Conflict {
-                        id,
-                        pod: pod.filter(|pod| pods.iter().any(|group| group.overlaps(pod))),
-                    });
+                    return Ok(Verification::Conflict { id, pod });
                 }
                 if labels.get(self.label_key).is_none()
-                    && pod.is_some_and(|pod| pods.contains(&pod))
+                    && pod.is_some_and(|pod| pods.contains_key(&pod))
                 {
                     return Ok(Verification::Owned(id));
                 }

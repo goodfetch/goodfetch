@@ -189,7 +189,7 @@ mod tests {
         let (clock, ()) = ColdClock::launch(
             Duration::MAX,
             INTERVAL,
-            |_| panic!("exit waiter failed"),
+            |&()| panic!("exit waiter failed"),
             || Ok(()),
         )
         .expect("launch");
@@ -207,7 +207,7 @@ mod tests {
         let (clock, ()) = ColdClock::launch(
             Duration::ZERO,
             INTERVAL,
-            move |_| {
+            move |&()| {
                 stopped.recv().map_err(io::Error::other)?;
                 Err(io::ErrorKind::PermissionDenied.into())
             },
@@ -215,7 +215,12 @@ mod tests {
         )
         .expect("launch");
         let error = clock
-            .observe(&mut (), (), |_, _, _| {}, |_| signal.send(()).unwrap())
+            .observe(
+                &mut (),
+                (),
+                |&mut (), _, _| {},
+                |&mut ()| signal.send(()).unwrap(),
+            )
             .expect_err("failed wait");
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
     }
@@ -226,7 +231,7 @@ mod tests {
         let (clock, ()) = ColdClock::launch(
             Duration::MAX,
             INTERVAL,
-            move |_| stopped.recv().map_err(io::Error::other),
+            move |&()| stopped.recv().map_err(io::Error::other),
             || Ok(()),
         )
         .expect("launch");
@@ -253,7 +258,7 @@ mod tests {
         let (clock, ()) = ColdClock::launch(
             Duration::ZERO,
             INTERVAL,
-            move |_| {
+            move |&()| {
                 rx.recv().map_err(io::Error::other)?;
                 done.send(()).map_err(io::Error::other)
             },
@@ -297,7 +302,9 @@ mod tests {
         #[case] exit: Duration,
         #[case] expected: Finish,
     ) {
-        let started = Instant::now() - Duration::from_secs(2);
+        let started = Instant::now()
+            .checked_sub(Duration::from_secs(2))
+            .expect("backdate the launch past the one-second timeout");
         let window = sampling::Window::new(started, Duration::from_secs(1), INTERVAL);
         let (tx, rx) = mpsc::sync_channel(1);
         let result = window.observe(&rx, |_, _| {
@@ -323,7 +330,7 @@ mod tests {
         let (clock, ()) = ColdClock::launch(
             Duration::MAX,
             INTERVAL,
-            |_| Err(io::ErrorKind::PermissionDenied.into()),
+            |&()| Err(io::ErrorKind::PermissionDenied.into()),
             || Ok(()),
         )
         .expect("launch");

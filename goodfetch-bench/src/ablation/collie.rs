@@ -895,9 +895,9 @@ mod tests {
         assert_eq!(found, cache_root);
     }
 
-    #[tokio::test]
-    async fn collie_finishes_only_after_browser_evidence_is_collected() {
-        let replies = [
+    #[test]
+    fn collie_finishes_only_after_browser_evidence_is_collected() {
+        let results = [
             json!({"protocol_version": PROTOCOL_VERSION.to_string(), "product": "collie", "product_version": "0.0.0", "engine_instance": "observer"}),
             json!({"run_id":"collie-ablation","started_as":"new","lifecycle":"running","needs":"collie"}),
             json!({"page_id":"page-1"}),
@@ -905,20 +905,18 @@ mod tests {
             json!({"value":{"url":"http://page-load.test:8080/plain","text":"loaded"}}),
             json!({"run_id":"collie-ablation","lifecycle":"finished"}),
         ];
-        let replies: String = replies
-            .iter()
-            .enumerate()
-            .map(|(index, result)| {
-                let reply = json!({"jsonrpc":"2.0", "id":index + 1, "result":result});
-                format!("{reply}\n")
-            })
-            .collect();
+        let mut replies = Vec::new();
+        for (index, result) in results.into_iter().enumerate() {
+            let reply = json!({"jsonrpc":"2.0", "id":index + 1, "result":result});
+            serde_json::to_writer(&mut replies, &reply).expect("encode reply");
+            replies.push(b'\n');
+        }
         let (writer, requests) = tokio::io::duplex(16 * 1024);
         let mut requests = BufReader::new(requests).lines();
         let (release, wait) = tokio::sync::oneshot::channel();
         let settings = CollieRow::Row0.run_settings_json("127.0.0.1");
         let drive = drive_collie_jsonrpc(
-            replies.as_bytes(),
+            replies.as_slice(),
             writer,
             "http://page-load.test:8080/plain",
             &settings,
@@ -929,27 +927,29 @@ mod tests {
                 delivery
             },
         );
-        tokio::pin!(drive);
+        goodfetch_test_support::runtime().block_on(async {
+            tokio::pin!(drive);
 
-        assert!(futures_util::poll!(&mut drive).is_pending());
-        for expected in [
-            "hello",
-            "run.start",
-            "run.new_page",
-            "page.goto",
-            "page.evaluate",
-        ] {
-            let request: Value =
+            assert!(futures_util::poll!(&mut drive).is_pending());
+            for expected in [
+                "hello",
+                "run.start",
+                "run.new_page",
+                "page.goto",
+                "page.evaluate",
+            ] {
+                let request: Value =
+                    serde_json::from_str(&requests.next_line().await.unwrap().unwrap()).unwrap();
+                assert_eq!(request["method"], expected);
+            }
+            assert!(futures_util::FutureExt::now_or_never(requests.next_line()).is_none());
+            release.send(()).unwrap();
+            assert_eq!(drive.await.unwrap().text, "loaded");
+            let finish: Value =
                 serde_json::from_str(&requests.next_line().await.unwrap().unwrap()).unwrap();
-            assert_eq!(request["method"], expected);
-        }
-        assert!(futures_util::FutureExt::now_or_never(requests.next_line()).is_none());
-        release.send(()).unwrap();
-        assert_eq!(drive.await.unwrap().text, "loaded");
-        let finish: Value =
-            serde_json::from_str(&requests.next_line().await.unwrap().unwrap()).unwrap();
-        assert_eq!(finish["method"], "run.finish");
-        assert_eq!(requests.next_line().await.unwrap(), None);
+            assert_eq!(finish["method"], "run.finish");
+            assert_eq!(requests.next_line().await.unwrap(), None);
+        });
     }
 
     #[test]

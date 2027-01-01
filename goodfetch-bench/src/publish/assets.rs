@@ -403,15 +403,84 @@ fn sorted_files_in_dir(dir: &Path) -> Result<Vec<PathBuf>, PublishError> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-
     use super::*;
+
+    fn assert_staged_assets(manifest: ReleaseAssetManifest, output: &Path, expected: &[&str]) {
+        let mut listed: Vec<_> = manifest
+            .assets
+            .into_iter()
+            .map(|asset| asset.name)
+            .collect();
+        let mut staged: Vec<_> = std::fs::read_dir(output)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        listed.sort_unstable();
+        staged.sort_unstable();
+        assert_eq!(listed, expected);
+        assert_eq!(staged, expected);
+    }
 
     /// Covers: story:2-24, story:2-64
     #[rstest::rstest]
-    #[case::local_cleared("firecrawl-local", "firecrawl")]
-    #[case::hosted_cleared("firecrawl", "firecrawl-local")]
-    fn release_assets_follow_only_the_disclosed_arm(#[case] public: &str, #[case] held: &str) {
+    #[case::local_cleared(
+        "firecrawl-local",
+        "firecrawl",
+        &[
+            "callgrind-firecrawl-local-raw.out",
+            "trace-redacted-firecrawl-local-raw.out",
+            "trials-raw.ndjson",
+        ],
+        &[
+            "callgrind-combined.log",
+            "callgrind-firecrawl-local+firecrawl.out",
+            "callgrind-firecrawl-local-raw.out",
+            "callgrind-firecrawl-local.firecrawl",
+            "callgrind-firecrawl-local.json",
+            "callgrind-firecrawl.out",
+            "callgrind-trace.firecrawl.log",
+            "trace-redacted-combined.log",
+            "trace-redacted-firecrawl-local+firecrawl.out",
+            "trace-redacted-firecrawl-local-raw.out",
+            "trace-redacted-firecrawl-local.firecrawl",
+            "trace-redacted-firecrawl-local.json",
+            "trace-redacted-firecrawl.out",
+            "trace-redacted-trace.firecrawl.log",
+            "trials-raw.ndjson",
+        ],
+    )]
+    #[case::hosted_cleared(
+        "firecrawl",
+        "firecrawl-local",
+        &[
+            "callgrind-firecrawl-raw.out",
+            "trace-redacted-firecrawl-raw.out",
+            "trials-raw.ndjson",
+        ],
+        &[
+            "callgrind-combined.log",
+            "callgrind-firecrawl+firecrawl-local.out",
+            "callgrind-firecrawl-local.out",
+            "callgrind-firecrawl-raw.out",
+            "callgrind-firecrawl.firecrawl-local",
+            "callgrind-firecrawl.json",
+            "callgrind-trace.firecrawl-local.log",
+            "trace-redacted-combined.log",
+            "trace-redacted-firecrawl+firecrawl-local.out",
+            "trace-redacted-firecrawl-local.out",
+            "trace-redacted-firecrawl-raw.out",
+            "trace-redacted-firecrawl.firecrawl-local",
+            "trace-redacted-firecrawl.json",
+            "trace-redacted-trace.firecrawl-local.log",
+            "trials-raw.ndjson",
+        ],
+    )]
+    fn release_assets_follow_only_the_disclosed_arm(
+        #[case] public: &str,
+        #[case] held: &str,
+        #[case] under_review: &[&str],
+        #[case] after_review: &[&str],
+    ) {
         let run = tempfile::tempdir().unwrap();
         let output = tempfile::tempdir().unwrap();
         let date = IsoDate::parse("2026-12-01").unwrap();
@@ -424,15 +493,11 @@ mod tests {
                 },
             ),
         ]);
-        let mut expected = BTreeSet::from(["trials-raw.ndjson".to_owned()]);
-        let mut after_review = expected.clone();
-        for (dir, prefix) in [("traces", "trace-redacted-"), ("callgrind", "callgrind-")] {
+        for dir in ["traces", "callgrind"] {
             let source = run.path().join(dir);
             std::fs::create_dir(&source).unwrap();
-            let public_file = format!("{public}-raw.out");
-            expected.insert(format!("{prefix}{public_file}"));
             for (file, contents) in [
-                (public_file, format!("arm={public}\n")),
+                (format!("{public}-raw.out"), format!("arm={public}\n")),
                 (format!("{held}.out"), "held".to_owned()),
                 (format!("trace.{held}.log"), "held".to_owned()),
                 (format!("{public}+{held}.out"), "mixed".to_owned()),
@@ -443,27 +508,25 @@ mod tests {
                 ),
                 ("combined.log".to_owned(), "unattributed".to_owned()),
             ] {
-                std::fs::write(source.join(&file), contents).unwrap();
-                after_review.insert(format!("{prefix}{file}"));
+                std::fs::write(source.join(file), contents).unwrap();
             }
         }
 
-        for (day, names) in [(date, expected), (date.add_days(1), after_review)] {
-            let manifest = stage_release_assets(run.path(), output.path(), &[], &holds, "v1", day)
-                .expect("stage eligible raw assets");
-            let listed: BTreeSet<_> = manifest
-                .assets
-                .into_iter()
-                .map(|asset| asset.name)
-                .collect();
-            let staged: BTreeSet<_> = std::fs::read_dir(output.path())
-                .unwrap()
-                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-                .collect();
-            assert_eq!(listed, names);
-            assert_eq!(staged, names);
-            holds.insert(held.to_owned(), HoldStatus::Published);
-        }
+        let partial = stage_release_assets(run.path(), output.path(), &[], &holds, "v1", date)
+            .expect("stage eligible raw assets");
+        assert_staged_assets(partial, output.path(), under_review);
+
+        holds.insert(held.to_owned(), HoldStatus::Published);
+        let full = stage_release_assets(
+            run.path(),
+            output.path(),
+            &[],
+            &holds,
+            "v1",
+            date.add_days(1),
+        )
+        .expect("stage all assets after review");
+        assert_staged_assets(full, output.path(), after_review);
     }
 
     /// Covers: story:2-24

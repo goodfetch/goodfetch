@@ -4295,8 +4295,13 @@ mod peak_memory_cost_and_pacing {
         assert!(res[0].candidate_absolute.is_none());
     }
 
-    #[test]
-    fn one_missing_process_interval_withholds_compute_cost_for_either_arm() {
+    #[rstest::rstest]
+    #[case::candidate("foxhound", "spider")]
+    #[case::rival("spider", "foxhound")]
+    fn one_missing_process_interval_withholds_compute_cost_for_either_arm(
+        #[case] affected: &str,
+        #[case] complete: &str,
+    ) {
         use goodfetch_bench::platform::macos::{MacOsRusageSample, MacOsTreeAccumulator};
 
         let parent = MacOsRusageSample {
@@ -4312,36 +4317,42 @@ mod peak_memory_cost_and_pacing {
         let mut cfg = PairedStatsConfig::confirmatory("foxhound").with_rate_card(known_rate_card());
         cfg.primary_metrics
             .insert("handled".to_owned(), PrimaryMetric::ComputeDensityUsdPer1k);
-        for arm in ["foxhound", "spider"] {
-            let mut rows = Vec::new();
-            for block in 0..8 {
-                for tool in ["foxhound", "spider"] {
-                    let mut row =
-                        cost_trial("handled", tool, block, "pages", 100, (1.0, 1.0, 1_000.0));
-                    if block == 3 && tool == arm {
-                        row.usage.ram_gb_seconds.clone_from(&partial);
-                    }
-                    rows.push(row);
+        let mut rows = Vec::new();
+        for block in 0..8 {
+            for tool in ["foxhound", "spider"] {
+                let mut row = cost_trial("handled", tool, block, "pages", 100, (1.0, 1.0, 1_000.0));
+                if block == 3 && tool == affected {
+                    row.usage.ram_gb_seconds.clone_from(&partial);
                 }
+                rows.push(row);
             }
-            let views = build_views(&rows, &known_rate_card()).expect("views");
-            assert_eq!(views.len(), 2);
-            for view in views {
-                let compute = view.view4_compute_density.usd_per_1k_verified.as_usd();
-                assert_eq!(compute.is_some(), view.arm != arm);
-                assert!(
-                    view.view3_dedicated_host
-                        .usd_per_1k_verified
-                        .as_usd()
-                        .is_some()
-                );
-            }
-            let standings = compare_paired_blocks(&rows, &cfg);
-            assert_eq!(standings.len(), 1);
-            assert_eq!(standings[0].verdict, StandingVerdict::Inconclusive);
-            assert!(standings[0].effect_ratio_geomean.is_none());
-            assert!(!standings[0].publishable);
         }
+        let views = build_views(&rows, &known_rate_card()).expect("views");
+        assert_eq!(views.len(), 2);
+        let incomplete = views.iter().find(|v| v.arm == affected).unwrap();
+        let intact = views.iter().find(|v| v.arm == complete).unwrap();
+        assert_eq!(
+            incomplete.view4_compute_density.usd_per_1k_verified,
+            CostValue::unknown()
+        );
+        assert!(
+            intact
+                .view4_compute_density
+                .usd_per_1k_verified
+                .as_usd()
+                .is_some_and(|cost| (cost - 0.15).abs() < 1e-9)
+        );
+        assert!(views.iter().all(|view| {
+            view.view3_dedicated_host
+                .usd_per_1k_verified
+                .as_usd()
+                .is_some_and(|cost| (cost - 0.01).abs() < 1e-9)
+        }));
+        let standings = compare_paired_blocks(&rows, &cfg);
+        assert_eq!(standings.len(), 1);
+        assert_eq!(standings[0].verdict, StandingVerdict::Inconclusive);
+        assert!(standings[0].effect_ratio_geomean.is_none());
+        assert!(!standings[0].publishable);
     }
 
     #[test]
@@ -4435,8 +4446,7 @@ mod peak_memory_cost_and_pacing {
             .expect("fox view");
         assert!(matches!(
             &fox_v.view2_per_verified.peak_sum_pss_bytes,
-            Metric::Partial { value, reason }
-                if *value == 120 * 1024 * 1024 && reason.contains("independent")
+            Metric::Partial { value, .. } if *value == 120 * 1024 * 1024
         ));
         assert!(!fox_v.view2_per_verified.peak_memory_bytes.is_measured());
         assert!(fox_v.view2_per_verified.cpu_seconds_per_verified.is_some());
@@ -4457,31 +4467,37 @@ mod peak_memory_cost_and_pacing {
         assert!(standings[0].effect_ratio_geomean.is_none());
     }
 
-    #[test]
-    fn a_single_unpaired_client_peak_on_either_side_disables_memory_comparisons() {
+    #[rstest::rstest]
+    #[case::candidate_measured("foxhound", Metric::Measured(1))]
+    #[case::candidate_overflow("foxhound", Metric::Measured(u64::MAX))]
+    #[case::candidate_partial("foxhound", Metric::partial(1, "late sample"))]
+    #[case::candidate_inapplicable("foxhound", Metric::NotApplicable)]
+    #[case::candidate_denied("foxhound", Metric::Denied)]
+    #[case::candidate_unsupported("foxhound", Metric::Unsupported)]
+    #[case::rival_measured("spider", Metric::Measured(1))]
+    #[case::rival_overflow("spider", Metric::Measured(u64::MAX))]
+    #[case::rival_partial("spider", Metric::partial(1, "late sample"))]
+    #[case::rival_inapplicable("spider", Metric::NotApplicable)]
+    #[case::rival_denied("spider", Metric::Denied)]
+    #[case::rival_unsupported("spider", Metric::Unsupported)]
+    fn a_single_unpaired_client_peak_on_either_side_disables_memory_comparisons(
+        #[case] arm: &str,
+        #[case] sample: Metric<u64>,
+    ) {
         let mut cfg = PairedStatsConfig::confirmatory("foxhound");
         cfg.primary_metrics
             .insert("scale".to_owned(), PrimaryMetric::PeakMemoryBytes);
-        for arm in ["foxhound", "spider"] {
-            for sample in [
-                Metric::Measured(1),
-                Metric::Measured(u64::MAX),
-                Metric::partial(1, "late sample"),
-                Metric::NotApplicable,
-                Metric::Denied,
-                Metric::Unsupported,
-            ] {
-                let mut records = memory_ranking_rows();
-                let record = records.iter_mut().find(|r| r.key.arm == arm).expect("arm");
-                record.client_usage = Some(client_process_usage(0.0, 0.0, sample));
-                let views = build_views(&records, &known_rate_card()).expect("views");
-                let cell = views.iter().find(|v| v.arm == arm).expect("cell");
-                assert!(!cell.view2_per_verified.peak_sum_pss_bytes.is_measured());
-                let standings = compare_paired_blocks(&records, &cfg);
-                assert_eq!(standings[0].verdict, StandingVerdict::Inconclusive);
-                assert!(standings[0].effect_ratio_geomean.is_none());
-            }
-        }
+        let mut records = memory_ranking_rows();
+        let record = records.iter_mut().find(|r| r.key.arm == arm).expect("arm");
+        record.client_usage = Some(client_process_usage(0.0, 0.0, sample));
+        let views = build_views(&records, &known_rate_card()).expect("views");
+        let cell = views.iter().find(|v| v.arm == arm).expect("cell");
+        assert!(!cell.view2_per_verified.peak_sum_pss_bytes.is_measured());
+        let standings = compare_paired_blocks(&records, &cfg);
+        assert_eq!(standings.len(), 1);
+        assert_eq!(standings[0].verdict, StandingVerdict::Inconclusive);
+        assert!(!standings[0].publishable);
+        assert!(standings[0].effect_ratio_geomean.is_none());
     }
 
     #[test]

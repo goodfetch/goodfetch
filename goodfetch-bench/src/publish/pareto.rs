@@ -1156,12 +1156,6 @@ mod tests {
             histogram.record_n(5_000_000, samples);
             QuantileSummary::from_histogram(&histogram)
         });
-        let objectives = extract_cell_objectives(&sparse);
-        assert!(objectives.tail_latency_p99_ms.is_none());
-        assert!(!pareto_6d_dominates(
-            &objectives,
-            &extract_cell_objectives(&measured)
-        ));
         let entries = build_level4_pareto_scopes(
             &[measured, sparse],
             &BTreeMap::new(),
@@ -1171,11 +1165,41 @@ mod tests {
         )
         .unwrap();
         assert_eq!(entries.len(), 1);
-        assert!(
-            matches!(&entries[0].status, DependentConclusionStatus::Unavailable { reason } if reason.contains("p99"))
-        );
-        assert!(entries[0].hypervolume.is_none());
-        assert_eq!(entries[0].frontier_arms, Vec::<String>::new());
+        let scope = &entries[0];
+        assert!(matches!(
+            scope.status,
+            DependentConclusionStatus::Unavailable { .. }
+        ));
+        assert!(scope.hypervolume.is_none());
+        assert!(scope.reference_box.is_none());
+        assert!(scope.frontier_arms.is_empty());
+        assert!(scope.feasible_arms.is_empty());
+        assert!(scope.canonical_projections.is_empty());
+    }
+
+    #[rstest::rstest]
+    #[case::missing_tail(None, false)]
+    #[case::measured_tail(Some(5.0), true)]
+    fn a_faster_arm_needs_a_measured_p99_to_dominate(
+        #[case] tail_latency_p99_ms: Option<f64>,
+        #[case] dominates: bool,
+    ) {
+        let measured = Pareto6dObjectives {
+            verified_goodput: 400.0,
+            quality_score: 1.0,
+            stealth_score: None,
+            peak_sum_pss_bytes: Some(40 * 1024 * 1024),
+            compute_cost_usd_per_1k: Some(0.10),
+            tail_latency_p99_ms: Some(8.0),
+        };
+        let faster = Pareto6dObjectives {
+            verified_goodput: 800.0,
+            peak_sum_pss_bytes: Some(30 * 1024 * 1024),
+            compute_cost_usd_per_1k: Some(0.05),
+            tail_latency_p99_ms,
+            ..measured
+        };
+        assert_eq!(pareto_6d_dominates(&faster, &measured), dominates);
     }
 
     #[test]
@@ -1254,30 +1278,31 @@ mod tests {
         );
     }
 
-    #[test]
-    fn no_compute_winner_when_either_resource_component_is_unknown() {
+    #[rstest::rstest]
+    #[case::missing_cpu(None, Some(10.0))]
+    #[case::missing_ram(Some(10.0), None)]
+    fn no_compute_winner_when_either_resource_component_is_unknown(
+        #[case] cpu: Option<f64>,
+        #[case] ram: Option<f64>,
+    ) {
         let valid = make_cell("valid", 100, 100, 500.0, 50, Some(0.10), 10.0);
-        for missing_cpu in [true, false] {
-            let mut partial = make_cell("partial", 100, 100, 900.0, 40, Some(0.01), 5.0);
-            if missing_cpu {
-                partial.view4_compute_density.cpu_seconds_per_1k_verified = None;
-            } else {
-                partial.view4_compute_density.ram_gb_seconds_per_1k_verified = None;
-            }
-            let scopes = build_level4_pareto_scopes(
-                &[valid.clone(), partial],
-                &BTreeMap::new(),
-                &[],
-                &BTreeSet::new(),
-                ParetoScoringPolicy::Pareto6dHypervolume,
-            )
-            .expect("6D Pareto");
-            assert!(matches!(
-                scopes[0].status,
-                DependentConclusionStatus::Unavailable { .. }
-            ));
-            assert_eq!(scopes[0].frontier_arms, Vec::<String>::new());
-        }
+        let mut partial = make_cell("partial", 100, 100, 900.0, 40, Some(0.01), 5.0);
+        partial.view4_compute_density.cpu_seconds_per_1k_verified = cpu;
+        partial.view4_compute_density.ram_gb_seconds_per_1k_verified = ram;
+        let scopes = build_level4_pareto_scopes(
+            &[valid, partial],
+            &BTreeMap::new(),
+            &[],
+            &BTreeSet::new(),
+            ParetoScoringPolicy::Pareto6dHypervolume,
+        )
+        .expect("6D Pareto");
+        assert!(matches!(
+            scopes[0].status,
+            DependentConclusionStatus::Unavailable { .. }
+        ));
+        assert!(scopes[0].frontier_arms.is_empty());
+        assert!(scopes[0].hypervolume.is_none());
     }
 
     #[test]

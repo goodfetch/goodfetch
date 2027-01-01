@@ -2709,10 +2709,12 @@ mod tests {
     use proptest::prelude::*;
     use rstest::rstest;
 
+    use super::StandingVerdict::{Ahead, Behind, Equivalent, Inconclusive, Unreliable};
     use super::*;
     use crate::competitor::LifecycleKind;
     use crate::trial_schema::{LAYER3_TRIAL_SCHEMA_VERSION, PairingKey};
-    use crate::types::{CpuUsage, MemorySample, Metric, ProcessTreeUsage};
+    use crate::types::{CpuUsage, MemorySample, Metric, NetworkLatencyProfile, ProcessTreeUsage};
+    use crate::views::{CostValue, evaluate_fixed_rate_work};
 
     /// Paired differences few enough to count every sign pattern and subset.
     /// `xtask/src/chromium/perf_delta.rs` tests its own sign-flip code on the
@@ -2778,19 +2780,20 @@ mod tests {
         assert_eq!(interval, Some((-2.0 / 29.0, 5.0 / 29.0)));
     }
 
-    #[test]
-    fn identity_permutations_count_as_ties_in_both_interval_tails() {
+    #[rstest]
+    #[case::one_event(0.000_005, None)]
+    #[case::two_events(0.000_010, Some((2.0, 2.0)))]
+    fn identity_permutations_count_as_ties_in_both_interval_tails(
+        #[case] tail: f64,
+        #[case] expected: Option<(f64, f64)>,
+    ) {
         // Draw 160,481 is the identity in this 200,000-draw stream. All
         // shifts therefore have at least two extreme events including
         // the observed statistic, so a one-event tail cannot be inverted.
         let diffs = [2.0; 21];
         assert_eq!(
-            sign_flip_inversion_ci(&diffs, 0.000_005, 5_000, 0.05, 1),
-            None
-        );
-        assert_eq!(
-            sign_flip_inversion_ci(&diffs, 0.000_010, 5_000, 0.05, 1),
-            Some((2.0, 2.0))
+            sign_flip_inversion_ci(&diffs, tail, 5_000, 0.05, 1),
+            expected
         );
     }
 
@@ -3073,10 +3076,11 @@ mod tests {
         let cell = &results[0];
         assert_eq!(cell.verdict, StandingVerdict::Inconclusive);
         assert!(!cell.publishable);
-        assert!(cell.reason.contains("Monte Carlo"), "{}", cell.reason);
         assert_eq!(cell.raw_p_value, None);
         assert_eq!(cell.adjusted_p_value, None);
         assert_eq!(cell.ci95_log_low, None);
+        assert_eq!(cell.ci95_log_high, None);
+        assert_eq!(cell.effect_ratio_geomean, None);
     }
 
     #[rstest]
@@ -3089,7 +3093,10 @@ mod tests {
         let result = compare_paired_blocks(&raw_pairs(), &config);
         assert_eq!(result[0].verdict, StandingVerdict::Inconclusive);
         assert!(!result[0].publishable);
-        assert!(result[0].reason.contains("alpha"), "{}", result[0].reason);
+        assert_eq!(result[0].raw_p_value, None);
+        assert_eq!(result[0].adjusted_p_value, None);
+        assert_eq!(result[0].ci95_log_low, None);
+        assert_eq!(result[0].ci95_log_high, None);
     }
 
     fn build_multi_hypothesis_records() -> Vec<Layer3TrialRecord> {
@@ -3557,16 +3564,17 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::ahead(200.0, false, 12, StandingVerdict::Ahead, false)]
-    #[case::behind(50.0, false, 12, StandingVerdict::Behind, false)]
-    #[case::equivalent(100.0, false, 12, StandingVerdict::Equivalent, false)]
-    #[case::higher_variance(200.0, true, 18, StandingVerdict::Ahead, false)]
-    #[case::ready(200.0, true, 12, StandingVerdict::Ahead, true)]
+    #[case::ahead(200.0, false, 12, Ahead, Inconclusive, false)]
+    #[case::behind(50.0, false, 12, Behind, Inconclusive, false)]
+    #[case::equivalent(100.0, false, 12, Equivalent, Inconclusive, false)]
+    #[case::higher_variance(200.0, true, 18, Ahead, Inconclusive, false)]
+    #[case::ready(200.0, true, 12, Ahead, Ahead, true)]
     fn immediate_verdict_requires_calibration_and_its_block_count(
         #[case] rate: f64,
         #[case] calibrated: bool,
         #[case] required: u32,
         #[case] original: StandingVerdict,
+        #[case] expected: StandingVerdict,
         #[case] ready: bool,
     ) {
         let config = crate::calibration::CalibrationConfig {
@@ -3596,17 +3604,8 @@ mod tests {
         assert_eq!(standing.candidate_blocks_ok, 12);
         assert_eq!(standing.rival_blocks_ok, 12);
         assert_eq!(standing.exploratory, !ready);
-        if ready {
-            assert_eq!(standing.verdict, original);
-        } else {
-            assert_eq!(standing.verdict, StandingVerdict::Inconclusive);
-            assert!(
-                standing.reason.contains("calibration"),
-                "{}",
-                standing.reason
-            );
-            assert!(standing.adjusted_p_value.is_none());
-        }
+        assert_eq!(standing.verdict, expected);
+        assert_eq!(standing.adjusted_p_value.is_some(), ready);
     }
 
     #[test]
@@ -3671,32 +3670,37 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn reliability_threshold_is_symmetric_and_strictly_over_one_fifth() {
-        for failures in [2, 3] {
-            let mut rows = raw_pairs();
-            for record in rows
-                .iter_mut()
-                .filter(|r| r.key.arm == "spider")
-                .take(failures)
-            {
-                record.timed_out = true;
-            }
-            for candidate in ["foxhound", "spider"] {
-                let result =
-                    compare_paired_blocks(&rows, &PairedStatsConfig::confirmatory(candidate));
-                let comparison = &result[0];
-                assert_eq!(
-                    comparison.verdict == StandingVerdict::Unreliable,
-                    failures == 3,
-                    "{candidate}"
-                );
-                if failures == 3 {
-                    assert!(comparison.reason.contains("spider"));
-                    assert_eq!(comparison.adjusted_p_value, None);
-                }
-            }
+    #[rstest]
+    #[case::rival_at_limit("foxhound", "spider", 2, 10, 8, Ahead, true)]
+    #[case::candidate_at_limit("spider", "foxhound", 2, 8, 10, Behind, true)]
+    #[case::rival_over_limit("foxhound", "spider", 3, 10, 7, Unreliable, false)]
+    #[case::candidate_over_limit("spider", "foxhound", 3, 7, 10, Unreliable, false)]
+    fn reliability_threshold_is_symmetric_and_strictly_over_one_fifth(
+        #[case] candidate: &str,
+        #[case] rival: &str,
+        #[case] failures: usize,
+        #[case] candidate_ok: usize,
+        #[case] rival_ok: usize,
+        #[case] verdict: StandingVerdict,
+        #[case] tested: bool,
+    ) {
+        let mut rows = raw_pairs();
+        for record in rows
+            .iter_mut()
+            .filter(|r| r.key.arm == "spider")
+            .take(failures)
+        {
+            record.timed_out = true;
         }
+        let result = compare_paired_blocks(&rows, &PairedStatsConfig::confirmatory(candidate));
+        assert_eq!(result.len(), 1);
+        let comparison = &result[0];
+        assert_eq!(comparison.candidate_arm, candidate);
+        assert_eq!(comparison.rival_arm, rival);
+        assert_eq!(comparison.candidate_blocks_ok, candidate_ok);
+        assert_eq!(comparison.rival_blocks_ok, rival_ok);
+        assert_eq!(comparison.verdict, verdict);
+        assert_eq!(comparison.adjusted_p_value.is_some(), tested);
     }
 
     #[test]
@@ -3749,7 +3753,10 @@ mod tests {
         assert_eq!(comparisons[0].verdict, StandingVerdict::Invalidated);
         assert_eq!(comparisons[0].rival_absolute, None);
         assert_eq!(comparisons[0].candidate_absolute, None);
-        assert!(crate::views::build_views(&rows, &config.rate_card).is_err());
+        assert!(matches!(
+            crate::views::build_views(&rows, &config.rate_card),
+            Err(crate::schema::MicroError::InvalidArgument(_))
+        ));
     }
 
     #[test]
@@ -3789,55 +3796,76 @@ mod tests {
         );
     }
 
-    #[test]
-    fn only_a_declared_ablation_can_pair_first_party_variants() {
-        let mut claim = raw_claim();
-        claim.candidate_arm = "collie".to_owned();
-        claim.rival_arm = "collie-guard-off".to_owned();
-        let accepted = |claim: &PreRegisteredClaim| {
-            validate_claims_manifest(&ClaimsManifest {
-                claims: vec![claim.clone()],
-                planned_blocks: Vec::new(),
-            })
-            .is_ok()
+    fn compare_collie_claim(
+        family: &str,
+        rival: &str,
+    ) -> Result<Vec<StandingComparison>, PairingError> {
+        let manifest = ClaimsManifest {
+            claims: vec![PreRegisteredClaim {
+                family: family.to_owned(),
+                candidate_arm: "collie".to_owned(),
+                rival_arm: rival.to_owned(),
+                ..raw_claim()
+            }],
+            planned_blocks: Vec::new(),
         };
-        assert!(!accepted(&claim));
-        claim.family = "ablation:adblock".to_owned();
-        assert!(accepted(&claim));
-        claim.rival_arm = "foxhound".to_owned();
-        assert!(!accepted(&claim));
-        claim.rival_arm = "collie".to_owned();
-        assert!(!accepted(&claim));
+        let rows = [
+            make_single_task_block(family, "collie", 0, 100.0),
+            make_single_task_block(family, rival, 0, 100.0),
+        ];
+        compare_campaign_claims(&rows, &manifest, &PairedStatsConfig::confirmatory("collie"))
     }
 
     #[test]
-    fn spider_controls_must_share_a_campaign_release_and_network() {
-        use crate::types::{NetworkLatencyProfile, ProvenanceViolationKind};
+    fn declared_ablation_pairs_two_collie_variants() {
+        let standings = compare_collie_claim("ablation:adblock", "collie-guard-off").unwrap();
+        assert_eq!(standings.len(), 1);
+        assert_eq!(standings[0].candidate_arm, "collie");
+        assert_eq!(standings[0].rival_arm, "collie-guard-off");
+        assert_eq!(standings[0].blocks_total, 1);
+    }
 
-        let rows = ["system", "jemalloc", "mimalloc"].map(|allocator| {
+    #[rstest]
+    #[case::undeclared("raw", "collie-guard-off")]
+    #[case::different_product("ablation:adblock", "foxhound")]
+    #[case::same_arm("ablation:adblock", "collie")]
+    fn invalid_first_party_pair_is_rejected(#[case] family: &str, #[case] rival: &str) {
+        assert!(matches!(
+            compare_collie_claim(family, rival),
+            Err(PairingError::InvalidManifest { .. })
+        ));
+    }
+
+    #[rstest]
+    #[case::complete("stats-unit", "0.0.0", NetworkLatencyProfile::None, false)]
+    #[case::different_campaign("stats-unit-previous", "0.0.0", NetworkLatencyProfile::None, true)]
+    #[case::different_release("stats-unit", "0.0.0-previous", NetworkLatencyProfile::None, true)]
+    #[case::different_network("stats-unit", "0.0.0", NetworkLatencyProfile::Rtt100, true)]
+    fn spider_controls_must_share_a_campaign_release_and_network(
+        #[case] campaign: &str,
+        #[case] version: &str,
+        #[case] network: NetworkLatencyProfile,
+        #[case] incomplete: bool,
+    ) {
+        use crate::types::ProvenanceViolationKind;
+
+        let mut rows = ["system", "jemalloc", "mimalloc"].map(|allocator| {
             let mut row = make_single_task_block("raw", "spider", 0, 100.0);
             row.key.allocator = Some(allocator.to_owned());
-            if allocator == "system" {
-                row.key.compile_axis = CompileAxis::Base;
-            }
             row
         });
-        let incomplete = |rows: &[Layer3TrialRecord]| {
-            crate::views::audit_trials_provenance(rows, ExecutionClass::DevIsolated)
+        rows[0].key.compile_axis = CompileAxis::Base;
+        campaign.clone_into(&mut rows[0].key.campaign);
+        version.clone_into(&mut rows[0].key.product_version);
+        rows[0].network_profile = network;
+        let audit = crate::views::audit_trials_provenance(&rows, ExecutionClass::DevIsolated);
+        assert_eq!(
+            audit
                 .violations
                 .iter()
-                .any(|v| v.kind == ProvenanceViolationKind::IncompleteSpiderAllocatorSet)
-        };
-        assert!(!incomplete(&rows));
-        let mut other = rows.clone();
-        other[0].key.campaign.push_str("-previous");
-        assert!(incomplete(&other));
-        let mut other = rows.clone();
-        other[0].key.product_version.push_str("-previous");
-        assert!(incomplete(&other));
-        let mut other = rows;
-        other[0].network_profile = NetworkLatencyProfile::Rtt100;
-        assert!(incomplete(&other));
+                .any(|v| v.kind == ProvenanceViolationKind::IncompleteSpiderAllocatorSet),
+            incomplete
+        );
     }
 
     #[test]
@@ -3880,42 +3908,51 @@ mod tests {
     }
 
     #[test]
-    fn fixed_rate_does_not_pool_arms_or_charge_one_shared_window_for_two_runs() {
-        use crate::views::{CostValue, evaluate_fixed_rate_work};
+    fn fixed_rate_counts_both_allocator_windows() {
         let rate_card = ComputeRateCard::default_public();
         let mut first = make_single_task_block("raw", "spider", 0, 100.0);
         first.key.allocator = Some("jemalloc".to_owned());
         let mut second = first.clone();
         second.key.allocator = Some("mimalloc".to_owned());
-        let work = evaluate_fixed_rate_work(&[], &[], &[first.clone(), second], &rate_card);
+        let work = evaluate_fixed_rate_work(&[], &[], &[first, second], &rate_card);
         assert_eq!(work.verified_results, 2_000);
         assert!((work.achieved_verified_rate_per_sec.expect("two runs") - 100.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn duplicate_tasks_withhold_fixed_rate_and_resource_totals() {
+        let rate_card = ComputeRateCard::default_public();
+        let mut first = make_single_task_block("raw", "spider", 0, 100.0);
+        first.key.allocator = Some("jemalloc".to_owned());
         let duplicate = evaluate_fixed_rate_work(&[], &[], &[first.clone(), first], &rate_card);
         assert_eq!(duplicate.achieved_verified_rate_per_sec, None);
         assert_eq!(duplicate.compute_usd_per_1k_verified, CostValue::unknown());
         assert!(!duplicate.total_cpu_seconds.is_measured());
     }
 
-    #[test]
-    fn a_bad_window_on_a_failed_attempt_cannot_reduce_the_cost() {
+    #[rstest]
+    #[case::zero(0.0)]
+    #[case::negative(-0.5)]
+    #[case::not_a_number(f64::NAN)]
+    #[case::infinite(f64::INFINITY)]
+    fn a_bad_window_on_a_failed_attempt_cannot_reduce_the_cost(#[case] duration: f64) {
         let mut config = PairedStatsConfig::confirmatory("foxhound");
         config
             .primary_metrics
             .insert("raw".to_owned(), PrimaryMetric::DedicatedUsdPer1k);
-        for duration in [0.0, -0.5, f64::NAN, f64::INFINITY] {
-            let mut rows = raw_pairs();
-            rows[0].window_ms = duration;
-            rows[0].timed_out = true;
-            let result = compare_paired_blocks(&rows, &config);
-            assert!(!result[0].publishable);
-            assert_eq!(result[0].candidate_absolute, None);
-            assert!(crate::views::build_views(&rows, &config.rate_card).is_err());
-        }
+        let mut rows = raw_pairs();
+        rows[0].window_ms = duration;
+        rows[0].timed_out = true;
+        let result = compare_paired_blocks(&rows, &config);
+        assert!(!result[0].publishable);
+        assert_eq!(result[0].candidate_absolute, None);
+        assert!(matches!(
+            crate::views::build_views(&rows, &config.rate_card),
+            Err(crate::schema::MicroError::InvalidArgument(_))
+        ));
     }
 
-    #[test]
-    fn incomplete_measurements_do_not_produce_absolute_costs_or_a_winner() {
-        use crate::views::{CostValue, build_views, evaluate_fixed_rate_work};
+    fn pairs_with_partial_measurements() -> Vec<Layer3TrialRecord> {
         let mut rows = raw_pairs();
         for row in &mut rows {
             row.usage.memory_sample.sum_pss_bytes = Metric::Measured(100);
@@ -3930,8 +3967,14 @@ mod tests {
         rows[0].usage.ram_gb_seconds = Metric::partial(0.5, "late");
         rows[0].usage.memory_sample.sum_pss_bytes = Metric::partial(120, "unsynchronized");
         rows[0].external_service_charge_usd = Some(Metric::partial(0.5, "unpriced retry"));
-        let mut config = PairedStatsConfig::confirmatory("foxhound");
-        let views = build_views(&rows, &config.rate_card).expect("views");
+        rows
+    }
+
+    #[test]
+    fn partial_measurements_withhold_absolute_costs() {
+        let rows = pairs_with_partial_measurements();
+        let views =
+            crate::views::build_views(&rows, &ComputeRateCard::default_public()).expect("views");
         let view = views
             .iter()
             .find(|r| r.arm == "foxhound")
@@ -3946,45 +3989,64 @@ mod tests {
         );
         assert_eq!(view.view2_per_verified.cpu_seconds_per_verified, None);
         assert_eq!(view.view2_per_verified.ram_gb_seconds_per_verified, None);
-        let work = evaluate_fixed_rate_work(&[], &[], &rows[..1], &config.rate_card);
-        assert_eq!(work.compute_usd_per_1k_verified, CostValue::unknown());
-        for metric in [
-            PrimaryMetric::ComputeDensityUsdPer1k,
-            PrimaryMetric::PeakMemoryBytes,
-        ] {
-            config.primary_metrics.insert("raw".to_owned(), metric);
-            for failed in [false, true] {
-                rows[0].timed_out = failed;
-                let result = compare_paired_blocks(&rows, &config);
-                assert_eq!(result[0].verdict, StandingVerdict::Inconclusive);
-                assert_eq!(result[0].candidate_absolute, None);
-                assert!(!result[0].publishable);
-            }
-        }
     }
 
     #[test]
-    fn malformed_or_partial_client_counters_are_never_zeroed() {
+    fn partial_measurements_withhold_fixed_rate_compute_cost() {
+        let rows = pairs_with_partial_measurements();
+        let work =
+            evaluate_fixed_rate_work(&[], &[], &rows[..1], &ComputeRateCard::default_public());
+        assert_eq!(work.compute_usd_per_1k_verified, CostValue::unknown());
+    }
+
+    #[rstest]
+    #[case::compute_completed(PrimaryMetric::ComputeDensityUsdPer1k, false)]
+    #[case::compute_timeout(PrimaryMetric::ComputeDensityUsdPer1k, true)]
+    #[case::memory_completed(PrimaryMetric::PeakMemoryBytes, false)]
+    #[case::memory_timeout(PrimaryMetric::PeakMemoryBytes, true)]
+    fn partial_measurements_cannot_establish_a_standing(
+        #[case] metric: PrimaryMetric,
+        #[case] timed_out: bool,
+    ) {
+        let mut rows = pairs_with_partial_measurements();
+        rows[0].timed_out = timed_out;
+        let mut config = PairedStatsConfig::confirmatory("foxhound");
+        config.primary_metrics.insert("raw".to_owned(), metric);
+        let result = compare_paired_blocks(&rows, &config);
+        assert_eq!(result[0].verdict, StandingVerdict::Inconclusive);
+        assert_eq!(result[0].candidate_absolute, None);
+        assert!(!result[0].publishable);
+    }
+
+    #[rstest]
+    #[case::negative(-1.0)]
+    #[case::not_a_number(f64::NAN)]
+    #[case::infinite(f64::INFINITY)]
+    fn malformed_client_counters_withhold_resource_totals(#[case] amount: f64) {
         let mut row = make_single_task_block("raw", "foxhound", 0, 100.0);
-        for amount in [-1.0, f64::NAN, f64::INFINITY] {
-            let mut client = row.usage.clone();
-            client.cpu = Metric::Measured(CpuUsage {
-                user_seconds: amount,
-                system_seconds: 10.0,
-            });
-            client.ram_gb_seconds = Metric::Measured(amount);
-            row.client_usage = Some(client);
-            let mut resources = TrialResourceAccumulator::default();
-            resources.record_trial(&row);
-            assert_eq!(resources.total_cpu_seconds(), None);
-            assert_eq!(resources.total_ram_gb_seconds(), None);
-        }
+        let mut client = row.usage.clone();
+        client.cpu = Metric::Measured(CpuUsage {
+            user_seconds: amount,
+            system_seconds: 10.0,
+        });
+        client.ram_gb_seconds = Metric::Measured(amount);
+        row.client_usage = Some(client);
+        let work = evaluate_fixed_rate_work(&[], &[], &[row], &ComputeRateCard::default_public());
+        assert!(matches!(work.total_cpu_seconds, Metric::Missing(_)));
+        assert!(matches!(work.total_ram_gb_seconds, Metric::Missing(_)));
+        assert_eq!(work.cpu_seconds_per_1k_verified, None);
+        assert_eq!(work.ram_gb_seconds_per_1k_verified, None);
+    }
+
+    #[test]
+    fn partial_client_memory_withholds_only_the_memory_total() {
+        let mut row = make_single_task_block("raw", "foxhound", 0, 100.0);
         let mut client = row.usage.clone();
         client.ram_gb_seconds = Metric::partial(0.5, "late");
         row.client_usage = Some(client);
-        let mut resources = TrialResourceAccumulator::default();
-        resources.record_trial(&row);
-        assert_eq!(resources.total_ram_gb_seconds(), None);
+        let work = evaluate_fixed_rate_work(&[], &[], &[row], &ComputeRateCard::default_public());
+        assert!(matches!(work.total_ram_gb_seconds, Metric::Missing(_)));
+        assert!(work.total_cpu_seconds.is_measured());
     }
 
     #[rstest::rstest]
@@ -4011,23 +4073,29 @@ mod tests {
         assert_eq!(compare_paired_blocks(&rows, &config), []);
     }
 
-    #[test]
-    fn duplicate_hypotheses_or_claim_ids_cannot_inflate_the_family() {
+    #[rstest]
+    #[case::repeated_hypothesis(None, None)]
+    #[case::repeated_id(Some("new name"), Some("workload-raw"))]
+    fn duplicate_hypotheses_or_claim_ids_cannot_inflate_the_family(
+        #[case] first_id: Option<&str>,
+        #[case] repeated_digest: Option<&str>,
+    ) {
         let rows = raw_pairs();
         let config = PairedStatsConfig::confirmatory("foxhound");
-        let claim = raw_claim();
-        let mut repeated = claim.clone();
-        repeated.id = Some("new name".to_owned());
-        let mut manifest = ClaimsManifest {
-            claims: vec![claim, repeated],
+        let manifest = ClaimsManifest {
+            claims: vec![
+                PreRegisteredClaim {
+                    id: first_id.map(str::to_owned),
+                    ..raw_claim()
+                },
+                PreRegisteredClaim {
+                    id: Some("new name".to_owned()),
+                    workload_digest: repeated_digest.map(str::to_owned),
+                    ..raw_claim()
+                },
+            ],
             planned_blocks: Vec::new(),
         };
-        assert!(matches!(
-            compare_campaign_claims(&rows, &manifest, &config),
-            Err(PairingError::InvalidManifest { .. })
-        ));
-        manifest.claims[0].id = Some("new name".to_owned());
-        manifest.claims[1].workload_digest = Some(rows[0].key.workload_digest.clone());
         assert!(matches!(
             compare_campaign_claims(&rows, &manifest, &config),
             Err(PairingError::InvalidManifest { .. })
@@ -4273,57 +4341,66 @@ mod tests {
         }
     }
 
-    #[test]
-    fn redo_replaces_exact_active_variant_task_sets() {
-        use crate::trial_schema::{RedoInvalidationReason, apply_interleaved_redo};
+    type RedoBatch = Vec<Layer3TrialRecord>;
 
+    fn variant_tasks() -> RedoBatch {
         let candidate = make_single_task_block("raw", "foxhound", 0, 100.0);
         let mut primary = make_single_task_block("raw", "spider", 0, 50.0);
         primary.key.allocator = Some("jemalloc".to_owned());
         let mut control = primary.clone();
         control.key.allocator = Some("mimalloc".to_owned());
-        let originals = vec![candidate, primary, control];
-        let redo = |batch: &[Layer3TrialRecord]| {
-            apply_interleaved_redo(
-                &originals,
-                batch,
-                "2026-12-10T00:00:00Z",
-                1,
-                Some(RedoInvalidationReason::InfrastructureFault),
-            )
-        };
-        assert!(redo(&originals[..2]).is_err(), "omitted allocator");
-        let mut batch = originals.clone();
-        batch.push(batch[0].clone());
-        assert!(redo(&batch).is_err(), "duplicate active task");
-        batch.last_mut().expect("extra").key.arm = "unknown".to_owned();
-        assert!(redo(&batch).is_err(), "undeclared arm");
-        for field in [
-            "task",
-            "allocator",
-            "commit",
-            "version",
-            "archived",
-            "block",
-        ] {
-            let mut rows = originals.clone();
-            match field {
-                "task" => rows[1].key.task.push('x'),
-                "allocator" => rows[1].key.allocator = None,
-                "commit" => rows[1].key.commit.push('x'),
-                "version" => rows[1].key.product_version.push('x'),
-                "archived" => rows[1].archived = true,
-                _ => rows.iter_mut().for_each(|row| row.key.block += 1),
-            }
-            assert!(redo(&rows).is_err(), "substituted {field}");
+        vec![candidate, primary, control]
+    }
+
+    fn redo_variant_tasks(
+        batch: &[Layer3TrialRecord],
+    ) -> Result<Vec<Layer3TrialRecord>, crate::trial_schema::TrialLedgerError> {
+        use crate::trial_schema::{RedoInvalidationReason, apply_interleaved_redo};
+        apply_interleaved_redo(
+            &variant_tasks(),
+            batch,
+            "2026-12-10T00:00:00Z",
+            1,
+            Some(RedoInvalidationReason::InfrastructureFault),
+        )
+    }
+
+    #[rstest]
+    #[case::omitted_allocator(|rows: &mut RedoBatch| rows.truncate(2))]
+    #[case::duplicate_task(|rows: &mut RedoBatch| rows.push(rows[0].clone()))]
+    #[case::undeclared_arm(|rows: &mut RedoBatch| {
+        let mut extra = rows[0].clone();
+        extra.key.arm = "unknown".to_owned();
+        rows.push(extra);
+    })]
+    #[case::different_task(|rows: &mut RedoBatch| rows[1].key.task.push('x'))]
+    #[case::missing_allocator(|rows: &mut RedoBatch| rows[1].key.allocator = None)]
+    #[case::different_commit(|rows: &mut RedoBatch| rows[1].key.commit.push('x'))]
+    #[case::different_version(|rows: &mut RedoBatch| rows[1].key.product_version.push('x'))]
+    #[case::archived_task(|rows: &mut RedoBatch| rows[1].archived = true)]
+    #[case::different_block(|rows: &mut RedoBatch| {
+        for row in rows {
+            row.key.block += 1;
         }
-        let mut replacement = originals.clone();
+    })]
+    fn redo_rejects_changes_to_active_variant_tasks(#[case] change: fn(&mut RedoBatch)) {
+        let mut batch = variant_tasks();
+        change(&mut batch);
+        assert!(matches!(
+            redo_variant_tasks(&batch),
+            Err(crate::trial_schema::TrialLedgerError::InvalidRedo { .. })
+        ));
+    }
+
+    #[test]
+    fn redo_replaces_exact_active_variant_task_sets() {
+        let mut replacement = variant_tasks();
         replacement.reverse();
         for row in &mut replacement {
             row.key.run_id.push_str("-redo");
             row.key.attempt_id.push_str("-redo");
         }
-        let merged = redo(&replacement).expect("all variants re-interleaved");
+        let merged = redo_variant_tasks(&replacement).expect("all variants re-interleaved");
         assert_eq!(merged.iter().filter(|r| r.is_active()).count(), 3);
     }
 

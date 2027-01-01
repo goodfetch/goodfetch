@@ -379,6 +379,17 @@ fn release_distinguishes_unanswered_http_attempts_from_preparation(
 }, None, None, FeasibilityStatus::Unavailable)]
 #[case::measured_failure(measured_failure, Some(0.0), Some(0.0), FeasibilityStatus::BelowFloor)]
 #[case::valid(unchanged, Some(1.0), Some(2_000.0), FeasibilityStatus::MeetsFloor)]
+fn direct_http_estimates_distinguish_invalid_preparation_from_failure(
+    #[case] outcome: fn(&mut Layer3TrialRecord),
+    #[case] completion: Option<f64>,
+    #[case] throughput: Option<f64>,
+    #[case] feasibility: FeasibilityStatus,
+) {
+    check_direct_http_estimates(outcome, completion, throughput, feasibility);
+}
+
+/// Covers: story:2-20, story:2-22
+#[rstest::rstest]
 #[case::missing_job(missing_job, None, None, FeasibilityStatus::Unavailable)]
 #[case::missing_provenance(missing_provenance, None, None, FeasibilityStatus::Unavailable)]
 #[case::stale_equal_counts(stale_warmup_count, None, None, FeasibilityStatus::Unavailable)]
@@ -393,11 +404,20 @@ fn release_distinguishes_unanswered_http_attempts_from_preparation(
     row.key.settings_profile = Some("default".into());
     missing_provenance(row);
 }, None, None, FeasibilityStatus::Unavailable)]
-fn direct_http_estimates_distinguish_invalid_preparation_from_failure(
+fn direct_http_estimates_require_the_assigned_workload(
     #[case] outcome: fn(&mut Layer3TrialRecord),
     #[case] completion: Option<f64>,
     #[case] throughput: Option<f64>,
     #[case] feasibility: FeasibilityStatus,
+) {
+    check_direct_http_estimates(outcome, completion, throughput, feasibility);
+}
+
+fn check_direct_http_estimates(
+    outcome: fn(&mut Layer3TrialRecord),
+    completion: Option<f64>,
+    throughput: Option<f64>,
+    feasibility: FeasibilityStatus,
 ) {
     let tmp = tempfile::tempdir().unwrap();
     let (_, _, _, mut trials) = http_campaign(tmp.path());

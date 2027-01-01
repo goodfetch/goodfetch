@@ -228,6 +228,26 @@ pub struct HttpClientEvidence {
     pub settings: HttpClientSettings,
 }
 
+#[cfg(test)]
+impl HttpClientEvidence {
+    pub(crate) fn fixture(workers: u32, timeout_ms: u64) -> Box<Self> {
+        Box::new(Self {
+            page_attempts: None,
+            budget_rejections: None,
+            settings: HttpClientSettings {
+                worker_limit: Some(workers),
+                page_budget: None,
+                request_timeout_ms: Some(timeout_ms),
+                retry_limit: Some(0),
+                transport_retry_limit: None,
+                client_scope: Some(HttpScope::Job),
+                policy_scope: Some(HttpScope::Disabled),
+                document_cache: Some(DocumentCacheState::Bypassed),
+            },
+        })
+    }
+}
+
 /// Inputs and independent observations for one attempt.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrialWorkload {

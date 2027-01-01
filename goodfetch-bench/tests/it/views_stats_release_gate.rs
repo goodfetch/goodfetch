@@ -6392,13 +6392,44 @@ mod report_and_release_gate_reconciliation {
         row.window_ms = 30_000.0;
         row.wall_ms = 30_000.0;
         row.usage.wall_seconds = 30.0;
-        let work = row.provenance.as_mut().unwrap().workload.as_mut().unwrap();
+        let proof = row.provenance.as_mut().unwrap();
+        proof.document_cache_state = None;
+        let work = proof.workload.as_mut().unwrap();
         work.adapter_reported_success = None;
         work.adapter_reported_browser_launch = None;
+        work.http_client = None;
         work.traffic = Some(goodfetch_bench::types::SiteTraffic {
             peak_inflight: Some(0),
             ..Default::default()
         });
+    }
+
+    /// Covers: story:2-20, story:2-22
+    #[test]
+    fn unanswered_http_attempts_still_require_the_assigned_executable_cache() {
+        use goodfetch_bench::types::{PageCacheMode, ProvenanceViolationKind};
+        use goodfetch_bench::views::audit_trials_provenance;
+
+        let mut input = spider_timing_input(12, LifecycleKind::Cold);
+        let row = input
+            .candidate_trials
+            .iter_mut()
+            .find(|row| row.key.arm == "foxhound")
+            .unwrap();
+        miss_delivery(row);
+        row.provenance.as_mut().unwrap().requested_executable_cache = Some(PageCacheMode::Warm);
+
+        let audit = audit_trials_provenance(
+            &input.candidate_trials,
+            goodfetch_bench::types::ExecutionClass::StrictExclusive,
+        );
+        assert!(!audit.claim_eligible);
+        assert!(
+            audit
+                .violations
+                .iter()
+                .any(|v| v.kind == ProvenanceViolationKind::MixedCacheStates)
+        );
     }
 
     /// Covers: story:2-20, story:2-22

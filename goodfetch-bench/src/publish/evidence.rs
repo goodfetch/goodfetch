@@ -59,7 +59,8 @@ pub(super) fn validate_task(row: &Layer3TrialRecord, work: &TrialWorkload) -> Re
     if render && !row.failed_before_browser_launch() {
         verify_browser(row, work)?;
     }
-    if let Some(client) = &work.http_client {
+    if crate::types::is_http_scenario(&row.family) {
+        let client = work.http_client.as_deref();
         let job = HttpJob {
             pages: size,
             concurrency: row.key.concurrency,
@@ -67,7 +68,7 @@ pub(super) fn validate_task(row: &Layer3TrialRecord, work: &TrialWorkload) -> Re
             respect_robots: robots,
             guarantee: row.key.guarantee_axis,
         };
-        if client.settings.document_cache
+        if client.and_then(|c| c.settings.document_cache)
             != row.provenance.as_ref().and_then(|p| p.document_cache_state)
         {
             return Err("HTTP response cache disclosures disagree".into());
@@ -77,6 +78,8 @@ pub(super) fn validate_task(row: &Layer3TrialRecord, work: &TrialWorkload) -> Re
         {
             return Err(reason.to_owned());
         }
+    } else if work.http_client.is_some() {
+        return Err("native HTTP client settings on a non-HTTP job".into());
     }
     // A genuine failed attempt counts against reliability even when no
     // response reached the adapter. It cannot contribute verified results.

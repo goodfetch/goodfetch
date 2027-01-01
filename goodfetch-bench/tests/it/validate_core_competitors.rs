@@ -800,6 +800,21 @@ def main() -> int:
     }
     if mode.startswith("handled-"):
         out["handler_calls"] = sum("fields" in item for item in items)
+    if spec["scenario"] in {"raw", "realistic", "handled", "extraction"}:
+        out["http_client"] = {
+            "page_attempts": None,
+            "budget_rejections": None,
+            "settings": {
+                "worker_limit": 1,
+                "page_budget": None,
+                "request_timeout_ms": round(timeout_s * 1000),
+                "retry_limit": 0,
+                "transport_retry_limit": None,
+                "client_scope": "request",
+                "policy_scope": "disabled",
+                "document_cache": "bypassed",
+            },
+        }
     Path(out_path).write_text(json.dumps(out), encoding="utf-8")
     return 0
 
@@ -877,6 +892,7 @@ env = {{ GF_TEST_ADAPTER_MODE = "{mode}" }}
 
 [scenarios.{scenario}]
 supported = true
+max_concurrency = 1
 guarantees = [{guarantees_toml}]
 "#
     );
@@ -1047,7 +1063,8 @@ fn validate_raw_rejects_robots_txt_when_respect_robots_is_false() {
     assert_eq!(report["settings"]["guarantee_axis"], "matched");
     let job = &report["scenarios"][0]["jobs"][0];
     assert_eq!(job["expected_pages"], 5);
-    assert_eq!(job["concurrency"], 4);
+    assert_eq!(job["concurrency"], 1);
+    assert_eq!(job["http_client"]["settings"]["worker_limit"], 1);
     assert_eq!(job["fixture_dns_verified"], true);
     assert_eq!(job["traffic"]["total_requests"], 5);
     assert_eq!(job["traffic"]["peak_inflight"], 1);

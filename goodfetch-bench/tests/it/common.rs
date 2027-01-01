@@ -701,6 +701,35 @@ pub(crate) fn fixture_product_build(key: &PairingKey, proof: &mut TrialProvenanc
     proof.shipped_build = Some(Box::new(build));
 }
 
+pub(crate) fn fixture_client(
+    family: &str,
+    workers: u32,
+) -> Option<Box<goodfetch_bench::types::HttpClientEvidence>> {
+    use goodfetch_bench::types::{
+        DocumentCacheState, HttpClientEvidence, HttpClientSettings, HttpScope,
+    };
+
+    let policy = match family {
+        "polite" => HttpScope::Job,
+        "raw" | "realistic" | "handled" | "extraction" => HttpScope::Disabled,
+        _ => return None,
+    };
+    Some(Box::new(HttpClientEvidence {
+        page_attempts: None,
+        budget_rejections: None,
+        settings: HttpClientSettings {
+            worker_limit: Some(workers),
+            page_budget: None,
+            request_timeout_ms: Some(30_000),
+            retry_limit: Some(0),
+            transport_retry_limit: None,
+            client_scope: Some(HttpScope::Job),
+            policy_scope: Some(policy),
+            document_cache: Some(DocumentCacheState::Bypassed),
+        },
+    }))
+}
+
 pub(crate) fn capture_fixture_workload(row: &mut Layer3TrialRecord) -> bool {
     let controls = if matches!(row.family.as_str(), "browser" | "rendered") {
         fixture_browser_controls(row)
@@ -763,7 +792,7 @@ pub(crate) fn capture_fixture_workload(row: &mut Layer3TrialRecord) -> bool {
     key.allocator
         .get_or_insert_with(|| fixture_allocator(&key.arm, key.compile_axis));
     let work = TrialWorkload {
-        http_client: None,
+        http_client: fixture_client(family, key.concurrency),
         launch_unix_micros: None,
         verified_warmups: u32::from(row.lifecycle == LifecycleKind::Warm),
         inputs: goodfetch_bench::types::JobInputs {
@@ -797,6 +826,10 @@ pub(crate) fn capture_fixture_workload(row: &mut Layer3TrialRecord) -> bool {
     );
     if let Some(proof) = row.provenance.as_mut() {
         fixture_product_build(key, proof);
+        proof.document_cache_state = work
+            .http_client
+            .as_ref()
+            .and_then(|c| c.settings.document_cache);
         proof.workload = Some(work);
         proof.required_guarantees = guarantees.iter().map(|g| (*g).to_owned()).collect();
         proof

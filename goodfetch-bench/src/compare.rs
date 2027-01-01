@@ -1546,7 +1546,8 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                     warmup_iterations_discarded = warmup_iterations_discarded.saturating_add(1);
                     let key = warm_session_key(&row.arm, &row.profile.allocator);
                     let observations = pg.observations()?;
-                    let outcome = evaluate_scenario_witnesses(
+                    let outcome = evaluate_job_witnesses(
+                        row.comp,
                         &row.arm,
                         scenario,
                         &row.spec,
@@ -2600,18 +2601,29 @@ fn browser_constraints(
     None
 }
 
-fn evaluate_scenario_witnesses(
+fn evaluate_job_witnesses(
+    comp: &LoadedCompetitor,
     arm_name: &str,
     scenario: &str,
     spec: &AdapterTrialSpec,
     exec: &AdapterTrialExecution,
     evidence: &TrialEvidence<'_>,
 ) -> ScenarioWitnessResults {
-    let mut result = evaluate_delivery(arm_name, scenario, spec, exec, evidence);
-    if let Some(client) = exec.output.as_ref().and_then(|o| o.http_client.as_deref())
-        && let Some(message) = crate::witness::traffic::HttpJob::from(spec)
-            .discrepancy(client, result.verified == spec.expected_pages)
-    {
+    let mut result = evaluate_scenario_witnesses(arm_name, scenario, spec, exec, evidence);
+    // Keep verified partial work, but never award a full delivery or a
+    // successful warmup when an adapter also reported a false success.
+    if result.false_success > 0 && result.verified >= spec.expected_pages {
+        result.verified = 0;
+    }
+    let manifest = &comp.manifest;
+    if let Some(job) = crate::witness::traffic::HttpJob::for_adapter(
+        spec,
+        &manifest.name,
+        manifest.container.is_some(),
+    ) && let Some(message) = job.discrepancy(
+        exec.output.as_ref().and_then(|o| o.http_client.as_deref()),
+        result.verified == spec.expected_pages,
+    ) {
         result.verified = 0;
         result.same_work_ok = false;
         result.witness_eligibility = crate::types::WitnessEligibility::Ineligible {
@@ -2622,7 +2634,7 @@ fn evaluate_scenario_witnesses(
     result
 }
 
-fn evaluate_delivery(
+fn evaluate_scenario_witnesses(
     arm_name: &str,
     scenario: &str,
     spec: &AdapterTrialSpec,
@@ -2850,7 +2862,7 @@ fn build_trial_record_with_allocator(
     invalidation: &InvalidationState,
     allocator_override: Option<&str>,
 ) -> Layer3TrialRecord {
-    let w = evaluate_scenario_witnesses(arm_name, scenario, spec, exec, &evidence);
+    let w = evaluate_job_witnesses(comp, arm_name, scenario, spec, exec, &evidence);
     let wall_ms = exec.usage.wall_seconds * 1000.0;
     let key = build_trial_pairing_key(
         req,
@@ -2869,13 +2881,7 @@ fn build_trial_record_with_allocator(
 
     let (container_violations, container_survivors) =
         evaluate_container_pod_contract(comp, exec, scenario);
-    // Preserve partial work. Full credit plus a contradicted success would
-    // make an adapter's bad total invalidate the entire publication.
-    let mut verified_results = if w.false_success > 0 && w.verified >= spec.expected_pages {
-        0
-    } else {
-        w.verified
-    };
+    let mut verified_results = w.verified;
     let mut same_work_ok = w.same_work_ok;
     let mut oracle_ok = w.oracle_ok;
     let mut failed_reason = resolve_trial_failed_reason(exec, w.verification_err);
@@ -7049,27 +7055,43 @@ done\n",
         make_extraction_exec(full_body_items_from_answers(answers))
     }
 
-    fn http_article_client() -> Box<HttpClientEvidence> {
-        use crate::types::{DocumentCacheState, HttpClientSettings, HttpScope};
+    #[test]
+    fn matched_native_job_needs_a_client_disclosure_even_with_complete_articles() {
+        let (answers, obs) = sample_extraction_answers_and_obs();
+        let spec = article_test_spec("extraction", true);
+        let mut exec = extracted_articles(&answers);
+        exec.output.as_mut().unwrap().http_client = None;
+        let ws = default_workspace_root();
+        let peer = load_competitor_dir(&default_registry_dir(&ws).join("crawlee-js"), &ws)
+            .expect("pinned client");
+        let smoke = crate::validate::evaluate_smoke_trial_with_answers(
+            "crawlee-js",
+            "extraction",
+            &peer.manifest.scenarios["extraction"],
+            &spec,
+            &exec,
+            &obs,
+            Some(Ok(&answers)),
+        );
+        let row = captured_record("crawlee-js", &spec, exec, &obs, Some(&answers));
+        assert!(row.oracle_ok && smoke.functional_smoke_ok);
+        assert_eq!(row.false_success_count, 0);
+        assert_eq!(row.verified_results, 0);
+        assert!(!row.witness_eligibility.is_eligible());
+        assert!(!smoke.passed && !smoke.comparison_ineligible.is_empty());
+    }
 
-        Box::new(HttpClientEvidence {
-            page_attempts: Some(2),
-            budget_rejections: Some(0),
-            settings: HttpClientSettings {
-                worker_limit: Some(1),
-                page_budget: Some(2),
-                request_timeout_ms: Some(10_000),
-                retry_limit: Some(0),
-                transport_retry_limit: None,
-                client_scope: Some(HttpScope::Job),
-                policy_scope: Some(HttpScope::Disabled),
-                document_cache: Some(DocumentCacheState::Bypassed),
-            },
-        })
+    fn http_article_client() -> Box<HttpClientEvidence> {
+        let mut client = HttpClientEvidence::fixture(1, 10_000);
+        client.page_attempts = Some(2);
+        client.budget_rejections = Some(0);
+        client.settings.page_budget = Some(2);
+        client
     }
 
     #[rstest::rstest]
     #[case::observed(|_: &mut HttpClientEvidence| {}, true)]
+    #[case::unknown_worker_limit(|c: &mut HttpClientEvidence| c.settings.worker_limit = None, false)]
     #[case::unobserved_dispatches(|c: &mut HttpClientEvidence| {
         c.settings.page_budget = None;
         c.page_attempts = None;
@@ -7820,7 +7842,7 @@ done\n",
                 handled_mode: None,
                 rendered_lifetime: None,
                 container_pod: None,
-                http_client: None,
+                http_client: Some(http_article_client()),
             }),
             diagnostic: None,
         }
@@ -8216,12 +8238,13 @@ while IFS= read -r line; do\n\
         printf '{{\"type\":\"done\",\"id\":\"%s\",\"result\":{{\"ok\":false,\"error\":\"cold-start warmup\",\"pages_fetched\":0,\"items\":[],\"browser_launched\":false,\"elapsed_ms\":250.0}}}}\\n' \"$id\"\n\
       else\n\
         curl -sf --connect-to \"::${{pg}}\" \"$seed\" >/dev/null 2>&1 || true\n\
-        printf '{{\"type\":\"done\",\"id\":\"%s\",\"result\":{{\"ok\":true,\"pages_fetched\":1,\"items\":[{{\"url\":\"%s\",\"status\":200,\"bytes\":0}}],\"browser_launched\":false,\"elapsed_ms\":1.0}}}}\\n' \"$id\" \"$seed\"\n\
+        printf '{{\"type\":\"done\",\"id\":\"%s\",\"result\":{{\"ok\":true,\"pages_fetched\":1,\"http_client\":{},\"items\":[{{\"url\":\"%s\",\"status\":200,\"bytes\":0}}],\"browser_launched\":false,\"elapsed_ms\":1.0}}}}\\n' \"$id\" \"$seed\"\n\
       fi\n\
       ;;\n\
   esac\n\
 done\n",
-            log_file.display()
+            log_file.display(),
+            serde_json::to_string(&HttpClientEvidence::fixture(1, 10_000)).unwrap(),
         );
         std::fs::write(&script, body).expect("write warm script");
         let mut perms = std::fs::metadata(&script).expect("meta").permissions();
@@ -8941,7 +8964,7 @@ done\n",
                     handled_mode: None,
                     rendered_lifetime: None,
                     container_pod: None,
-                    http_client: None,
+                    http_client: Some(HttpClientEvidence::fixture(4, 10_000)),
                 }),
                 diagnostic: None,
             };
@@ -9615,6 +9638,9 @@ done\n",
     #[case::client_disclosure(|row: &mut Layer3TrialRecord| {
         let work = row.provenance.as_mut().unwrap().workload.as_mut().unwrap();
         work.http_client = Some(http_article_client());
+    })]
+    #[case::cache_disclosure(|row: &mut Layer3TrialRecord| {
+        row.provenance.as_mut().unwrap().document_cache_state = Some(crate::types::DocumentCacheState::Bypassed);
     })]
     #[case::missing_traffic(|row: &mut Layer3TrialRecord| {
         let work = row.provenance.as_mut().unwrap().workload.as_mut().unwrap();

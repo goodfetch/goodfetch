@@ -30,7 +30,7 @@ use goodfetch_bench::trial_schema::{
     serialize_ndjson,
 };
 use goodfetch_bench::types::{
-    DocumentCacheState, ExecutionClass, HttpClientEvidence, HttpClientSettings, HttpScope,
+    DocumentCacheState, ExecutionClass, HttpClientEvidence, HttpScope, TrialProvenance,
 };
 use goodfetch_bench::views::{ComputeRateCard, build_views};
 
@@ -458,20 +458,32 @@ fn publication_binds_machine_campaign_and_seed_to_measured_work(#[case] mismatch
     assert!(!root.join("bench/results").exists());
 }
 
+fn reported_client(proof: &mut TrialProvenance) -> &mut HttpClientEvidence {
+    proof
+        .workload
+        .as_mut()
+        .unwrap()
+        .http_client
+        .as_deref_mut()
+        .unwrap()
+}
+
 /// Covers: story:2-20, story:2-22
 #[rstest::rstest]
-#[case::different_workers(|c: &mut HttpClientEvidence| c.settings.worker_limit = Some(8), None)]
-#[case::short_deadline(|c: &mut HttpClientEvidence| c.settings.request_timeout_ms = Some(60), None)]
-#[case::unreported_warm_cache(|c: &mut HttpClientEvidence| {
-    c.settings.document_cache = Some(DocumentCacheState::Bypassed);
-}, Some(DocumentCacheState::Warm))]
-#[case::dispatch_shortfall(|c: &mut HttpClientEvidence| c.page_attempts = Some(999), None)]
-#[case::shared_policy(|c: &mut HttpClientEvidence| {
-    c.settings.policy_scope = Some(HttpScope::Process);
-}, None)]
+#[case::different_workers(|p: &mut TrialProvenance| reported_client(p).settings.worker_limit = Some(8))]
+#[case::missing_workers(|p: &mut TrialProvenance| reported_client(p).settings.worker_limit = None)]
+#[case::missing_disclosure(|p: &mut TrialProvenance| {
+    p.document_cache_state = None;
+    p.workload.as_mut().unwrap().http_client = None;
+})]
+#[case::short_deadline(|p: &mut TrialProvenance| reported_client(p).settings.request_timeout_ms = Some(60))]
+#[case::unreported_warm_cache(|p: &mut TrialProvenance| p.document_cache_state = Some(DocumentCacheState::Warm))]
+#[case::dispatch_shortfall(|p: &mut TrialProvenance| reported_client(p).page_attempts = Some(999))]
+#[case::shared_policy(|p: &mut TrialProvenance| {
+    reported_client(p).settings.policy_scope = Some(HttpScope::Process);
+})]
 fn incompatible_http_controls_block_saved_claims_and_release(
-    #[case] change: fn(&mut HttpClientEvidence),
-    #[case] cache: Option<DocumentCacheState>,
+    #[case] change: fn(&mut TrialProvenance),
 ) {
     let tmp = tempfile::tempdir().unwrap();
     let run = tmp.path().join("run");
@@ -489,23 +501,7 @@ fn incompatible_http_controls_block_saved_claims_and_release(
         .find(|row| row.family == "raw" && row.key.arm == "spider")
         .unwrap();
     let proof = row.provenance.as_mut().unwrap();
-    let mut client = HttpClientEvidence {
-        page_attempts: Some(1_000),
-        budget_rejections: None,
-        settings: HttpClientSettings {
-            worker_limit: Some(16),
-            page_budget: Some(1_000),
-            request_timeout_ms: Some(30_000),
-            retry_limit: Some(0),
-            transport_retry_limit: None,
-            client_scope: Some(HttpScope::Job),
-            policy_scope: Some(HttpScope::Disabled),
-            document_cache: None,
-        },
-    };
-    change(&mut client);
-    proof.document_cache_state = cache;
-    proof.workload.as_mut().unwrap().http_client = Some(Box::new(client));
+    change(proof);
     write_campaign(&run, &report, &trials);
     let mut req = PublishRequest::new(run, root.clone());
     req.version = Some("0.2.0".to_owned());
@@ -1622,6 +1618,7 @@ fn replay_requires_the_planned_common_worker_limit(#[case] limit: u32, #[case] v
         row.key.concurrency = limit;
         let work = row.provenance.as_mut().unwrap().workload.as_mut().unwrap();
         work.inputs.requested_concurrency = 256;
+        work.http_client.as_mut().unwrap().settings.worker_limit = Some(limit);
         row.key.workload_digest = work.inputs.comparison_digest(
             &row.family,
             row.key.workload_size.unwrap(),

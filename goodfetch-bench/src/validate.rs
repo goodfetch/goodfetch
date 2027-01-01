@@ -675,6 +675,7 @@ struct ValidationSite<'a> {
 #[derive(Clone, Copy)]
 struct SmokeArm<'a> {
     name: &'a str,
+    service: bool,
     allocator: &'a str,
     primary_allocator: bool,
     prior: Option<(&'a PoliteSession, Instant)>,
@@ -692,6 +693,7 @@ impl ValidationSite<'_> {
         let manifest = &self.competitor.manifest;
         let arm = SmokeArm {
             name: &manifest.name,
+            service: manifest.container.is_some(),
             allocator: &profile.allocator,
             primary_allocator: self.req.compile_axis != CompileAxis::Peak
                 || manifest
@@ -1249,6 +1251,7 @@ pub(crate) fn evaluate_smoke_trial_with_answers(
     evaluate_smoke_trial_with_answers_and_w8(
         SmokeArm {
             name: competitor_name,
+            service: false,
             allocator: "system",
             primary_allocator: true,
             prior: None,
@@ -1378,15 +1381,17 @@ fn evaluate_smoke_trial_with_answers_and_w8(
 
     // Keep the two page counts for diagnosis. The scenario witness must
     // also confirm the task, including redirects, callbacks or article text.
-    // A browser profile difference is recorded separately from delivery.
+    // Profile differences are recorded separately from delivery.
     let same_work_ok =
         same_work_ok && functional_guarantees && exec.output.as_ref().is_some_and(|o| o.ok);
     let oracle_ok = oracle_ok && functional_guarantees;
     let functional_smoke_ok =
         violations.is_empty() && same_work_ok && oracle_ok && exec.surviving_children == 0;
-    if let Some(client) = exec.output.as_ref().and_then(|o| o.http_client.as_deref())
-        && let Some(reason) = crate::witness::traffic::HttpJob::from(spec)
-            .discrepancy(client, same_work_ok && oracle_ok)
+    if let Some(job) = crate::witness::traffic::HttpJob::for_adapter(spec, arm.name, arm.service)
+        && let Some(reason) = job.discrepancy(
+            exec.output.as_ref().and_then(|o| o.http_client.as_deref()),
+            same_work_ok && oracle_ok,
+        )
     {
         comparison_ineligible.push(reason.to_owned());
     }
@@ -2585,6 +2590,13 @@ mod tests {
         }
     }
 
+    fn dummy_http_exec(count: u64, items: Vec<AdapterItem>) -> AdapterTrialExecution {
+        let mut exec = dummy_exec(count, false, items);
+        exec.output.as_mut().unwrap().http_client =
+            Some(crate::types::HttpClientEvidence::fixture(4, 30_000));
+        exec
+    }
+
     fn cap_with(guarantees: Vec<DeclaredGuarantee>) -> ScenarioCapability {
         ScenarioCapability {
             supported: true,
@@ -2747,6 +2759,7 @@ mod tests {
         let report = evaluate_smoke_trial(
             SmokeArm {
                 name: "foxhound",
+                service: false,
                 allocator: "mimalloc",
                 primary_allocator: true,
                 prior: Some((&cache, start + Duration::from_hours(hours))),
@@ -2783,7 +2796,7 @@ mod tests {
             GuaranteeAxis::Matched,
             Duration::from_secs(30),
         );
-        let mut exec = dummy_exec(1, false, realistic_items(1));
+        let mut exec = dummy_http_exec(1, realistic_items(1));
         exec.lifecycle = LifecycleKind::Warm;
         let result = check_warm_jobs("scrapy", "raw", |attempt| {
             let observations = if attempt.ends_with("-1") {
@@ -3036,7 +3049,7 @@ mod tests {
             Duration::from_secs(30),
         );
         let cap = cap_with(vec![DeclaredGuarantee::NoBrowserOnHttp]);
-        let exec = dummy_exec(5, false, realistic_items(5));
+        let exec = dummy_http_exec(5, realistic_items(5));
 
         let clean_obs = serde_json::json!({
             "requests": (1..=5)
@@ -3113,7 +3126,7 @@ mod tests {
             Duration::from_secs(30),
         );
         let cap = cap_with(vec![DeclaredGuarantee::NoBrowserOnHttp]);
-        let exec = dummy_exec(7, false, realistic_items(7));
+        let exec = dummy_http_exec(7, realistic_items(7));
 
         let mut with_redirect: Vec<Value> = (1..=6)
             .map(|i| obs_req("realistic.localhost", &format!("/sites/7/{i}"), 200))
@@ -3236,6 +3249,7 @@ mod tests {
         let report = evaluate_smoke_trial(
             SmokeArm {
                 name: "crawlee-js",
+                service: false,
                 allocator: "v8",
                 primary_allocator: true,
                 prior: None,
@@ -3332,7 +3346,7 @@ mod tests {
             )
         };
 
-        let mut complete = dummy_exec(1, false, vec![valid_item.clone()]);
+        let mut complete = dummy_http_exec(1, vec![valid_item.clone()]);
         assert!(!eval(&complete, &clean_obs).guarantees_ok);
         complete
             .output

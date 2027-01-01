@@ -91,8 +91,8 @@ latency, connection reuse or attempts that never reached the site.
 fails. `same_work_ok` and `oracle_ok` also require the scenario evidence.
 For example, a title alone cannot verify article text, even when the site
 served every page. `functional_smoke_ok` checks delivery and teardown.
-`comparison_ineligible` lists incompatible browser settings such as
-a different engine, viewport or sandbox. These cause `passed` to be false
+`comparison_ineligible` lists incompatible controls such as a different
+HTTP worker limit, browser engine, viewport or sandbox. These cause `passed` to be false
 even when the driver delivered the work. Passing validation alone confers no
 Standing. Pairing also requires the same workload and process lifecycle.
 
@@ -137,10 +137,11 @@ pairs prevent confirmation.
   An interrupted warm session stops the campaign. If any attempts were recorded,
   `compare` writes them to an invalidated `.partial.ndjson` file beside the
   ledger or, without a ledger, beside the report. Ordinary failed results count
-  against completion and consume their measured windows. A cold browser
-  timeout without output, launch or site traffic earns zero delivery credit
-  and counts as a missed block. Contradictory claims, unobserved work and
-  surviving descendants still fail verification.
+  against completion and consume their measured windows. A cold timeout
+  without output, launch or site traffic earns zero delivery credit and
+  counts as a missed block. HTTP requires a complete, empty site log.
+  Contradictory claims, unobserved work and surviving descendants still
+  fail verification.
 
 | Workload | Required evidence and comparison scope |
 |---|---|
@@ -201,6 +202,42 @@ A previous release is a separate baseline of the same Product. It needs its
 own tagged source and build identity, paired with the named candidate.
 Its rows cannot win a competitor ranking. A harness correction cannot count
 the release it corrects as a previous version.
+
+### Native HTTP client evidence
+
+Each native HTTP result for `raw`, `realistic`, `polite`, `handled` and
+`extraction` includes `http_client`. Its `settings` record the actual worker
+limit, page-attempt budget, request timeout, application and transport retry
+limits, client and robots policy scopes, and initial document cache. The
+request timeout applies to the client's request or hop. The controller also
+bounds the whole job, including redirects and processing. The same number
+of milliseconds does not make these intervals interchangeable.
+
+A verified Matched delivery requires the assigned worker and timeout limits,
+no application retries, no known transport retry allowance, job-local client
+state, the assigned robots policy and no prepopulated response cache.
+An unavailable transport retry ceiling remains unknown. Clients may recover
+a stale connection internally. Matched never credits extra page attempts as
+more deliveries. The settings must be present for credit, including when the
+ledger is read for publication or a release. Default keeps its own policy,
+retry and timeout settings. Browser jobs, Collie's browser extraction and
+separate services have different evidence.
+
+- `page_attempts` counts admitted primary page dispatches when the adapter
+  can observe them. It excludes policy lookups, redirect hops, internal
+  transport retries and attempts denied by the client's page budget.
+- `budget_rejections` counts those denials, when observable. A delivery
+  limit does not establish a page-attempt budget. A known zero differs
+  from an unavailable counter, recorded as `null`.
+- `traffic` comes from the Proving ground. It includes requests that do
+  not result in a delivered page. Handler calls and client deliveries are
+  separate observations. None can recover the dispatches lost before arrival.
+
+The cell summary reports each counter's total and number of contributing
+jobs, and the set of observed settings. A partial sum covers only those
+jobs. A client disclosure is not an independent site witness. A successful
+article check can coexist with incompatible client controls. This preserves
+the content verdict while excluding that attempt from comparative credit.
 
 ### Publishing benchmark and comparison runs
 

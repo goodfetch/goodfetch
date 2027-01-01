@@ -21,25 +21,40 @@ pub(crate) struct HttpJob {
     pub(crate) guarantee: GuaranteeAxis,
 }
 
-impl From<&AdapterTrialSpec> for HttpJob {
-    fn from(spec: &AdapterTrialSpec) -> Self {
-        Self {
+impl HttpJob {
+    pub(crate) fn for_adapter(spec: &AdapterTrialSpec, name: &str, service: bool) -> Option<Self> {
+        if service || name == "collie" || !crate::types::is_http_scenario(&spec.scenario) {
+            return None;
+        }
+        Some(Self {
             pages: spec.expected_pages,
             concurrency: spec.concurrency,
             timeout_ms: spec.timeout_ms,
             respect_robots: spec.respect_robots,
             guarantee: spec.guarantee_axis,
-        }
+        })
     }
-}
 
-impl HttpJob {
     pub(crate) fn discrepancy(
         &self,
-        client: &HttpClientEvidence,
+        client: Option<&HttpClientEvidence>,
         delivered: bool,
     ) -> Option<&'static str> {
+        let require_controls = delivered && self.guarantee == GuaranteeAxis::Matched;
+        let Some(client) = client else {
+            return require_controls.then_some("matched HTTP delivery lacks client settings");
+        };
         let config = &client.settings;
+        if require_controls
+            && (config.worker_limit.is_none()
+                || config.request_timeout_ms.is_none()
+                || config.retry_limit.is_none()
+                || config.client_scope.is_none()
+                || config.policy_scope.is_none()
+                || config.document_cache.is_none())
+        {
+            return Some("matched HTTP delivery lacks required client controls");
+        }
         if config.worker_limit.is_some_and(|n| n != self.concurrency) {
             return Some("HTTP worker limit differs from the assigned concurrency");
         }

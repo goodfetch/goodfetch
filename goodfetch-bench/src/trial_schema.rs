@@ -441,13 +441,17 @@ impl Layer3TrialRecord {
 
     /// Keep a measured timeout as a missed delivery, with both verification
     /// flags false. HTTP needs a witnessed empty log to establish no activity.
-    fn unanswered_cold_timeout(&self) -> bool {
+    pub(crate) fn unanswered_cold_timeout(&self) -> bool {
         self.timed_out
             && self.lifecycle == LifecycleKind::Cold
             && self.surviving_children == 0
             && self.invalidation.is_valid()
             && self.has_measured_window()
             && self.witness_eligibility.is_eligible()
+            && self
+                .provenance
+                .as_ref()
+                .is_some_and(|p| p.document_cache_state.is_none())
             && self.failure_before_activity().is_some_and(|work| {
                 let family = self.family.as_str();
                 let http = crate::types::is_http_scenario(family);

@@ -218,13 +218,18 @@ limits, client and robots policy scopes, and initial document cache. The
 request timeout applies to the client's request or hop. The controller also
 bounds the whole job, including redirects and processing. The same number
 of milliseconds does not make these intervals interchangeable.
+Foxhound applies the Matched budget to both the response head and the
+entire hop. Crawlee Python shares its navigation budget with the robots
+hook. The originating job clock always limits the remaining time.
 
 A verified Matched delivery requires the assigned worker and timeout limits,
 no application retries, no known transport retry allowance, job-local client
 state, the assigned robots policy and no prepopulated response cache.
 An unavailable transport retry ceiling remains unknown. For example, Spider
 disables the reqwest retry policy, but its pool can still retry a cancelled
-checkout. Spider and Foxhound both report an unknown transport limit.
+checkout. Spider, Foxhound and Colly report an unknown transport limit.
+Scrapy's Default transport can replay once per hop, so the limit for an
+entire dispatch is unknown. Its Matched transport disables those replays.
 Matched never credits extra page attempts as
 more deliveries. The settings must be present for credit, including when the
 ledger is read for publication or a release. Default keeps its own policy,

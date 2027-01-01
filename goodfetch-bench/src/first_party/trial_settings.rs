@@ -55,6 +55,8 @@ impl TrialSettings {
         if spec.guarantee_axis == GuaranteeAxis::Matched
             && crate::types::is_http_scenario(&spec.scenario)
         {
+            // The fetch tier bounds the response head separately from the whole hop.
+            crawl.settings_json["timeout"]["first_byte"] = json!(spec.timeout_ms);
             crawl.settings_json["timeout"]["navigation"] = json!(spec.timeout_ms);
         }
         let rendered_identity = if spec.scenario == "rendered" {

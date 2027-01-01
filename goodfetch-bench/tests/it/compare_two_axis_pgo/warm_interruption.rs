@@ -112,7 +112,8 @@ fn assert_requests(script: &[Exchange], transcript: &str) {
             assert_eq!(request["url"], ARTICLE);
             assert_eq!(request["mode"], "read");
             assert_eq!(request["datasetName"], "pages");
-            assert!(request["settings"].is_object());
+            assert_eq!(request["settings"]["timeout"]["navigation"], 41_500);
+            assert_eq!(request["settings"]["timeout"]["first_byte"], 41_500);
             assert_eq!(request["runId"], format!("compare-layer3-warm-{run}"));
             continue;
         }
@@ -131,6 +132,8 @@ fn assert_requests(script: &[Exchange], transcript: &str) {
                 run += 1;
                 serde_json::from_value::<CrawlStartParams>(params.clone()).unwrap();
                 assert_eq!(params["seeds"][0]["url"], RAW);
+                assert_eq!(params["settings"]["timeout"]["navigation"], 41_500);
+                assert_eq!(params["settings"]["timeout"]["first_byte"], 41_500);
             }
             "run.finish" => {
                 serde_json::from_value::<RunFinishParams>(params.clone()).unwrap();
@@ -168,7 +171,8 @@ fn warm_replies(scenario: &str, seed: &str, script: &[Exchange]) -> Vec<WarmMess
         respect_robots: false,
         render_js: false,
         extract_main_content: false,
-        timeout_ms: 5000,
+        // Longer than the engine's default first-byte deadline.
+        timeout_ms: 41_500,
         extra: [("shipped_bin".to_owned(), json!(engine))].into(),
     };
     let mut driver = Command::new(crate::bench_bin());

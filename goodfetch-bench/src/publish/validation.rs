@@ -736,7 +736,7 @@ pub(super) fn validate_active_trials<'a>(
                     trial.key.attempt_id,
                     trial.family,
                     trial.key.arm,
-                    trial.invalidation.label(),
+                    trial.delivery_invalidation().label(),
                     trial.surviving_children,
                 ),
             });

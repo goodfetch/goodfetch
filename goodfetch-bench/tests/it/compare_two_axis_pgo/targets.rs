@@ -4,7 +4,9 @@ use goodfetch_bench::compare::{
     ComparisonTarget, TargetsCell, TargetsSummary, compute_targets_summary,
 };
 use goodfetch_bench::competitor::LifecycleKind;
-use goodfetch_bench::stats::{PairedStatsConfig, compare_campaign_claims, compare_paired_blocks};
+use goodfetch_bench::stats::{
+    PairedStatsConfig, StandingVerdict, compare_campaign_claims, compare_paired_blocks,
+};
 use goodfetch_bench::trial_schema::Layer3TrialRecord;
 use goodfetch_bench::types::{ExecutableCacheEvidence, Metric, PageCacheMode};
 use goodfetch_bench::views::build_views;
@@ -23,6 +25,7 @@ fn crawl_trials(pages: u64) -> Vec<Layer3TrialRecord> {
             ("scrapy", "system", 7_000, 400_000),
         ] {
             let mut row = TrialBuilder::new("raw", arm, arm, block)
+                .task("primary")
                 .allocator(allocator)
                 .workload_size(pages)
                 .verified(pages)
@@ -230,6 +233,81 @@ fn the_steady_target_uses_the_median_of_rates_and_all_eligible_blocks() {
     let report = summary(&rows, 1_000);
     assert!(!report.steady_pages_per_sec.is_measured());
     assert!(report.first_request_ms.is_measured());
+}
+
+/// Covers: story:2-20
+#[rstest::rstest]
+#[case::cold_candidate(LifecycleKind::Cold, "foxhound")]
+#[case::cold_rival(LifecycleKind::Cold, "spider")]
+#[case::warm_candidate(LifecycleKind::Warm, "foxhound")]
+#[case::warm_rival(LifecycleKind::Warm, "spider")]
+fn an_unproven_preparation_is_not_a_lost_block_for_either_arm(
+    #[case] lifecycle: LifecycleKind,
+    #[case] arm: &str,
+) {
+    let cfg = PairedStatsConfig::confirmatory("foxhound");
+    let mut rows = Vec::new();
+    for block in 0..12 {
+        for name in ["foxhound", "spider"] {
+            let mut row = TrialBuilder::new("raw", name, name, block)
+                .task("primary")
+                .verified(1_000)
+                .window_and_wall_ms(2_000.0, 2_000.0)
+                .build();
+            row.lifecycle = lifecycle;
+            assert!(capture_fixture_workload(&mut row));
+            rows.push(row);
+        }
+    }
+    let prepared = compare_paired_blocks(&rows, &cfg);
+    let plan = manifest_from_fixture_standings(&prepared, &rows);
+    assert!(compare_campaign_claims(&rows, &plan, &cfg).unwrap()[0].publishable);
+    let row = rows.iter_mut().find(|row| row.key.arm == arm).unwrap();
+    let provenance = row.provenance.as_mut().unwrap();
+    match lifecycle {
+        LifecycleKind::Cold => {
+            provenance.executable_cache_evidence = ExecutableCacheEvidence::NotRequired;
+        }
+        LifecycleKind::Warm => {
+            provenance.workload.as_mut().unwrap().verified_warmups = 0;
+        }
+    }
+
+    let comparisons = compare_campaign_claims(&rows, &plan, &cfg).unwrap();
+    let [pair] = comparisons.as_slice() else {
+        panic!("one declared pair expected")
+    };
+    assert_eq!(pair.verdict, StandingVerdict::Invalidated);
+    assert_eq!(pair.invalidation.label(), "invalidated_oracle");
+    assert_eq!(pair.blocks_total, 12);
+    assert!(!pair.publishable);
+    assert!(pair.candidate_absolute.is_none());
+    assert!(pair.rival_absolute.is_none());
+    assert!(pair.raw_p_value.is_none());
+    assert!(pair.adjusted_p_value.is_none());
+    let json = serde_json::to_value(pair).unwrap();
+    assert!(json.get("candidate_completion_rate").is_none());
+    assert!(json.get("rival_completion_rate").is_none());
+    assert!(json.get("candidate_completion_ci95").is_none());
+    assert!(json.get("rival_completion_ci95").is_none());
+    assert_eq!(json["candidate_feasibility"], "unavailable");
+    assert_eq!(json["rival_feasibility"], "unavailable");
+}
+
+/// Covers: story:2-20
+#[rstest::rstest]
+#[case::candidate(0)]
+#[case::fastest_start(1)]
+#[case::fastest_steady(3)]
+fn missing_preparation_cannot_select_a_different_winner(#[case] index: usize) {
+    let mut rows = crawl_trials(1_000);
+    rows[index].provenance.as_mut().unwrap().workload = None;
+    let report = summary(&rows, 1_000);
+    assert!(!report.first_request_ms.is_measured());
+    assert!(!report.steady_pages_per_sec.is_measured());
+    assert!(!report.spider_median_peak_sum_pss_bytes.is_measured());
+    assert!(!report.foxhound_pages_per_sec.is_measured());
+    assert!(!report.spider_pages_per_sec.is_measured());
 }
 
 /// Covers: story:2-20

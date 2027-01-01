@@ -14,7 +14,7 @@ use super::schema::{
 use super::types::PublishError;
 use super::{BENCHMARKS_DOC_REL_PATH, CORRECTION_ISSUES_URL, write_text_file};
 use crate::compare::UnsupportedRivalRecord;
-use crate::stats::{WilsonInterval, wilson_ci95};
+use crate::stats::{StandingComparison, WilsonInterval, wilson_ci95};
 use crate::types::{ExcludedRecoveryTool, Metric};
 use crate::views::{CellThreePlusOneViews, FeasibilityStatus, JobConstraints};
 
@@ -414,6 +414,28 @@ fn render_report_cells_table(md: &mut String, cells: &[PublishedCellRow]) {
     }
 }
 
+fn paired_completion(comp: &StandingComparison) -> String {
+    let Some((candidate, rival)) = comp
+        .candidate_completion_rate
+        .zip(comp.rival_completion_rate)
+    else {
+        return "—".to_owned();
+    };
+    let left = format_completion_with_ci(
+        comp.candidate_blocks_ok,
+        comp.blocks_total,
+        candidate,
+        comp.candidate_completion_ci95,
+    );
+    let right = format_completion_with_ci(
+        comp.rival_blocks_ok,
+        comp.blocks_total,
+        rival,
+        comp.rival_completion_ci95,
+    );
+    format!("cand: {left}; rival: {right}")
+}
+
 fn render_report_standings_table(md: &mut String, standings: &[PublishedStandingRow]) {
     let _ = writeln!(md, "\n## Standings and verdicts\n");
     let _ = writeln!(
@@ -445,19 +467,7 @@ fn render_report_standings_table(md: &mut String, standings: &[PublishedStanding
         );
         let builds_col = format!("{cand_desc} vs {rival_desc}");
         if let Some(comp) = &st.standing {
-            let cand_completion = format_completion_with_ci(
-                comp.candidate_blocks_ok,
-                comp.blocks_total,
-                comp.candidate_completion_rate,
-                comp.candidate_completion_ci95,
-            );
-            let rival_completion = format_completion_with_ci(
-                comp.rival_blocks_ok,
-                comp.blocks_total,
-                comp.rival_completion_rate,
-                comp.rival_completion_ci95,
-            );
-            let completion_cell = format!("cand: {cand_completion}; rival: {rival_completion}");
+            let completion_cell = paired_completion(comp);
             let base_verdict = match ClaimInference::from_standing(comp) {
                 ClaimInference::Evaluated => format!("{:?}", comp.verdict).to_ascii_lowercase(),
                 ClaimInference::Unreliable { reason } => {

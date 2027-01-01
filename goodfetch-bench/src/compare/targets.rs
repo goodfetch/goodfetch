@@ -22,6 +22,14 @@ pub fn compute_targets_summary(
     trials: &[Layer3TrialRecord],
     standings: &[StandingComparison],
 ) -> TargetsSummary {
+    // Filtering the invalid arm out of the Standings could otherwise
+    // replace an unmeasured fastest rival with a slower one.
+    if trials.iter().any(Layer3TrialRecord::invalidates_campaign) {
+        return TargetsSummary {
+            cell: cell.clone(),
+            ..TargetsSummary::default()
+        };
+    }
     let mut result = target_bars(views, cell);
     if !result.foxhound_pages_per_sec.is_measured()
         || cell.family != "raw"
@@ -291,7 +299,6 @@ impl<'a> Arm<'a> {
                 || !row.is_verified_delivery()
                 || Some(row.verified_results) != st.workload_size
                 || !row.has_measured_window()
-                || row.invalidates_campaign()
                 || blocks.insert(key, row).is_some()
             {
                 return None;

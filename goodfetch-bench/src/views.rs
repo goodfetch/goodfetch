@@ -1168,7 +1168,10 @@ struct FixedRateTotals {
 
 /// Evaluate each assignment once, retaining the first invalidation and
 /// distinguishing an unavailable observation from a measured zero.
-fn observed_delivery(row: &Layer3TrialRecord, invalidation: &mut InvalidationState) -> Option<u64> {
+pub(crate) fn observed_delivery(
+    row: &Layer3TrialRecord,
+    invalidation: &mut InvalidationState,
+) -> Option<u64> {
     match row.delivered_results() {
         Ok(count) => Some(count),
         Err(cause) => {

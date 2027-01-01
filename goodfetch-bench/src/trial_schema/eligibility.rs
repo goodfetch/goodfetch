@@ -10,7 +10,7 @@ impl Layer3TrialRecord {
     pub(crate) fn invalidates_campaign(&self) -> bool {
         self.is_active()
             && (self.surviving_children != 0
-                || match self.invalidation {
+                || match self.delivery_invalidation() {
                     InvalidationState::Valid => false,
                     InvalidationState::InvalidatedHost { .. }
                     | InvalidationState::InvalidatedNetwork { .. } => true,

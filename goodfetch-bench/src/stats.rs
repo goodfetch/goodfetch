@@ -58,7 +58,7 @@ use crate::competitor::{CompileAxis, GuaranteeAxis, LifecycleKind};
 use crate::trial_schema::{InvalidationState, Layer3TrialRecord, PlannedBlockJoinKey, TrialArm};
 use crate::types::ExecutionClass;
 pub use crate::views::{COMPLETION_FEASIBILITY_FLOOR, FeasibilityStatus};
-use crate::views::{ComputeRateCard, TrialResourceAccumulator, geometric_mean};
+use crate::views::{ComputeRateCard, TrialResourceAccumulator, geometric_mean, observed_delivery};
 
 /// Minimum number of paired blocks `B` permitted for exploratory `dev-isolated` runs.
 pub const MIN_EXPLORATORY_BLOCKS: usize = 5;
@@ -714,15 +714,15 @@ impl PairedStatsConfig {
             block_pairs.push((c_metric, r_metric));
         }
 
-        let cand_rate = if blocks_total > 0 {
-            cand_ok as f64 / blocks_total as f64
-        } else {
-            0.0
-        };
-        let rival_rate = if blocks_total > 0 {
-            rival_ok as f64 / blocks_total as f64
-        } else {
-            0.0
+        // The planned union and observed counts survive invalidation. An
+        // invalid pair has no denominator for either completion estimate.
+        let total = (invalidation.is_valid() && blocks_total > 0).then_some(blocks_total);
+        let rate = |ok: usize| total.map(|n| ok as f64 / n as f64);
+        let interval = |ok| total.and_then(|n| wilson_ci95(ok, n));
+        let feasibility = |ok| {
+            total.map_or(FeasibilityStatus::Unavailable, |n| {
+                FeasibilityStatus::from_counts(ok, n)
+            })
         };
         let candidate_absolute = (!any_metric_unavailable)
             .then(|| mean_opt(&cand_abs_vals))
@@ -766,12 +766,12 @@ impl PairedStatsConfig {
                 && blocks_total >= floor,
             candidate_blocks_ok: cand_ok,
             rival_blocks_ok: rival_ok,
-            candidate_completion_rate: cand_rate,
-            rival_completion_rate: rival_rate,
-            candidate_completion_ci95: wilson_ci95(cand_ok, blocks_total),
-            rival_completion_ci95: wilson_ci95(rival_ok, blocks_total),
-            candidate_feasibility: FeasibilityStatus::from_counts(cand_ok, blocks_total),
-            rival_feasibility: FeasibilityStatus::from_counts(rival_ok, blocks_total),
+            candidate_completion_rate: rate(cand_ok),
+            rival_completion_rate: rate(rival_ok),
+            candidate_completion_ci95: interval(cand_ok),
+            rival_completion_ci95: interval(rival_ok),
+            candidate_feasibility: feasibility(cand_ok),
+            rival_feasibility: feasibility(rival_ok),
             effect_ratio_geomean: None,
             effect_ratio_hodges_lehmann: None,
             candidate_absolute,
@@ -953,10 +953,12 @@ pub struct StandingComparison {
     pub candidate_blocks_ok: usize,
     /// Rival completed blocks `k_ok`.
     pub rival_blocks_ok: usize,
-    /// Candidate unconditional completion rate `k_ok / B`.
-    pub candidate_completion_rate: f64,
-    /// Rival unconditional completion rate `k_ok / B`.
-    pub rival_completion_rate: f64,
+    /// Candidate unconditional completion rate `k_ok / B` for a valid pair.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_completion_rate: Option<f64>,
+    /// Rival unconditional completion rate `k_ok / B` for a valid pair.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rival_completion_rate: Option<f64>,
     /// Wilson 95% score confidence interval for candidate unconditional completion rate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate_completion_ci95: Option<WilsonInterval>,
@@ -1897,7 +1899,7 @@ fn summarize_block_arm(
     let mut missing_sum_pss = false;
 
     for &rec in records {
-        invalidation = invalidation.combine(&rec.invalidation);
+        let verified = observed_delivery(rec, &mut invalidation).unwrap_or(0);
         if rec.has_work_mismatch()
             || rec.has_oracle_failure()
             || !rec.witness_eligibility.is_eligible()
@@ -1905,15 +1907,11 @@ fn summarize_block_arm(
         {
             correctness_failed = true;
         }
-        if rec.is_failed_or_disqualified() {
-            any_trial_failed = true;
-        }
+        any_trial_failed |= verified == 0;
         if rec.window_ms.is_finite() && rec.window_ms > block_window_ms {
             block_window_ms = rec.window_ms;
         }
-        if rec.is_verified_delivery() {
-            total_verified = total_verified.saturating_add(rec.verified_results);
-        }
+        total_verified = total_verified.saturating_add(verified);
         resources.record_trial(rec);
         // Only simultaneous tree + client `sum(PSS)` feeds `PeakMemoryBytes` ranking (#4789);
         // never fall back to `cgroup_peak_bytes`, `max_rss_bytes`, `idle_memory_bytes`,
@@ -1936,11 +1934,10 @@ fn summarize_block_arm(
     // For cost metrics, a block that produced verified deliveries alongside failed/timed-out
     // attempts (with zero correctness violation) charges ALL attempts in the numerator and
     // divides strictly by verified deliveries (#4789).
-    let arm_failed = if is_cost_metric {
-        correctness_failed || total_verified == 0
-    } else {
-        any_trial_failed || total_verified == 0
-    };
+    let arm_failed = !invalidation.is_valid()
+        || total_verified == 0
+        || correctness_failed
+        || (!is_cost_metric && any_trial_failed);
 
     let pss_arg = (!missing_sum_pss).then_some(peak_sum_pss).flatten();
 
@@ -2601,17 +2598,20 @@ fn assign_practical_verdict(
     }
 
     // Completion parity also binds the faster arm in either direction (#4788).
+    let completion = |ok, rate: Option<f64>| {
+        let mut label = format!("{ok}/{}", comp.blocks_total);
+        if let Some(rate) = rate {
+            let _ = write!(label, " ({:.1}%)", rate * 100.0);
+        }
+        label
+    };
     if bounds.exceeds_ahead_margin(ci_lo) {
         if comp.candidate_blocks_ok < comp.rival_blocks_ok {
             comp.verdict = StandingVerdict::Inconclusive;
             comp.reason = format!(
-                "blocked ahead verdict: candidate completion {}/{} ({:.1}%) < rival completion {}/{} ({:.1}%)",
-                comp.candidate_blocks_ok,
-                comp.blocks_total,
-                comp.candidate_completion_rate * 100.0,
-                comp.rival_blocks_ok,
-                comp.blocks_total,
-                comp.rival_completion_rate * 100.0,
+                "blocked ahead verdict: candidate completion {} < rival completion {}",
+                completion(comp.candidate_blocks_ok, comp.candidate_completion_rate),
+                completion(comp.rival_blocks_ok, comp.rival_completion_rate),
             );
             return;
         }
@@ -2628,13 +2628,9 @@ fn assign_practical_verdict(
         if comp.rival_blocks_ok < comp.candidate_blocks_ok {
             comp.verdict = StandingVerdict::Inconclusive;
             comp.reason = format!(
-                "blocked behind verdict: rival completion {}/{} ({:.1}%) < candidate completion {}/{} ({:.1}%)",
-                comp.rival_blocks_ok,
-                comp.blocks_total,
-                comp.rival_completion_rate * 100.0,
-                comp.candidate_blocks_ok,
-                comp.blocks_total,
-                comp.candidate_completion_rate * 100.0,
+                "blocked behind verdict: rival completion {} < candidate completion {}",
+                completion(comp.rival_blocks_ok, comp.rival_completion_rate),
+                completion(comp.candidate_blocks_ok, comp.candidate_completion_rate),
             );
             return;
         }
@@ -4241,13 +4237,14 @@ mod tests {
         );
 
         // Unconditional completion rate + Wilson 95% CI reported beside effect ratio.
-        assert!((st.candidate_completion_rate - 5.0 / 6.0).abs() < 1e-12);
+        let rate = st.candidate_completion_rate.expect("measured completion");
+        assert!((rate - 5.0 / 6.0).abs() < 1e-12);
         let cand_ci = st
             .candidate_completion_ci95
             .expect("candidate Wilson 95% CI");
         let rival_ci = st.rival_completion_ci95.expect("rival Wilson 95% CI");
-        assert!(cand_ci.low > 0.35 && cand_ci.low < st.candidate_completion_rate);
-        assert!(cand_ci.high > st.candidate_completion_rate && cand_ci.high < 1.0);
+        assert!(cand_ci.low > 0.35 && cand_ci.low < rate);
+        assert!(cand_ci.high > rate && cand_ci.high < 1.0);
         assert!(rival_ci.low > 0.55 && (rival_ci.high - 1.0).abs() < 1e-12);
 
         // Ordinal worst-rank p-value is strictly positive and reflects the failed block (not 2/64 = 0.03125).

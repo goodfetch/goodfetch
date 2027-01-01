@@ -344,7 +344,7 @@ fn worst_rank_completion_rate_b1_unranked_and_tost_equivalence() {
         StandingVerdict::Ahead,
         "completion < 100% against 100% rival must never earn Ahead"
     );
-    assert!((res_partial[0].candidate_completion_rate - 5.0 / 6.0).abs() < 1e-9);
+    assert!((res_partial[0].candidate_completion_rate.unwrap() - 5.0 / 6.0).abs() < 1e-9);
 
     // 3. > 20% failed blocks (2/6 = 33.3%) -> Unreliable!
     let mut unreliable = partial_fail;
@@ -3671,6 +3671,16 @@ mod literal_margins_and_reliability {
         let inv_res = compare_paired_blocks(&rows, &PairedStatsConfig::confirmatory("fast-98"));
         assert_eq!(inv_res[0].verdict, StandingVerdict::Invalidated);
         assert!(!inv_res[0].publishable);
+        assert_eq!(
+            inv_res[0].candidate_feasibility,
+            FeasibilityStatus::Unavailable
+        );
+        assert_eq!(inv_res[0].rival_feasibility, FeasibilityStatus::Unavailable);
+        let json = serde_json::to_value(&inv_res[0]).unwrap();
+        assert!(json.get("candidate_completion_rate").is_none());
+        assert!(json.get("rival_completion_rate").is_none());
+        assert!(json.get("candidate_completion_ci95").is_none());
+        assert!(json.get("rival_completion_ci95").is_none());
     }
 
     #[rstest]
@@ -4256,6 +4266,41 @@ mod peak_memory_cost_and_pacing {
     }
 
     #[test]
+    fn a_mixed_cost_block_with_invalid_preparation_cannot_earn_completion() {
+        let mut rows = paired_failure_cost_rows();
+        for row in &mut rows {
+            assert!(crate::common::capture_fixture_workload(row));
+        }
+        let mut cfg = PairedStatsConfig::confirmatory("foxhound").with_rate_card(known_rate_card());
+        cfg.primary_metrics
+            .insert("polite".to_owned(), PrimaryMetric::ComputeDensityUsdPer1k);
+        let prepared = compare_paired_blocks(&rows, &cfg);
+        assert_eq!(prepared[0].verdict, StandingVerdict::Behind);
+        assert_eq!(prepared[0].candidate_blocks_ok, 8);
+
+        let job = rows[0]
+            .provenance
+            .as_mut()
+            .unwrap()
+            .workload
+            .as_mut()
+            .unwrap();
+        job.verified_warmups = 0;
+        let result = compare_paired_blocks(&rows, &cfg);
+
+        let [pair] = result.as_slice() else {
+            panic!("one cost comparison expected")
+        };
+        assert_eq!(pair.verdict, StandingVerdict::Invalidated);
+        assert_eq!(pair.blocks_total, 8);
+        assert_eq!(pair.candidate_blocks_ok, 7);
+        assert_eq!(pair.rival_blocks_ok, 8);
+        assert!(pair.candidate_absolute.is_none());
+        assert!(pair.rival_absolute.is_none());
+        assert!(pair.effect_ratio_geomean.is_none());
+    }
+
+    #[test]
     fn missing_rate_card_price_marks_cost_unknown_and_withholds_rank() {
         let paired_rows = paired_failure_cost_rows();
         let mut missing_price_card = known_rate_card();
@@ -4275,6 +4320,11 @@ mod peak_memory_cost_and_pacing {
         assert_eq!(res[0].verdict, StandingVerdict::Inconclusive);
         assert!(!res[0].publishable);
         assert!(res[0].effect_ratio_geomean.is_none());
+        let json = serde_json::to_value(&res[0]).unwrap();
+        assert_eq!(json["candidate_completion_rate"], 1.0);
+        assert_eq!(json["rival_completion_rate"], 1.0);
+        assert!(res[0].candidate_completion_ci95.is_some());
+        assert!(res[0].rival_completion_ci95.is_some());
     }
 
     #[test]
@@ -5965,8 +6015,8 @@ mod report_and_release_gate_reconciliation {
             publishable: true,
             candidate_blocks_ok: 12,
             rival_blocks_ok: 12,
-            candidate_completion_rate: 1.0,
-            rival_completion_rate: 1.0,
+            candidate_completion_rate: Some(1.0),
+            rival_completion_rate: Some(1.0),
             candidate_completion_ci95: None,
             rival_completion_ci95: None,
             candidate_feasibility: FeasibilityStatus::MeetsFloor,

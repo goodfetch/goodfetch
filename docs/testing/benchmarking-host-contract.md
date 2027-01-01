@@ -145,6 +145,11 @@ and `view1_raw.harmonic_mean_rate_per_sec`. The same rule omits
 `descriptive_delivery.completion_rate` and `descriptive_delivery.delivered_per_sec`
 for descriptive browser results. A failed job after valid preparation
 still counts against completion and can produce a measured rate of zero.
+An invalidated pair keeps the planned block count and each arm's
+completed count. Neither arm receives a paired completion estimate,
+Wilson interval, feasibility classification or ranking. An invalid
+comparative trial also withholds the campaign's crawl targets. It cannot
+remove just one rival and promote the next one.
 An incompatible browser profile can warm its own descriptive row only
 when the site and client both confirm delivery.
 

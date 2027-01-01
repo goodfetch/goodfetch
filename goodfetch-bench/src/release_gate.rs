@@ -942,7 +942,8 @@ fn check_invalidations_and_correctness(
         .chain(input.previous_release_trials.iter())
         .filter(|r| r.invalidates_campaign())
     {
-        any_raw_invalidated |= !trial.invalidation.is_valid();
+        let cause = trial.delivery_invalidation();
+        any_raw_invalidated |= !cause.is_valid();
         // Comparative view invalidations are recorded below. A live child
         // or a contaminated diagnostic can also compromise unrelated cells.
         let (kind, message) = if trial.surviving_children != 0 {
@@ -956,10 +957,7 @@ fn check_invalidations_and_correctness(
             )
         } else if trial.is_descriptive() {
             *saw_insufficient = true;
-            (
-                trial.invalidation.label(),
-                trial.invalidation.reason().unwrap_or_default().to_owned(),
-            )
+            (cause.label(), cause.reason().unwrap_or_default().to_owned())
         } else {
             continue;
         };

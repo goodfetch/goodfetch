@@ -26,6 +26,7 @@ import {
   sortNeedsYouItems,
   stopRuns,
   type DispatchDecision,
+  type StartSelectionOptions,
 } from "./selection.ts";
 
 class TestConnection extends BaseConnection {
@@ -886,6 +887,43 @@ describe("RunSelection (#4832)", () => {
     second.end();
     await closing;
   });
+
+  test.each(["original", "replacement"])(
+    "cancels a queued Run before authorization when the %s signal aborts",
+    async (aborted) => {
+      const { connection, engine } = await openPlayed();
+      const selection = new RunSelection();
+      selection.add({ kind: { kind: "run" } });
+      selection.add({ kind: { kind: "run" } });
+      const review = selection.review();
+      const original = new AbortController();
+      const replacement = new AbortController();
+      const options = {
+        signal: original.signal,
+        authorize: ({ position }) => {
+          expect(position).toBe(0);
+          return { kind: "allow" };
+        },
+      } satisfies StartSelectionOptions;
+
+      const starting = selection.start(review, connection, options);
+      const first = await engine.next();
+      expect(first["method"]).toBe("run.start");
+      options.signal = replacement.signal;
+      if (aborted === "original") {
+        original.abort();
+      } else {
+        replacement.abort();
+        engine.send({ id: first["id"], result: wireRunStarted(review.planned[0]?.runId ?? "") });
+      }
+
+      expect(await starting).toMatchObject([
+        { position: 0, kind: aborted === "original" ? "uncertain" : "started" },
+        { position: 1, kind: "unsent", reason: { kind: "cancelled" } },
+      ]);
+      expect(engine.written.filter((frame) => frame["method"] === "run.start")).toHaveLength(1);
+    },
+  );
 
   test("#4870: queued expiry (waited_for=calls_in_flight), queued cancel, and overload classify unsent with 0 wire sends", async () => {
     // 1. Cap=1 with maxConcurrency=2 and dispatchTimeout=80ms -> queued entry expires with waited_for=calls_in_flight.

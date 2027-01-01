@@ -810,7 +810,8 @@ export abstract class BaseSelection<
   ): Promise<readonly StartEntryOutcome<TRun>[]> {
     this.verifyReview(review);
     const entries = review.planned;
-    const limit = Math.max(1, Math.trunc(options.maxConcurrency ?? 1));
+    const { maxConcurrency, signal: selectionSignal } = options;
+    const limit = Math.max(1, Math.trunc(maxConcurrency ?? 1));
     const outcomes = Array.from<StartEntryOutcome<TRun>>({ length: entries.length });
     let next = 0;
     const runSlot = async (): Promise<void> => {
@@ -821,7 +822,9 @@ export abstract class BaseSelection<
         if (planned === undefined) {
           return;
         }
-        outcomes[index] = isAborted(options.signal)
+        // The original signal still cancels queued entries if the caller replaces options.signal.
+        const cancelled = isAborted(selectionSignal) || isAborted(options.signal);
+        outcomes[index] = cancelled
           ? {
               kind: "unsent",
               position: planned.position,

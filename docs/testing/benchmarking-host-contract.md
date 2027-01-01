@@ -105,7 +105,9 @@ remains available if the summary is missing. In the external guard-off
 smoke check, a duplicate-target violation on `/9` is allowed. A driver may
 also report success on the form on `/20` without producing the expected
 effect. In these cases the scenario can pass the smoke check while the
-strict verdict records the error and withholds eligibility to win.
+strict verdict records the error and sets `action_witness.can_win` to
+false. The separate `action_witness.eligibility.status` indicates whether
+the plan supports independent verification. An eligible plan can fail.
 
 An unanswered job leaves `adapter_reported_browser_launch` null. An explicit
 false records a driver report of no launch. A closed warm session stops

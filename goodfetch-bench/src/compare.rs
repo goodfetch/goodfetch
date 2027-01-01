@@ -6077,14 +6077,31 @@ done\n",
         }));
     }
 
+    struct BrowserPeers {
+        rendered: &'static [&'static str],
+        browser: &'static [&'static str],
+    }
+
+    const COLD_PEERS: BrowserPeers = BrowserPeers {
+        rendered: &["playwright", "puppeteer", "stagehand", "scrapy"],
+        browser: &["playwright", "puppeteer", "stagehand"],
+    };
+    const WARM_PEERS: BrowserPeers = BrowserPeers {
+        rendered: &["playwright", "puppeteer"],
+        browser: &["stagehand"],
+    };
+
     #[rstest::rstest]
-    #[case::cold(LifecycleKind::Cold, 8)]
-    #[case::warm(LifecycleKind::Warm, 8)]
-    #[case::cold_over_product_caps(LifecycleKind::Cold, 256)]
-    #[case::warm_serial(LifecycleKind::Warm, 1)]
+    #[case::cold(LifecycleKind::Cold, 8, 8, 8, COLD_PEERS)]
+    #[case::warm(LifecycleKind::Warm, 8, 8, 8, WARM_PEERS)]
+    #[case::cold_over_product_caps(LifecycleKind::Cold, 256, 200, 32, COLD_PEERS)]
+    #[case::warm_serial(LifecycleKind::Warm, 1, 1, 1, WARM_PEERS)]
     fn live_registry_predeclares_only_equivalent_peers(
         #[case] lifecycle: LifecycleKind,
         #[case] concurrency: u32,
+        #[case] expected_http: u32,
+        #[case] expected_rendered: u32,
+        #[case] expected_peers: BrowserPeers,
     ) {
         let ws = default_workspace_root();
         let all = discover_competitors(&default_registry_dir(&ws), &ws).expect("registry");
@@ -6134,6 +6151,7 @@ done\n",
             .map(|row| row.comp.manifest.name.as_str())
             .collect();
         assert_eq!(arms.len(), 23, "every non-alias manifest has work");
+        assert_registry_methods(&rows);
         for row in rows {
             let peers = plan.manifest.claims.iter().any(|claim| {
                 claim.compile_axis == row.spec.compile_axis
@@ -6152,31 +6170,6 @@ done\n",
             if row.spec.scenario == "browser" {
                 assert_eq!((row.spec.expected_pages, row.spec.concurrency), (1, 1));
             }
-            if row.spec.scenario == "extraction" {
-                let expected = match row.arm.as_str() {
-                    "firecrawl" | "firecrawl-local" | "webclaw" => {
-                        "service HTML, article paragraphs without ads"
-                    }
-                    "collie" | "foxhound" if row.spec.guarantee_axis == GuaranteeAxis::Default => {
-                        "automatic"
-                    }
-                    _ => "title, article.item > p",
-                };
-                assert_eq!(row.spec.extra["extraction_method"], expected);
-                assert_eq!(row.spec.extra["format"], "text");
-            }
-            if row.spec.scenario == "rendered" {
-                assert_eq!(
-                    row.spec
-                        .extra
-                        .get("identity_profile")
-                        .and_then(serde_json::Value::as_str),
-                    (row.spec.guarantee_axis == GuaranteeAxis::Matched)
-                        .then_some("shared_public_identity"),
-                    "{}",
-                    row.attempt_id("b0")
-                );
-            }
             if row.spec.scenario == "collie" {
                 assert_eq!(
                     row.spec.expected_pages,
@@ -6194,7 +6187,13 @@ done\n",
             }
         }
         let claims = &plan.manifest.claims;
-        assert_registry_pairs(claims, lifecycle, concurrency);
+        assert_registry_pairs(
+            claims,
+            lifecycle,
+            expected_http,
+            expected_rendered,
+            &expected_peers,
+        );
         let allocators = claims
             .iter()
             .filter(|c| c.family == "raw" && c.rival_arm == "spider")
@@ -6210,49 +6209,118 @@ done\n",
         }
     }
 
+    fn assert_registry_methods(rows: &[&plan::PlannedRow<'_>]) {
+        use GuaranteeAxis::{Default, Matched};
+
+        let methods: BTreeSet<_> = rows
+            .iter()
+            .filter(|row| row.spec.scenario == "extraction")
+            .map(|row| {
+                assert_eq!(row.spec.extra["format"], "text");
+                (
+                    row.arm.as_str(),
+                    row.spec.guarantee_axis,
+                    row.spec.extra["extraction_method"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        let css = "title, article.item > p";
+        let service = "service HTML, article paragraphs without ads";
+        let expected = BTreeSet::from([
+            ("collie", Default, "automatic"),
+            ("collie", Matched, css),
+            ("foxhound", Default, "automatic"),
+            ("foxhound", Matched, css),
+            ("crawlee-js", Matched, css),
+            ("colly", Default, css),
+            ("colly", Matched, css),
+            ("crawl4ai", Default, css),
+            ("crawl4ai", Matched, css),
+            ("scrapling", Default, css),
+            ("scrapling", Matched, css),
+            ("firecrawl", Default, service),
+            ("firecrawl", Matched, service),
+            ("firecrawl-local", Default, service),
+            ("firecrawl-local", Matched, service),
+            ("webclaw", Default, service),
+            ("webclaw", Matched, service),
+        ]);
+        assert_eq!(methods, expected);
+
+        let identities: BTreeSet<_> = rows
+            .iter()
+            .filter(|row| row.spec.scenario == "rendered")
+            .map(|row| {
+                (
+                    row.spec.guarantee_axis,
+                    row.spec
+                        .extra
+                        .get("identity_profile")
+                        .and_then(serde_json::Value::as_str),
+                )
+            })
+            .collect();
+        assert_eq!(
+            identities,
+            BTreeSet::from([(Matched, Some("shared_public_identity")), (Default, None),])
+        );
+    }
+
     fn assert_registry_pairs(
         claims: &[crate::stats::PreRegisteredClaim],
         lifecycle: LifecycleKind,
-        concurrency: u32,
+        http: u32,
+        rendered: u32,
+        peers: &BrowserPeers,
     ) {
-        // List the intended comparisons independently of the manifest reader.
-        // Match every claim, so an extra rival is as visible as a missing one.
-        let mut expected = Vec::new();
-        let http = [
-            "spider",
-            "scrapy",
-            "crawlee-js",
-            "crawlee-py",
+        // Spider has two distinct Peak builds. Preserve multiplicity so a
+        // repeated or absent build cannot disappear into a set of arm names.
+        let base: &[&str] = &[
             "colly",
             "crawl4ai",
+            "crawlee-js",
+            "crawlee-py",
             "scrapling",
+            "scrapy",
+            "spider",
         ];
-        let (rendered, browser): (&[&str], &[&str]) = match lifecycle {
-            LifecycleKind::Cold => (
-                &["playwright", "puppeteer", "stagehand", "scrapy"],
-                &["playwright", "puppeteer", "stagehand"],
+        let peak: &[&str] = &[
+            "colly",
+            "crawl4ai",
+            "crawlee-js",
+            "crawlee-py",
+            "scrapling",
+            "scrapy",
+            "spider",
+            "spider",
+        ];
+        let extract: &[&str] = &["colly", "crawl4ai", "crawlee-js", "scrapling"];
+        let mut expected = Vec::new();
+        for (family, arm, limit, ordinary, optimized) in [
+            ("raw", "foxhound", http, base, peak),
+            ("realistic", "foxhound", http, base, peak),
+            ("handled", "foxhound", http, base, peak),
+            ("polite", "foxhound", http, base, peak),
+            ("extraction", "foxhound", http, extract, extract),
+            (
+                "rendered",
+                "foxhound",
+                rendered,
+                peers.rendered,
+                peers.rendered,
             ),
-            LifecycleKind::Warm => (&["playwright", "puppeteer"], &["stagehand"]),
-        };
-        for axis in [CompileAxis::Base, CompileAxis::Peak] {
-            for family in ["raw", "realistic", "handled", "polite"] {
-                for arm in http {
-                    expected.push((family, "foxhound", arm, axis, concurrency.min(200)));
-                    if arm == "spider" && axis == CompileAxis::Peak {
-                        // Both jemalloc and mimalloc are distinct measured builds.
-                        expected.push((family, "foxhound", arm, axis, concurrency.min(200)));
-                    }
-                }
-            }
-            for arm in ["crawlee-js", "colly", "crawl4ai", "scrapling"] {
-                expected.push(("extraction", "foxhound", arm, axis, concurrency.min(200)));
-            }
-            for &arm in rendered {
-                expected.push(("rendered", "foxhound", arm, axis, concurrency.min(32)));
-            }
-            for &arm in browser {
-                expected.push(("browser", "collie", arm, axis, 1));
-            }
+            ("browser", "collie", 1, peers.browser, peers.browser),
+        ] {
+            expected.extend(
+                ordinary
+                    .iter()
+                    .map(|&rival| (family, arm, rival, CompileAxis::Base, limit)),
+            );
+            expected.extend(
+                optimized
+                    .iter()
+                    .map(|&rival| (family, arm, rival, CompileAxis::Peak, limit)),
+            );
         }
         let mut actual = claims
             .iter()
@@ -6270,6 +6338,50 @@ done\n",
             .collect::<Vec<_>>();
         expected.sort_unstable();
         actual.sort_unstable();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn peak_cold_plan_covers_the_raw_target_inventory() {
+        let ws = default_workspace_root();
+        let all = discover_competitors(&default_registry_dir(&ws), &ws).unwrap();
+        let selected = filter_competitors(all, CampaignTier::Full, &[], &[]).unwrap();
+        let mut req = test_compare_request(ws, "foxhound", "raw", 1_000, 4144);
+        req.concurrency = 16;
+        req.competitors.clear();
+        let pg = ProvingGroundHandle::connect("127.0.0.1:18080".parse().unwrap());
+        let plan = plan::PlanningContext {
+            req: &req,
+            pg: &pg,
+            shipped: &ShippedBinariesMetadata::default(),
+            chrome: None,
+            host: "test",
+            commit: "abc",
+        }
+        .prepare(
+            &selected,
+            &[(CompileAxis::Peak, GuaranteeAxis::Matched)],
+            &req.scenarios,
+            registry::capture(&selected, None).unwrap(),
+        )
+        .unwrap();
+
+        let actual: BTreeMap<_, _> = plan
+            .cells
+            .iter()
+            .flat_map(|cell| &cell.rows)
+            .filter(|row| row.arm != "foxhound" && row.descriptive_reason.is_none())
+            .filter(|row| row.spec.concurrency == 16 && row.spec.expected_pages == 1_000)
+            .filter(|row| {
+                row.comp
+                    .manifest
+                    .documented_primary_allocator("raw")
+                    .is_none_or(|name| name == row.profile.allocator)
+            })
+            .map(|row| (row.arm.clone(), row.profile.allocator.clone()))
+            .collect();
+        let expected: BTreeMap<String, String> =
+            toml::from_str(include_str!("../tests/fixtures/raw-target-peers.toml")).unwrap();
         assert_eq!(actual, expected);
     }
 

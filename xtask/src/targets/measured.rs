@@ -609,6 +609,44 @@ mod tests {
     }
 
     #[test]
+    fn target_reader_accepts_exactly_the_planned_primary_http_builds() {
+        let expected: BTreeMap<String, String> = toml::from_str(include_str!(
+            "../../../goodfetch-bench/tests/fixtures/raw-target-peers.toml"
+        ))
+        .unwrap();
+        let registry = Path::new(env!("CARGO_MANIFEST_DIR")).join("../goodfetch-bench/competitors");
+        let mut accepted = BTreeMap::new();
+        for entry in std::fs::read_dir(registry).unwrap() {
+            let path = entry.unwrap().path().join("competitor.toml");
+            if !path.is_file() {
+                continue;
+            }
+            let manifest: toml::Value =
+                toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+            let rival = manifest["name"].as_str().unwrap();
+            let Some(profile) = manifest["profiles"].get("peak_matched") else {
+                continue;
+            };
+            let allocator = manifest
+                .get("primary_allocator_by_workload")
+                .and_then(|by_work| by_work.get("raw"))
+                .unwrap_or(&profile["allocator"]);
+            let mut payload = target_inputs(1_000, 16, &json!([]));
+            let summary = &mut payload["targets_summary"];
+            summary["spider_median_peak_sum_pss_bytes"] = json!({"status":"unsupported"});
+            summary["steady_pages_per_sec"]["data"]["rival"] = json!(rival);
+            summary["steady_pages_per_sec"]["data"]["rival_allocator"] = json!(allocator);
+            if let Some(pair) = read_targets(&payload.to_string())
+                .unwrap()
+                .and_then(|report| report.steady_pages_per_sec)
+            {
+                accepted.insert(pair.rival, pair.rival_allocator);
+            }
+        }
+        assert_eq!(accepted, expected);
+    }
+
+    #[test]
     fn campaign_evidence_does_not_change_the_target_figures() {
         let mut payload = target_inputs(1_000, 16, &json!([]));
         payload["campaign_evidence"] = json!({"trial": 42});

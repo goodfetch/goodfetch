@@ -288,6 +288,8 @@ pub struct ValidateJob {
     pub adapter_reported_success: Option<bool>,
     /// Page count reported by the adapter before any independent checks.
     pub adapter_reported_pages: Option<u64>,
+    /// Admitted page dispatches and effective native client settings.
+    pub http_client: Option<Box<crate::types::HttpClientEvidence>>,
     /// Item records delivered, including duplicates and unsuccessful responses.
     pub adapter_items: Option<u64>,
     /// Number of client callbacks reported for a handled job.
@@ -326,6 +328,7 @@ impl ValidateJob {
                 == Some(true),
             adapter_reported_success: output.map(|o| o.ok),
             adapter_reported_pages: output.map(|o| o.pages_fetched),
+            http_client: output.and_then(|o| o.http_client.clone()),
             adapter_items: output.map(|o| o.items.len() as u64),
             handler_calls: output.and_then(|o| o.handler_calls),
             adapter_reported_browser_launch: output.map(|o| o.browser_launched),
@@ -2300,6 +2303,7 @@ mod tests {
             handled_mode: None,
             rendered_lifetime: None,
             container_pod: None,
+            http_client: None,
         };
         let mut violations = Vec::new();
         let ok = check_extraction_oracle(&spec, &output, &answers, &mut violations);
@@ -2353,6 +2357,7 @@ mod tests {
             handled_mode: None,
             rendered_lifetime: None,
             container_pod: None,
+            http_client: None,
         };
         let mut violations = Vec::new();
         assert!(
@@ -2450,6 +2455,7 @@ mod tests {
             handled_mode: None,
             rendered_lifetime: None,
             container_pod: None,
+            http_client: None,
         };
         let mut violations = Vec::new();
         assert!(
@@ -2566,6 +2572,7 @@ mod tests {
                 handled_mode: None,
                 rendered_lifetime: None,
                 container_pod: None,
+                http_client: None,
             }),
             diagnostic: None,
         }
@@ -3179,6 +3186,63 @@ mod tests {
             rendered_page: None,
             bytes: 256,
         }
+    }
+
+    #[test]
+    fn smoke_does_not_replace_a_client_attempt_with_a_site_or_callback_count() {
+        let pg = fake_pg();
+        let mut spec = build_smoke_spec(
+            "raw",
+            &pg,
+            2,
+            CompileAxis::Peak,
+            GuaranteeAxis::Matched,
+            Duration::from_secs(30),
+        );
+        spec.concurrency = 4;
+        let mut exec = dummy_exec(0, false, Vec::new());
+        let payload = serde_json::json!({
+            "ok": false,
+            "browser_launched": false,
+            "error": "partial crawl",
+            "http_client": {
+                "page_attempts": 2,
+                "budget_rejections": 1,
+                "settings": {
+                    "worker_limit": 4,
+                    "page_budget": 2,
+                    "request_timeout_ms": 1500,
+                    "retry_limit": 0,
+                    "transport_retry_limit": null,
+                    "client_scope": "job",
+                    "policy_scope": "disabled",
+                    "document_cache": "bypassed"
+                }
+            }
+        });
+        exec.output = Some(serde_json::from_value(payload.clone()).unwrap());
+        let report = evaluate_smoke_trial(
+            SmokeArm {
+                name: "crawlee-js",
+                allocator: "v8",
+                primary_allocator: true,
+                prior: None,
+            },
+            "raw",
+            &cap_with(vec![DeclaredGuarantee::NoBrowserOnHttp]),
+            &spec,
+            &exec,
+            &serde_json::json!({
+                "requests": [obs_req("realistic.localhost", "/sites/2/1", 200)],
+                "unrecorded_requests": 0
+            }),
+            &pg,
+        );
+        assert!(!report.passed);
+        let job = serde_json::to_value(&report.jobs[0]).unwrap();
+        assert_eq!(job["http_client"], payload["http_client"]);
+        assert_eq!(job["traffic"]["total_requests"], 1);
+        assert_eq!(job["adapter_reported_pages"], 0);
     }
 
     #[test]

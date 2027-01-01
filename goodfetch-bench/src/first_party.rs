@@ -734,6 +734,7 @@ fn trial_output_from_result(
             handled_mode: None,
             rendered_lifetime: None,
             container_pod: None,
+            http_client: None,
         },
     }
 }
@@ -1751,6 +1752,7 @@ fn build_foxhound_trial_output(
             handled_mode: None,
             rendered_lifetime: None,
             container_pod: None,
+            http_client: None,
         };
     }
 
@@ -1780,6 +1782,7 @@ fn build_foxhound_trial_output(
             handled_mode: None,
             rendered_lifetime: None,
             container_pod: None,
+            http_client: None,
         };
     }
 
@@ -1804,6 +1807,7 @@ fn build_foxhound_trial_output(
         handled_mode: None,
         rendered_lifetime: None,
         container_pod: None,
+        http_client: None,
     }
 }
 
@@ -2840,6 +2844,7 @@ fn execute_collie_trial(
             handled_mode: None,
             rendered_lifetime: None,
             container_pod: None,
+            http_client: None,
         },
     }
 }
@@ -3008,6 +3013,7 @@ fn collie_browser_output(
         handled_mode: None,
         rendered_lifetime: Some(lifetime),
         container_pod: None,
+        http_client: None,
     }
 }
 
@@ -3131,6 +3137,7 @@ fn execute_collie_extraction(
         handled_mode: None,
         rendered_lifetime: None,
         container_pod: None,
+        http_client: None,
     })
 }
 

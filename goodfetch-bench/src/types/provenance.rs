@@ -176,6 +176,58 @@ pub struct JobInputs {
     pub controls: BTreeMap<String, serde_json::Value>,
 }
 
+/// Lifetime configured for a native HTTP client or a robots policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HttpScope {
+    /// This state is disabled.
+    Disabled,
+    /// Separate state for each request.
+    Request,
+    /// State is confined to this job.
+    Job,
+    /// A process can retain state across jobs.
+    Process,
+    /// State can be shared beyond one process.
+    Shared,
+}
+
+/// Native client settings, kept separate from assigned inputs. An unknown
+/// value is never interpreted as an enforced zero or a disabled cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpClientSettings {
+    /// Worker ceiling applied by the driver.
+    pub worker_limit: Option<u32>,
+    /// Maximum admitted page attempts when the adapter enforces a cap.
+    pub page_budget: Option<u64>,
+    /// Per-request timeout, independent of the job deadline.
+    pub request_timeout_ms: Option<u64>,
+    /// Additional application retries per page.
+    pub retry_limit: Option<u32>,
+    /// Additional HTTP transport retries within one dispatch.
+    pub transport_retry_limit: Option<u32>,
+    /// Owner of the HTTP session or transport pool.
+    pub client_scope: Option<HttpScope>,
+    /// Owner of robots policy state.
+    pub policy_scope: Option<HttpScope>,
+    /// Observed or explicitly disabled HTTP response cache at job start.
+    pub document_cache: Option<DocumentCacheState>,
+}
+
+/// Client-side dispatches are distinct from callbacks and site arrivals.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpClientEvidence {
+    /// Admitted page dispatches before network I/O, including application
+    /// retries. Excludes robots lookups and redirects within a dispatch.
+    pub page_attempts: Option<u64>,
+    /// Pages refused before dispatch by the local attempt budget.
+    pub budget_rejections: Option<u64>,
+    /// Actual native controls, including partial disclosures.
+    pub settings: HttpClientSettings,
+}
+
 /// Inputs and independent observations for one attempt.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrialWorkload {
@@ -190,6 +242,8 @@ pub struct TrialWorkload {
     /// Effective service options observed outside the adapter process.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub service_options: BTreeMap<String, String>,
+    /// Settings and attempts returned by a native HTTP client, when available.
+    pub http_client: Option<Box<HttpClientEvidence>>,
     /// Independent request counts when observations were available.
     pub traffic: Option<SiteTraffic>,
     /// Adapter verdict before independent checks. Missing when the process

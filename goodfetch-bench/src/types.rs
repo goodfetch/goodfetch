@@ -19,9 +19,10 @@ mod rendered;
 
 pub use provenance::{
     ComparisonVersionTrack, DefaultPacingOverride, DocumentCacheState, ExcludedRecoveryTool,
-    ExecutableCacheEvidence, JobInputs, ProvenanceAudit, ProvenanceViolation,
-    ProvenanceViolationKind, RecoveryCapability, SHIPPED_LINUX_MUSL_TARGET, ShippedBinaryBuildInfo,
-    ShippedProductBuild, SiteTraffic, TrialProvenance, TrialWorkload, UnavoidableCleanStopWork,
+    ExecutableCacheEvidence, HttpClientEvidence, HttpClientSettings, HttpScope, JobInputs,
+    ProvenanceAudit, ProvenanceViolation, ProvenanceViolationKind, RecoveryCapability,
+    SHIPPED_LINUX_MUSL_TARGET, ShippedBinaryBuildInfo, ShippedProductBuild, SiteTraffic,
+    TrialProvenance, TrialWorkload, UnavoidableCleanStopWork,
 };
 pub use rendered::{
     BrowserCacheVerifyMode, BrowserLifetimeScope, BrowserOpeningMetrics, LendingIsolationEvidence,

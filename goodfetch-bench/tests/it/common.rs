@@ -705,6 +705,7 @@ pub(crate) fn capture_fixture_workload(row: &mut Layer3TrialRecord) -> bool {
     key.allocator
         .get_or_insert_with(|| fixture_allocator(&key.arm, key.compile_axis));
     let work = TrialWorkload {
+        http_client: None,
         launch_unix_micros: None,
         verified_warmups: u32::from(row.lifecycle == LifecycleKind::Warm),
         inputs: goodfetch_bench::types::JobInputs {

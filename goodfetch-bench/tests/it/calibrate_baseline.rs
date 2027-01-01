@@ -2657,6 +2657,7 @@ mod baseline_0_split_shipped_binaries {
                 delivery_timing: None,
                 rendered_lifetime: browser_launched.then(|| self.cold_browser()),
                 container_pod: None,
+                http_client: None,
             };
             std::fs::write(
                 &out_path,

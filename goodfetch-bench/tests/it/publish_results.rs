@@ -6500,6 +6500,7 @@ license = "Apache-2.0"
                     handled_mode: None,
                     rendered_lifetime: None,
                     container_pod: None,
+                    http_client: None,
                 };
                 std::fs::write(&out_path, serde_json::to_vec(&payload).expect("encode out"))
                     .expect("write adapter output");

@@ -3000,7 +3000,11 @@ fn build_trial_provenance(
         undeclared_binary_reuse: false,
         requested_executable_cache: Some(requested_cache),
         executable_cache_evidence,
-        document_cache_state: None,
+        document_cache_state: exec
+            .output
+            .as_ref()
+            .and_then(|output| output.http_client.as_deref())
+            .and_then(|client| client.settings.document_cache),
         expected_browser_sandbox: (matches!(scenario, "browser" | "rendered")
             && crate::witness::rendered::RenderedExpectedContract::from_spec(spec).require_sandbox)
             .then_some(crate::types::SandboxCondition::Full),
@@ -3536,6 +3540,82 @@ mod tests {
         assert_eq!(spec.respect_robots, expected);
     }
 
+    #[rstest::rstest]
+    #[case::not_counted(serde_json::Value::Null)]
+    #[case::before_network(serde_json::json!(0))]
+    #[case::partial(serde_json::json!(2))]
+    fn client_attempts_are_independent_of_site_arrivals(#[case] attempts: serde_json::Value) {
+        let ws = default_workspace_root();
+        let comp = load_competitor_dir(&default_registry_dir(&ws).join("crawlee-js"), &ws)
+            .expect("registry");
+        let mut req = test_compare_request(ws, "crawlee-js", "raw", 2, 42);
+        req.concurrency = 4;
+        let pg = ProvingGroundHandle::connect("127.0.0.1:18080".parse().unwrap());
+        let mut spec = crate::validate::build_smoke_spec(
+            "raw",
+            &pg,
+            2,
+            CompileAxis::Base,
+            GuaranteeAxis::Matched,
+            Duration::from_secs(30),
+        );
+        spec.concurrency = 4;
+        let payload = serde_json::json!({
+            "ok": false,
+            "browser_launched": false,
+            "error": "job stopped",
+            "http_client": {
+                "page_attempts": attempts,
+                "budget_rejections": 1,
+                "settings": {
+                    "worker_limit": 4,
+                    "page_budget": 2,
+                    "request_timeout_ms": 1500,
+                    "retry_limit": 0,
+                    "transport_retry_limit": null,
+                    "client_scope": "job",
+                    "policy_scope": "disabled",
+                    "document_cache": "bypassed"
+                }
+            }
+        });
+        let exec = AdapterTrialExecution {
+            lifecycle: LifecycleKind::Cold,
+            launch_unix_micros: None,
+            termination: RunTermination::Exited { code: Some(0) },
+            usage: crate::types::ProcessTreeUsage {
+                wall_seconds: 0.5,
+                ..crate::types::ProcessTreeUsage::default()
+            },
+            surviving_children: 0,
+            output: Some(serde_json::from_value(payload.clone()).unwrap()),
+            diagnostic: None,
+        };
+        let row = build_trial_record(
+            &req,
+            "abc123",
+            &test_host_identity(),
+            &comp,
+            "crawlee-js",
+            "raw",
+            CompileAxis::Base,
+            GuaranteeAxis::Matched,
+            0,
+            "dispatch",
+            &spec,
+            &exec,
+            Some(&serde_json::json!({"requests": [], "unrecorded_requests": 0})),
+            None,
+            &InvalidationState::Valid,
+        );
+        let data = serde_json::to_value(&row).unwrap();
+        let work = &data["provenance"]["workload"];
+        assert_eq!(work["http_client"], payload["http_client"]);
+        assert_eq!(work["traffic"]["total_requests"], 0);
+        assert_eq!(data["provenance"]["document_cache_state"], "bypassed");
+        assert_eq!(row.verified_results, 0);
+    }
+
     #[test]
     fn build_trial_record_refuses_ok_false_adapter_after_http_200() {
         let ws = default_workspace_root();
@@ -3580,6 +3660,7 @@ mod tests {
                 handled_mode: None,
                 rendered_lifetime: None,
                 container_pod: None,
+                http_client: None,
             }),
             diagnostic: None,
         };
@@ -4114,6 +4195,7 @@ mod tests {
                 handled_mode: None,
                 rendered_lifetime: None,
                 container_pod: None,
+                http_client: None,
             }),
             diagnostic: None,
         };
@@ -4204,6 +4286,7 @@ mod tests {
                 handled_mode: None,
                 rendered_lifetime: None,
                 container_pod: None,
+                http_client: None,
             }),
             diagnostic: None,
         }
@@ -4428,6 +4511,7 @@ mod tests {
                 handled_mode: None,
                 rendered_lifetime: None,
                 container_pod: None,
+                http_client: None,
             }),
             diagnostic: None,
         };
@@ -4701,6 +4785,7 @@ mod tests {
                     handled_mode: None,
                     rendered_lifetime: None,
                     container_pod: None,
+                    http_client: None,
                 };
                 let encoded = serde_json::to_vec(&payload).expect("encode mock output");
                 std::fs::write(out_path, encoded).expect("write mock out.json");
@@ -7333,6 +7418,7 @@ done\n",
                 handled_mode: None,
                 rendered_lifetime: None,
                 container_pod: None,
+                http_client: None,
             }),
             diagnostic: None,
         }
@@ -8453,6 +8539,7 @@ done\n",
                     handled_mode: None,
                     rendered_lifetime: None,
                     container_pod: None,
+                    http_client: None,
                 }),
                 diagnostic: None,
             };
@@ -8824,6 +8911,7 @@ done\n",
                     chrome_version: Some("159.0.8154.6".into()),
                 }),
                 container_pod: None,
+                http_client: None,
             }),
             diagnostic: None,
         }
@@ -9028,6 +9116,7 @@ done\n",
                 handled_mode: None,
                 rendered_lifetime: None,
                 container_pod: None,
+                http_client: None,
             }),
             diagnostic: None,
         };
@@ -9457,6 +9546,7 @@ done\n",
                 handled_mode: None,
                 rendered_lifetime: None,
                 container_pod: None,
+                http_client: None,
             }),
             diagnostic: None,
         };
@@ -9911,6 +10001,7 @@ done\n",
                 delivery_timing: None,
                 rendered_lifetime: None,
                 container_pod: None,
+                http_client: None,
             }),
             diagnostic: Some("timed out".to_owned()),
         };

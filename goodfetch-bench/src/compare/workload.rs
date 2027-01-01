@@ -85,6 +85,10 @@ pub(super) fn capture(
     TrialWorkload {
         launch_unix_micros: exec.launch_unix_micros,
         verified_warmups: evidence.verified_warmups,
+        http_client: exec
+            .output
+            .as_ref()
+            .and_then(|output| output.http_client.clone()),
         service_options: exec
             .output
             .as_ref()

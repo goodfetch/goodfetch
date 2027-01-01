@@ -726,6 +726,7 @@ fn synthetic_collie_trial_with_axes(
         provenance: Some(goodfetch_bench::types::TrialProvenance {
             descriptive_reason: Some("Gesture controls differ".into()),
             workload: Some(goodfetch_bench::types::TrialWorkload {
+                http_client: None,
                 launch_unix_micros: None,
                 verified_warmups: 0,
                 adapter_reported_success: Some(true),
@@ -1868,6 +1869,7 @@ impl goodfetch_bench::HostBackend for ExtractionCompareMockBackend {
             handled_mode: None,
             rendered_lifetime: None,
             container_pod: None,
+            http_client: None,
         };
         std::fs::write(
             out_path,

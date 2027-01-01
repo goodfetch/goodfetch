@@ -154,6 +154,9 @@ pub struct AdapterTrialOutput {
     /// Structured container pod evidence emitted by container-only HTTP scaffolds (`#4672`, `#4744`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_pod: Option<ContainerPodEvidence>,
+    /// Native HTTP client disclosure, independent of site and delivery counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_client: Option<Box<crate::types::HttpClientEvidence>>,
 }
 
 /// Host -> adapter NDJSON message for `warm` lifecycle sessions.

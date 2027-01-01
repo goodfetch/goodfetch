@@ -496,6 +496,7 @@ pub(super) fn finalize_w8_trial_output(
         handled_mode: None,
         rendered_lifetime: None,
         container_pod: None,
+        http_client: None,
     }
 }
 

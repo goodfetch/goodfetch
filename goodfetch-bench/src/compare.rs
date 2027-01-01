@@ -9123,6 +9123,98 @@ done\n",
         (spec, exec)
     }
 
+    fn raw_timeout_record(arm: &str, log: Option<&serde_json::Value>) -> Layer3TrialRecord {
+        let ws = default_workspace_root();
+        let comp = load_competitor_dir(&default_registry_dir(&ws).join(arm), &ws).unwrap();
+        let (mut spec, mut exec) = test_minimal_ok_spec_and_exec();
+        spec.seed_url = "http://realistic.localhost:8080/sites/1/1".to_owned();
+        exec.lifecycle = LifecycleKind::Cold;
+        exec.termination = RunTermination::TimedOut;
+        exec.usage.wall_seconds = 10.0;
+        exec.output = None;
+        build_trial_record(
+            &test_compare_request(ws, arm, "raw", 1, 42),
+            "abc123",
+            &test_host_identity(),
+            &comp,
+            arm,
+            "raw",
+            CompileAxis::Base,
+            GuaranteeAxis::Matched,
+            0,
+            "att-0",
+            &spec,
+            &exec,
+            log,
+            None,
+            &InvalidationState::Valid,
+        )
+    }
+
+    #[rstest::rstest]
+    #[case::first_party("foxhound")]
+    #[case::rival("spider")]
+    fn witnessed_raw_timeout_keeps_a_failed_delivery_without_a_correctness_failure(
+        #[case] arm: &str,
+    ) {
+        let log = serde_json::json!({"requests": [], "unrecorded_requests": 0});
+        let row = raw_timeout_record(arm, Some(&log));
+
+        assert!(row.witness_eligibility.is_eligible());
+        assert!(row.timed_out && row.is_failed_or_disqualified());
+        assert_eq!(row.window_ms, 10_000.0);
+        assert_eq!((row.verified_results, row.false_success_count), (0, 0));
+        assert!(!row.oracle_ok && !row.same_work_ok);
+        assert!(!row.has_oracle_failure());
+        assert!(!row.has_work_mismatch());
+    }
+
+    #[rstest::rstest]
+    #[case::missing(None)]
+    #[case::incomplete(Some(serde_json::json!({"requests": [], "unrecorded_requests": 1})))]
+    fn raw_timeout_without_a_complete_site_log_is_unverifiable(
+        #[case] log: Option<serde_json::Value>,
+    ) {
+        let row = raw_timeout_record("foxhound", log.as_ref());
+
+        assert!(!row.witness_eligibility.is_eligible());
+        assert!(row.has_oracle_failure() && row.has_work_mismatch());
+        assert_eq!((row.verified_results, row.false_success_count), (0, 0));
+    }
+
+    #[rstest::rstest]
+    #[case::warm(|row: &mut Layer3TrialRecord| row.lifecycle = LifecycleKind::Warm)]
+    #[case::unmeasured(|row: &mut Layer3TrialRecord| row.window_ms = 0.0)]
+    #[case::inconsistent_duration(|row: &mut Layer3TrialRecord| row.usage.wall_seconds = 1.0)]
+    #[case::leak(|row: &mut Layer3TrialRecord| row.surviving_children = 1)]
+    #[case::invalidated(|row: &mut Layer3TrialRecord| row.invalidation = InvalidationState::InvalidatedOracle {
+        reason: "site log lost".into(),
+    })]
+    #[case::credited(|row: &mut Layer3TrialRecord| row.verified_results = 1)]
+    #[case::contradicted(|row: &mut Layer3TrialRecord| row.false_success_count = 1)]
+    #[case::reply(|row: &mut Layer3TrialRecord| {
+        let work = row.provenance.as_mut().unwrap().workload.as_mut().unwrap();
+        work.adapter_reported_success = Some(true);
+    })]
+    #[case::missing_traffic(|row: &mut Layer3TrialRecord| {
+        let work = row.provenance.as_mut().unwrap().workload.as_mut().unwrap();
+        work.traffic = None;
+    })]
+    #[case::site_activity(|row: &mut Layer3TrialRecord| {
+        let work = row.provenance.as_mut().unwrap().workload.as_mut().unwrap();
+        work.traffic.as_mut().unwrap().total_requests = 1;
+    })]
+    fn raw_timeout_requires_an_intact_unanswered_cold_attempt(
+        #[case] alter: fn(&mut Layer3TrialRecord),
+    ) {
+        let log = serde_json::json!({"requests": []});
+        let mut row = raw_timeout_record("foxhound", Some(&log));
+        alter(&mut row);
+
+        assert!(row.has_oracle_failure() && row.has_work_mismatch());
+        assert!(!row.is_verified_delivery());
+    }
+
     #[test]
     fn r1_first_party_arms_sharing_shipped_axis_binary_pass_provenance_and_cross_axis_fails() {
         let ws = default_workspace_root();

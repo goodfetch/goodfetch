@@ -6240,7 +6240,7 @@ mod report_and_release_gate_reconciliation {
         );
     }
 
-    fn spider_timing_input(blocks: u32) -> ReleaseGateInput {
+    fn spider_timing_input(blocks: u32, lifecycle: LifecycleKind) -> ReleaseGateInput {
         let mut trials = Vec::new();
         for block in 0..blocks {
             trials.push(
@@ -6256,13 +6256,19 @@ mod report_and_release_gate_reconciliation {
                     .build(),
             );
         }
+        for row in &mut trials {
+            row.lifecycle = lifecycle;
+        }
         foxhound_vs_spider_gate_input(trials)
     }
 
     /// Covers: story:2-22
     #[test]
     fn rival_timing_miss_surfaces_behind_competitors_without_vetoing_release() {
-        let res = evaluate_release_gate_input(&spider_timing_input(12), ReleaseGateMode::Release);
+        let res = evaluate_release_gate_input(
+            &spider_timing_input(12, LifecycleKind::Warm),
+            ReleaseGateMode::Release,
+        );
         assert_eq!(res.decision, ReleaseGateDecisionKind::Pass);
         let baseline = res.baseline_established.as_ref().unwrap();
         assert_eq!(baseline.products, ["foxhound"]);
@@ -6310,7 +6316,7 @@ mod report_and_release_gate_reconciliation {
     /// Covers: story:2-20, story:2-22
     #[test]
     fn release_cannot_cover_collie_with_foxhound_evidence() {
-        let mut input = spider_timing_input(12);
+        let mut input = spider_timing_input(12, LifecycleKind::Warm);
         input.required_products = vec!["collie".to_owned()];
         input.required_families = [("collie".to_owned(), vec!["raw".to_owned()])]
             .into_iter()
@@ -6336,7 +6342,7 @@ mod report_and_release_gate_reconciliation {
     /// Covers: story:2-22
     #[test]
     fn release_cannot_hide_a_loss_by_listing_the_rival_as_a_required_product() {
-        let mut input = spider_timing_input(12);
+        let mut input = spider_timing_input(12, LifecycleKind::Warm);
         input.required_products.push("spider".to_owned());
         input
             .required_families
@@ -6358,13 +6364,82 @@ mod report_and_release_gate_reconciliation {
         row.timed_out = true;
         row.failed_reason = Some("deadline before delivery".to_owned());
         row.verified_results = 0;
-        row.provenance
-            .as_mut()
-            .unwrap()
-            .workload
-            .as_mut()
-            .unwrap()
-            .adapter_reported_success = None;
+        row.same_work_ok = false;
+        row.oracle_ok = false;
+        row.window_ms = 30_000.0;
+        row.wall_ms = 30_000.0;
+        row.usage.wall_seconds = 30.0;
+        let work = row.provenance.as_mut().unwrap().workload.as_mut().unwrap();
+        work.adapter_reported_success = None;
+        work.adapter_reported_browser_launch = None;
+        work.traffic = Some(goodfetch_bench::types::SiteTraffic {
+            peak_inflight: Some(0),
+            ..Default::default()
+        });
+    }
+
+    /// Covers: story:2-20, story:2-22
+    #[rstest]
+    #[case::candidate("foxhound", "mimalloc", 19, 20, 34.75)]
+    #[case::rival("spider", "jemalloc", 20, 19, 31.9)]
+    fn a_witnessed_cold_http_timeout_counts_the_entire_attempt_at_the_completion_floor(
+        #[case] arm: &str,
+        #[case] allocator: &str,
+        #[case] candidate: usize,
+        #[case] rival: usize,
+        #[case] seconds: f64,
+    ) {
+        let mut input = spider_timing_input(20, LifecycleKind::Cold);
+        let row = input
+            .candidate_trials
+            .iter_mut()
+            .find(|row| {
+                row.key.compile_axis == CompileAxis::Peak
+                    && row.key.arm == arm
+                    && row.key.allocator.as_deref() == Some(allocator)
+            })
+            .unwrap();
+        miss_delivery(row);
+
+        let result = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+
+        assert_eq!(
+            result.decision,
+            ReleaseGateDecisionKind::Pass,
+            "{:?}",
+            result.blocking_reasons
+        );
+        assert!(result.rival_failures.iter().all(|failure| {
+            failure.kind == "rival_delivery_failure" && failure.eligible_for_ranking
+        }));
+        let standing = result
+            .standings
+            .iter()
+            .find(|s| s.claim_id.as_deref() == Some("foxhound-vs-spider-raw-peak-je"))
+            .unwrap();
+        assert!(standing.publishable);
+        assert_eq!(standing.blocks_total, 20);
+        assert_eq!(
+            (standing.candidate_blocks_ok, standing.rival_blocks_ok),
+            (candidate, rival)
+        );
+        let view = result
+            .views
+            .iter()
+            .find(|v| {
+                v.compile_axis == CompileAxis::Peak
+                    && v.arm == arm
+                    && v.allocator.as_deref() == Some(allocator)
+            })
+            .unwrap();
+        assert_eq!(view.lifecycle, LifecycleKind::Cold);
+        assert_eq!(view.feasibility, FeasibilityStatus::MeetsFloor);
+        assert_eq!(view.view1_raw.verified_results, 1_900);
+        assert_eq!(view.view1_raw.false_success_count, 0);
+        assert!((view.view1_raw.true_window_seconds - seconds).abs() < 1e-10);
+        let cost = &view.view2_per_verified;
+        assert!((cost.cpu_seconds_per_verified.unwrap() - 10.0 / 1_900.0).abs() < 1e-10);
+        assert!((cost.ram_gb_seconds_per_verified.unwrap() - 1.28 / 1_900.0).abs() < 1e-10);
     }
 
     /// Covers: story:2-20, story:2-22
@@ -6375,7 +6450,7 @@ mod report_and_release_gate_reconciliation {
         #[case] failed: u32,
         #[case] remains_eligible: bool,
     ) {
-        let mut input = spider_timing_input(20);
+        let mut input = spider_timing_input(20, LifecycleKind::Cold);
         for row in input.candidate_trials.iter_mut().filter(|row| {
             row.key.arm == "spider"
                 && row.key.allocator.as_deref() == Some("jemalloc")
@@ -6404,7 +6479,7 @@ mod report_and_release_gate_reconciliation {
     /// Covers: story:2-20, story:2-22
     #[test]
     fn a_primary_loss_below_the_frontier_floor_stays_visible_on_equal_delivery() {
-        let mut input = spider_timing_input(20);
+        let mut input = spider_timing_input(20, LifecycleKind::Cold);
         for row in input.candidate_trials.iter_mut().filter(|row| {
             row.key.compile_axis == CompileAxis::Peak
                 && (row.key.arm == "foxhound" || row.key.allocator.as_deref() == Some("jemalloc"))
@@ -6434,7 +6509,7 @@ mod report_and_release_gate_reconciliation {
     /// Covers: story:2-20, story:2-22
     #[test]
     fn rival_oracle_failures_are_scoped_to_the_failing_allocator() {
-        let mut input = spider_timing_input(20);
+        let mut input = spider_timing_input(20, LifecycleKind::Warm);
         let row = input
             .candidate_trials
             .iter_mut()

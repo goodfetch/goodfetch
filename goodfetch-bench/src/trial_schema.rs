@@ -15,7 +15,7 @@ use crate::competitor::{CompileAxis, GuaranteeAxis, LifecycleKind};
 use crate::open_loop::histogram::HdrHistogramSnapshot;
 use crate::types::{
     DeliveryTiming, NetworkLatencyProfile, ProcessTreeUsage, RenderedLifetimeEvidence,
-    TrialProvenance, WitnessEligibility,
+    TrialProvenance, TrialWorkload, WitnessEligibility,
 };
 
 /// Schema version stamped on every Layer 3 NDJSON trial record.
@@ -411,51 +411,59 @@ impl Layer3TrialRecord {
     /// absent launch evidence are both required to retain it as a failure.
     pub(crate) fn failed_before_browser_launch(&self) -> bool {
         matches!(self.family.as_str(), "browser" | "rendered")
-            && (self.timed_out || self.failed_reason.is_some())
+            && self.failure_before_activity().is_some()
+    }
+
+    fn failure_before_activity(&self) -> Option<&TrialWorkload> {
+        let proof = self.provenance.as_ref()?;
+        let work = proof.workload.as_ref()?;
+        ((self.timed_out || self.failed_reason.is_some())
             && self.verified_results == 0
             && self.false_success_count == 0
             && self.rendered_lifetime.is_none()
-            && self.provenance.as_ref().is_some_and(|p| {
-                p.observed_browser_sandbox.is_none()
-                    && p.workload.as_ref().is_some_and(|work| {
-                        work.adapter_reported_success != Some(true)
-                            && work.adapter_reported_browser_launch != Some(true)
-                            && work.traffic.as_ref().is_none_or(|t| {
-                                t.case_requests == 0
-                                    && t.total_requests == 0
-                                    && t.requests_by_host.is_empty()
-                                    && t.robots_by_host.is_empty()
-                            })
-                    })
-            })
+            && proof.observed_browser_sandbox.is_none()
+            && work.adapter_reported_success != Some(true)
+            && work.adapter_reported_browser_launch != Some(true)
+            && work.traffic.as_ref().is_none_or(|t| {
+                t.case_requests == 0
+                    && t.total_requests == 0
+                    && t.requests_by_host.is_empty()
+                    && t.robots_by_host.is_empty()
+                    && t.prior_policy_origins.is_empty()
+                    && t.peak_inflight.is_none_or(|peak| peak == 0)
+                    && t.peak_inflight_by_host.is_empty()
+                    && t.first_request_unix_micros.is_none()
+                    && t.steady_span_micros.is_none()
+            }))
+        .then_some(work)
     }
 
-    /// A killed cold job with no response and no browser activity has no
-    /// output to contradict. Keep both raw verification flags false and
-    /// count the full attempted window as a failed delivery.
-    fn unanswered_browser_timeout(&self) -> bool {
+    /// Keep a measured timeout as a missed delivery, with both verification
+    /// flags false. HTTP needs a witnessed empty log to establish no activity.
+    fn unanswered_cold_timeout(&self) -> bool {
         self.timed_out
             && self.lifecycle == LifecycleKind::Cold
             && self.surviving_children == 0
             && self.invalidation.is_valid()
             && self.has_measured_window()
-            && self.failed_before_browser_launch()
-            && self
-                .provenance
-                .as_ref()
-                .and_then(|p| p.workload.as_ref())
-                .is_some_and(|work| {
-                    work.adapter_reported_success.is_none()
-                        && work.adapter_reported_browser_launch.is_none()
-                })
+            && self.witness_eligibility.is_eligible()
+            && self.failure_before_activity().is_some_and(|work| {
+                let family = self.family.as_str();
+                let http = crate::witness::raw_visit::is_raw_visit_scenario(family)
+                    || matches!(family, "handled" | "extraction");
+                work.adapter_reported_success.is_none()
+                    && work.adapter_reported_browser_launch.is_none()
+                    && (matches!(family, "browser" | "rendered")
+                        || (http && work.traffic.is_some()))
+            })
     }
 
     pub(crate) fn has_oracle_failure(&self) -> bool {
-        !self.oracle_ok && !self.unanswered_browser_timeout()
+        !self.oracle_ok && !self.unanswered_cold_timeout()
     }
 
     pub(crate) fn has_work_mismatch(&self) -> bool {
-        !self.same_work_ok && !self.unanswered_browser_timeout()
+        !self.same_work_ok && !self.unanswered_cold_timeout()
     }
 
     /// Returns `true` when the record belongs to a descriptive Proving ground

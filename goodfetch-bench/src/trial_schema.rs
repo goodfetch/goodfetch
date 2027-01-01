@@ -402,6 +402,12 @@ impl Layer3TrialRecord {
         !self.archived
     }
 
+    /// A previous release can be active in its own history even when it
+    /// shares a run ID with the current release.
+    pub(crate) fn is_previous_release(&self) -> bool {
+        self.key.arm.ends_with("@previous")
+    }
+
     /// Returns the explicit planned-block join key for this trial record.
     #[must_use]
     pub fn planned_block_join_key(&self) -> PlannedBlockJoinKey {
@@ -591,7 +597,7 @@ pub(crate) fn validate_fixed_rate_source<'a>(
 }
 
 fn history_key(row: &Layer3TrialRecord) -> (RedoBlockKey<'_>, bool) {
-    (redo_block_key(row), row.key.arm.ends_with("@previous"))
+    (redo_block_key(row), row.is_previous_release())
 }
 
 fn validated_origins<'a>(

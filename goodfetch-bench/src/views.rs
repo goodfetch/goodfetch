@@ -1185,7 +1185,7 @@ fn fixed_rate_totals(
     trials: &[Layer3TrialRecord],
     dispatch_verified: u64,
 ) -> Result<FixedRateTotals, MicroError> {
-    let cells = group_cells(trials, |r| !r.is_descriptive())?;
+    let cells = group_cells(trials, |r| !r.is_previous_release() && !r.is_descriptive())?;
     crate::trial_schema::validate_fixed_rate_source(trials, cells.values().flatten().copied())
         .map_err(|error| MicroError::InvalidArgument(error.to_string()))?;
     let mut totals = FixedRateTotals::default();
@@ -1211,10 +1211,11 @@ fn fixed_rate_totals(
 /// Evaluates per-origin pacing timestamps and fixed-rate resource/cost accounting
 /// across one or more origins with independent policies (`#4789`).
 ///
-/// Charges all attempts (including failures, retries, and client processes) in
-/// CPU seconds, integrated memory, host wall time, and external service charges,
-/// while dividing strictly by verified deliveries. Include the complete history
-/// of each replaced block. Ambiguous sources retain only dispatch observations.
+/// Charges the current release's attempts (including failures, retries, and
+/// client processes) in CPU seconds, integrated memory, host wall time, and
+/// external service charges, while dividing strictly by verified deliveries.
+/// Include the complete history of each replaced block. Ambiguous sources
+/// retain only dispatch observations.
 #[must_use]
 #[expect(
     clippy::cast_precision_loss,

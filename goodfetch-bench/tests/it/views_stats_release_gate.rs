@@ -4607,6 +4607,23 @@ mod peak_memory_cost_and_pacing {
         (work, retry_fail)
     }
 
+    fn fixed_rate_releases() -> [Layer3TrialRecord; 3] {
+        let (work, retry) = fixed_rate_trial_pair();
+        let mut previous = work.clone();
+        previous.key.arm.push_str("@previous");
+        previous.key.attempt_id.push_str("-previous");
+        previous.key.product_version = "0.1.0".into();
+        previous.key.commit = crate::common::INTER_VERSION_COMMIT.into();
+        let mut records = [work, retry, previous];
+        for row in &mut records {
+            row.key.task = "primary".into();
+            row.key.workload_size = Some(4);
+            row.key.settings_profile = None;
+            assert!(crate::common::capture_fixture_workload(row));
+        }
+        records
+    }
+
     fn two_site_pacing_fixture() -> (Vec<OriginPacingPolicy>, Vec<OriginDispatchTimestamp>) {
         let policies = vec![
             OriginPacingPolicy {
@@ -4730,6 +4747,75 @@ mod peak_memory_cost_and_pacing {
             summary
                 .achieved_verified_rate_per_sec
                 .is_some_and(|r| r > 0.0)
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::current_only(None)]
+    #[case::same_run(Some("run-cost"))]
+    #[case::different_run(Some("previous-run"))]
+    fn fixed_rate_work_charges_only_the_current_release_and_its_retries(
+        #[case] previous_run: Option<&str>,
+    ) {
+        let (policies, dispatches) = two_site_pacing_fixture();
+        let [work, retry, mut previous] = fixed_rate_releases();
+        let mut records = vec![work, retry];
+        if let Some(run) = previous_run {
+            previous.key.run_id = run.into();
+            records.push(previous);
+        }
+        let trials = parse_ndjson(&serialize_ndjson(&records).unwrap()).unwrap();
+
+        let summary = evaluate_fixed_rate_work(&policies, &dispatches, &trials, &known_rate_card());
+
+        assert_eq!(summary.invalidation, InvalidationState::Valid);
+        assert_eq!(summary.verified_results, 4);
+        assert_eq!(summary.achieved_verified_rate_per_sec, Some(8.0));
+        assert_eq!(summary.total_attempts, 6);
+        assert!(summary.includes_client_processes);
+        assert_eq!(summary.total_cpu_seconds.copied_value(), Some(4.0));
+        assert_eq!(summary.total_ram_gb_seconds.copied_value(), Some(8.0));
+        assert_eq!(summary.compute_usd_per_1k_verified.as_usd(), Some(20.0));
+        assert_eq!(
+            summary.dedicated_host_usd_per_1k_verified.as_usd(),
+            Some(0.375)
+        );
+        assert_eq!(
+            summary.external_service_usd_per_1k_verified.as_usd(),
+            Some(25.0)
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::dispatches(two_site_pacing_fixture().1, 6, 4, Some(8.0))]
+    #[case::no_dispatches(vec![], 0, 0, None)]
+    fn previous_release_alone_cannot_supply_a_fixed_rate_window(
+        #[case] dispatches: Vec<OriginDispatchTimestamp>,
+        #[case] attempts: u64,
+        #[case] verified: u64,
+        #[case] rate: Option<f64>,
+    ) {
+        let (policies, _) = two_site_pacing_fixture();
+        let [_, _, previous] = fixed_rate_releases();
+        let trials = parse_ndjson(&serialize_ndjson(&[previous]).unwrap()).unwrap();
+
+        let summary = evaluate_fixed_rate_work(&policies, &dispatches, &trials, &known_rate_card());
+
+        assert_eq!(summary.invalidation, InvalidationState::Valid);
+        assert_eq!(summary.total_attempts, attempts);
+        assert_eq!(summary.verified_results, verified);
+        assert_eq!(summary.achieved_verified_rate_per_sec, rate);
+        assert!(!summary.includes_client_processes);
+        assert_eq!(summary.total_cpu_seconds.copied_value(), None);
+        assert_eq!(summary.total_ram_gb_seconds.copied_value(), None);
+        assert_eq!(summary.compute_usd_per_1k_verified, CostValue::unknown());
+        assert_eq!(
+            summary.dedicated_host_usd_per_1k_verified,
+            CostValue::unknown()
+        );
+        assert_eq!(
+            summary.external_service_usd_per_1k_verified,
+            CostValue::unknown()
         );
     }
 

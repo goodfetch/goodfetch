@@ -138,6 +138,8 @@ async function runTrial(spec) {
       useSessionPool: false,
       retryOnBlocked: false,
       maxRequestRetries: 0,
+      // Crawlee retries connection resets separately, even with the session pool off.
+      maxSessionRotations: 0,
       async failedRequestHandler({ request }, error) {
         failure ??= `${request.url}: ${error.message}`;
       },

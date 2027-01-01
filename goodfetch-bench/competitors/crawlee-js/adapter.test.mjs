@@ -12,7 +12,7 @@ const execFileAsync = promisify(execFile);
 const DIR = path.dirname(fileURLToPath(import.meta.url));
 const ADAPTER = path.join(DIR, "adapter.mjs");
 
-async function runPoliteTrial(handler, expectedPages) {
+async function runPoliteTrial(handler, expectedPages, guaranteeAxis) {
   const server = http.createServer(handler);
   // An alternate loopback address makes accidental system DNS observable.
   const peer = process.platform === "linux" ? "127.0.0.2" : "127.0.0.1";
@@ -22,6 +22,7 @@ async function runPoliteTrial(handler, expectedPages) {
   try {
     const spec = {
       scenario: "polite",
+      guarantee_axis: guaranteeAxis,
       seed_url: `http://polite-1.localhost:${port}/sites/5/1`,
       proving_ground_addr: `${peer}:${port}`,
       expected_pages: expectedPages,
@@ -217,6 +218,33 @@ void test("polite permits missing rules and records a page error without retryin
   assert.equal(out.http_client.budget_rejections, 0);
   assert.match(out.error, /429/);
 });
+
+for (const axis of ["default", "matched"]) {
+  void test(`polite never retries a dropped page with spare budget on the ${axis} axis`, async () => {
+    const hits = [];
+    const out = await runPoliteTrial(
+      (req, res) => {
+        hits.push(req.url);
+        if (req.url === "/robots.txt") {
+          res.writeHead(200, { "content-type": "text/plain" });
+          res.end("User-agent: *\nAllow: /\n");
+        } else {
+          req.socket.resetAndDestroy();
+        }
+      },
+      2,
+      axis,
+    );
+    assert.deepEqual(hits, ["/robots.txt", "/sites/5/1"]);
+    assert.equal(out.ok, false);
+    assert.equal(out.pages_fetched, 0);
+    assert.equal(out.http_client.page_attempts, 1);
+    assert.equal(out.http_client.budget_rejections, 0);
+    assert.equal(out.http_client.settings.page_budget, 2);
+    assert.equal(out.http_client.settings.retry_limit, 0);
+    assert.equal(out.http_client.settings.transport_retry_limit, 0);
+  });
+}
 
 void test("polite reports rules unavailable on a discovered origin", async () => {
   const hits = [];

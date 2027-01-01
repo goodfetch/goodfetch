@@ -1,10 +1,21 @@
 //! Browser process evidence for the isolated first-party adapter worker.
 
+use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_engine::tasks::TaskStarter;
 #[cfg(target_os = "linux")]
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+use serde_json::Value;
 
 use crate::types::{ProcessStartIdentity, SandboxCondition};
+
+pub(super) fn browser_work(work: &CountedWork) -> u64 {
+    work.read(Row::ContextsCreated)
+        .saturating_add(work.read(Row::PageOpeningCommands))
+}
+
+pub(super) fn linked_browser_launched(work: &CountedWork, report_browser_time_ms: u64) -> bool {
+    browser_work(work) > 0 || report_browser_time_ms > 0
+}
 
 #[derive(Debug, Default)]
 pub(super) struct BrowserObservation {
@@ -13,6 +24,23 @@ pub(super) struct BrowserObservation {
 }
 
 impl BrowserObservation {
+    pub(super) fn launched(&self, report_browser_time_ms: u64) -> bool {
+        !self.processes.is_empty() || report_browser_time_ms > 0
+    }
+
+    pub(super) fn sandbox_for_report(&self, report: &Value) -> SandboxCondition {
+        let disabled = report["weakened"].as_array().is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|entry| entry["key"] == "security.browser_sandbox" && entry["value"] == false)
+        });
+        if disabled {
+            SandboxCondition::Disabled
+        } else {
+            self.sandbox.clone()
+        }
+    }
+
     /// Observe the browser while its page is still open, before Collie closes the run.
     pub(super) async fn snapshot() -> Self {
         #[cfg(target_os = "linux")]

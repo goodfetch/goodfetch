@@ -181,6 +181,9 @@ pub struct TimelineRecord {
     /// Optional session ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// Optional canonical target (e.g. canonical locator or crawl Label).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
     /// Optional URL associated with this step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
@@ -261,6 +264,7 @@ impl TimelineRecord {
             operation: None,
             client_form: None,
             session_id: None,
+            target: None,
             url: None,
             duration_ms: None,
             outcome: None,
@@ -298,6 +302,7 @@ impl TimelineRecord {
             operation: self.operation.clone(),
             client_form: self.client_form,
             session_id: self.session_id.clone(),
+            target: self.target.clone(),
             url: self.url.clone(),
             duration_ms: self.duration_ms,
             outcome: self.outcome.clone(),

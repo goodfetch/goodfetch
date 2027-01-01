@@ -46,6 +46,7 @@ use crate::control_state::ControlStateRegistry;
 use crate::controls::{Controls, Recorded};
 use crate::egress;
 use crate::engine_context::EngineContext;
+use crate::error_group::RegisteredErrorGroupSource;
 use crate::events::Events;
 use crate::live_view::{LiveView, WatchedSessions};
 use crate::log::ConnectionLog;
@@ -1231,6 +1232,7 @@ pub struct Contribution {
     clean_up_versions: Option<Arc<dyn CleanUpVersions>>,
     send_window: Option<Arc<dyn SendWindow>>,
     needs_you_sources: Vec<NeedsYouSource>,
+    error_group_sources: Vec<RegisteredErrorGroupSource>,
     controls: Vec<(&'static Setting, Recorded)>,
     secret_providers: Vec<(Provider, ProviderFactory)>,
     runs_of_calls: Vec<Arc<dyn RunOfCall>>,
@@ -1278,6 +1280,7 @@ impl Contribution {
             clean_up_versions: None,
             send_window: None,
             needs_you_sources: Vec::new(),
+            error_group_sources: Vec::new(),
             controls: Vec::new(),
         }
     }
@@ -1582,6 +1585,16 @@ impl Contribution {
         self
     }
 
+    /// The same, adding `source` to `error_group.list` (#1059, #1238): its
+    /// [`FailureOccurrence`](crate::error_group::FailureOccurrence) values join
+    /// the same failure groups without the engine naming the contributor's
+    /// crate (ADR 0087).
+    #[must_use]
+    pub fn with_error_group_source(mut self, source: RegisteredErrorGroupSource) -> Self {
+        self.error_group_sources.push(source);
+        self
+    }
+
     /// Registers the engine's Notification channel dispatcher (ADRs 0027 and
     /// 0087), typically passed in from `goodfetch-notification`.
     #[must_use]
@@ -1864,6 +1877,15 @@ impl Composition {
         self.contributions
             .iter()
             .flat_map(|contribution| contribution.needs_you_sources.iter().cloned())
+            .collect()
+    }
+
+    /// Every `error_group.list` failure contributor passed in by the
+    /// contributions, in contribution order (#1059, #1238).
+    pub(crate) fn error_group_sources(&self) -> Arc<[RegisteredErrorGroupSource]> {
+        self.contributions
+            .iter()
+            .flat_map(|contribution| contribution.error_group_sources.iter().cloned())
             .collect()
     }
 

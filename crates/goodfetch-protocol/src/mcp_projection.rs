@@ -504,7 +504,7 @@ fn in_run_profile(operation: &Operation) -> bool {
     let namespace = name.split('.').next().unwrap_or_default();
     matches!(
         namespace,
-        "run" | "runs" | "recipe" | "catalog_run" | "schedule" | "usage"
+        "run" | "runs" | "error_group" | "recipe" | "catalog_run" | "schedule" | "usage"
     ) && name != "run.new_session"
         && name != "run.new_page"
         && name != "run.research"

@@ -42,6 +42,7 @@ use crate::engine_context::{
     os_user, places,
 };
 use crate::entropy::Entropy;
+use crate::error_group::RegisteredErrorGroupSource;
 use crate::events::{Events, EventsOptions};
 use crate::forward::{DaemonReach, ThroughTheReach, ToOwner};
 use crate::governor::{Governor, System};
@@ -100,6 +101,7 @@ pub struct Engine {
     send_window: Option<Arc<dyn SendWindow>>,
     gates: Option<Arc<dyn Gates>>,
     needs_you_sources: Vec<NeedsYouSource>,
+    error_group_sources: Arc<[RegisteredErrorGroupSource]>,
     notification_dispatcher: Option<Arc<dyn crate::composition::NotificationDispatcher>>,
     trace_page_capturer: Option<Arc<dyn crate::composition::TracePageCapturer>>,
     secret_providers: Vec<(Provider, ProviderFactory)>,
@@ -185,6 +187,7 @@ impl Engine {
             send_window: composition.send_window(),
             gates: composition.admission_gates()?,
             needs_you_sources: composition.needs_you_sources(),
+            error_group_sources: composition.error_group_sources(),
             notification_dispatcher: composition.notification_dispatcher(),
             trace_page_capturer: composition.trace_page_capturer(),
             secret_providers: composition.secret_providers(),
@@ -1153,6 +1156,7 @@ impl Engine {
                 local_run_coordinators: Arc::clone(&self.local_run_coordinators),
                 notifier: self.notification_dispatcher.clone(),
                 trace_page_capturer: self.trace_page_capturer.clone(),
+                error_group_sources: Arc::clone(&self.error_group_sources),
                 secrets: self.driver_slot.clone(),
                 websub: Arc::clone(&self.websub),
                 plugin_index_trust_root: self.plugin_index_trust_root.clone(),

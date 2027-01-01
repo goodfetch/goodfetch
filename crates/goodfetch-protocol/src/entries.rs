@@ -10,15 +10,15 @@ use crate::catalog::{
 };
 use crate::{
     accounts, audit, block, browser_cache, checkpoint, connection, convert, daemon, dns, download,
-    effect, egress, engine, events, executables, foxhound, governor, group, hook, hostile_input,
-    http_listener, key_value_store, live_view, log, mcp, model, needs_you, notifications, ops,
-    page, plugin, politeness, recipe, response_cache, response_limits, run, run_trace, sample,
-    schedule, schema_validator, secrets, security, settings, site_preferences, skills, storage,
-    tls, usage, versions,
+    effect, egress, engine, error_group, events, executables, foxhound, governor, group, hook,
+    hostile_input, http_listener, key_value_store, live_view, log, mcp, model, needs_you,
+    notifications, ops, page, plugin, politeness, recipe, response_cache, response_limits, run,
+    run_trace, sample, schedule, schema_validator, secrets, security, settings, site_preferences,
+    skills, storage, tls, usage, versions,
 };
 
 /// Every module that defines entries.
-pub const MODULES: [&Entries; 100] = [
+pub const MODULES: [&Entries; 101] = [
     &connection::ENTRIES,
     &convert::ENTRIES,
     &log::ENTRIES,
@@ -53,6 +53,7 @@ pub const MODULES: [&Entries; 100] = [
     &run::completeness::ENTRIES,
     &checkpoint::ENTRIES,
     &run_trace::ENTRIES,
+    &error_group::ENTRIES,
     &key_value_store::ENTRIES,
     &schema_validator::ENTRIES,
     &effect::ENTRIES,

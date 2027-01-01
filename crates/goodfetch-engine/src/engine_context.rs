@@ -49,6 +49,7 @@ use crate::clock::Clock;
 use crate::control_state::ControlStateRegistry;
 use crate::endpoint::Refusals;
 use crate::entropy::Entropy;
+use crate::error_group::RegisteredErrorGroupSource;
 use crate::events::Events;
 use crate::governor::Governor;
 use crate::home::Home;
@@ -785,6 +786,9 @@ pub(crate) struct Host {
     /// Contribution-registered CDP trace page capturer for declared Effects
     /// (ADRs 0031, 0087 and 0145).
     pub(crate) trace_page_capturer: Option<Arc<dyn TracePageCapturer>>,
+    /// Contribution-registered `error_group.list` failure contributors
+    /// (#1059, #1238; behind `Arc` to avoid inflating futures).
+    pub(crate) error_group_sources: Arc<[RegisteredErrorGroupSource]>,
     /// The engine's Secret-provider driver slot, filled once `Secrets` is built.
     pub(crate) secrets: DriverSlot,
     /// The engine's `WebSub` callback registry shared with the HTTP listener.
@@ -959,6 +963,7 @@ struct Held {
     local_run_coordinators: Arc<[LocalRunCoordinator]>,
     notifier: Option<Arc<dyn NotificationDispatcher>>,
     trace_page_capturer: Option<Arc<dyn TracePageCapturer>>,
+    error_group_sources: Arc<[RegisteredErrorGroupSource]>,
     notification_turns: OnceLock<Arc<NotificationTurns>>,
     secrets: DriverSlot,
     local_dispatcher: Mutex<Option<Arc<dyn LocalDispatcher>>>,
@@ -1029,6 +1034,7 @@ impl EngineContext {
             local_run_coordinators,
             notifier,
             trace_page_capturer,
+            error_group_sources,
             secrets,
             websub,
             plugin_index_trust_root,
@@ -1074,6 +1080,7 @@ impl EngineContext {
                 local_run_coordinators,
                 notifier,
                 trace_page_capturer,
+                error_group_sources,
                 notification_turns: OnceLock::new(),
                 secrets,
                 local_dispatcher: Mutex::owned(None, engine_owner.clone()),
@@ -1249,6 +1256,12 @@ impl EngineContext {
     pub(crate) async fn capture_trace_page(&self, run_id: RunId) -> Option<CapturedTracePage> {
         let capturer = self.held.trace_page_capturer.as_ref().map(Arc::clone)?;
         capturer.capture_for_run(run_id).await
+    }
+
+    /// Contribution-registered `error_group.list` failure contributors
+    /// (#1059, #1238).
+    pub(crate) fn error_group_sources(&self) -> &[RegisteredErrorGroupSource] {
+        &self.held.error_group_sources
     }
 
     /// The user's Audit log, to which the engine records its security

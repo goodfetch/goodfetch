@@ -437,6 +437,22 @@ not_journey = "part"
 status = "active"
 
 [[story]]
+id = 75
+title = "As a developer, I want a run's failures and the failures of the runs I filter grouped by Error code, canonical operation, canonical target and page address pattern, each group carrying its count, first and last run, and a representative snapshot and frame that reads on the Timeline, so that a hundred identical failures read as one cause (ADR 0037 / RT-16)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 76
+title = "As a developer, I want failure groups to keep the failure count, cause and first and last run when the example has expired, is unauthorized, was removed by retention or kept no trace, returning an explicit availability reason and zero hidden data while preserving the last available authorized example where possible (ADR 0037 / RT-16)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
 id = 91
 title = "As a user, I want a Session source refused where its kind is not allowed, `domains` required and `*` taken only when typed, so that a login never leaves by accident (ADR 0056)."
 milestone = "M3 Browser automation"

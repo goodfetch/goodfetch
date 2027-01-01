@@ -16,7 +16,9 @@ use goodfetch_protocol::run_trace::{
 };
 use serde_json::Value;
 
-use super::segments::{SegmentMeta, TimelineRecord, parse_segment_id, segment_filename};
+use super::segments::{
+    SegmentMeta, StoredArtifact, TimelineRecord, parse_segment_id, segment_filename,
+};
 use super::{TRANSPORT_RESEND, TraceStopped};
 
 /// Fallback timestamp used only for legacy `trace/requests.jsonl` lines
@@ -52,6 +54,7 @@ impl ParsedRequestLogEntry {
             operation: None,
             client_form: None,
             session_id: self.session_id,
+            target: None,
             url: self.url,
             duration_ms: None,
             outcome,
@@ -433,6 +436,177 @@ pub fn read_step_artifact(
         )));
     }
     Ok(None)
+}
+
+/// Verification outcome for one inline artifact handle on a Timeline record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VerifiedArtifact {
+    /// No artifact was recorded on this step.
+    Absent,
+    /// The artifact handle parsed cleanly and its Base64 bytes matched its
+    /// SHA-256 digest (`parse_handle` + `decode_verified`).
+    Verified(goodfetch_protocol::run_trace::TimelineArtifact),
+    /// The stored artifact failed handle parsing or SHA-256 verification
+    /// (fail closed).
+    Corrupt,
+}
+
+/// One step produced by [`scan_timeline_steps`], aligned with
+/// [`read_timeline`]'s `step_id` numbering and carrying verified artifact
+/// status.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScannedTimelineStep {
+    /// Wire step with the exact `step_id` returned by `run.timeline`.
+    pub step: TimelineStep,
+    /// Underlying `TimelineRecord::seq` when read from a segment file.
+    pub record_seq: Option<u64>,
+    /// Verified frame artifact status.
+    pub frame: VerifiedArtifact,
+    /// Verified DOM snapshot artifact status.
+    pub dom_snapshot: VerifiedArtifact,
+}
+
+/// Result of scanning a Run's surviving Timeline segments + `requests.jsonl`
+/// for `error_group.list`.
+#[derive(Clone, Debug)]
+pub struct ScannedTimeline {
+    /// `no_trace` mark if present on the Run or in `trace/stopped.json`.
+    pub no_trace: Option<NoTraceMark>,
+    /// Surviving steps with `step_id` aligned 1:1 with `run.timeline`.
+    pub steps: Vec<ScannedTimelineStep>,
+    /// Indexed segments whose files are no longer on disk (evicted by
+    /// retention or the trace size cap).
+    pub evicted_segments: Vec<SegmentMeta>,
+    /// Whether `<run_folder>/trace` currently exists on disk.
+    pub trace_dir_exists: bool,
+}
+
+fn verify_stored_artifact(
+    artifact: Option<&StoredArtifact>,
+    segment_id: u64,
+    seq: u64,
+    kind: &str,
+) -> VerifiedArtifact {
+    let Some(artifact) = artifact else {
+        return VerifiedArtifact::Absent;
+    };
+    let handle = artifact.to_handle(segment_id, seq, kind);
+    let Some(parsed) = parse_handle(&handle.handle_id) else {
+        return VerifiedArtifact::Corrupt;
+    };
+    if parsed.segment_id != segment_id || parsed.seq != seq {
+        return VerifiedArtifact::Corrupt;
+    }
+    match artifact.decode_verified(&handle.digest) {
+        Some(_) => VerifiedArtifact::Verified(handle),
+        None => VerifiedArtifact::Corrupt,
+    }
+}
+
+/// Scans all surviving Timeline steps of a Run in exact [`read_timeline`]
+/// `step_id` order, verifying inline `frame` and `dom_snapshot` artifacts via
+/// `parse_handle` + `decode_verified` and detecting retention-evicted segments.
+///
+/// # Errors
+///
+/// Returns an I/O error if reading trace files fails unexpectedly.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "runs on the engine TaskOwner blocking policy"
+)]
+pub fn scan_timeline_steps(
+    run_folder: &Path,
+    indexed_segments: &[SegmentMeta],
+    no_trace: Option<NoTraceMark>,
+) -> io::Result<ScannedTimeline> {
+    let trace_dir_exists = run_folder.join("trace").is_dir();
+    let no_trace = no_trace.or_else(|| read_stopped_mark(run_folder));
+    let evicted_segments: Vec<SegmentMeta> = indexed_segments
+        .iter()
+        .filter(|seg| {
+            seg.segment_id > 0
+                && parse_segment_id(&seg.filename) == Some(seg.segment_id)
+                && !run_folder.join(segment_filename(seg.segment_id)).exists()
+        })
+        .cloned()
+        .collect();
+
+    if no_trace.as_ref().is_some_and(|mark| mark.reason == "never") {
+        return Ok(ScannedTimeline {
+            no_trace,
+            steps: Vec::new(),
+            evicted_segments,
+            trace_dir_exists,
+        });
+    }
+
+    let segment_files = collect_segment_files(run_folder, indexed_segments)?;
+    let mut seg_reader = SegmentReader::new(segment_files);
+    let mut req_reader = RequestLogReader::open(run_folder);
+
+    let mut next_seg = seg_reader.next_record()?;
+    let mut next_req = req_reader.next_entry()?;
+    let mut last_step_id = 0_u64;
+    let mut steps = Vec::new();
+
+    loop {
+        let take_seg = match (&next_seg, &next_req) {
+            (None, None) => break,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (Some((_, seg_rec)), Some(req_entry)) => match req_entry.seq {
+                Some(req_seq) => seg_rec.seq <= req_seq,
+                None => true,
+            },
+        };
+        if take_seg {
+            let (segment_id, record) = next_seg.take().expect("invariant: checked Some above");
+            next_seg = seg_reader.next_record()?;
+            let step_id = if record.seq > last_step_id {
+                record.seq
+            } else {
+                last_step_id.saturating_add(1)
+            };
+            last_step_id = step_id;
+            let frame =
+                verify_stored_artifact(record.frame.as_ref(), segment_id, record.seq, "frame");
+            let dom_snapshot = verify_stored_artifact(
+                record.dom_snapshot.as_ref(),
+                segment_id,
+                record.seq,
+                "dom_snapshot",
+            );
+            let record_seq = Some(record.seq);
+            let step = record.to_step(segment_id, step_id);
+            steps.push(ScannedTimelineStep {
+                step,
+                record_seq,
+                frame,
+                dom_snapshot,
+            });
+        } else {
+            let entry = next_req.take().expect("invariant: checked Some above");
+            next_req = req_reader.next_entry()?;
+            let step_id = match entry.seq {
+                Some(seq) if seq > last_step_id => seq,
+                _ => last_step_id.saturating_add(1),
+            };
+            last_step_id = step_id;
+            steps.push(ScannedTimelineStep {
+                step: entry.into_step(step_id),
+                record_seq: None,
+                frame: VerifiedArtifact::Absent,
+                dom_snapshot: VerifiedArtifact::Absent,
+            });
+        }
+    }
+
+    Ok(ScannedTimeline {
+        no_trace,
+        steps,
+        evicted_segments,
+        trace_dir_exists,
+    })
 }
 
 #[expect(

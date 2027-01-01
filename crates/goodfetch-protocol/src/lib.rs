@@ -31,6 +31,7 @@ pub mod engine;
 pub mod entries;
 pub mod error_code;
 pub mod error_details;
+pub mod error_group;
 pub mod events;
 pub mod executables;
 pub mod formats;

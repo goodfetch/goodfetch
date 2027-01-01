@@ -342,6 +342,10 @@ pub struct TimelineStep {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub session_id: Option<String>,
+    /// Optional canonical target (for example a canonical locator or crawl Label).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub target: Option<String>,
     /// Optional associated URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]

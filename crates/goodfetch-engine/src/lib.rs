@@ -42,6 +42,7 @@ pub mod endpoint;
 mod engine;
 mod engine_context;
 pub mod entropy;
+pub mod error_group;
 pub mod events;
 pub mod executables;
 mod forward;

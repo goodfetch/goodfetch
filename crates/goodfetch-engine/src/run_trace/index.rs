@@ -33,8 +33,38 @@ pub const TABLES: RunStateTables = RunStateTables {
             no_trace_folder TEXT,
             no_trace_stopped_at TEXT
         ) STRICT",
+        "CREATE TABLE IF NOT EXISTS trace_failures (
+            id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+            step_seq INTEGER,
+            timestamp TEXT NOT NULL,
+            error_code TEXT NOT NULL,
+            operation TEXT NOT NULL,
+            target TEXT,
+            url_pattern TEXT
+        ) STRICT",
     ],
 };
+
+/// Privacy-safe failure summary persisted in `trace_failures` at Run end so
+/// `error_group.list` preserves failure counts, causes, and first/last Run even
+/// when trace segments are later evicted by retention, expired, or never
+/// recorded (`trace.keep: never` / `no_trace`, #1059, #4761). Stores zero raw
+/// URLs, query strings, messages, exceptions, or artifact bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredFailureSummary {
+    /// Monotonic Timeline sequence number if recorded in a Timeline segment.
+    pub step_seq: Option<u64>,
+    /// RFC 3339 UTC timestamp of the failure.
+    pub timestamp: String,
+    /// Canonical Error code.
+    pub error_code: String,
+    /// Canonical catalog operation name.
+    pub operation: String,
+    /// Optional canonical target (e.g. canonical locator or crawl Label).
+    pub target: Option<String>,
+    /// Normalized page address pattern (`scheme://host/path`, query/fragment/userinfo stripped).
+    pub url_pattern: Option<String>,
+}
 
 /// Inserts or updates one segment row in `trace_segments`.
 ///
@@ -192,4 +222,66 @@ pub fn read_meta(
             Ok((keep, no_trace))
         })
         .optional()
+}
+
+/// Persists failure summaries inside the Run's existing end transaction
+/// (`F2.syncs.run` unchanged; zero statements on clean Runs).
+///
+/// # Errors
+///
+/// Returns a SQLite error if inserting rows fails.
+pub fn write_run_end_failures(
+    connection: &Connection,
+    failures: &[StoredFailureSummary],
+) -> rusqlite::Result<()> {
+    if failures.is_empty() || !has_table(connection, "trace_failures")? {
+        return Ok(());
+    }
+    let mut statement = connection.prepare_cached(
+        "INSERT INTO trace_failures (
+             step_seq, timestamp, error_code, operation, target, url_pattern
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )?;
+    for failure in failures {
+        statement.execute(params![
+            failure
+                .step_seq
+                .map(|seq| i64::try_from(seq).unwrap_or(i64::MAX)),
+            &failure.timestamp,
+            &failure.error_code,
+            &failure.operation,
+            failure.target.as_deref(),
+            failure.url_pattern.as_deref(),
+        ])?;
+    }
+    Ok(())
+}
+
+/// Reads persisted failure summaries from `trace_failures` in insertion order.
+/// Returns an empty list if an older run file lacks the table.
+///
+/// # Errors
+///
+/// Returns a SQLite error if querying fails.
+pub fn read_failures(connection: &Connection) -> rusqlite::Result<Vec<StoredFailureSummary>> {
+    if !has_table(connection, "trace_failures")? {
+        return Ok(Vec::new());
+    }
+    let mut statement = connection.prepare_cached(
+        "SELECT step_seq, timestamp, error_code, operation, target, url_pattern
+         FROM trace_failures
+         ORDER BY id ASC",
+    )?;
+    let rows = statement.query_map([], |row| {
+        let step_seq: Option<i64> = row.get(0)?;
+        Ok(StoredFailureSummary {
+            step_seq: step_seq.and_then(|v| u64::try_from(v).ok()),
+            timestamp: row.get(1)?,
+            error_code: row.get(2)?,
+            operation: row.get(3)?,
+            target: row.get(4)?,
+            url_pattern: row.get(5)?,
+        })
+    })?;
+    rows.collect()
 }

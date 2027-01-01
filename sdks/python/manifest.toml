@@ -1273,6 +1273,7 @@ entries = [
   "daemon.status",
   "daemon.stop",
   "engine.info",
+  "error_group.list",
   "events.subscribe",
   "group.backup",
   "group.demote",

@@ -26,6 +26,7 @@ fn validate_service(env: &TestEnv) -> ValidateReport {
 
 const CONTAINER: &str = "123456abcdef0000000000000000000000000000000000000000000000000000";
 const SAME_PREFIX: &str = "123456abcdef1111111111111111111111111111111111111111111111111111";
+const SIBLING: &str = "bbbbbbbbbbbb0000000000000000000000000000000000000000000000000000";
 const POD: &str = "1111111111110000000000000000000000000000000000000000000000000000";
 const OTHER_POD: &str = "2222222222220000000000000000000000000000000000000000000000000000";
 const UNLISTED_POD: &str = "3333333333330000000000000000000000000000000000000000000000000000";
@@ -46,6 +47,15 @@ fn prefix_peers(owned_parent: Option<&str>, foreign_parent: Option<&str>) -> Val
         (format!("pod={OTHER_POD}")): [CONTAINER],
         "container inspect 123456abcdef": inspected(SAME_PREFIX, "this-run", owned_parent),
         (format!("container inspect {CONTAINER}")): inspected(CONTAINER, "other-run", foreign_parent)
+    })
+}
+
+fn interrupted_member(known: &[&str], member: &str) -> Value {
+    json!({
+        "containers": known,
+        "pods": ["111111111111", "222222222222"],
+        "pod=111111111111": {"stdout": format!("{member}\n"), "stderr": "members interrupted"},
+        (format!("container inspect {member}")): "lookup unavailable"
     })
 }
 
@@ -407,6 +417,81 @@ const ONLY_OWNED_PEER_REMOVED: &[&str] = &[
         "container inspect 123456abcdef0000000000000000000000000000000000000000000000000000"
     ]
 )]
+#[case::unconfirmed_sibling_survives_resolution_of_distinct_prefix_peers(
+    ContainerRuntime::Podman, {
+        let mut responses = prefix_peers(Some(POD), Some(OTHER_POD));
+        responses["containers"]["stdout"] = json!(format!("{CONTAINER}\n{SIBLING}\n"));
+        responses[format!("pod={POD}")]["stdout"] = json!(format!("123456abcdef\n{SIBLING}\n{SIBLING}\n"));
+        responses[format!("container inspect {SIBLING}")] = json!("sibling unavailable");
+        responses
+    },
+    2, &[
+        "list interrupted", "members interrupted", "sibling unavailable", "conflict",
+        "skipped pod 222222222222"
+    ],
+    &[
+        "container inspect 123456abcdef",
+        "container inspect 123456abcdef0000000000000000000000000000000000000000000000000000",
+        "container inspect bbbbbbbbbbbb0000000000000000000000000000000000000000000000000000",
+        "rm -f --volumes -t 0 123456abcdef1111111111111111111111111111111111111111111111111111"
+    ]
+)]
+#[case::known_full_id_cannot_confirm_an_interrupted_short_record(
+    ContainerRuntime::Podman, interrupted_member(&[CONTAINER], "123456abcdef"),
+    2, &["members interrupted", "lookup unavailable"],
+    &[
+        "container inspect 123456abcdef",
+        "rm -f --volumes -t 0 123456abcdef0000000000000000000000000000000000000000000000000000",
+        "pod rm -f -t 0 222222222222"
+    ]
+)]
+#[case::known_short_id_cannot_confirm_an_interrupted_full_record(
+    ContainerRuntime::Podman, interrupted_member(&["123456abcdef"], CONTAINER),
+    2, &["members interrupted", "lookup unavailable"],
+    &[
+        "container inspect 123456abcdef0000000000000000000000000000000000000000000000000000",
+        "rm -f --volumes -t 0 123456abcdef",
+        "pod rm -f -t 0 222222222222"
+    ]
+)]
+#[case::exact_short_confirmation_survives_alias_deduplication(
+    ContainerRuntime::Podman, interrupted_member(&[CONTAINER, "123456abcdef"], "123456abcdef"),
+    2, &["members interrupted", "lookup unavailable"],
+    &[
+        "container inspect 123456abcdef",
+        "rm -f --volumes -t 0 123456abcdef0000000000000000000000000000000000000000000000000000",
+        "pod rm -f -t 0 111111111111 222222222222"
+    ]
+)]
+#[case::exact_full_confirmation_and_an_unterminated_sibling_allow_pod_removal(
+    ContainerRuntime::Podman, {
+        let mut responses = interrupted_member(&[CONTAINER], CONTAINER);
+        responses["pod=111111111111"]["stdout"] = json!(format!("{CONTAINER}\n{SIBLING}"));
+        responses
+    },
+    2, &["members interrupted", "lookup unavailable"],
+    &[
+        "container inspect 123456abcdef0000000000000000000000000000000000000000000000000000",
+        "rm -f --volumes -t 0 123456abcdef0000000000000000000000000000000000000000000000000000",
+        "pod rm -f -t 0 111111111111 222222222222"
+    ]
+)]
+#[case::wrong_inspected_id_protects_every_pod_listing_the_same_member(
+    ContainerRuntime::Podman, {
+        let mut responses = interrupted_member(&[SAME_PREFIX], CONTAINER);
+        responses["pod=222222222222"] =
+            json!({"stdout": format!("{CONTAINER}\n"), "stderr": "second interrupted"});
+        responses[format!("container inspect {CONTAINER}")] = json!([{
+            "Id": SAME_PREFIX, "Config": {"Labels": {"goodfetch.bench.run": "this-run"}}
+        }]);
+        responses
+    },
+    2, &["members interrupted", "second interrupted", "unconfirmed ID"],
+    &[
+        "container inspect 123456abcdef0000000000000000000000000000000000000000000000000000",
+        "rm -f --volumes -t 0 123456abcdef1111111111111111111111111111111111111111111111111111"
+    ]
+)]
 fn guard_removes_only_confirmed_members(
     #[case] runtime: ContainerRuntime,
     #[case] responses: Value,
@@ -473,6 +558,23 @@ fn interrupted_peer_listings(owned: &str) -> Value {
         }]
     })
 }
+
+fn unconfirmed_sibling() -> Value {
+    let mut responses = interrupted_peer_listings("123456abcdef");
+    responses[format!("pod={OTHER_POD}")]["stdout"] = json!(format!("123456abcdef\n{SIBLING}\n"));
+    responses[format!("container inspect {SIBLING}")] = json!("sibling unavailable");
+    responses
+}
+
+const SIBLING_DIAGNOSTICS: &[&str] = &[
+    "first interrupted",
+    "second interrupted",
+    "conflict",
+    "skipped pod 111111111111",
+    "sibling unavailable",
+];
+const OWNED_PEER_REMOVED: &[&str] =
+    &["rm -f --volumes -t 0 123456abcdef1111111111111111111111111111111111111111111111111111"];
 
 const SECOND_POD_REMOVED: &[&str] = &[
     "rm -f --volumes -t 0 123456abcdef1111111111111111111111111111111111111111111111111111",
@@ -562,6 +664,19 @@ const SECOND_POD_REMOVED: &[&str] = &[
     &["first interrupted", "second interrupted", "conflict", "skipped pod 111111111111"],
     2, SECOND_POD_REMOVED
 )]
+#[case::unconfirmed_sibling_beside_a_resolved_short_peer(
+    LifecycleKind::Warm,
+    2,
+    unconfirmed_sibling(),
+    SIBLING_DIAGNOSTICS,
+    2,
+    OWNED_PEER_REMOVED
+)]
+#[case::unconfirmed_member_leaves_an_unrelated_pod_eligible(
+    LifecycleKind::Cold, 1, interrupted_member(&["aaaaaaaaaaaa"], "bbbbbbbbbbbb"),
+    &["members interrupted", "lookup unavailable"], 2,
+    &["rm -f --volumes -t 0 aaaaaaaaaaaa", "pod rm -f -t 0 222222222222"]
+)]
 fn partial_inspection_stops_dispatch_and_removes_known_members(
     #[case] first: LifecycleKind,
     #[case] jobs: u32,
@@ -595,6 +710,10 @@ fn partial_inspection_stops_dispatch_and_removes_known_members(
     assert!(detail.contains("goodfetch.bench.run="), "{detail}");
     assert!(cell.violations.contains(detail));
     assert_eq!(report.violations, std::slice::from_ref(detail));
+    assert_removals(&bin, removals);
+}
+
+fn assert_removals(bin: &Path, removals: &[&str]) {
     let log = fs::read_to_string(bin.join("podman.log")).unwrap();
     let commands = log
         .lines()
@@ -611,6 +730,7 @@ enum Scan {
     One,
     Two,
     Partial,
+    UnconfirmedSibling,
 }
 
 fn labelled_service(
@@ -639,6 +759,7 @@ fn labelled_service(
         Scan::Partial => {
             Some(json!({"containers": ["aaaaaaaaaaaa", "bbbbbbbbbbbb"], "pods": "inspect-pods"}))
         }
+        Scan::UnconfirmedSibling => Some(unconfirmed_sibling()),
     };
     service_with_responses(dir, bin, first, responses);
 }
@@ -727,6 +848,7 @@ fn assert_dispatches(dir: &Path, lifecycle: LifecycleKind, attempts: usize) {
 #[case::warm_final_scan(LifecycleKind::Warm, 0, Scan::Partial, 0, 2, 2)]
 #[case::after_warmup(LifecycleKind::Warm, 2, Scan::One, 1, 1, 2)]
 #[case::warm_no_label(LifecycleKind::Warm, 1, Scan::Unlabelled, 0, 1, 1)]
+#[case::unconfirmed_sibling(LifecycleKind::Cold, 0, Scan::UnconfirmedSibling, 0, 1, 2)]
 fn partial_ledger_counts_each_service_once(
     #[case] lifecycle: LifecycleKind,
     #[case] reported: u32,
@@ -761,6 +883,9 @@ fn partial_ledger_counts_each_service_once(
         );
         let rows = retained(&tmp.join("trial.ndjson"));
         assert_eq!(rows.len(), measured);
+        if matches!(scan, Scan::UnconfirmedSibling) {
+            assert_removals(&tmp.join("bin"), OWNED_PEER_REMOVED);
+        }
         for row in rows {
             assert_eq!(row.surviving_children, survivors);
             assert_eq!(row.verified_results, 0);
@@ -780,6 +905,12 @@ fn partial_ledger_counts_each_service_once(
             if matches!(scan, Scan::Partial) {
                 assert!(reason.contains("inspect-pods"), "{reason}");
                 assert!(detail.contains("inspect-pods"), "{detail}");
+            }
+            if matches!(scan, Scan::UnconfirmedSibling) {
+                for diagnostic in SIBLING_DIAGNOSTICS {
+                    assert!(reason.contains(diagnostic), "{reason}");
+                    assert!(detail.contains(diagnostic), "{detail}");
+                }
             }
         }
     });

@@ -163,7 +163,7 @@ impl<'a> Discovery<'a> {
                 }
                 let containers = self.resolve(Kind::Container, containers, &pods);
                 let known = containers.len().max(pods.len());
-                // Force-removing a pod would also remove its foreign member.
+                // Force-removing a pod also removes its foreign or unconfirmed members.
                 let eligible = pods
                     .into_keys()
                     .filter(|pod| !self.protected_pods.contains(pod))
@@ -271,6 +271,7 @@ impl<'a> Discovery<'a> {
     fn resolve(&mut self, kind: Kind, mut members: Members, pods: &Pods) -> Ids {
         let mut resolved = BTreeMap::new();
         let mut conflicts = Vec::new();
+        let mut unconfirmed = Ids::new();
         // Inspect partial results even when a successful pod query lists the
         // same member. A prefix sorts before every full ID it could denote.
         // Only the exact ID returned by inspection can be deduplicated.
@@ -289,7 +290,10 @@ impl<'a> Discovery<'a> {
                     members.candidates.remove(&id);
                     conflicts.push((id, pod));
                 }
-                Err(error) => self.failures.push(error.to_string()),
+                Err(error) => {
+                    unconfirmed.insert(candidate);
+                    self.failures.push(error.to_string());
+                }
             }
         }
         // Compare both inspections before narrowing a short listing. Explicit
@@ -313,6 +317,16 @@ impl<'a> Discovery<'a> {
                         "skipped pod {} to preserve its conflicting member",
                         parent.0
                     ));
+                }
+            }
+        }
+        // A successful listing can confirm the exact record despite a failed
+        // inspection. Check before deduplication drops known short IDs.
+        unconfirmed.retain(|id| !members.known.contains(id));
+        if !unconfirmed.is_empty() {
+            for (parent, listed) in pods {
+                if !listed.is_disjoint(&unconfirmed) {
+                    self.protected_pods.insert(parent.clone());
                 }
             }
         }

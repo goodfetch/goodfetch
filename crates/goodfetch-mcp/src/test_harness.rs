@@ -8,6 +8,7 @@ use std::task::Poll;
 
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::{CANCEL, CancelParams, ProductVersion};
+use goodfetch_protocol::events::{CREDIT, CreditParams, EVENTS_SUBSCRIBE};
 use goodfetch_protocol::jsonrpc::{ErrorObject, Message, Request, RequestId};
 use goodfetch_protocol::log::{LOG, LogEvent, LogLevel};
 use rmcp::service::{RoleClient, RunningService, Service, ServiceExt as _};
@@ -206,14 +207,68 @@ pub(crate) async fn read_json_message<R: AsyncRead + Unpin>(
         .expect("expected JSON-RPC message before EOF")
 }
 
+#[derive(Debug)]
+enum ClientFrame {
+    Tool(Request),
+    Subscribe(RequestId),
+    Credit(CreditParams),
+    Cancel(RequestId),
+}
+
+fn subscription(request: &Request) -> bool {
+    request.method == EVENTS_SUBSCRIBE.name
+}
+
+fn client_frame(message: Message) -> ClientFrame {
+    match message {
+        Message::Request(request) if subscription(&request) => ClientFrame::Subscribe(request.id),
+        Message::Request(request) => ClientFrame::Tool(request),
+        Message::Notification(frame) if frame.method == CREDIT => {
+            let grant: CreditParams =
+                serde_json::from_value(frame.params.expect("$/credit params"))
+                    .expect("valid $/credit params");
+            assert!(grant.credits > 0, "empty credit grant for {:?}", grant.id);
+            ClientFrame::Credit(grant)
+        }
+        Message::Notification(frame) if frame.method == CANCEL => {
+            let cancel: CancelParams =
+                serde_json::from_value(frame.params.expect("$/cancel params"))
+                    .expect("valid $/cancel params");
+            ClientFrame::Cancel(cancel.id)
+        }
+        other => panic!("unexpected Client message: {other:?}"),
+    }
+}
+
+fn tool_request(message: Message, subscriptions: &mut BTreeSet<RequestId>) -> Option<Request> {
+    match client_frame(message) {
+        ClientFrame::Tool(request) => return Some(request),
+        ClientFrame::Subscribe(id) => {
+            assert!(subscriptions.insert(id), "duplicate subscription ID");
+        }
+        ClientFrame::Credit(_) => {}
+        ClientFrame::Cancel(id) => {
+            assert!(
+                subscriptions.remove(&id),
+                "unexpected cancellation of {id:?} before a tool request"
+            );
+        }
+    }
+    None
+}
+
+fn expect_request(message: Message) -> Request {
+    match message {
+        Message::Request(req) => req,
+        other => panic!("expected JSON-RPC request, got {other:?}"),
+    }
+}
+
 fn cancel_id(message: Message) -> RequestId {
-    let Message::Notification(cancel) = message else {
-        panic!("expected $/cancel notification, got {message:?}");
-    };
-    assert_eq!(cancel.method, CANCEL);
-    serde_json::from_value::<CancelParams>(cancel.params.expect("$/cancel params"))
-        .expect("valid $/cancel params")
-        .id
+    match client_frame(message) {
+        ClientFrame::Cancel(id) => id,
+        other => panic!("expected $/cancel, got {other:?}"),
+    }
 }
 
 /// Credits can still arrive for the call before its cancellation.
@@ -222,41 +277,24 @@ pub(crate) async fn expect_tool_cancel<R: AsyncRead + Unpin>(
     expected: &RequestId,
 ) {
     loop {
-        match read_json_message(lines).await {
-            Message::Notification(n) if n.method == "$/credit" => {}
-            other => {
-                assert_eq!(cancel_id(other), *expected);
+        match client_frame(read_json_message(lines).await) {
+            ClientFrame::Credit(_) => {}
+            ClientFrame::Cancel(id) => {
+                assert_eq!(id, *expected);
                 return;
             }
+            other => panic!("expected cancellation of {expected:?}, got {other:?}"),
         }
     }
 }
 
-/// Reads messages from `lines` until a non-subscription JSON-RPC request arrives.
 pub(crate) async fn read_tool_request_from_lines<R: AsyncRead + Unpin>(
     lines: &mut tokio::io::Lines<BufReader<R>>,
 ) -> Request {
+    let mut subscriptions = BTreeSet::new();
     loop {
-        match read_json_message(lines).await {
-            Message::Request(req) if req.method == "events.subscribe" => {}
-            Message::Notification(notif) if notif.method == "$/credit" => {}
-            Message::Request(req) => return req,
-            other => panic!("unexpected engine message: {other:?}"),
-        }
-    }
-}
-
-/// Reads messages from `lines` until a non-subscription JSON-RPC request arrives
-/// or the stream closes.
-pub(crate) async fn try_read_tool_request_from_lines<R: AsyncRead + Unpin>(
-    lines: &mut tokio::io::Lines<BufReader<R>>,
-) -> Option<Request> {
-    loop {
-        match next_json_message(lines).await? {
-            Message::Request(req) if req.method == "events.subscribe" => {}
-            Message::Notification(notif) if notif.method == "$/credit" => {}
-            Message::Request(req) => return Some(req),
-            Message::Notification(_) | Message::Response(_) | Message::Error(_) => {}
+        if let Some(request) = tool_request(read_json_message(lines).await, &mut subscriptions) {
+            return request;
         }
     }
 }
@@ -298,7 +336,7 @@ impl FakeEngine {
 
     fn observe(&mut self, message: Message) -> Message {
         if let Message::Request(req) = &message
-            && req.method == "events.subscribe"
+            && subscription(req)
         {
             self.subscriptions.insert(req.id.clone());
         }
@@ -307,15 +345,17 @@ impl FakeEngine {
 
     async fn next_message(&mut self) -> Option<Message> {
         match self.poll_message(800).await {
-            Poll::Ready(frame) => frame.map(|message| self.observe(message)),
+            Poll::Ready(frame) => frame,
             Poll::Pending => panic!("expected a JSON-RPC message or EOF within 800 yields"),
         }
     }
 
     pub(crate) async fn read_message(&mut self) -> Message {
-        self.next_message()
+        let message = self
+            .next_message()
             .await
-            .expect("engine stream closed unexpectedly")
+            .expect("engine stream closed unexpectedly");
+        self.observe(message)
     }
 
     pub(crate) async fn read_message_blocking(&mut self) -> Message {
@@ -323,46 +363,52 @@ impl FakeEngine {
         self.observe(message)
     }
 
-    /// Awaits the next JSON-RPC request via standard `.await`, skipping notifications.
     pub(crate) async fn read_request_blocking(&mut self) -> Request {
-        loop {
-            if let Message::Request(req) = self.read_message_blocking().await {
-                return req;
-            }
-        }
+        expect_request(self.read_message_blocking().await)
     }
 
     pub(crate) async fn read_request(&mut self) -> Request {
-        match self.read_message().await {
-            Message::Request(req) => req,
-            other => panic!("expected JSON-RPC request, got {other:?}"),
-        }
+        expect_request(self.read_message().await)
     }
 
     /// Reads messages on a paused clock until a non-subscription tool request arrives.
     pub(crate) async fn read_tool_request(&mut self) -> Request {
         loop {
-            match self.read_message().await {
-                Message::Request(req) if req.method == "events.subscribe" => {}
-                Message::Notification(notif) if notif.method == "$/credit" => {}
-                Message::Request(req) => return req,
-                Message::Notification(_) | Message::Response(_) | Message::Error(_) => {}
+            let message = self
+                .next_message()
+                .await
+                .expect("expected a tool request before EOF");
+            if let Some(request) = tool_request(message, &mut self.subscriptions) {
+                return request;
             }
         }
     }
 
-    pub(crate) async fn expect_credit(&mut self, id: &RequestId, expected_credits: u64) {
-        let Message::Notification(notif) = self.read_message().await else {
+    /// The peer in a live server loop stops only at a clean EOF.
+    pub(crate) async fn next_tool_request_blocking(&mut self) -> Option<Request> {
+        loop {
+            let message = next_json_message(&mut self.lines).await?;
+            if let Some(request) = tool_request(message, &mut self.subscriptions) {
+                return Some(request);
+            }
+        }
+    }
+
+    pub(crate) async fn expect_tool_cancel_blocking(&mut self, expected: &RequestId) {
+        expect_tool_cancel(&mut self.lines, expected).await;
+    }
+
+    pub(crate) async fn expect_credit(&mut self, id: &RequestId, expected_credits: u32) {
+        let ClientFrame::Credit(grant) = client_frame(self.read_message().await) else {
             panic!("expected $/credit notification");
         };
-        assert_eq!(notif.method, "$/credit");
-        let params = notif.params.expect("$/credit params");
-        assert_eq!(params["id"], json!(id));
-        assert_eq!(params["credits"], expected_credits);
+        assert_eq!(grant.id, *id);
+        assert_eq!(grant.credits, expected_credits);
     }
 
     pub(crate) async fn expect_cancel(&mut self, id: &RequestId) {
         assert_eq!(cancel_id(self.read_message().await), *id);
+        self.subscriptions.remove(id);
     }
 
     pub(crate) async fn expect_cancel_ignoring_sub(&mut self, expected: &RequestId) {
@@ -379,14 +425,16 @@ impl FakeEngine {
     /// of subscriptions opened on this link.
     pub(crate) async fn expect_eof(&mut self) {
         while let Some(message) = self.next_message().await {
-            if matches!(&message, Message::Notification(n) if n.method == "$/credit") {
-                continue;
+            match client_frame(message) {
+                ClientFrame::Credit(_) => {}
+                ClientFrame::Cancel(id) => {
+                    assert!(
+                        self.subscriptions.remove(&id),
+                        "unexpected cancellation of {id:?} before EOF"
+                    );
+                }
+                other => panic!("unexpected Client message before EOF: {other:?}"),
             }
-            let id = cancel_id(message);
-            assert!(
-                self.subscriptions.remove(&id),
-                "unexpected cancellation of {id:?} before EOF"
-            );
         }
     }
 

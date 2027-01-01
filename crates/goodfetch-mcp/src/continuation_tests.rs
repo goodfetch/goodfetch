@@ -15,7 +15,7 @@ use data_encoding::BASE64URL_NOPAD;
 use ed25519_dalek::{Signer as _, SigningKey};
 use goodfetch_protocol::catalog::{OperationClass, Product};
 use goodfetch_protocol::connection::{CancelledBy, cancelled_call};
-use goodfetch_protocol::jsonrpc::{ErrorObject, Message, RequestId};
+use goodfetch_protocol::jsonrpc::{ErrorObject, RequestId};
 use goodfetch_protocol::mcp::ContinuationUnsupportedReason;
 use rmcp::model::{CallToolRequestParams, CallToolResult, ProtocolVersion};
 use rmcp::service::ServiceExt as _;
@@ -23,7 +23,7 @@ use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use secrecy::SecretString;
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncBufReadExt as _, BufReader, DuplexStream, Lines, ReadHalf, WriteHalf};
+use tokio::io::DuplexStream;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -47,10 +47,8 @@ use crate::projection::{tools_list_wire_bytes, verify_zero_inline_base64_in_json
 use crate::server::{McpServer, ServerOptions};
 use crate::sync::{AtomicUsize, Mutex, Ordering};
 use crate::test_harness::{
-    DUPLEX_BUF_BYTES, InMemoryServer, expect_tool_cancel, hello_ok_value, link_config,
-    multi_thread_runtime as test_runtime, read_json_message, read_tool_request_from_lines,
-    server_options, try_read_tool_request_from_lines as read_next_tool_request, untargeted_warning,
-    write_json_line as write_line,
+    DUPLEX_BUF_BYTES, FakeEngine, InMemoryServer, link_config,
+    multi_thread_runtime as test_runtime, server_options, untargeted_warning,
 };
 use crate::tests::{BROWSER_CAP, CRAWL_CAP, FULL_CAP, ToolsListCap};
 use crate::transports;
@@ -92,28 +90,16 @@ fn structured(result: &CallToolResult) -> &Value {
         .expect("structuredContent present")
 }
 
-async fn accept_hello(
-    stream: DuplexStream,
-    timeouts: &[Value],
-) -> (
-    Lines<BufReader<ReadHalf<DuplexStream>>>,
-    WriteHalf<DuplexStream>,
-) {
-    let (read, mut write) = tokio::io::split(stream);
-    let mut lines = BufReader::new(read).lines();
-    let Message::Request(hello) = read_json_message(&mut lines).await else {
-        panic!("expected hello request");
-    };
-    assert_eq!(hello.method, "hello");
-    let reply = hello_ok_value(
-        &hello.id,
+async fn accept_hello(stream: DuplexStream, timeouts: &[Value]) -> FakeEngine {
+    let mut peer = FakeEngine::new(stream);
+    peer.accept_hello_blocking(
         Product::Collie,
         "01continuationtestengine00",
         Some(16),
         timeouts,
-    );
-    write_line(&mut write, &reply).await;
-    (lines, write)
+    )
+    .await;
+    peer
 }
 
 fn continuation_options(profile: ProfileName, clock: ContinuationClock) -> ServerOptions {
@@ -169,17 +155,14 @@ fn disabled_by_default_adds_zero_tools_and_refuses_before_engine() {
             server_options(Product::Collie, profile),
             None,
             move |engine_io| async move {
-                let (mut lines, mut w) = accept_hello(engine_io, &[]).await;
-                while let Some(req) = read_next_tool_request(&mut lines).await {
+                let mut peer = accept_hello(engine_io, &[]).await;
+                while let Some(req) = peer.next_tool_request_blocking().await {
                     engine_calls_bg.fetch_add(1, Ordering::SeqCst);
-                    write_line(
-                        &mut w,
-                        &json!({
-                            "jsonrpc": "2.0",
-                            "id": req.id,
-                            "result": { "url": "https://ordinary.test", "status": 200 }
-                        }),
-                    )
+                    peer.write_json(&json!({
+                        "jsonrpc": "2.0",
+                        "id": req.id,
+                        "result": { "url": "https://ordinary.test", "status": 200 }
+                    }))
                     .await;
                 }
             },
@@ -320,19 +303,16 @@ fn enabled_discovery_schemas_and_tools_list_caps_stay_within_ceilings() {
                 let navigation = json!({
                          "key": "timeout.navigation", "value": 15000, "layer": "default"
                 });
-                let (mut lines, mut w) = accept_hello(engine_io, &[navigation]).await;
-                while let Some(req) = read_next_tool_request(&mut lines).await {
+                let mut peer = accept_hello(engine_io, &[navigation]).await;
+                while let Some(req) = peer.next_tool_request_blocking().await {
                     seen_bg
                         .lock()
                         .push(req.params.clone().unwrap_or(Value::Null));
-                    write_line(
-                        &mut w,
-                        &json!({
-                            "jsonrpc": "2.0",
-                            "id": req.id,
-                            "result": { "url": "https://stripped.test", "status": 200 }
-                        }),
-                    )
+                    peer.write_json(&json!({
+                        "jsonrpc": "2.0",
+                        "id": req.id,
+                        "result": { "url": "https://stripped.test", "status": 200 }
+                    }))
                     .await;
                 }
             },
@@ -707,67 +687,55 @@ fn delayed_call_observes_running_progress_idempotent_cursor_repeat_and_zero_inli
             continuation_options(ProfileName::Full, fixed_clock()),
             None,
             move |engine_io| async move {
-                let (mut lines, mut w) = accept_hello(engine_io, &[]).await;
-                while let Some(req) = read_next_tool_request(&mut lines).await {
+                let mut peer = accept_hello(engine_io, &[]).await;
+                while let Some(req) = peer.next_tool_request_blocking().await {
                     let req_num = match &req.id {
                         RequestId::Number(n) => *n,
                         RequestId::Text(_) => 0,
                     };
                     if req.method == "page.goto" {
                         goto_invocations_bg.fetch_add(1, Ordering::SeqCst);
-                        write_line(
-                            &mut w,
-                            &json!({
-                                "jsonrpc": "2.0",
-                                "method": "$/progress",
-                                "params": {
-                                    "call_id": req_num,
-                                    "position": 1,
-                                    "message": "connecting to origin"
-                                }
-                            }),
-                        )
+                        peer.write_json(&json!({
+                            "jsonrpc": "2.0",
+                            "method": "$/progress",
+                            "params": {
+                                "call_id": req_num,
+                                "position": 1,
+                                "message": "connecting to origin"
+                            }
+                        }))
                         .await;
                         release_goto_bg.cancelled().await;
-                        write_line(
-                            &mut w,
-                            &json!({
-                                "jsonrpc": "2.0",
-                                "method": "$/progress",
-                                "params": {
-                                    "call_id": req_num,
-                                    "position": 2,
-                                    "message": "document loaded"
-                                }
-                            }),
-                        )
+                        peer.write_json(&json!({
+                            "jsonrpc": "2.0",
+                            "method": "$/progress",
+                            "params": {
+                                "call_id": req_num,
+                                "position": 2,
+                                "message": "document loaded"
+                            }
+                        }))
                         .await;
-                        write_line(
-                            &mut w,
-                            &json!({
-                                "jsonrpc": "2.0",
-                                "id": req.id,
-                                "result": {
-                                    "url": "https://delayed.test/done",
-                                    "status": 200
-                                }
-                            }),
-                        )
+                        peer.write_json(&json!({
+                            "jsonrpc": "2.0",
+                            "id": req.id,
+                            "result": {
+                                "url": "https://delayed.test/done",
+                                "status": 200
+                            }
+                        }))
                         .await;
                     } else if req.method == "page.read" {
                         release_shot_bg.cancelled().await;
-                        write_line(
-                            &mut w,
-                            &json!({
-                                "jsonrpc": "2.0",
-                                "id": req.id,
-                                "result": {
-                                    "mime_type": "image/png",
-                                    "data": "iVBORw0KGgo=",
-                                    "resource_uri": "goodfetch://runs/r1/artifacts/shot.png"
-                                }
-                            }),
-                        )
+                        peer.write_json(&json!({
+                            "jsonrpc": "2.0",
+                            "id": req.id,
+                            "result": {
+                                "mime_type": "image/png",
+                                "data": "iVBORw0KGgo=",
+                                "resource_uri": "goodfetch://runs/r1/artifacts/shot.png"
+                            }
+                        }))
                         .await;
                     }
                 }
@@ -1241,37 +1209,39 @@ fn cancel_distinguishes_confirmed_cancelled_completed_before_cancel_and_owner_lo
             continuation_options(ProfileName::Browser, fixed_clock()),
             None,
             move |engine_io| async move {
-                let (mut lines, mut w) = accept_hello(engine_io, &[]).await;
+                let mut peer = accept_hello(engine_io, &[]).await;
 
-                let first = read_tool_request_from_lines(&mut lines).await;
-                expect_tool_cancel(&mut lines, &first.id).await;
-                write_line(
-                    &mut w,
-                    &json!({
-                        "jsonrpc": "2.0",
-                        "id": first.id,
-                        "error": cancelled_call(CancelledBy::Client, "cancelled by caller"),
-                    }),
-                )
+                let first = peer
+                    .next_tool_request_blocking()
+                    .await
+                    .expect("expected a tool request before EOF");
+                peer.expect_tool_cancel_blocking(&first.id).await;
+                peer.write_json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": first.id,
+                    "error": cancelled_call(CancelledBy::Client, "cancelled by caller"),
+                }))
                 .await;
 
                 // Completion can win the race with a cancellation already sent.
-                let second = read_tool_request_from_lines(&mut lines).await;
-                expect_tool_cancel(&mut lines, &second.id).await;
-                write_line(
-                    &mut w,
-                    &json!({
-                        "jsonrpc": "2.0",
-                        "id": second.id,
-                        "result": { "url": "https://effect-won-race.test", "status": 200 },
-                    }),
-                )
+                let second = peer
+                    .next_tool_request_blocking()
+                    .await
+                    .expect("expected a tool request before EOF");
+                peer.expect_tool_cancel_blocking(&second.id).await;
+                peer.write_json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": second.id,
+                    "result": { "url": "https://effect-won-race.test", "status": 200 },
+                }))
                 .await;
 
-                let third = read_tool_request_from_lines(&mut lines).await;
+                let third = peer
+                    .next_tool_request_blocking()
+                    .await
+                    .expect("expected a tool request before EOF");
                 assert_eq!(third.method, "page.goto");
-                drop(w);
-                drop(lines);
+                drop(peer);
             },
         )
         .await;
@@ -1515,9 +1485,9 @@ impl EngineConnector for DelayedHttpConnector {
         Box::pin(async move {
             let (mcp_side, engine_side) = tokio::io::duplex(DUPLEX_BUF_BYTES);
             tasks.spawn(async move {
-                let (mut lines, mut w) = accept_hello(engine_side, &[]).await;
+                let mut peer = accept_hello(engine_side, &[]).await;
                 let mut pending_replies = Vec::<(RequestId, Value)>::new();
-                while let Some(req) = read_next_tool_request(&mut lines).await {
+                while let Some(req) = peer.next_tool_request_blocking().await {
                     engine_calls.fetch_add(1, Ordering::SeqCst);
                     let req_num = match &req.id {
                         RequestId::Number(n) => *n,
@@ -1530,26 +1500,23 @@ impl EngineConnector for DelayedHttpConnector {
                         .and_then(Value::as_str)
                         .unwrap_or("https://unknown.test")
                         .to_owned();
-                    write_line(
-                        &mut w,
-                        &json!({
-                            "jsonrpc": "2.0",
-                            "method": "$/progress",
-                            "params": {
-                                "call_id": req_num,
-                                "position": 1,
-                                "message": format!("progress-for-{url}")
-                            }
-                        }),
-                    )
+                    peer.write_json(&json!({
+                        "jsonrpc": "2.0",
+                        "method": "$/progress",
+                        "params": {
+                            "call_id": req_num,
+                            "position": 1,
+                            "message": format!("progress-for-{url}")
+                        }
+                    }))
                     .await;
-                    write_line(&mut w, &untargeted_warning("untargeted-shared-warning")).await;
+                    peer.write_json(&untargeted_warning("untargeted-shared-warning"))
+                        .await;
                     pending_replies.push((req.id, json!({ "url": url, "status": 200 })));
                     if pending_replies.len() >= 2 {
                         release.cancelled().await;
                         for (id, result) in pending_replies.drain(..) {
-                            write_line(
-                                &mut w,
+                            peer.write_json(
                                 &json!({ "jsonrpc": "2.0", "id": id, "result": result }),
                             )
                             .await;
@@ -2363,8 +2330,8 @@ fn screenshot_retention_bound_and_read_byte_caps_enforced_with_explicit_truncati
             },
             None,
             move |engine_io| async move {
-                let (mut lines, _writer) = accept_hello(engine_io, &[]).await;
-                while read_next_tool_request(&mut lines).await.is_some() {}
+                let mut peer = accept_hello(engine_io, &[]).await;
+                while peer.next_tool_request_blocking().await.is_some() {}
             },
         )
         .await;
@@ -2419,10 +2386,10 @@ impl EngineConnector for ReconnectContinuationConnector {
             };
             let (mcp_side, engine_side) = tokio::io::duplex(DUPLEX_BUF_BYTES);
             tasks.spawn(async move {
-                let (mut lines, mut w) = accept_hello(engine_side, &[]).await;
+                let mut peer = accept_hello(engine_side, &[]).await;
                 match step {
                     ReconnectStep::DropOnFirstCall { drop_gate } => {
-                        if let Some(req) = read_next_tool_request(&mut lines).await {
+                        if let Some(req) = peer.next_tool_request_blocking().await {
                             let url = req
                                 .params
                                 .as_ref()
@@ -2433,10 +2400,9 @@ impl EngineConnector for ReconnectContinuationConnector {
                             calls_per_connect.lock()[call_slot].push(url);
                             drop_gate.cancelled().await;
                         }
-                        // Drop `w` and `lines` without answering to simulate link loss.
                     }
                     ReconnectStep::AnswerImmediately { tag } => {
-                        while let Some(req) = read_next_tool_request(&mut lines).await {
+                        while let Some(req) = peer.next_tool_request_blocking().await {
                             let url = req
                                 .params
                                 .as_ref()
@@ -2445,16 +2411,13 @@ impl EngineConnector for ReconnectContinuationConnector {
                                 .unwrap_or(&req.method)
                                 .to_owned();
                             calls_per_connect.lock()[call_slot].push(url.clone());
-                            write_line(&mut w, &untargeted_warning(format!("untargeted-{tag}")))
+                            peer.write_json(&untargeted_warning(format!("untargeted-{tag}")))
                                 .await;
-                            write_line(
-                                &mut w,
-                                &json!({
-                                    "jsonrpc": "2.0",
-                                    "id": req.id,
-                                    "result": { "url": url, "status": 200, "tag": tag }
-                                }),
-                            )
+                            peer.write_json(&json!({
+                                "jsonrpc": "2.0",
+                                "id": req.id,
+                                "result": { "url": url, "status": 200, "tag": tag }
+                            }))
                             .await;
                         }
                     }

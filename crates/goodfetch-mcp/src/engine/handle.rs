@@ -936,10 +936,7 @@ mod tests {
             });
 
             let mut eng2 = engines.recv().await.expect("connected peer");
-            let mut req = eng2.read_request_blocking().await;
-            if req.method == "events.subscribe" {
-                req = eng2.read_request_blocking().await;
-            }
+            let req = eng2.next_tool_request_blocking().await.expect("expected run.report after reconnect");
             assert_eq!(req.method, "run.report");
             eng2.write_json(&json!({
                 "jsonrpc": "2.0",

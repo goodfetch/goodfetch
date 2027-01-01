@@ -14,7 +14,7 @@ use std::time::Duration;
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::{CancelledBy, cancelled_call};
 use goodfetch_protocol::group::RUN_MOVED;
-use goodfetch_protocol::jsonrpc::{ErrorObject, RequestId, TraceContext};
+use goodfetch_protocol::jsonrpc::{ErrorObject, Request, RequestId, TraceContext};
 use goodfetch_protocol::page::{Navigated, PageResponse};
 use rmcp::model::CallToolRequestParams;
 use rmcp::service::{RoleClient, RunningService, ServiceExt as _};
@@ -1645,353 +1645,228 @@ async fn run_behind_blocker<T>(
     queued
 }
 
+const VALID_RUN_ID: &str = "01ke6p4ym0j8x3v5wq2rtbn7hc";
+
+fn single_target() -> (SharedRedirectDialer, FakeEngine, Arc<Mutex<Vec<String>>>) {
+    let (client, target) = FakeEngine::duplex_pair();
+    let client = Mutex::new(Some(client));
+    let (dialer, _, urls) = ScriptedDialer::build(move |_| {
+        let stream = client.lock().take().ok_or(RedirectDialError::InvalidUrl)?;
+        let (reader, writer) = tokio::io::split(stream);
+        Ok((Box::new(reader), Box::new(writer)))
+    });
+    (dialer, target, urls)
+}
+
+fn report_with_progress(
+    tasks: &TaskTracker,
+    link: &EngineLink,
+) -> (
+    JoinHandle<Result<Value, ErrorObject>>,
+    mpsc::Receiver<ProgressUpdate>,
+) {
+    let link = link.clone();
+    let (tx, rx) = mpsc::channel(16);
+    let call = tasks.spawn(async move {
+        link.call(
+            "run.report",
+            obj(json!({ "run_id": VALID_RUN_ID })),
+            TraceContext::default(),
+            Some(tx),
+            CallMeta::default(),
+            CancellationToken::new(),
+        )
+        .await
+    });
+    (call, rx)
+}
+
+async fn read_report(primary: &mut FakeEngine) -> RequestId {
+    let request = primary.read_request().await;
+    assert_eq!(request.method, "run.report");
+    assert_eq!(request.params.unwrap()["run_id"], VALID_RUN_ID);
+    request.id
+}
+
+async fn read_subscription(peer: &mut FakeEngine) -> Request {
+    let sub = peer.read_request().await;
+    assert_eq!(sub.method, "events.subscribe");
+    assert_eq!(sub.params.as_ref().unwrap()["run_id"], VALID_RUN_ID);
+    sub
+}
+
+fn progress_event(position: u64, message: &str) -> Value {
+    json!({
+        "position": position,
+        "event": "run.progress",
+        "data": {
+            "run_id": VALID_RUN_ID,
+            "position": position,
+            "at": "2026-01-01T00:00:00Z",
+            "lifecycle": "running",
+            "writer": "live",
+            "epoch": 1,
+            "pauses": [],
+            "last": false,
+            "message": message,
+        }
+    })
+}
+
+async fn send_events(peer: &mut FakeEngine, id: &RequestId, events: &[Value]) {
+    peer.write_json(&json!({
+        "jsonrpc": "2.0",
+        "method": "$/events",
+        "params": { "id": id, "events": events }
+    }))
+    .await;
+    peer.expect_credit(id, u32::try_from(events.len()).unwrap())
+        .await;
+}
+
+async fn expect_progress(rx: &mut mpsc::Receiver<ProgressUpdate>, expected: &str) {
+    let update = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .expect("missing progress")
+        .expect("progress channel closed");
+    assert!(
+        update.message.contains(expected),
+        "expected {expected:?}, got {update:?}"
+    );
+}
+
 #[test]
-fn per_run_events_subscribe_follows_stream_redirect_routes_progress_tears_down_at_refcount_zero_and_respects_cap_one()
- {
-    const VALID_RUN_ID: &str = "01ke6p4ym0j8x3v5wq2rtbn7hc";
-
+fn shared_run_subscription_resumes_progress_and_closes_when_the_last_report_finishes() {
     paused_rt().block_on(async {
-        // Subcase A: ref-counted per-Run events.subscribe follows single-hop StreamRedirect
-        // carrying after, routes RunProgress & NeedsYouChanged to active calls, keeps temp WS
-        // open while refcount == 1, and immediately cancels + closes temp WS at refcount == 0.
-        {
-            let tasks = TaskTracker::new();
-            let target_ready = Arc::new(Notify::new());
-            let send_second_event = Arc::new(Notify::new());
-            let target_eof = Arc::new(Notify::new());
-            let ready_cb = Arc::clone(&target_ready);
-            let second_cb = Arc::clone(&send_second_event);
-            let eof_cb = Arc::clone(&target_eof);
+        let tasks = TaskTracker::new();
+        let (dialer, mut target, urls) = single_target();
+        let (link, mut primary) =
+            connect_primary(&tasks, None, Some(dialer), Some(Duration::from_secs(5))).await;
 
-            let (dialer, dials, _) = target_peer_dialer(&tasks, move |url, mut target| {
-                let ready = Arc::clone(&ready_cb);
-                let second = Arc::clone(&second_cb);
-                let eof = Arc::clone(&eof_cb);
-                async move {
-                    assert_eq!(url, "ws://127.0.0.1:9060");
-                    greet_target(&mut target, "target-events-member", 8).await;
-                    let sub = target.read_request().await;
-                    assert_eq!(sub.method, "events.subscribe");
-                    let sub_params = sub.params.as_ref().unwrap();
-                    assert_eq!(sub_params["run_id"], VALID_RUN_ID);
-                    assert_eq!(
-                        sub_params["after"],
-                        json!({ "engine_instance": "primary-member", "position": 4 })
-                    );
-                    target.expect_credit(&sub.id, 16).await;
+        let (first, mut first_progress) = report_with_progress(&tasks, &link);
+        let subscription = read_subscription(&mut primary).await;
+        primary.expect_credit(&subscription.id, 16).await;
+        let first_id = read_report(&mut primary).await;
+        let (second, mut second_progress) = report_with_progress(&tasks, &link);
+        let second_id = read_report(&mut primary).await;
 
-                    target
-                        .write_json(&json!({
-                            "jsonrpc": "2.0",
-                            "method": "$/events",
-                            "params": {
-                                "id": sub.id,
-                                "events": [
-                                    {
-                                        "position": 9,
-                                        "event": "run.progress",
-                                        "data": {
-                                            "run_id": VALID_RUN_ID,
-                                            "position": 9,
-                                            "at": "2026-01-01T00:00:00Z",
-                                            "lifecycle": "running",
-                                            "writer": "live",
-                                            "epoch": 1,
-                                            "pauses": [],
-                                            "last": false,
-                                            "message": "redirected-run-progress"
-                                        }
-                                    },
-                                    {
-                                        "position": 10,
-                                        "event": "needs_you.changed",
-                                        "data": {
-                                            "run_id": VALID_RUN_ID,
-                                            "kind": "approval"
-                                        }
-                                    }
-                                ]
-                            }
-                        }))
-                        .await;
-                    ready.notify_one();
+        send_events(
+            &mut primary,
+            &subscription.id,
+            &[progress_event(4, "primary-progress")],
+        )
+        .await;
+        expect_progress(&mut first_progress, "primary-progress").await;
+        expect_progress(&mut second_progress, "primary-progress").await;
 
-                    // After first call ends (refcount 2 -> 1), temp WS must stay alive and deliver.
-                    second.notified().await;
-                    target
-                        .write_json(&json!({
-                            "jsonrpc": "2.0",
-                            "method": "$/events",
-                            "params": {
-                                "id": sub.id,
-                                "events": [{
-                                    "position": 11,
-                                    "event": "run.progress",
-                                    "data": {
-                                        "run_id": VALID_RUN_ID,
-                                        "position": 11,
-                                        "at": "2026-01-01T00:00:01Z",
-                                        "lifecycle": "running",
-                                        "writer": "live",
-                                        "epoch": 1,
-                                        "pauses": [],
-                                        "last": false,
-                                        "message": "after-first-call-ended"
-                                    }
-                                }]
-                            }
-                        }))
-                        .await;
-
-                    // Once second call ends (refcount 1 -> 0), temp WS receives $/cancel and EOF immediately.
-                    target.expect_eof().await;
-                    eof.notify_one();
-                }
-            });
-
-            let (link, mut primary) =
-                connect_primary(&tasks, None, Some(dialer), Some(Duration::from_secs(5))).await;
-
-            let (p1_tx, mut p1_rx) = mpsc::channel::<ProgressUpdate>(16);
-            let (p2_tx, mut p2_rx) = mpsc::channel::<ProgressUpdate>(16);
-
-            let call1 = tasks.spawn({
-                let link = link.clone();
-                async move {
-                    link.call(
-                        "run.report",
-                        obj(json!({ "run_id": VALID_RUN_ID })),
-                        TraceContext::default(),
-                        Some(p1_tx),
-                        CallMeta::default(),
-                        CancellationToken::new(),
-                    )
-                    .await
-                }
-            });
-
-            // Primary sees per-Run events.subscribe { run_id }, $/credit, then call1.
-            let sub_req = primary.read_request().await;
-            assert_eq!(sub_req.method, "events.subscribe");
-            assert_eq!(sub_req.params.as_ref().unwrap()["run_id"], VALID_RUN_ID);
-            let call1_req = primary.read_tool_request().await;
-            assert_eq!(call1_req.method, "run.report");
-
-            // Second concurrent progress call on same Run reuses the ref-counted Subscription.
-            let call2 = tasks.spawn({
-                let link = link.clone();
-                async move {
-                    link.call(
-                        "run.report",
-                        obj(json!({ "run_id": VALID_RUN_ID })),
-                        TraceContext::default(),
-                        Some(p2_tx),
-                        CallMeta::default(),
-                        CancellationToken::new(),
-                    )
-                    .await
-                }
-            });
-            let call2_req = primary.read_request().await;
-            assert_eq!(
-                call2_req.method, "run.report",
-                "second call on same Run must share per-Run Subscription without a second events.subscribe"
-            );
-
-            // Primary sends one event at pos 4, then StreamRedirect to target.
-            primary
-                .write_json(&json!({
-                    "jsonrpc": "2.0",
-                    "method": "$/events",
-                    "params": {
-                        "id": sub_req.id,
-                        "events": [{
-                            "position": 4,
-                            "event": "run.progress",
-                            "data": {
-                                "run_id": VALID_RUN_ID,
-                                "position": 4,
-                                "at": "2026-01-01T00:00:00Z",
-                                "lifecycle": "running",
-                                "writer": "live",
-                                "epoch": 1,
-                                "pauses": [],
-                                "last": false,
-                                "message": "primary-progress"
-                            }
-                        }]
-                    }
-                }))
-                .await;
-            primary
-                .write_json(&json!({
-                    "jsonrpc": "2.0",
-                    "id": sub_req.id,
-                    "result": {
-                        "redirect": {
-                            "url": "ws://127.0.0.1:9060",
-                            "owner": "member-b"
-                        }
-                    }
-                }))
-                .await;
-
-            target_ready.notified().await;
-            yield_turns(20).await;
-
-            // Both active calls received primary + redirected RunProgress + NeedsYouChanged.
-            let mut got1 = Vec::new();
-            while let Ok(u) = p1_rx.try_recv() {
-                got1.push(u.message);
-            }
-            let mut got2 = Vec::new();
-            while let Ok(u) = p2_rx.try_recv() {
-                got2.push(u.message);
-            }
-            assert!(got1.iter().any(|m| m.contains("redirected-run-progress")), "{got1:?}");
-            assert!(got1.iter().any(|m| m.contains("Waiting for a person (approval)")), "{got1:?}");
-            assert!(got2.iter().any(|m| m.contains("redirected-run-progress")), "{got2:?}");
-            assert!(got2.iter().any(|m| m.contains("Waiting for a person (approval)")), "{got2:?}");
-
-            // Complete call1 (refcount 2 -> 1): redirected WS remains active.
-            primary
-                .reply_ok(&call1_req.id, json!({ "done": 1 }))
-                .await;
-            call1.await.unwrap().expect("call1 ok");
-
-            send_second_event.notify_one();
-            let after_first = p2_rx.recv().await.expect("call2 still receives progress");
-            assert!(after_first.message.contains("after-first-call-ended"), "{after_first:?}");
-
-            // Complete call2 (refcount 1 -> 0): temp redirected WS must close immediately.
-            primary
-                .reply_ok(&call2_req.id, json!({ "done": 2 }))
-                .await;
-            call2.await.unwrap().expect("call2 ok");
-            target_eof.notified().await;
-            assert_eq!(dials.load(Ordering::Acquire), 1);
-
-            link.close().await;
-            tasks.close();
-            tasks.wait().await;
+        primary
+            .reply_ok(
+                &subscription.id,
+                json!({
+                    "redirect": { "url": "ws://127.0.0.1:9060", "owner": "member-b" }
+                }),
+            )
+            .await;
+        greet_target(&mut target, "target-events-member", 8).await;
+        let resumed = read_subscription(&mut target).await;
+        assert_eq!(
+            resumed.params.unwrap()["after"],
+            json!({ "engine_instance": "primary-member", "position": 4 })
+        );
+        target.expect_credit(&resumed.id, 16).await;
+        let approval = json!({
+            "position": 10,
+            "event": "needs_you.changed",
+            "data": { "run_id": VALID_RUN_ID, "kind": "approval" }
+        });
+        send_events(
+            &mut target,
+            &resumed.id,
+            &[progress_event(9, "redirected-run-progress"), approval],
+        )
+        .await;
+        for rx in [&mut first_progress, &mut second_progress] {
+            expect_progress(rx, "redirected-run-progress").await;
+            expect_progress(rx, "Waiting for a person (approval)").await;
         }
 
-        // Subcase B: second consecutive StreamRedirect fails closed (1 dial, temp WS closes cleanly).
-        {
-            let tasks = TaskTracker::new();
-            let target_eof = Arc::new(Notify::new());
-            let eof_cb = Arc::clone(&target_eof);
+        primary.reply_ok(&first_id, json!({ "done": 1 })).await;
+        first.await.unwrap().expect("first report");
+        send_events(
+            &mut target,
+            &resumed.id,
+            &[progress_event(11, "after-first-call-ended")],
+        )
+        .await;
+        expect_progress(&mut second_progress, "after-first-call-ended").await;
 
-            let (dialer, dials, _) = target_peer_dialer(&tasks, move |_, mut target| {
-                let eof = Arc::clone(&eof_cb);
-                async move {
-                    greet_target(&mut target, "target-hop-1", 8).await;
-                    let sub = target.read_request().await;
-                    assert_eq!(sub.method, "events.subscribe");
-                    target
-                        .write_json(&json!({
-                            "jsonrpc": "2.0",
-                            "id": sub.id,
-                            "result": {
-                                "redirect": {
-                                    "url": "ws://127.0.0.1:9062",
-                                    "owner": "member-c"
-                                }
-                            }
-                        }))
-                        .await;
-                    target.expect_eof().await;
-                    eof.notify_one();
-                }
-            });
+        primary.reply_ok(&second_id, json!({ "done": 2 })).await;
+        second.await.unwrap().expect("second report");
+        target.expect_cancel(&resumed.id).await;
+        target.expect_eof().await;
+        assert_eq!(urls.lock().as_slice(), &["ws://127.0.0.1:9060"]);
+        link.close().await;
+        tasks.close();
+        tasks.wait().await;
+    });
+}
 
-            let (link, mut primary) =
-                connect_primary(&tasks, None, Some(dialer), Some(Duration::from_secs(5))).await;
-            let (p_tx, _p_rx) = mpsc::channel::<ProgressUpdate>(8);
-            let call = tasks.spawn({
-                let link = link.clone();
-                async move {
-                    link.call(
-                        "run.report",
-                        obj(json!({ "run_id": VALID_RUN_ID })),
-                        TraceContext::default(),
-                        Some(p_tx),
-                        CallMeta::default(),
-                        CancellationToken::new(),
-                    )
-                    .await
-                }
-            });
-
-            let sub_req = primary.read_request().await;
-            assert_eq!(sub_req.method, "events.subscribe");
-            let call_req = primary.read_tool_request().await;
-            primary
-                .write_json(&json!({
-                    "jsonrpc": "2.0",
-                    "id": sub_req.id,
-                    "result": {
-                        "redirect": {
-                            "url": "ws://127.0.0.1:9061",
-                            "owner": "member-b"
-                        }
-                    }
-                }))
-                .await;
-
-            target_eof.notified().await;
-            assert_eq!(dials.load(Ordering::Acquire), 1);
-            primary
-                .reply_ok(&call_req.id, json!({ "ok": true }))
-                .await;
-            call.await.unwrap().expect("primary call finishes cleanly");
-
-            link.close().await;
-            tasks.close();
-            tasks.wait().await;
-        }
-
-        // Subcase C: max_calls_in_flight == 1 guard skips local events.subscribe so call never deadlocks.
-        {
-            let tasks = TaskTracker::new();
-            let (link, mut primary) = connect_primary_with_cap(
-                &tasks,
-                None,
-                None,
-                Some(Duration::from_secs(5)),
-                Some(1),
+#[test]
+fn second_stream_redirect_closes_the_target_and_leaves_the_report_running() {
+    paused_rt().block_on(async {
+        let tasks = TaskTracker::new();
+        let (dialer, mut target, urls) = single_target();
+        let (link, mut primary) =
+            connect_primary(&tasks, None, Some(dialer), Some(Duration::from_secs(5))).await;
+        let (call, _progress) = report_with_progress(&tasks, &link);
+        let subscription = read_subscription(&mut primary).await;
+        primary.expect_credit(&subscription.id, 16).await;
+        let report = read_report(&mut primary).await;
+        primary
+            .reply_ok(
+                &subscription.id,
+                json!({
+                    "redirect": { "url": "ws://127.0.0.1:9061", "owner": "member-b" }
+                }),
             )
             .await;
 
-            let (p_tx, _p_rx) = mpsc::channel::<ProgressUpdate>(8);
-            let call = tasks.spawn({
-                let link = link.clone();
-                async move {
-                    link.call(
-                        "run.report",
-                        obj(json!({ "run_id": VALID_RUN_ID })),
-                        TraceContext::default(),
-                        Some(p_tx),
-                        CallMeta::default(),
-                        CancellationToken::new(),
-                    )
-                    .await
-                }
-            });
+        greet_target(&mut target, "target-hop-1", 8).await;
+        let resumed = read_subscription(&mut target).await;
+        // A terminal response need not wait for credit or a client cancellation.
+        target
+            .reply_ok(
+                &resumed.id,
+                json!({
+                    "redirect": { "url": "ws://127.0.0.1:9062", "owner": "member-c" }
+                }),
+            )
+            .await;
+        target.expect_eof().await;
+        primary.reply_ok(&report, json!({ "ok": true })).await;
+        call.await
+            .unwrap()
+            .expect("primary report finishes cleanly");
+        assert_eq!(urls.lock().as_slice(), &["ws://127.0.0.1:9061"]);
+        link.close().await;
+        tasks.close();
+        tasks.wait().await;
+    });
+}
 
-            let first = primary.read_request().await;
-            assert_eq!(
-                first.method, "run.report",
-                "cap == 1 must skip events.subscribe and dispatch the tool call directly"
-            );
-            primary
-                .reply_ok(&first.id, json!({ "ok": true }))
+#[test]
+fn one_in_flight_slot_goes_to_the_report_without_a_subscription() {
+    paused_rt().block_on(async {
+        let tasks = TaskTracker::new();
+        let (link, mut primary) =
+            connect_primary_with_cap(&tasks, None, None, Some(Duration::from_secs(5)), Some(1))
                 .await;
-            call.await.unwrap().expect("cap == 1 call succeeds without deadlock");
-
-            link.close().await;
-            tasks.close();
-            tasks.wait().await;
-        }
+        let (call, _progress) = report_with_progress(&tasks, &link);
+        let report = read_report(&mut primary).await;
+        primary.reply_ok(&report, json!({ "ok": true })).await;
+        call.await.unwrap().expect("report completes at cap one");
+        link.close().await;
+        tasks.close();
+        tasks.wait().await;
     });
 }

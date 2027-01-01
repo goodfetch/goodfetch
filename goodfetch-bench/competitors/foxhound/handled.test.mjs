@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -34,12 +34,14 @@ import {
   runWarmHandledLoop,
 } from "./handled.ts";
 
+const script = fileURLToPath(new URL("./handled.ts", import.meta.url));
+const finishThenAbort = ["hello", "crawl.start", "run.finish", "run.abort"];
+
 async function handledConnectionError(t, args) {
   const { cwd, env } = await adapterTestEnv(t);
   // Project loading precedes engine selection. A malformed project must
   // not hide the deliberately missing engine in either CLI lifecycle.
   writeFileSync(join(cwd, "goodfetch.toml"), "[invalid\n");
-  const script = fileURLToPath(new URL("./handled.ts", import.meta.url));
   const probe = `
     import { pathToFileURL } from "node:url";
     try {
@@ -70,15 +72,20 @@ void test("a cold handled connection ignores the ambient project", async (t) => 
   assert.equal(error, "engine_not_found");
 });
 
-void test("a cold handled trial keeps its confirmed start when finish and close both fail", async (t) => {
+async function scriptedHandledClient(t) {
   const { cwd, env, description } = await adapterTestEnv(t);
   const attached = scriptedEngineEnv(
     { ...description, env },
     "foxhound",
     "run/foxhound-handled-finish-close-failed.json",
   );
-  const script = fileURLToPath(new URL("./handled.ts", import.meta.url));
+  return {
+    home: description.home,
+    options: { cwd, env: attached, stdio: "pipe", timeout: 30_000, encoding: "utf8" },
+  };
+}
 
+function coldTrial(options) {
   execFileSync(
     process.execPath,
     [
@@ -89,17 +96,18 @@ void test("a cold handled trial keeps its confirmed start when finish and close 
       "--dataset=pages",
       "--out=result.json",
     ],
-    { cwd, env: attached, stdio: "pipe", timeout: 30_000 },
+    options,
   );
+  return JSON.parse(readFileSync(join(options.cwd, "result.json"), "utf8"));
+}
 
-  const trial = JSON.parse(readFileSync(join(cwd, "result.json"), "utf8"));
-  assert.deepEqual(scriptedEngineClientMethods(description.home), [
-    "hello",
-    "crawl.start",
-    "run.finish",
-    "run.abort",
-  ]);
-  const replies = readFileSync(join(description.home, "scripted-engine", "record.jsonl"), "utf8")
+void test("a cold handled trial keeps its confirmed start when finish and close both fail", async (t) => {
+  const { home, options } = await scriptedHandledClient(t);
+
+  const trial = coldTrial(options);
+
+  assert.deepEqual(scriptedEngineClientMethods(home), finishThenAbort);
+  const replies = readFileSync(join(home, "scripted-engine", "record.jsonl"), "utf8")
     .trimEnd()
     .split("\n")
     .map((line) => JSON.parse(line))
@@ -109,11 +117,48 @@ void test("a cold handled trial keeps its confirmed start when finish and close 
     replies.map((error) => error.data.code),
     ["deadline_exceeded", "run_in_use"],
   );
-  // The CLI has a single diagnostic string. Both injected payloads must survive it.
+  // Keep both failures in the summary, but only the close failure stops dispatch.
   assert.ok(trial.error.includes(replies[0].message));
   assert.ok(trial.error.includes(replies[1].message));
+  assert.equal(typeof trial.teardown_error, "string");
+  assert.ok(trial.teardown_error.includes(replies[1].message));
+  assert.ok(!trial.teardown_error.includes(replies[0].message));
   assertEmptyFailure(trial, true);
   assert.equal(trial.elapsed_ms, trial.delivery_timing.close_completed_ms);
+});
+
+void test("a failed cold finish with a clean close carries no teardown error", async (t) => {
+  const { home, options } = await scriptedHandledClient(t);
+  const path = join(home, "scripted-engine", "script.json");
+  const exchange = JSON.parse(readFileSync(path, "utf8"));
+  // Change only the abort reply in this test's copy of the script.
+  exchange.steps.at(-1).reply = { result: finishedReport(coldJob()) };
+  writeFileSync(path, JSON.stringify(exchange));
+
+  const trial = coldTrial(options);
+
+  assert.deepEqual(scriptedEngineClientMethods(home), finishThenAbort);
+  assertEmptyFailure(trial, true);
+  assert.ok(trial.error.includes(deadlineReply.error.message));
+  assert.equal(Object.hasOwn(trial, "teardown_error"), false);
+});
+
+void test("a failed warm close exits unsuccessfully after the negative job reply", async (t) => {
+  const { home, options } = await scriptedHandledClient(t);
+
+  const child = spawnSync(process.execPath, [script, "--warm"], {
+    ...options,
+    input: `${JSON.stringify(coldJob())}\n{"type":"quit"}\n`,
+  });
+
+  assert.ifError(child.error);
+  assert.equal(child.status, 1, child.stderr);
+  assert.match(child.stderr, /\brun_in_use\b/);
+  assert.deepEqual(scriptedEngineClientMethods(home), finishThenAbort);
+  const trial = JSON.parse(child.stdout);
+  assertEmptyFailure(trial, true);
+  assert.ok(trial.error.includes(deadlineReply.error.message));
+  assert.equal(Object.hasOwn(trial, "teardown_error"), false);
 });
 
 void test("HANDLED_FIELDS declares all twenty independently checked article fields", () => {
@@ -298,6 +343,7 @@ void test("runWarmHandledLoop executes multiple jobs on one persistent Foxhound 
   assert.equal(outputs.length, 2);
   assert.ok(outputs.every((output) => output.ok && output.handler_calls === 1));
   assert.ok(outputs.every((output) => output.crawl_dispatched === true));
+  assert.ok(outputs.every((output) => !Object.hasOwn(output, "teardown_error")));
   assert.equal(outputs[0].pages_fetched, 1);
   assert.equal(outputs[1].pages_fetched, 1);
   assert.equal(outputs[0].items[0].title, "Run warm-1");

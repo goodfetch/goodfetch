@@ -85,6 +85,8 @@ interface HandledTrialOutput {
   readonly ok: boolean;
   readonly crawl_dispatched: boolean;
   readonly error: string | null;
+  /** A failed cold close stops further dispatch even after a complete negative reply. */
+  readonly teardown_error?: string | undefined;
   readonly pages_fetched: number;
   readonly items: readonly AdapterItem[];
   readonly browser_launched: boolean;
@@ -609,6 +611,7 @@ async function runHandledCrawl(args: HandledArgs): Promise<HandledTrialOutput> {
       ...output,
       ok: false,
       error: output.error === null ? detail : `${output.error}. ${detail}`,
+      teardown_error: detail,
     };
   }
   return {

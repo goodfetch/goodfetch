@@ -439,5 +439,64 @@ class HttpAdapterChecks(unittest.TestCase):
             self.assertFalse(Fixture.fan.broken)
 
 
+if ADAPTER == "crawl4ai":
+    from runpy import run_path
+
+    from aiohttp import ClientTimeout, web
+    from aiohttp.test_utils import TestServer
+    from crawl4ai import CrawlerRunConfig
+    from crawl4ai.async_crawler_strategy import AsyncHTTPCrawlerStrategy
+    from http_route import HttpRoute
+
+    build_request_hook = run_path("adapter.py")["build_request_hook"]
+
+    class Crawl4AIRequestChecks(unittest.IsolatedAsyncioTestCase):
+        """Check the timeout sent to aiohttp by the pinned HTTP strategy."""
+
+        async def _request_timeout(self, *, matched: bool) -> ClientTimeout:
+            async def page(_request: web.Request) -> web.Response:
+                return web.Response(text="<p>done</p>", content_type="text/html")
+
+            app = web.Application()
+            app.router.add_get("/", page)
+            timeouts: list[ClientTimeout] = []
+            async with (
+                TestServer(app, host=PEER) as server,
+                AsyncHTTPCrawlerStrategy() as strategy,
+            ):
+                endpoint = server.make_url("/")
+                configure = build_request_hook(
+                    HttpRoute(endpoint.authority), matched=matched, timeout_ms=90750
+                )
+
+                def observe(url: str, options: dict[str, Any]) -> None:
+                    configure(url, options)
+                    timeouts.append(options["timeout"])
+
+                strategy.set_hook("before_request", observe)
+                await strategy.crawl(
+                    str(endpoint.with_host("timeout.localhost")),
+                    config=CrawlerRunConfig(verbose=False, page_timeout=90750),
+                )
+            (timeout,) = timeouts
+            return timeout
+
+        async def test_matched_uses_one_deadline_for_the_entire_request(self) -> None:
+            """Neither connection setup nor a read may cut the request short."""
+            timeout = await self._request_timeout(matched=True)
+            self.assertEqual(timeout.total, 90.75)
+            self.assertIsNone(timeout.connect)
+            self.assertIsNone(timeout.sock_connect)
+            self.assertIsNone(timeout.sock_read)
+            self.assertGreater(timeout.ceil_threshold, 90.75)
+
+        async def test_default_preserves_native_timeouts(self) -> None:
+            """Crawl4AI's own connect and read limits apply on Default."""
+            timeout = await self._request_timeout(matched=False)
+            self.assertEqual(
+                timeout, ClientTimeout(total=90.75, connect=10, sock_read=30)
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

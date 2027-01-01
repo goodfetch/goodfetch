@@ -9,13 +9,14 @@ and `Matched` axes without launching a browser.
 
 from __future__ import annotations
 
+import math
 import os
 import sys
 from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from aiohttp import ClientOSError, ServerDisconnectedError
+from aiohttp import ClientOSError, ClientTimeout, ServerDisconnectedError
 from crawl4ai import CrawlerRunConfig, HTTPCrawlerConfig
 from crawl4ai.async_crawler_strategy import (
     AsyncHTTPCrawlerStrategy,
@@ -26,6 +27,8 @@ from lxml import etree
 from lxml import html as lxml_html
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from aiohttp import ClientHandlerType, ClientRequest, ClientResponse
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scaffolds" / "python"))
@@ -61,28 +64,48 @@ def _article(doc: lxml_html.HtmlElement, requested_format: str) -> tuple[str, st
     return title, "\n\n".join(paragraphs)
 
 
+def build_request_hook(
+    route: HttpRoute, *, matched: bool, timeout_ms: int
+) -> Callable[[str, dict[str, Any]], None]:
+    """Configure Crawl4AI's outgoing aiohttp requests for one job."""
+
+    async def route_request(
+        request: ClientRequest,
+        handler: ClientHandlerType,
+    ) -> ClientResponse:
+        # aiohttp has already set Host from the logical URL. Route only
+        # the socket connection so relative redirects stay on the site.
+        request.url = request.url.with_host(route.host)
+        return await handler(request)
+
+    middlewares = (route_request, _single_attempt) if matched else (route_request,)
+    # Crawl4AI caps connection setup at 10 s and reads at 30 s. Matched
+    # uses one deadline across redirects, without aiohttp's second rounding.
+    timeout = (
+        ClientTimeout(total=timeout_ms / 1000, ceil_threshold=math.inf)
+        if matched
+        else None
+    )
+
+    def configure_request(_url: str, options: dict[str, Any]) -> None:
+        options["middlewares"] = middlewares
+        if timeout is not None:
+            options["timeout"] = timeout
+
+    return configure_request
+
+
 async def run_trial(spec: dict[str, Any]) -> dict[str, Any]:
     """Fetch through Crawl4AI's HTTP strategy without converting HTML to Markdown."""
     trial = HttpTrial(spec)
     route = HttpRoute(str(spec["proving_ground_addr"]))
     config = CrawlerRunConfig(verbose=False, page_timeout=trial.timeout_ms)
-    single_attempt = spec.get("guarantee_axis", "matched") == "matched"
+    matched = spec.get("guarantee_axis", "matched") == "matched"
+    configure_request = build_request_hook(
+        route, matched=matched, timeout_ms=trial.timeout_ms
+    )
     async with AsyncExitStack() as stack:
         strategies: dict[str, AsyncHTTPCrawlerStrategy] = {}
-
-        async def route_request(
-            request: ClientRequest,
-            handler: ClientHandlerType,
-        ) -> ClientResponse:
-            # aiohttp has already set Host from the logical URL. Route only
-            # the socket connection so relative redirects stay on the site.
-            request.url = request.url.with_host(route.host)
-            return await handler(request)
-
-        def configure_request(_url: str, options: dict[str, Any]) -> None:
-            options["middlewares"] = (
-                (route_request, _single_attempt) if single_attempt else (route_request,)
-            )
 
         async def request(url: str) -> tuple[int, str, str]:
             # The strategy owns its aiohttp connector and does not expose a
@@ -134,7 +157,7 @@ async def run_trial(spec: dict[str, Any]) -> dict[str, Any]:
             return page
 
         await trial.crawl(fetch, fetch_rules)
-    return trial.result(transport_retry_limit=0 if single_attempt else 1)
+    return trial.result(transport_retry_limit=0 if matched else 1)
 
 
 async def _run_trial_entry(

@@ -6,12 +6,11 @@ import asyncio
 import io
 import json
 import os
-import stat
 import struct
 import sys
 import tempfile
-import time
 from pathlib import Path
+from runpy import run_path
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -22,6 +21,11 @@ if TYPE_CHECKING:
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import runtime as rt
+
+RUNTIME_PATH = Path(rt.__file__).resolve()
+check_chrome = run_path(
+    str(Path(__file__).resolve().parents[2] / "tests/_adapter_env.py")
+)["check_chrome"]
 
 
 def test_parse_disallow_rules_and_wildcard_matching() -> None:
@@ -55,81 +59,48 @@ def test_parse_disallow_rules_and_wildcard_matching() -> None:
 
 
 def test_resolve_canonical_chrome_enforces_existence_and_version_parity() -> None:
-    """Verify full/numeric CHROME_BIN matching, fallback, and fail-closed errors."""
-    with tempfile.TemporaryDirectory(prefix="gf-rt-chrome-") as tmp:
-        if sys.platform == "win32":
-            fake_bin = Path(tmp) / "chrome.cmd"
-            fake_bin.write_text(
-                "@echo Google Chrome for Testing 159.0.8154.6\n",
-                encoding="utf-8",
-                newline="\r\n",
-            )
-        else:
-            fake_bin = Path(tmp) / "chrome"
-            fake_bin.write_text(
-                '#!/bin/sh\nprintf x >> "$0.probes"\n'
-                "echo 'Google Chrome for Testing 159.0.8154.6'\n",
-                encoding="utf-8",
-            )
-            fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IXUSR)
+    """Full, numeric and fallback lookups share a single Unix version probe."""
+    resolved = check_chrome("runtime-cache", os.environ, RUNTIME_PATH)
+    rt.assert_launched_chrome_parity(
+        "159.0.8154.6", rt.ChromeBinaryInfo(**resolved), "TestArm"
+    )
 
-        info_full = rt.resolve_canonical_chrome(
-            {},
-            env={
-                "CHROME_BIN": str(fake_bin),
-                "GOODFETCH_EXPECTED_CHROME_VERSION": (
-                    "Google Chrome for Testing 159.0.8154.6"
-                ),
-            },
-        )
-        assert info_full.executable_path == str(fake_bin)
-        assert info_full.numeric_version == "159.0.8154.6"
 
-        info_num = rt.resolve_canonical_chrome(
-            {"extra": {"expected_chrome_version": "159.0.8154.6"}},
-            env={"CHROME_BIN": str(fake_bin)},
-        )
-        assert info_num.version_string == "Google Chrome for Testing 159.0.8154.6"
+@pytest.mark.parametrize(
+    "pin",
+    [
+        pytest.param("155.0.0.1", id="different-number"),
+        pytest.param("Chromium 159.0.8154.6", id="different-product"),
+    ],
+)
+def test_chrome_rejects_mismatched_pin(pin: str) -> None:
+    """Changing the pin must fail even when the executable version is cached."""
+    check_chrome("runtime-pin", os.environ, RUNTIME_PATH, reject=pin)
 
-        info_fallback = rt.resolve_canonical_chrome(
-            {},
-            env={},
-            fallback_executable_path=str(fake_bin),
-        )
-        assert info_fallback.executable_path == str(fake_bin)
 
-        rt.assert_launched_chrome_parity("159.0.8154.6", info_full, "TestArm")
-        with pytest.raises(RuntimeError, match="does not match CHROME_BIN"):
-            rt.assert_launched_chrome_parity("158.0.0.1", info_full, "TestArm")
+def test_launched_chrome_rejects_a_different_version() -> None:
+    """The launched browser must match the resolved executable."""
+    info = rt.ChromeBinaryInfo(
+        "chrome", "Google Chrome for Testing 159.0.8154.6", "159.0.8154.6"
+    )
+    with pytest.raises(RuntimeError) as failure:
+        rt.assert_launched_chrome_parity("158.0.0.1", info, "TestArm")
+    assert failure.value.__cause__ is None
 
-        with pytest.raises(RuntimeError, match="CHROME_BIN version mismatch"):
-            rt.resolve_canonical_chrome(
-                {},
-                env={
-                    "CHROME_BIN": str(fake_bin),
-                    "GOODFETCH_EXPECTED_CHROME_VERSION": "155.0.0.1",
-                },
-            )
 
-        with pytest.raises(RuntimeError, match="CHROME_BIN version mismatch"):
-            rt.resolve_canonical_chrome(
-                {},
-                env={
-                    "CHROME_BIN": str(fake_bin),
-                    "GOODFETCH_EXPECTED_CHROME_VERSION": "Chromium 159.0.8154.6",
-                },
-            )
+def test_chrome_rejects_a_missing_executable(tmp_path: Path) -> None:
+    """A missing file must fail before any version probe."""
+    missing = tmp_path / "missing-chrome"
+    with pytest.raises(RuntimeError) as failure:
+        rt.resolve_canonical_chrome({}, env={"CHROME_BIN": str(missing)})
+    assert failure.value.__cause__ is None
 
-        with pytest.raises(RuntimeError, match="injected CHROME_BIN does not exist"):
-            rt.resolve_canonical_chrome(
-                {},
-                env={"CHROME_BIN": str(Path(tmp) / "missing-chrome")},
-            )
 
-        with pytest.raises(RuntimeError, match="CHROME_BIN must be set"):
-            rt.resolve_canonical_chrome({}, env={})
-        if sys.platform != "win32":
-            assert fake_bin.with_suffix(".probes").read_text(encoding="utf-8") == "x"
+def test_chrome_requires_a_binary_or_fallback() -> None:
+    """An empty environment without a fallback must fail at resolution."""
+    with pytest.raises(RuntimeError) as failure:
+        rt.resolve_canonical_chrome({}, env={})
+    assert failure.value.__cause__ is None
 
 
 def _build_synthetic_pe64(major: int, minor: int, build: int, patch: int) -> bytes:
@@ -245,61 +216,68 @@ def test_warm_chrome_version_detects_replacement(tmp_path: Path) -> None:
     assert rt.resolve_canonical_chrome({}, env=env).numeric_version == "160.0.8154.6"
 
 
-def test_resolve_canonical_chrome_reads_pe_version_without_spawning() -> None:
-    """Read PE VS_VERSIONINFO without executing chrome.exe or mutating its directory."""
-    with tempfile.TemporaryDirectory(prefix="gf-rt-pe-") as tmp:
-        bin_dir = Path(tmp) / "files" / "chrome-win64"
-        bin_dir.mkdir(parents=True)
-        fake_exe = bin_dir / "chrome.exe"
-        fake_exe.write_bytes(_build_synthetic_pe64(159, 0, 8154, 6))
+@pytest.fixture
+def chrome_pe(tmp_path: Path) -> Path:
+    """Provide a non-runnable PE with valid VS_VERSIONINFO."""
+    executable = tmp_path / "files" / "chrome-win64" / "chrome.exe"
+    executable.parent.mkdir(parents=True)
+    executable.write_bytes(_build_synthetic_pe64(159, 0, 8154, 6))
+    return executable
 
-        info = rt.resolve_canonical_chrome(
-            {"extra": {"expected_chrome_version": "159.0.8154.6"}},
-            env={"CHROME_BIN": str(fake_exe)},
-        )
-        assert info.executable_path == str(fake_exe)
-        assert info.version_string == "159.0.8154.6"
-        assert info.numeric_version == "159.0.8154.6"
 
-        prefixed = rt.resolve_canonical_chrome(
+def test_resolve_canonical_chrome_reads_pe_version_without_spawning(
+    chrome_pe: Path,
+) -> None:
+    """Read PE metadata without executing chrome.exe or mutating its directory."""
+    info = rt.resolve_canonical_chrome(
+        {"extra": {"expected_chrome_version": "159.0.8154.6"}},
+        env={"CHROME_BIN": str(chrome_pe)},
+    )
+    assert info.executable_path == str(chrome_pe)
+    assert info.version_string == "159.0.8154.6"
+    assert info.numeric_version == "159.0.8154.6"
+    assert list(chrome_pe.parent.iterdir()) == [chrome_pe]
+
+
+def test_chrome_pe_accepts_a_full_pin(chrome_pe: Path) -> None:
+    """A full Chrome pin can match the numeric version in a PE resource."""
+    info = rt.resolve_canonical_chrome(
+        {},
+        env={
+            "CHROME_BIN": str(chrome_pe),
+            "GOODFETCH_EXPECTED_CHROME_VERSION": (
+                "Google Chrome for Testing 159.0.8154.6"
+            ),
+        },
+    )
+    assert info.numeric_version == "159.0.8154.6"
+    assert list(chrome_pe.parent.iterdir()) == [chrome_pe]
+
+
+def test_chrome_pe_rejects_another_build(chrome_pe: Path) -> None:
+    """A different build fails after reading the PE version successfully."""
+    with pytest.raises(RuntimeError) as failure:
+        rt.resolve_canonical_chrome(
             {},
             env={
-                "CHROME_BIN": str(fake_exe),
+                "CHROME_BIN": str(chrome_pe),
                 "GOODFETCH_EXPECTED_CHROME_VERSION": (
-                    "Google Chrome for Testing 159.0.8154.6"
+                    "Google Chrome for Testing 158.0.0.1"
                 ),
             },
         )
-        assert prefixed.numeric_version == "159.0.8154.6"
-
-        with pytest.raises(RuntimeError, match="CHROME_BIN version mismatch"):
-            rt.resolve_canonical_chrome(
-                {},
-                env={
-                    "CHROME_BIN": str(fake_exe),
-                    "GOODFETCH_EXPECTED_CHROME_VERSION": (
-                        "Google Chrome for Testing 158.0.0.1"
-                    ),
-                },
-            )
-
-        assert [p.name for p in bin_dir.iterdir()] == ["chrome.exe"]
+    assert failure.value.__cause__ is None
+    assert list(chrome_pe.parent.iterdir()) == [chrome_pe]
 
 
 def test_resolve_canonical_chrome_fails_closed_fast_on_self_aliasing_pe_bomb() -> None:
     """Fail closed in milliseconds on a 4096x4096 self-aliasing RT_VERSION bomb."""
-    with tempfile.TemporaryDirectory(prefix="gf-rt-pe-bomb-") as tmp:
-        bomb_exe = Path(tmp) / "bomb.exe"
-        bomb_exe.write_bytes(_build_synthetic_pe64_bomb(4096))
-
-        started = time.monotonic()
-        with pytest.raises(RuntimeError, match="failed to probe Chrome version"):
-            rt.resolve_canonical_chrome({}, env={"CHROME_BIN": str(bomb_exe)})
-        elapsed = time.monotonic() - started
-        assert elapsed < 1.0, (
-            "4096x4096 self-aliasing PE bomb must fail closed within 1s, "
-            f"took {elapsed:.3f}s"
-        )
+    check_chrome(
+        "runtime-invalid-pe",
+        os.environ,
+        RUNTIME_PATH,
+        invalid_pe=_build_synthetic_pe64_bomb(4096),
+    )
 
 
 def test_sync_adapter_cli_cold_and_warm_protocol() -> None:

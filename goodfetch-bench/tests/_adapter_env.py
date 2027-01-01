@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -48,3 +49,31 @@ def adapter_env(
                 raise
             if tool.returncode:
                 raise subprocess.CalledProcessError(tool.returncode, tool.args)
+
+
+def check_chrome(
+    name: str,
+    environ: Mapping[str, str],
+    module: Path,
+    *,
+    reject: str = "",
+    invalid_pe: bytes | None = None,
+) -> dict[str, str] | None:
+    """Run all cache lookups in one interpreter whose subprocesses inherit TestEnv."""
+    worker = Path(__file__).with_name("_chrome_probe.py")
+    with adapter_env(name, environ) as (folder, env):
+        env.update(TEMP=str(folder), TMP=str(folder), TMPDIR=str(folder))
+        (Path(env["HOME"]) / "probe-home").touch()
+        (folder / "probe-folder").touch()
+        child = subprocess.run(
+            [sys.executable, worker, module, reject],
+            input=invalid_pe or b"",
+            cwd=folder,
+            env=env,
+            stdout=subprocess.PIPE,
+            timeout=30,
+            check=True,
+        )
+        result: dict[str, str] | None = json.loads(child.stdout)
+        assert (result is None) == (invalid_pe is not None)
+        return result

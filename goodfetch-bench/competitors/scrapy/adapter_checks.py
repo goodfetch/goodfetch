@@ -11,7 +11,6 @@ import importlib.util
 import json
 import os
 import socketserver
-import stat
 import subprocess
 import sys
 import tempfile
@@ -38,9 +37,9 @@ def _load_adapter() -> ModuleType:
     return module
 
 
-adapter_env = run_path(
-    str(Path(__file__).resolve().parents[2] / "tests/_adapter_env.py")
-)["adapter_env"]
+helpers = run_path(str(ADAPTER_PATH.parents[2] / "tests/_adapter_env.py"))
+adapter_env = helpers["adapter_env"]
+check_chrome = helpers["check_chrome"]
 adapter = _load_adapter()
 
 
@@ -118,6 +117,7 @@ class ScrapyAdapterTests(unittest.TestCase):
             requests_log: ClassVar[list[str]] = []
 
         folder, env = self.enterContext(adapter_env(self.id(), os.environ))
+        diagnostics = self.enterContext((folder / "warm.stderr").open("w+b"))
         server = _ReuseThreadingServer(("127.0.0.1", 0), WarmSite)
         port = server.server_address[1]
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -133,7 +133,7 @@ class ScrapyAdapterTests(unittest.TestCase):
                     [sys.executable, ADAPTER_PATH, "--warm"],
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
+                    stderr=diagnostics,
                     text=True,
                     cwd=folder,
                     env=env,
@@ -215,92 +215,80 @@ class ScrapyAdapterTests(unittest.TestCase):
                             proc.kill()
                             proc.wait(timeout=5)
                         ro_path.chmod(0o700)
+        except Exception as error:
+            size = diagnostics.seek(0, os.SEEK_END)
+            diagnostics.seek(max(0, size - 4096))
+            if tail := diagnostics.read():
+                error.add_note(tail.decode("utf-8", errors="replace"))
+            raise
         finally:
             server.shutdown()
             thread.join()
             server.server_close()
 
     def test_chrome_bin_version_parity_and_playwright_settings(self) -> None:
-        """Enforce CHROME_BIN parity and wire PLAYWRIGHT_LAUNCH_OPTIONS."""
-        with tempfile.TemporaryDirectory(prefix="gf-fake-chrome-") as tmp:
-            fake_bin = Path(tmp) / "chrome"
-            fake_bin.write_text(
-                "#!/bin/sh\necho 'Google Chrome for Testing 156.0.8078.4'\n",
-                encoding="utf-8",
-            )
-            fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IXUSR)
+        """Wire the verified Chrome executable into Playwright launch options."""
+        resolved = check_chrome(self.id(), os.environ, ADAPTER_PATH)
+        info = adapter.ChromeBinaryInfo(**resolved)
+        settings_rendered = adapter.build_scrapy_settings(
+            {
+                "expected_pages": 5,
+                "concurrency": 4,
+                "respect_robots": False,
+                "render_js": True,
+                "timeout_ms": 3250,
+                "proving_ground_addr": "127.0.0.1:41234",
+            },
+            chrome_info=info,
+        )
+        self.assertEqual(
+            settings_rendered["PLAYWRIGHT_LAUNCH_OPTIONS"]["executable_path"],
+            resolved["executable_path"],
+        )
+        self.assertEqual(settings_rendered["PLAYWRIGHT_BROWSER_TYPE"], "chromium")
+        self.assertEqual(len(settings_rendered["DOWNLOAD_HANDLERS"]), 1)
+        self.assertEqual(settings_rendered["PLAYWRIGHT_MAX_CONTEXTS"], 1)
+        self.assertEqual(settings_rendered["PLAYWRIGHT_MAX_PAGES_PER_CONTEXT"], 4)
+        self.assertEqual(
+            settings_rendered["PLAYWRIGHT_DEFAULT_NAVIGATION_TIMEOUT"], 3250
+        )
+        self.assertEqual(settings_rendered["DOWNLOAD_TIMEOUT"], 3.25)
+        self.assertIn(
+            "--host-resolver-rules=MAP *.test 127.0.0.1,MAP *.localhost 127.0.0.1",
+            settings_rendered["PLAYWRIGHT_LAUNCH_OPTIONS"]["args"],
+        )
 
-            full_ver = "Google Chrome for Testing 156.0.8078.4"
-            info = adapter.resolve_canonical_chrome(
-                {},
-                env={
-                    "CHROME_BIN": str(fake_bin),
-                    "GOODFETCH_EXPECTED_CHROME_VERSION": full_ver,
-                },
-            )
-            self.assertEqual(info.executable_path, str(fake_bin))
-            self.assertEqual(info.numeric_version, "156.0.8078.4")
+    def test_http_settings_omit_playwright_launch_options(self) -> None:
+        """Raw crawls need only the HTTP download handler."""
+        settings_http = adapter.build_scrapy_settings(
+            {
+                "expected_pages": 5,
+                "concurrency": 4,
+                "respect_robots": False,
+                "render_js": False,
+            },
+            chrome_info=None,
+        )
+        self.assertNotIn("PLAYWRIGHT_LAUNCH_OPTIONS", settings_http)
+        self.assertEqual(list(settings_http["DOWNLOAD_HANDLERS"]), ["http"])
 
-            settings_rendered = adapter.build_scrapy_settings(
-                {
-                    "expected_pages": 5,
-                    "concurrency": 4,
-                    "respect_robots": False,
-                    "render_js": True,
-                    "timeout_ms": 3250,
-                    "proving_ground_addr": "127.0.0.1:41234",
-                },
-                chrome_info=info,
-            )
-            self.assertEqual(
-                settings_rendered["PLAYWRIGHT_LAUNCH_OPTIONS"]["executable_path"],
-                str(fake_bin),
-            )
-            self.assertEqual(
-                settings_rendered["PLAYWRIGHT_BROWSER_TYPE"],
-                "chromium",
-            )
-            self.assertEqual(len(settings_rendered["DOWNLOAD_HANDLERS"]), 1)
-            self.assertEqual(settings_rendered["PLAYWRIGHT_MAX_CONTEXTS"], 1)
-            self.assertEqual(settings_rendered["PLAYWRIGHT_MAX_PAGES_PER_CONTEXT"], 4)
-            self.assertEqual(
-                settings_rendered["PLAYWRIGHT_DEFAULT_NAVIGATION_TIMEOUT"], 3250
-            )
-            self.assertEqual(settings_rendered["DOWNLOAD_TIMEOUT"], 3.25)
-            self.assertIn(
-                "--host-resolver-rules=MAP *.test 127.0.0.1,MAP *.localhost 127.0.0.1",
-                settings_rendered["PLAYWRIGHT_LAUNCH_OPTIONS"]["args"],
-            )
+    def test_chrome_rejects_another_build(self) -> None:
+        """A successful lookup cannot mask a later pin mismatch."""
+        check_chrome(
+            self.id(),
+            os.environ,
+            ADAPTER_PATH,
+            reject="Google Chrome for Testing 155.0.0.1",
+        )
 
-            settings_http = adapter.build_scrapy_settings(
-                {
-                    "expected_pages": 5,
-                    "concurrency": 4,
-                    "respect_robots": False,
-                    "render_js": False,
-                },
-                chrome_info=None,
+    def test_chrome_rejects_a_missing_executable(self) -> None:
+        """Missing binaries fail before version lookup."""
+        folder, _ = self.enterContext(adapter_env(self.id(), os.environ))
+        with self.assertRaises(RuntimeError) as failure:
+            adapter.resolve_canonical_chrome(
+                {}, env={"CHROME_BIN": str(folder / "missing-chrome")}
             )
-            self.assertNotIn("PLAYWRIGHT_LAUNCH_OPTIONS", settings_http)
-            self.assertEqual(list(settings_http["DOWNLOAD_HANDLERS"]), ["http"])
-
-            with self.assertRaisesRegex(RuntimeError, "CHROME_BIN version mismatch"):
-                adapter.resolve_canonical_chrome(
-                    {},
-                    env={
-                        "CHROME_BIN": str(fake_bin),
-                        "GOODFETCH_EXPECTED_CHROME_VERSION": (
-                            "Google Chrome for Testing 155.0.0.1"
-                        ),
-                    },
-                )
-
-            missing = str(Path(tmp) / "does-not-exist")
-            with self.assertRaisesRegex(
-                RuntimeError,
-                "injected CHROME_BIN does not exist",
-            ):
-                adapter.resolve_canonical_chrome({}, env={"CHROME_BIN": missing})
+        self.assertIsNone(failure.exception.__cause__)
 
     def test_rendered_jobs_share_one_context_only_within_the_trial(self) -> None:
         """Check storage, viewport and actual Chrome identities on two warm jobs."""

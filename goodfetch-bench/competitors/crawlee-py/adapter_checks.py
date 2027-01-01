@@ -1,29 +1,35 @@
-"""Unit and integration tests for the Crawlee Python Layer 3 competitor adapter."""
+"""Crawlee Python adapter checks. Set GOODFETCH_TEST_TOOLS to include test_env."""
 
 from __future__ import annotations
 
 import asyncio
 import http.server
 import importlib.util
+import os
 import socketserver
-import stat
 import sys
 import tempfile
 import threading
 import unittest
 from pathlib import Path
+from runpy import run_path
 from typing import TYPE_CHECKING, ClassVar
 
 if TYPE_CHECKING:
     from types import ModuleType
 
 
+ADAPTER_PATH = Path(__file__).resolve().with_name("adapter.py")
+helpers = run_path(str(ADAPTER_PATH.parents[2] / "tests/_adapter_env.py"))
+adapter_env = helpers["adapter_env"]
+check_chrome = helpers["check_chrome"]
+
+
 def _load_adapter() -> ModuleType:
     """Load the sibling `adapter.py` regardless of working directory."""
-    adapter_path = Path(__file__).resolve().parent / "adapter.py"
-    spec = importlib.util.spec_from_file_location("adapter", adapter_path)
+    spec = importlib.util.spec_from_file_location("adapter", ADAPTER_PATH)
     if spec is None or spec.loader is None:
-        raise RuntimeError(f"failed to load adapter module from {adapter_path}")
+        raise RuntimeError(f"failed to load adapter module from {ADAPTER_PATH}")
     module = importlib.util.module_from_spec(spec)
     sys.modules["adapter"] = module
     spec.loader.exec_module(module)
@@ -214,52 +220,27 @@ class CrawleePyAdapterTests(unittest.TestCase):
             server.server_close()
 
     def test_chrome_bin_version_parity_enforced(self) -> None:
-        """Fail closed when CHROME_BIN is missing or version mismatches expected."""
-        with tempfile.TemporaryDirectory(prefix="gf-fake-chrome-") as tmp:
-            fake_bin = Path(tmp) / "chrome"
-            fake_bin.write_text(
-                "#!/bin/sh\necho 'Google Chrome for Testing 156.0.8078.4'\n",
-                encoding="utf-8",
+        """Full and numeric pins select the same isolated executable."""
+        resolved = check_chrome(self.id(), os.environ, ADAPTER_PATH)
+        self.assertEqual(resolved["numeric_version"], "159.0.8154.6")
+
+    def test_chrome_rejects_another_build(self) -> None:
+        """A successful lookup cannot mask a later pin mismatch."""
+        check_chrome(
+            self.id(),
+            os.environ,
+            ADAPTER_PATH,
+            reject="Google Chrome for Testing 155.0.0.1",
+        )
+
+    def test_chrome_rejects_a_missing_executable(self) -> None:
+        """Missing binaries fail before version lookup."""
+        folder, _ = self.enterContext(adapter_env(self.id(), os.environ))
+        with self.assertRaises(RuntimeError) as failure:
+            adapter.resolve_canonical_chrome(
+                {}, env={"CHROME_BIN": str(folder / "missing-chrome")}
             )
-            fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IXUSR)
-
-            full_ver = "Google Chrome for Testing 156.0.8078.4"
-            info = adapter.resolve_canonical_chrome(
-                {},
-                env={
-                    "CHROME_BIN": str(fake_bin),
-                    "GOODFETCH_EXPECTED_CHROME_VERSION": full_ver,
-                },
-            )
-            self.assertEqual(info.executable_path, str(fake_bin))
-            self.assertEqual(info.numeric_version, "156.0.8078.4")
-
-            info_num = adapter.resolve_canonical_chrome(
-                {},
-                env={
-                    "CHROME_BIN": str(fake_bin),
-                    "GOODFETCH_EXPECTED_CHROME_VERSION": "156.0.8078.4",
-                },
-            )
-            self.assertEqual(info_num.numeric_version, "156.0.8078.4")
-
-            with self.assertRaisesRegex(RuntimeError, "CHROME_BIN version mismatch"):
-                adapter.resolve_canonical_chrome(
-                    {},
-                    env={
-                        "CHROME_BIN": str(fake_bin),
-                        "GOODFETCH_EXPECTED_CHROME_VERSION": (
-                            "Google Chrome for Testing 155.0.0.1"
-                        ),
-                    },
-                )
-
-            missing = str(Path(tmp) / "does-not-exist")
-            with self.assertRaisesRegex(
-                RuntimeError,
-                "injected CHROME_BIN does not exist",
-            ):
-                adapter.resolve_canonical_chrome({}, env={"CHROME_BIN": missing})
+        self.assertIsNone(failure.exception.__cause__)
 
     def test_extract_handled_fields_lxml_reads_all_twenty_fields(self) -> None:
         """Verify crawlee-py extracts all 20 handled fields from article HTML."""

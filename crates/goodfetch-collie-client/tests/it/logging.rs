@@ -10,6 +10,7 @@
 //! These are Rust's `daemon` mode plays; `goodfetch-collie`'s
 //! `sdk::logging` tests play the cases `linked`.
 
+use std::fmt;
 use std::time::Duration;
 
 use goodfetch_collie_client::logging::{self, engine_log_level};
@@ -20,13 +21,15 @@ use goodfetch_protocol::connection::{DaemonEndpoint, HelloParams};
 use goodfetch_protocol::log::LogLevel;
 use goodfetch_protocol::run::RunId;
 use goodfetch_test_support::{CapturedLog, Process, TestEnv, capturing, case_logs, run_host_test};
-use tracing::Level;
+use serde_json::{Value, json};
+use tokio::sync::watch;
+use tracing::field::{Field, Visit};
 use tracing::subscriber::with_default;
+use tracing::{Event, Level, Subscriber};
+use tracing_subscriber::layer::{Context, Layer, SubscriberExt as _};
 
 use crate::scripted_daemon::{daemon_hello, scripted_daemon_hearing};
 
-/// This crate's `hello` to the Scripted engine's Daemon, carrying the
-/// level the program's subscriber records for the engine.
 fn hello_at_the_recorded_level() -> HelloParams {
     HelloParams {
         log_level: Some(engine_log_level()),
@@ -34,8 +37,6 @@ fn hello_at_the_recorded_level() -> HelloParams {
     }
 }
 
-/// A Connection to the Scripted engine's Daemon at `endpoint`, on the
-/// test's runtime, saying `hello`.
 async fn connect(endpoint: DaemonEndpoint, hello: HelloParams) -> ClientConnection {
     let (connection, _said) = ClientConnection::open(
         ConnectionRuntime::driven(tokio::runtime::Handle::current()),
@@ -48,7 +49,6 @@ async fn connect(endpoint: DaemonEndpoint, hello: HelloParams) -> ClientConnecti
     connection
 }
 
-/// Starts the Run `run_id` on `connection` and finishes it.
 async fn start_and_finish(connection: &ClientConnection, run_id: &str) {
     let run_id = RunId::parse(run_id).unwrap();
     let run = connection.start().run_id(&run_id).await.unwrap();
@@ -65,7 +65,6 @@ fn assert_played_whole(process: &Process) {
     );
 }
 
-/// A subscriber recording `goodfetch` at `level`, with what it writes.
 fn recording(level: Level) -> (impl tracing::Subscriber + Send + Sync + use<>, CapturedLog) {
     capturing(&[("goodfetch", level)])
 }
@@ -181,7 +180,32 @@ fn each_engine_log_event_reaches_the_subscriber_under_goodfetch_engine() {
     .unwrap();
     let env = TestEnv::new();
     let runtime = goodfetch_test_support::real_time_runtime();
-    let (at_trace, log) = recording(Level::TRACE);
+    let expected = [
+        json!({
+            "level": "ERROR", "subscriber": "goodfetch::engine::rpc::dispatch",
+            "message": "A call failed.", "target": "goodfetch::rpc::dispatch",
+            "fields": {"operation": "run.start"},
+        }),
+        json!({
+            "level": "WARN", "subscriber": "goodfetch::engine::page",
+            "message": "A page was slow.", "target": "goodfetch::page", "dropped": 3,
+        }),
+        json!({
+            "level": "INFO", "subscriber": "goodfetch::engine::run",
+            "message": "A Run started.", "target": "goodfetch::run",
+        }),
+        json!({
+            "level": "DEBUG", "subscriber": "goodfetch::engine::rpc::dispatch",
+            "message": "A request arrived.", "target": "goodfetch::rpc::dispatch",
+            "fields": {"id": 7, "method": "run.start"},
+        }),
+        json!({
+            "level": "TRACE", "subscriber": "goodfetch::engine::page::cdp",
+            "message": "A frame was read.", "target": "goodfetch::page::cdp",
+        }),
+    ];
+    let (recorded, mut events) = watch::channel(Vec::new());
+    let at_trace = tracing_subscriber::registry().with(EngineEvents(recorded));
 
     let process = with_default(at_trace, || {
         let hello = hello_at_the_recorded_level();
@@ -192,66 +216,27 @@ fn each_engine_log_event_reaches_the_subscriber_under_goodfetch_engine() {
             scripted_daemon_hearing(&env, "connect/engine-logs-reach-the-logger.json", &hello);
         runtime.block_on(async {
             let connection = connect(endpoint, hello).await;
-            let mut waited = 0;
-            while relayed(&log).len() < 5 && waited < 1000 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-                waited += 1;
-            }
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                events.wait_for(|rows| rows.len() >= expected.len()),
+            )
+            .await
+            .expect("all scripted events reach the subscriber")
+            .expect("the subscriber remains installed");
             connection.close().await.unwrap();
         });
         process
     });
 
-    let relayed = relayed(&log);
-    let expected = [
-        (
-            "ERROR",
-            "goodfetch::engine::rpc::dispatch",
-            "goodfetch::rpc::dispatch",
-            r#"fields={"operation":"run.start"}"#,
-        ),
-        (
-            "WARN",
-            "goodfetch::engine::page",
-            "goodfetch::page",
-            "dropped=3",
-        ),
-        ("INFO", "goodfetch::engine::run", "goodfetch::run", ""),
-        (
-            "DEBUG",
-            "goodfetch::engine::rpc::dispatch",
-            "goodfetch::rpc::dispatch",
-            r#"fields={"id":7,"method":"run.start"}"#,
-        ),
-        (
-            "TRACE",
-            "goodfetch::engine::page::cdp",
-            "goodfetch::page::cdp",
-            "",
-        ),
-    ];
     case.check(
         "each event reaches the subscriber under goodfetch::engine",
-        || {
-            assert_eq!(relayed.len(), expected.len(), "{relayed:#?}");
-            for (line, (level, target, engine_target, detail)) in relayed.iter().zip(expected) {
-                assert!(line.contains(&format!("{level} {target}:")), "{line}");
-                assert!(
-                    line.contains(&format!(r#"target="{engine_target}""#)),
-                    "{line}"
-                );
-                assert!(line.contains(detail), "{line}");
-            }
-            assert!(!relayed[0].contains("dropped="), "{}", relayed[0]);
-            assert!(!relayed[2].contains("fields="), "{}", relayed[2]);
-        },
+        || assert_eq!(events.borrow().as_slice(), expected),
     );
     case.check("the crate sent exactly the script's messages", || {
         assert_played_whole(&process);
     });
 }
 
-/// The variable that hands [`unlogged_host`] its Daemon's endpoint.
 const HOST_ENDPOINT: &str = "UNLOGGED_HOST_ENDPOINT";
 
 /// A program with no subscriber writes nothing to stdout or stderr, even
@@ -312,12 +297,39 @@ fn unlogged_host() {
     });
 }
 
-/// The lines `log` holds under `goodfetch::engine`, in order.
-fn relayed(log: &CapturedLog) -> Vec<String> {
-    String::from_utf8(log.written())
-        .unwrap()
-        .lines()
-        .filter(|line| line.contains(&format!(" {}", logging::ENGINE)))
-        .map(str::to_owned)
-        .collect()
+struct EngineEvents(watch::Sender<Vec<Value>>);
+
+impl<S: Subscriber> Layer<S> for EngineEvents {
+    fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
+        let metadata = event.metadata();
+        if metadata.target().starts_with(logging::ENGINE) {
+            let mut row = LogRow(json!({
+                "level": metadata.level().as_str(),
+                "subscriber": metadata.target(),
+            }));
+            event.record(&mut row);
+            self.0.send_modify(|rows| rows.push(row.0));
+        }
+    }
+}
+
+struct LogRow(Value);
+
+impl Visit for LogRow {
+    fn record_str(&mut self, field: &Field, value: &str) {
+        self.0[field.name()] = value.into();
+    }
+
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        self.0[field.name()] = value.into();
+    }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        let text = format!("{value:?}");
+        self.0[field.name()] = if field.name() == "fields" {
+            serde_json::from_str(&text).unwrap_or(Value::String(text))
+        } else {
+            Value::String(text)
+        };
+    }
 }

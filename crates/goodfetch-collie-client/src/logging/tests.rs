@@ -4,9 +4,21 @@
 use goodfetch_protocol::log::LogLevel;
 use goodfetch_test_support::capturing;
 use rstest::rstest;
-use tracing::Level;
+use tokio::sync::mpsc;
+use tracing::{Event, Level, Subscriber};
+use tracing_subscriber::layer::{Context, Layer, SubscriberExt as _};
 
-use super::{ENGINE, engine_log_level, engine_target, relay};
+use super::{ENGINE, engine_log_level, relay};
+
+struct EventTargets(mpsc::Sender<String>);
+
+impl<S: Subscriber> Layer<S> for EventTargets {
+    fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
+        self.0
+            .try_send(event.metadata().target().to_owned())
+            .unwrap();
+    }
+}
 
 #[rstest]
 #[case::the_engines_own("goodfetch::rpc::dispatch", "goodfetch::engine::rpc::dispatch")]
@@ -21,7 +33,14 @@ fn an_engine_target_is_re_emitted_under_goodfetch_engine(
     #[case] target: &str,
     #[case] expected: &str,
 ) {
-    assert_eq!(engine_target(target), expected);
+    let (record, mut observed) = mpsc::channel(1);
+    let subscriber = tracing_subscriber::registry().with(EventTargets(record));
+    tracing::subscriber::with_default(subscriber, || {
+        relay(Some(serde_json::json!({
+            "level": "info", "target": target, "message": "A Run started."
+        })));
+    });
+    assert_eq!(observed.try_recv().unwrap(), expected);
 }
 
 #[test]

@@ -533,28 +533,8 @@ impl Flow {
                 Poll::Ready(Some(Heard::Sent(id))) => {
                     self.sender.credit(id, CREDITS);
                 }
-                Poll::Ready(Some(Heard::Notified { method, params })) if method == EVENTS => {
-                    self.handle_events_batch(params);
-                }
-                // A sequence's item, one in each notification of its own
-                // name, as `run.records`'s `$/record`.
-                Poll::Ready(Some(Heard::Notified { method, params })) if method == self.event => {
-                    if self.events_subscribe.is_none() {
-                        self.redirect = None;
-                    }
-                    if let Source::Own(batches) = &mut self.source {
-                        batches.waiting.push_back(EventEnvelope {
-                            position: Position::default(),
-                            event: method,
-                            data: params,
-                            dropped: 0,
-                        });
-                    }
-                }
-                Poll::Ready(Some(Heard::Notified { .. })) => {
-                    if self.events_subscribe.is_none() {
-                        self.redirect = None;
-                    }
+                Poll::Ready(Some(Heard::Notified { method, params })) => {
+                    self.handle_notification(method, params);
                 }
                 // Its reply came, or the Connection ended: follow a single
                 // `run_moved` redirect if no item was received yet, else end.
@@ -570,18 +550,32 @@ impl Flow {
         }
     }
 
-    fn handle_events_batch(&mut self, params: Value) {
-        let batch = match &mut self.events_subscribe {
-            Some(cursor) => cursor.read_batch(params, self.redirected.as_ref(), || {
-                self.redirect_slot.primary_engine_instance()
-            }),
-            None => {
-                self.redirect = None;
-                decode_batch(params)
-            }
+    fn handle_notification(&mut self, method: String, params: Value) {
+        let Source::Own(batches) = &mut self.source else {
+            return;
         };
-        if let (Source::Own(batches), Some(batch)) = (&mut self.source, batch) {
-            batches.waiting.extend(batch.events);
+        // Only events.subscribe can resume after the first notification.
+        if self.events_subscribe.is_none() {
+            self.redirect = None;
+        }
+        if method == EVENTS {
+            let batch = if let Some(cursor) = &mut self.events_subscribe {
+                cursor.read_batch(params, self.redirected.as_ref(), || {
+                    self.redirect_slot.primary_engine_instance()
+                })
+            } else {
+                decode_batch(params)
+            };
+            if let Some(batch) = batch {
+                batches.waiting.extend(batch.events);
+            }
+        } else if method == self.event {
+            batches.waiting.push_back(EventEnvelope {
+                position: Position::default(),
+                event: method,
+                data: params,
+                dropped: 0,
+            });
         }
     }
 

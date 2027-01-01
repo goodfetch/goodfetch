@@ -16,12 +16,14 @@ import { get } from 'node:http';
 import { createInterface } from 'node:readline';
 const { replies, quit } = JSON.parse(readFileSync(new URL('replies.json', import.meta.url)));
 const log = new URL('dispatch.jsonl', import.meta.url);
-const { GOODFETCH_HOME, TMPDIR, TMP, TEMP } = process.env;
-const inherited = ['NODE_OPTIONS', 'PYTHONHOME', 'GOODFETCH_BENCH_PARENT_MARKER']
-    .filter(name => name in process.env);
+const { GOODFETCH_HOME, XDG_RUNTIME_DIR, TMPDIR, TMP, TEMP } = process.env;
+const inherited = [
+    'NODE_OPTIONS', 'PYTHONHOME', 'GOODFETCH_BENCH_PARENT_MARKER', 'DBUS_SESSION_BUS_ADDRESS'
+].filter(name => name in process.env);
 async function run(spec, reply) {
     appendFileSync(log, JSON.stringify({
-        extra: spec.extra, home: GOODFETCH_HOME, scratch: [TMPDIR, TMP, TEMP], inherited
+        extra: spec.extra, home: GOODFETCH_HOME, runtime: XDG_RUNTIME_DIR,
+        scratch: [TMPDIR, TMP, TEMP], inherited
     }) + '\n');
     for (const id of [1, 2, 8, 9, 20]) {
         await new Promise((resolve, reject) => {
@@ -55,6 +57,7 @@ if (process.argv.includes('--warm')) {
 struct Dispatch {
     extra: Value,
     home: PathBuf,
+    runtime: PathBuf,
     scratch: [PathBuf; 3],
     inherited: Vec<String>,
 }
@@ -113,6 +116,7 @@ guarantees = ["executes-java-script"]
         .lines()
         .map(|line| {
             let dispatch: Dispatch = serde_json::from_str(line).unwrap();
+            assert_eq!(dispatch.runtime, dir.join("runtime"));
             assert!(dispatch.inherited.is_empty(), "{:?}", dispatch.inherited);
             assert_eq!(dispatch.home, env.home());
             let [root, aliases @ ..] = &dispatch.scratch;

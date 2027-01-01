@@ -1,7 +1,6 @@
 //! Cold and warm adapter lifecycle checks with local child processes.
 
 use std::collections::BTreeMap;
-use std::io::Write as _;
 use std::path::Path;
 use std::time::Duration;
 
@@ -11,54 +10,15 @@ use goodfetch_bench::adapter::{
 };
 use goodfetch_bench::competitor::{
     CompileAxis, GuaranteeAxis, LifecycleKind, LoadedCompetitor, ProfileMapping,
-    load_competitor_dir, resolve_executable_on_path,
+    load_competitor_dir,
 };
 use goodfetch_bench::container_pod::ContainerPodEvidence;
 use goodfetch_bench::session::native_backend;
 use goodfetch_bench::{HostBackend, PageCacheMode, RunTermination};
-use goodfetch_test_support::{TestEnv, current_test};
 use serde_json::Value;
 use tempfile::TempDir;
 
-use crate::common::driver::controller;
-
-const PYTHON: &str = "GOODFETCH_BENCH_TEST_PYTHON";
-const CHILD_CASE: &str = "GOODFETCH_BENCH_TEST_CASE";
-
-// The native adapter inherits its controller's environment. Run this exact
-// case in a cleared process so it exercises the real launch and cleanup paths.
-fn python_controller(check: impl FnOnce()) {
-    let case = current_test();
-    let receipt = Path::new("adapter-case.receipt");
-    // A pre-existing file in the runner's working directory is never a request.
-    if std::env::var_os(PYTHON).is_some()
-        && std::env::var(CHILD_CASE).is_ok_and(|requested| requested == case)
-    {
-        check();
-        std::fs::File::create_new(receipt)
-            .unwrap()
-            .write_all(case.as_bytes())
-            .unwrap();
-    } else {
-        let env = TestEnv::new();
-        let receipt = env.folder().join(receipt);
-        let interpreter = if cfg!(windows) { "python" } else { "python3" };
-        let python = resolve_executable_on_path(interpreter).expect("Python for the adapter");
-        let output = controller(&env, &std::env::current_exe().unwrap())
-            .args(["--exact", &case, "--nocapture"])
-            .env(PYTHON, std::path::absolute(python).unwrap())
-            .env(CHILD_CASE, &case)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "controller for {case} failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        // libtest also exits successfully when an exact filter matched no case.
-        assert_eq!(std::fs::read_to_string(receipt).unwrap(), case);
-    }
-}
+use crate::common::driver::{PYTHON, python_controller};
 
 fn scripted_competitor(dir: &Path, script_body: &str) -> (LoadedCompetitor, ProfileMapping) {
     let comp_dir = dir.join("adapter-fixture");
@@ -320,6 +280,11 @@ profile = Path(tempfile.mkdtemp(prefix='browser-profile-'))
 root = profile.parent
 assert not {'PYTHONHOME', 'NODE_OPTIONS', 'GOODFETCH_BENCH_PARENT_MARKER'} & os.environ.keys()
 assert root == Path(os.environ['TMPDIR']) == Path(os.environ['TMP']) == Path(os.environ['TEMP'])
+folder = root.parent.parent
+assert Path(os.environ['XDG_RUNTIME_DIR']) == folder / 'runtime'
+assert 'DBUS_SESSION_BUS_ADDRESS' not in os.environ
+if sys.platform == 'linux':
+    assert os.environ['PATH'] == str(folder / 'bin')
 Path(__file__).with_suffix('.root').write_text(str(root), encoding='utf-8')
 sys.exit(1)
 ";
@@ -350,8 +315,8 @@ sys.exit(1)
 
         assert!(execution.output.is_none());
         assert_eq!(execution.surviving_children, 0);
-        let receipt =
-            std::fs::read_to_string(tmp.path().join("adapter-fixture/adapter.root")).unwrap();
+        let receipt = std::fs::read_to_string(tmp.path().join("adapter-fixture/adapter.root"))
+            .unwrap_or_else(|error| panic!("{error}: {:?}", execution.diagnostic));
         let root = Path::new(&receipt);
         assert!(root.is_absolute());
         assert_eq!(root.parent(), tmp.path().parent());

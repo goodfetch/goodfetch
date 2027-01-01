@@ -223,11 +223,18 @@ pairs prevent confirmation.
   not change a different allocator's results. Validation reports the
   combined cleanup diagnostics in `teardown_error`.
 - First-party workers that close after each job get up to two seconds
-  to exit after the final RPC or a complete handled output file. Each
-  shutdown step gets at most half the remaining job timeout to leave time
-  to reap the worker and return its evidence. Active work before delivery
-  still has the original job timeout. A persistent warm engine closes
-  when its session ends.
+  to exit after the final RPC or a complete handled reply. A matching
+  rejection and a later exit failure are separate evidence. Each shutdown
+  step gets at most half the remaining job timeout to leave time to reap
+  the worker and return its evidence. Active work before delivery still
+  has the original job timeout. A persistent warm engine closes when its
+  session ends.
+- The private TypeScript handler sends a bounded, newline-terminated JSON
+  reply. The cold Foxhound driver verifies the delivery and publishes it
+  atomically in `--out` before waiting for Node to exit. If exit fails,
+  the driver updates the reply atomically with the shutdown error. A
+  controller timeout after the first write preserves the evidence and
+  disqualifies the job. A partial reply cannot establish delivery.
 - Cold drivers report survivors after process cleanup. At warm quit the
   controller also counts a driver that needs a forced stop and descendants
   still present after the grace period. A later successful cleanup does
@@ -235,10 +242,14 @@ pairs prevent confirmation.
   each cold attempt or warm session. The driver and the independent
   inspection can observe the same services. The controller adds the
   larger service count to the process count once per cleanup scope.
-  Inspection continues across independent lookups after an error and
-  attempts removal of every known container and pod. An unavailable
-  runtime or a failed inspection stops dispatch and preserves the known
-  survivors without adding an unobserved one.
+  Inspection continues across independent lookups after an error.
+  Complete IDs from interrupted lists need independent confirmation
+  of the object type, full ID and run label or membership in a known pod.
+  Short and full IDs for the same object count once. A conflicting run
+  label protects both the member and its pod from forced removal. Other
+  confirmed resources remain eligible for cleanup. An unavailable runtime
+  or a failed inspection stops dispatch and preserves the known survivors
+  and independent cleanup errors without adding an unobserved survivor.
 - Ordinary failed results count against completion and consume their
   measured windows. A cold timeout
   without output, launch or site traffic earns zero delivery credit and
@@ -269,6 +280,27 @@ in the document and in open shadow roots. The first matching element still
 receives the action. A click on a persistent duplicate fails the unique
 target requirement, even when the input command completed.
 
+The controller bounds every cold job from driver launch through exit.
+A warm session has a separate readiness deadline. Each warm job starts
+its clock before the controller sends the command. An unsolicited reply
+invalidates the session. A pipe already closed before dispatch retains
+its read or write failure.
+
+For ordinary Matched jobs, Collie and rendered Foxhound set browser launch
+and navigation to the job budget. Playwright and Puppeteer set launch and
+navigation to the same value, as does Scrapy's Playwright handler.
+Puppeteer also sets the protocol timeout. A per-command limit cannot
+extend the end-to-end deadline. Action timeouts still apply to individual
+gestures. All native first-party RPC reads in a Matched job share its
+remaining time, including the first handshake and later result pages.
+An unrelated frame cannot reset the countdown. Outside these jobs the
+native driver retains its 60-second inactivity limit per line.
+
+The Foxhound TypeScript handler sets the SDK connection timeout to the
+Matched budget of the job opening the engine. A warm client reuses that
+connection. The SDK's own 30-second close limit still applies. These
+operations cover different intervals in different architectures.
+
 Stagehand starts a fresh browser for each job, including jobs in
 one warm driver. On Linux the adapter asks that Chrome process to shut down
 its children before the SDK releases the browser. The job includes this
@@ -276,6 +308,17 @@ cleanup. A failed shutdown cannot earn a successful delivery. If the cold
 driver itself observes the job deadline at the end of setup or cleanup,
 it reports `ERR_STAGEHAND_DEADLINE` with phase `open` or `close` on stderr.
 An external timeout may kill the process before it can reply.
+
+Stagehand 4.4.0 separately limits local browser launch and client creation
+to 60 seconds each. It also has shorter limits for some setup operations.
+Its public options do not expose those launch and creation limits. If the
+cold adapter exits with code 1 without a reply, the controller can retain
+a small failure record alongside the missing-reply diagnostic. It lists
+the phase, reason, whether the adapter observed the selected Chrome child
+and whether cleanup also failed. A false `spawn_observed` means lack of
+evidence. The diagnostic never establishes a launch, earns credit, extends
+the deadline or triggers another attempt. The original failure phase
+survives a second error during cleanup.
 
 Spider's allocator variants have distinct identities. Only the
 declared primary allocator for the workload can represent its Peak result in

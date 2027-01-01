@@ -1870,7 +1870,11 @@ impl goodfetch_bench::HostBackend for ExtractionCompareMockBackend {
             handled_mode: None,
             rendered_lifetime: None,
             container_pod: None,
-            http_client: crate::common::fixture_client(&spec.scenario, 1),
+            http_client: crate::common::fixture_client(
+                &spec.scenario,
+                spec.concurrency,
+                spec.timeout_ms,
+            ),
         };
         std::fs::write(
             out_path,

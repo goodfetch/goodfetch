@@ -380,7 +380,11 @@ impl HostBackend for VethCompareBackend {
             handled_mode: None,
             rendered_lifetime: None,
             container_pod: None,
-            http_client: None,
+            http_client: crate::common::fixture_client(
+                &trial_spec.scenario,
+                trial_spec.concurrency,
+                trial_spec.timeout_ms,
+            ),
         };
         std::fs::write(
             out_path,

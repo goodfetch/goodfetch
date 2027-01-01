@@ -704,6 +704,7 @@ pub(crate) fn fixture_product_build(key: &PairingKey, proof: &mut TrialProvenanc
 pub(crate) fn fixture_client(
     family: &str,
     workers: u32,
+    timeout_ms: u64,
 ) -> Option<Box<goodfetch_bench::types::HttpClientEvidence>> {
     use goodfetch_bench::types::{
         DocumentCacheState, HttpClientEvidence, HttpClientSettings, HttpScope,
@@ -720,7 +721,7 @@ pub(crate) fn fixture_client(
         settings: HttpClientSettings {
             worker_limit: Some(workers),
             page_budget: None,
-            request_timeout_ms: Some(30_000),
+            request_timeout_ms: Some(timeout_ms),
             retry_limit: Some(0),
             transport_retry_limit: None,
             client_scope: Some(HttpScope::Job),
@@ -792,7 +793,7 @@ pub(crate) fn capture_fixture_workload(row: &mut Layer3TrialRecord) -> bool {
     key.allocator
         .get_or_insert_with(|| fixture_allocator(&key.arm, key.compile_axis));
     let work = TrialWorkload {
-        http_client: fixture_client(family, key.concurrency),
+        http_client: fixture_client(family, key.concurrency, 30_000),
         launch_unix_micros: None,
         verified_warmups: u32::from(row.lifecycle == LifecycleKind::Warm),
         inputs: goodfetch_bench::types::JobInputs {

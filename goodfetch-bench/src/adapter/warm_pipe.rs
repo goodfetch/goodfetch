@@ -14,13 +14,18 @@ use crate::platform::BlockingWorker;
 #[derive(Default)]
 pub(super) struct PipeWorkers {
     reader: Option<BlockingWorker<()>>,
-    writer: Option<BlockingWorker<()>>,
+    writer: Option<BlockingWorker<io::Result<()>>>,
     stderr: Option<BlockingWorker<io::Result<String>>>,
 }
 
 pub(super) struct WarmChannel {
-    commands: SyncSender<Vec<u8>>,
+    commands: SyncSender<Command>,
     replies: Receiver<Reply>,
+}
+
+pub(super) enum Command {
+    Run(Vec<u8>),
+    Quit(Vec<u8>),
 }
 
 struct Reply {
@@ -89,7 +94,7 @@ impl PipeWorkers {
         let output = events.clone();
         self.reader = Some(spawn(name, "stdout", move || read_lines(stdout, &output))?);
         self.writer = Some(spawn(name, "stdin", move || {
-            write_commands(stdin, requests, &events);
+            write_commands(stdin, requests, &events)
         })?);
         Ok(WarmChannel { commands, replies })
     }
@@ -111,28 +116,36 @@ impl PipeWorkers {
     /// Join all three before returning an error. A failing writer or reader
     /// must still leave the child's last diagnostic available to the caller.
     pub(super) fn join(&mut self) -> Result<String, AdapterError> {
-        let writer = self.writer.take().map(BlockingWorker::join).transpose();
+        let (operation, writer) = match self.writer.take().map(BlockingWorker::join).transpose() {
+            Ok(delivery) => ("writing warm quit to stdin", delivery.transpose()),
+            Err(error) => ("joining warm stdin worker", Err(error)),
+        };
         let reader = self.reader.take().map(BlockingWorker::join).transpose();
         let stderr = self
             .stderr
             .take()
             .map(|worker| worker.join().and_then(std::convert::identity))
-            .transpose()
-            .map_err(|source| AdapterError::Io {
-                context: "draining warm stderr".into(),
-                source,
-            })?
-            .unwrap_or_default();
-        for (pipe, result) in [("stdin", writer), ("stdout", reader)] {
-            result.map_err(|source| AdapterError::Io {
-                context: append_stderr_tail_to_detail(
-                    format!("joining warm {pipe} worker"),
-                    &stderr,
-                ),
-                source,
-            })?;
+            .transpose();
+        let (tail, mut failure) = match stderr {
+            Ok(tail) => (tail.unwrap_or_default(), None),
+            Err(source) => (
+                String::new(),
+                Some(AdapterError::Io {
+                    context: "draining warm stderr".into(),
+                    source,
+                }),
+            ),
+        };
+        for (context, result) in [(operation, writer), ("joining warm stdout worker", reader)] {
+            if let Err(source) = result {
+                let error = AdapterError::Io {
+                    context: append_stderr_tail_to_detail(context.into(), &tail),
+                    source,
+                };
+                failure = Some(error.with_cleanup(failure, None));
+            }
         }
-        Ok(stderr)
+        failure.map_or(Ok(tail), Err)
     }
 }
 
@@ -149,13 +162,16 @@ fn spawn<T: Send + 'static>(
     })
 }
 
-pub(super) fn encode(message: &WarmMessageIn) -> Result<Vec<u8>, AdapterError> {
+pub(super) fn encode(message: &WarmMessageIn) -> Result<Command, AdapterError> {
     let mut line = serde_json::to_vec(message).map_err(|source| AdapterError::Json {
         context: "serializing warm NDJSON request".to_owned(),
         source,
     })?;
     line.push(b'\n');
-    Ok(line)
+    Ok(match message {
+        WarmMessageIn::Run { .. } => Command::Run(line),
+        WarmMessageIn::Quit => Command::Quit(line),
+    })
 }
 
 impl WarmChannel {
@@ -185,7 +201,7 @@ impl WarmChannel {
         }
     }
 
-    pub(super) fn send(&self, command: Vec<u8>) -> Result<(), String> {
+    pub(super) fn send(&self, command: Command) -> Result<(), String> {
         self.commands
             .try_send(command)
             .map_err(|error| match error {
@@ -228,17 +244,31 @@ impl WarmChannel {
     }
 }
 
-fn write_commands(mut stdin: impl Write, requests: Receiver<Vec<u8>>, events: &SyncSender<Reply>) {
-    // One writer owns the pipe for the entire session, including quit.
+fn write_commands(
+    mut stdin: impl Write,
+    requests: Receiver<Command>,
+    events: &SyncSender<Reply>,
+) -> io::Result<()> {
+    let mut write = |bytes: &[u8]| stdin.write_all(bytes).and_then(|()| stdin.flush());
+    let mut delivery = Ok(());
     for command in requests {
-        if let Err(error) = stdin.write_all(&command).and_then(|()| stdin.flush()) {
+        // A job has a waiting receiver. Quit has none, so the owner checks
+        // its delivery when joining this worker after the bounded shutdown.
+        let line = match command {
+            Command::Run(line) => line,
+            Command::Quit(line) => return delivery.and_then(|()| write(&line)),
+        };
+        // A Done can arrive before Run finishes flushing. Keep the first
+        // failure for an already queued Quit without writing to a broken pipe.
+        delivery = delivery.and_then(|()| write(&line));
+        if let Err(error) = &delivery {
             let _ = events.send(Reply {
                 finished: Instant::now(),
                 line: Err(format!("warm stdin write error: {error}")),
             });
-            break;
         }
     }
+    Ok(())
 }
 
 fn read_lines(stdout: impl Read, events: &SyncSender<Reply>) {
@@ -261,9 +291,10 @@ fn read_lines(stdout: impl Read, events: &SyncSender<Reply>) {
 #[cfg(test)]
 mod tests {
     use std::io;
+    use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
-    use super::{AdapterError, Failure, PipeWorkers, ReplyWindow};
+    use super::{AdapterError, Command, Failure, PipeWorkers, ReplyWindow, WarmMessageIn, encode};
 
     #[test]
     fn warm_wall_time_includes_the_blocked_command_write() {
@@ -319,6 +350,59 @@ mod tests {
         fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
             panic!("simulated pipe panic");
         }
+    }
+
+    struct RejectFlush {
+        first: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+    }
+
+    impl io::Write for RejectFlush {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if let Some((entered, resume)) = self.first.take() {
+                entered.send(()).unwrap();
+                resume.recv().unwrap();
+            }
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::quit_only(false)]
+    #[case::quit_queued_during_a_failed_job_write(true)]
+    fn shutdown_requires_the_queued_quit_to_flush(#[case] pending: bool) {
+        let (entered, flushing) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let mut pipes = PipeWorkers::default();
+        let channel = pipes
+            .attach(
+                "fixture",
+                Some(RejectFlush {
+                    first: Some((entered, resume)),
+                }),
+                Some(io::empty()),
+                Some("final-stderr".as_bytes()),
+            )
+            .unwrap();
+        if pending {
+            // A reply can arrive while the writer is still flushing Run.
+            channel.send(Command::Run(b"job\n".to_vec())).unwrap();
+            flushing.recv().unwrap();
+        }
+        channel.send(encode(&WarmMessageIn::Quit).unwrap()).unwrap();
+        drop(channel);
+        release.send(()).unwrap();
+
+        let result = pipes.join();
+
+        assert!(matches!(
+            result,
+            Err(AdapterError::Io { context, source })
+                if source.kind() == io::ErrorKind::BrokenPipe && context.contains("final-stderr")
+        ));
     }
 
     #[test]

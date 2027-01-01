@@ -125,7 +125,7 @@ fn installed_ecosystem_scaffold_passes_validate_against_proving_ground(
 // The same scaffold has a second, cold lifecycle. The marker is independent
 // of the reported cell count and records each actual process start.
 #[cfg(target_os = "linux")]
-mod shutdown {
+pub(crate) mod shutdown {
     use std::fs;
 
     use goodfetch_test_support::TestEnv;
@@ -135,17 +135,21 @@ mod shutdown {
     use crate::common::shutdown::{CLEANUP, DECLINED, Inspection, install_at};
 
     #[rstest]
-    #[case::warm_success(LifecycleKind::Warm, "cleanup", true, "warm\n")]
-    #[case::warm_negative(LifecycleKind::Warm, "negative_cleanup", false, "warm\n")]
-    #[case::cold_success(LifecycleKind::Cold, "cleanup", true, "cold\n")]
-    #[case::cold_negative(LifecycleKind::Cold, "negative_cleanup", false, "cold\n")]
-    #[case::warm_null(LifecycleKind::Warm, "negative_null", false, "warm\nwarm\ncold\n")]
-    #[case::cold_null(LifecycleKind::Cold, "negative_null", false, "cold\nwarm\nwarm\n")]
+    #[case::warm_success(LifecycleKind::Warm, "cleanup", true, "warm\n", &[CLEANUP])]
+    #[case::warm_negative(LifecycleKind::Warm, "negative_cleanup", false, "warm\n", &[CLEANUP])]
+    #[case::cold_success(LifecycleKind::Cold, "cleanup", true, "cold\n", &[CLEANUP])]
+    #[case::cold_negative(LifecycleKind::Cold, "negative_cleanup", false, "cold\n", &[CLEANUP])]
+    #[case::warm_null(LifecycleKind::Warm, "negative_null", false, "warm\nwarm\ncold\n", &[])]
+    #[case::cold_null(LifecycleKind::Cold, "negative_null", false, "cold\nwarm\nwarm\n", &[])]
+    #[case::cold_exit(LifecycleKind::Cold, "exit", true, "cold\n", &["23"])]
+    #[case::cold_negative_exit(LifecycleKind::Cold, "negative_exit", false, "cold\n", &["23"])]
+    #[case::cold_both(LifecycleKind::Cold, "cleanup_exit", true, "cold\n", &[CLEANUP, "23"])]
     fn job_cleanup_controls_validation_dispatch(
         #[case] first: LifecycleKind,
         #[case] reply: &str,
         #[case] success: bool,
         #[case] dispatches: &str,
+        #[case] causes: &[&str],
     ) {
         let env = TestEnv::new();
         let dir = env.folder();
@@ -175,7 +179,7 @@ mod shutdown {
         if !success {
             assert!(cell.violations.iter().any(|v| v.contains(DECLINED)));
         }
-        if reply == "negative_null" {
+        if causes.is_empty() {
             assert!(cell.teardown_error.is_none());
             assert_eq!(report.scenarios.len(), 2);
             assert!(report.scenarios[1].passed);
@@ -186,18 +190,55 @@ mod shutdown {
             assert_eq!(cell.jobs_checked, 1);
             assert_eq!(cell.jobs.len(), 1);
             let error = cell.teardown_error.as_ref().unwrap();
-            assert!(error.contains(CLEANUP), "{error}");
+            for cause in causes {
+                assert!(error.contains(cause), "{error}");
+            }
             assert!(cell.violations.contains(error));
         }
     }
 
+    #[test]
+    fn a_cold_exit_before_any_reply_allows_the_next_lifecycle() {
+        let env = TestEnv::new();
+        let dir = env.folder();
+        let python = resolve_executable_on_path("python3").expect("Python for the adapter");
+        install_at(dir, &python, LifecycleKind::Cold, "no_reply", 1);
+
+        let report = crate::common::driver::validate(
+            &env,
+            "shutdown",
+            dir,
+            &["--scenario", "raw", "--smoke-pages", "7"],
+        );
+
+        assert!(!report.passed);
+        let [cold, warm] = report.scenarios.as_slice() else {
+            panic!("expected both lifecycles");
+        };
+        assert!(!cold.passed);
+        assert!(cold.teardown_error.is_none());
+        assert_eq!(cold.jobs_checked, 1);
+        assert_eq!(cold.jobs[0].adapter_reported_success, None);
+        assert_eq!(cold.jobs[0].traffic.as_ref().unwrap().case_requests, 0);
+        assert!(warm.passed);
+        assert_eq!(
+            fs::read_to_string(dir.join("starts")).unwrap(),
+            "cold\nwarm\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("jobs")).unwrap(),
+            "cold\nwarm\nwarm\n"
+        );
+    }
+
     #[rstest]
-    #[case::lost_first("missing", &[None], "warm\n")]
-    #[case::bad_second("malformed", &[Some(true), None], "warm\n")]
-    #[case::decoded_negative("negative", &[Some(false), Some(true)], "warm\ncold\n")]
+    #[case::lost_first("missing", &[(None, 7, 8)], "warm\n")]
+    #[case::bad_second("malformed", &[(Some(true), 7, 8), (None, 7, 8)], "warm\n")]
+    #[case::closed_first("closed", &[(Some(true), 7, 8), (None, 0, 0)], "warm\n")]
+    #[case::decoded_negative("negative", &[(Some(false), 7, 8), (Some(true), 7, 8)], "warm\ncold\n")]
     fn warm_driver_shutdown_depends_on_a_complete_reply(
         #[case] exit: &str,
-        #[case] expected: &[Option<bool>],
+        #[case] expected: &[(Option<bool>, u64, u64)],
         #[case] starts: &str,
     ) {
         let env = TestEnv::new();
@@ -219,28 +260,35 @@ mod shutdown {
         let replies: Vec<_> = cell
             .jobs
             .iter()
-            .map(|job| job.adapter_reported_success)
+            .map(|job| {
+                (
+                    job.adapter_reported_success,
+                    job.observed_pages,
+                    job.traffic.as_ref().unwrap().case_requests,
+                )
+            })
             .collect();
         assert_eq!(replies, expected);
-        for job in &cell.jobs {
-            assert_eq!(job.observed_pages, 7);
-            assert_eq!(job.traffic.as_ref().unwrap().case_requests, 8);
+        if exit == "closed" {
+            assert!(cell.teardown_error.is_none());
+            assert_eq!(fs::read_to_string(dir.join("jobs")).unwrap(), "warm\n");
         }
         assert_eq!(fs::read_to_string(dir.join("starts")).unwrap(), starts);
         assert_eq!(report.scenarios.len(), starts.lines().count());
     }
 
     #[rstest]
-    #[case::clean(LifecycleKind::Cold, Inspection::Clean, 0)]
-    #[case::cold_leak(LifecycleKind::Cold, Inspection::Leaked, 1)]
-    #[case::cold_failed(LifecycleKind::Cold, Inspection::Failed, 0)]
-    #[case::cold_unavailable(LifecycleKind::Cold, Inspection::Unavailable, 0)]
-    #[case::warm_leak(LifecycleKind::Warm, Inspection::Leaked, 1)]
-    #[case::warm_failed(LifecycleKind::Warm, Inspection::Failed, 0)]
+    #[case::clean(LifecycleKind::Cold, Inspection::Clean, 0, 1)]
+    #[case::cold_leak(LifecycleKind::Cold, Inspection::Leaked, 1, 1)]
+    #[case::cold_failed(LifecycleKind::Cold, Inspection::Failed, 0, 1)]
+    #[case::cold_unavailable(LifecycleKind::Cold, Inspection::Unavailable, 0, 1)]
+    #[case::warm_leak(LifecycleKind::Warm, Inspection::Leaked, 1, 2)]
+    #[case::warm_failed(LifecycleKind::Warm, Inspection::Failed, 0, 2)]
     fn late_container_inspection(
         #[case] first: LifecycleKind,
         #[case] outcome: Inspection,
         #[case] survivors: u32,
+        #[case] checked: u32,
     ) {
         let env = TestEnv::new();
         let bin = env.folder().join("bin");
@@ -265,8 +313,8 @@ mod shutdown {
         assert!(!cell.passed);
         assert!(!cell.functional_smoke_ok);
         assert_eq!(cell.surviving_children, survivors);
-        let expected = if first == LifecycleKind::Warm { 2 } else { 1 };
-        assert_eq!(cell.jobs_checked, expected);
+        assert_eq!(cell.jobs_checked, checked);
+        assert_eq!(cell.jobs.len(), checked as usize);
         for job in &cell.jobs {
             assert_eq!(job.adapter_reported_success, Some(true));
             assert_eq!(job.traffic.as_ref().unwrap().case_requests, 8);
@@ -279,23 +327,38 @@ mod shutdown {
         } else {
             assert_eq!(report.scenarios.len(), 1);
             assert_eq!(starts.lines().count(), 1);
-            assert!(
-                cell.violations
-                    .contains(cell.teardown_error.as_ref().unwrap())
+            let failure = cell.teardown_error.as_ref().unwrap();
+            assert!(cell.violations.contains(failure));
+            assert_eq!(
+                report.violations.iter().filter(|v| *v == failure).count(),
+                1
             );
         }
     }
 
     #[rstest]
-    #[case::clean("clean", true, 0)]
-    #[case::quit_error("error", false, 0)]
-    #[case::ignored_quit("ignore", false, 1)]
-    #[case::remaining_child("child", false, 1)]
-    fn warm_driver_shutdown(#[case] shutdown: &str, #[case] success: bool, #[case] survivors: u32) {
+    #[case::clean("clean", true, &[])]
+    #[case::quit_error("error", false, &["25"])]
+    #[case::closed("closed", false, &["stdin"])]
+    #[case::closed_error("closed_error", false, &["stdin", "25"])]
+    fn warm_driver_shutdown(
+        #[case] shutdown: &str,
+        #[case] success: bool,
+        #[case] causes: &[&str],
+    ) {
+        check_warm_shutdown(shutdown, success, 0, causes);
+    }
+
+    pub(crate) fn check_warm_shutdown(
+        shutdown: &str,
+        success: bool,
+        survivors: u32,
+        causes: &[&str],
+    ) {
         let env = TestEnv::new();
         let dir = env.folder();
         let python = resolve_executable_on_path("python3").expect("Python for the adapter");
-        crate::common::shutdown::install(dir, &python, shutdown);
+        install_at(dir, &python, LifecycleKind::Warm, shutdown, 2);
         let report = crate::common::driver::validate(
             &env,
             "shutdown",
@@ -337,9 +400,16 @@ mod shutdown {
         } else {
             let error = cell.teardown_error.as_ref().unwrap();
             assert!(error.contains("quit"), "{error}");
+            for cause in causes {
+                assert!(error.contains(cause), "{error}");
+            }
             assert!(cell.violations.contains(error));
             assert_eq!(report.scenarios.len(), 1);
             assert_eq!(starts, "warm\n");
+            assert_eq!(
+                fs::read_to_string(dir.join("jobs")).unwrap(),
+                "warm\nwarm\n"
+            );
         }
     }
 }
@@ -361,7 +431,7 @@ mod teardown {
         resolve_executable_on_path,
     };
 
-    fn install(env: &TestEnv, python: &Path, life: LifecycleKind, interrupt_at: Option<u32>) {
+    fn install(env: &TestEnv, python: &Path, life: LifecycleKind, interrupt: &str) {
         let ws = default_workspace_root();
         let dir = default_scaffolds_dir(&ws).join("python");
         let mut manifest = load_competitor_dir(&dir, &ws).unwrap().manifest;
@@ -376,7 +446,7 @@ mod teardown {
             "-S".into(),
             "{dir}/driver.py".into(),
             dir.join("adapter.py").to_str().unwrap().to_owned(),
-            interrupt_at.map_or_else(|| "startup".to_owned(), |job| job.to_string()),
+            interrupt.to_owned(),
         ];
         fs::write(
             env.folder().join("competitor.toml"),
@@ -392,17 +462,20 @@ mod teardown {
 
     type Reply = (Option<bool>, Option<u64>, Option<bool>);
     const DELIVERED: Reply = (Some(true), Some(7), Some(false));
+    const DECLINED: Reply = (Some(false), Some(7), Some(true));
     const UNANSWERED: Reply = (None, None, None);
 
     #[rstest]
-    #[case::cold_reply(LifecycleKind::Cold, Some(0), &[DELIVERED])]
-    #[case::warm_timeout(LifecycleKind::Warm, Some(1), &[UNANSWERED])]
-    #[case::warm_second_timeout(LifecycleKind::Warm, Some(2), &[DELIVERED, UNANSWERED])]
-    #[case::warm_quit(LifecycleKind::Warm, Some(0), &[DELIVERED, DELIVERED])]
-    #[case::before_ready(LifecycleKind::Warm, None, &[])]
+    #[case::cold_reply(LifecycleKind::Cold, "none", &[DELIVERED])]
+    #[case::cold_reported(LifecycleKind::Cold, "reported", &[DECLINED])]
+    #[case::cold_reported_exit(LifecycleKind::Cold, "reported_exit", &[DECLINED])]
+    #[case::warm_timeout(LifecycleKind::Warm, "1", &[UNANSWERED])]
+    #[case::warm_second_timeout(LifecycleKind::Warm, "2", &[DELIVERED, UNANSWERED])]
+    #[case::warm_quit(LifecycleKind::Warm, "none", &[DELIVERED, DELIVERED])]
+    #[case::before_ready(LifecycleKind::Warm, "startup", &[])]
     fn failed_cleanup_retains_the_measured_job(
         #[case] life: LifecycleKind,
-        #[case] interrupt_at: Option<u32>,
+        #[case] interrupt: &str,
         #[case] expected: &[Reply],
     ) {
         if !crate::can_lock_trial_directory() {
@@ -410,7 +483,7 @@ mod teardown {
         }
         let python = resolve_executable_on_path("python3").expect("Python for the adapter");
         let env = TestEnv::new();
-        install(&env, &python, life, interrupt_at);
+        install(&env, &python, life, interrupt);
         let report = crate::common::driver::validate(
             &env,
             "scaffold-python",
@@ -449,6 +522,17 @@ mod teardown {
             error.contains("removing adapter temporary directory"),
             "{error}"
         );
+        if interrupt == "reported_exit" {
+            assert!(error.contains("23"), "{error}");
+        }
+        if matches!(interrupt, "reported" | "reported_exit") {
+            assert!(error.contains("child exited with 17"), "{error}");
+            assert!(
+                cell.violations
+                    .iter()
+                    .any(|issue| issue.contains("job failed"))
+            );
+        }
         if expected.is_empty() {
             assert!(error.contains("startup failed before ready"), "{error}");
             assert_eq!(cell.observed_pages, 0);

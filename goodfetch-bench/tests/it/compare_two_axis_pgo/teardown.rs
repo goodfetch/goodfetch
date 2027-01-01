@@ -14,6 +14,8 @@ use super::{
     ExtractionCompareMockBackend as Backend, make_stub_compare_request,
     write_scenario_stub_competitor,
 };
+#[cfg(target_os = "linux")]
+use crate::common::shutdown::CLEANUP;
 
 pub(crate) fn retained(out: &Path) -> Vec<Layer3TrialRecord> {
     assert!(!out.exists());
@@ -24,9 +26,14 @@ pub(crate) fn retained(out: &Path) -> Vec<Layer3TrialRecord> {
 }
 
 #[rstest]
-#[case::reaped(0)]
-#[case::still_live(2)]
-fn cold_survivor_count_after_cleanup_controls_dispatch(#[case] remaining: u32) {
+#[case::reaped(Backend::AfterCleanup(0), 0, true)]
+#[case::still_live(Backend::AfterCleanup(2), 2, false)]
+#[case::cancelled(Backend::CancelledAfterReply, 0, false)]
+fn cold_survivor_count_after_cleanup_controls_dispatch(
+    #[case] backend: Backend,
+    #[case] remaining: u32,
+    #[case] continues: bool,
+) {
     let tmp = tempfile::tempdir().unwrap();
     let registry = tmp.path().join("registry");
     write_scenario_stub_competitor(&registry, "stub-extractor", &["extraction"]);
@@ -39,9 +46,9 @@ fn cold_survivor_count_after_cleanup_controls_dispatch(#[case] remaining: u32) {
         "attempts.lock",
     );
     req.blocks = 2;
-    let result = run_competitive_campaign_with_backend(&req, &Backend::AfterCleanup(remaining));
+    let result = run_competitive_campaign_with_backend(&req, &backend);
     let out = req.ndjson_out.unwrap();
-    if remaining == 0 {
+    if continues {
         result.unwrap();
         assert!(!out.with_extension("partial.ndjson").exists());
         let rows = parse_ndjson(&fs::read_to_string(out).unwrap()).unwrap();
@@ -57,6 +64,7 @@ fn cold_survivor_count_after_cleanup_controls_dispatch(#[case] remaining: u32) {
     assert_eq!(failed.surviving_children, remaining);
     assert_eq!(failed.verified_results, 0);
     assert_eq!(failed.usage.processes_observed, 1);
+    assert_eq!(failed.usage.wall_seconds, 0.01);
     let job = failed
         .provenance
         .as_ref()
@@ -98,25 +106,30 @@ pub(crate) fn run_shutdown_campaign(
 
 #[cfg(target_os = "linux")]
 #[rstest]
-#[case::cold_success(LifecycleKind::Cold, 0, "cleanup", true, 1)]
-#[case::cold_negative(LifecycleKind::Cold, 0, "negative_cleanup", false, 1)]
-#[case::warm_success(LifecycleKind::Warm, 1, "cleanup", true, 2)]
-#[case::warm_negative(LifecycleKind::Warm, 1, "negative_cleanup", false, 2)]
-#[case::cold_null(LifecycleKind::Cold, 0, "negative_null", false, 4)]
-#[case::warm_null(LifecycleKind::Warm, 1, "negative_null", false, 6)]
-#[case::cold_delivered(LifecycleKind::Cold, 0, "success_null", true, 4)]
-#[case::warm_delivered(LifecycleKind::Warm, 1, "success_null", true, 6)]
+#[case::cold_success(LifecycleKind::Cold, 0, "cleanup", true, true, 1, &[CLEANUP])]
+#[case::cold_negative(LifecycleKind::Cold, 0, "negative_cleanup", false, false, 1, &[CLEANUP])]
+#[case::warm_success(LifecycleKind::Warm, 1, "cleanup", true, true, 2, &[CLEANUP])]
+#[case::warm_negative(LifecycleKind::Warm, 1, "negative_cleanup", false, false, 2, &[CLEANUP])]
+#[case::cold_null(LifecycleKind::Cold, 0, "negative_null", false, false, 4, &[])]
+#[case::warm_null(LifecycleKind::Warm, 1, "negative_null", false, false, 6, &[])]
+#[case::cold_delivered(LifecycleKind::Cold, 0, "success_null", true, true, 4, &[])]
+#[case::warm_delivered(LifecycleKind::Warm, 1, "success_null", true, true, 6, &[])]
+#[case::cold_exit(LifecycleKind::Cold, 0, "exit", true, false, 1, &["23"])]
+#[case::cold_negative_exit(LifecycleKind::Cold, 0, "negative_exit", false, false, 1, &["23"])]
+#[case::cold_both(LifecycleKind::Cold, 0, "cleanup_exit", true, false, 1, &[CLEANUP, "23"])]
 fn job_cleanup_controls_campaign_dispatch(
     #[case] lifecycle: LifecycleKind,
     #[case] warmups: u32,
     #[case] reply: &str,
     #[case] success: bool,
+    #[case] witnesses_ok: bool,
     #[case] dispatches: usize,
+    #[case] causes: &[&str],
 ) {
     use std::path::PathBuf;
 
     use crate::common::driver::{PYTHON, python_controller};
-    use crate::common::shutdown::{CLEANUP, DECLINED, install_at};
+    use crate::common::shutdown::{DECLINED, install_at};
 
     python_controller(|| {
         let tmp = std::env::current_dir().unwrap();
@@ -130,7 +143,7 @@ fn job_cleanup_controls_campaign_dispatch(
         let jobs = fs::read_to_string(arm.join("jobs")).unwrap();
         assert_eq!(jobs.lines().count(), dispatches, "{jobs}");
         assert!(jobs.lines().all(|job| job == lifecycle.label()));
-        let rows = if matches!(reply, "negative_null" | "success_null") {
+        let rows = if causes.is_empty() {
             result.unwrap();
             assert!(!out.with_extension("partial.ndjson").exists());
             let rows = parse_ndjson(&fs::read_to_string(out).unwrap()).unwrap();
@@ -146,15 +159,21 @@ fn job_cleanup_controls_campaign_dispatch(
             };
             let starts = fs::read_to_string(arm.join("starts")).unwrap();
             assert_eq!(starts.lines().count(), 1);
-            assert!(detail.contains(CLEANUP), "{detail}");
             let rows = retained(&out);
             assert_eq!(rows.len(), 1);
             let reason = rows[0].failed_reason.as_ref().unwrap();
-            assert!(reason.contains(CLEANUP), "{reason}");
+            for cause in causes {
+                assert!(detail.contains(cause), "{detail}");
+                assert!(reason.contains(cause), "{reason}");
+            }
             rows
         };
         let row = &rows[0];
         assert_eq!(row.lifecycle, lifecycle);
+        // A driver can report cleanup trouble after a verified job. Its
+        // witnesses survive even though the row earns no delivery credit.
+        assert_eq!(row.oracle_ok, witnesses_ok);
+        assert_eq!(row.same_work_ok, witnesses_ok);
         assert_eq!(row.surviving_children, 0);
         assert!(!row.timed_out);
         assert!(row.usage.wall_seconds > 0.0);
@@ -184,7 +203,87 @@ fn job_cleanup_controls_campaign_dispatch(
 }
 
 #[cfg(target_os = "linux")]
-mod warm {
+#[test]
+fn closing_stdin_after_one_reply_keeps_the_unanswered_warm_dispatch() {
+    use std::path::PathBuf;
+
+    use crate::common::driver::{PYTHON, python_controller};
+    use crate::common::shutdown::install_at;
+
+    python_controller(|| {
+        let tmp = std::env::current_dir().unwrap();
+        let arm = tmp.join("registry/shutdown");
+        let python = PathBuf::from(std::env::var_os(PYTHON).unwrap());
+        install_at(&arm, &python, LifecycleKind::Warm, "closed", 1);
+
+        let result = run_shutdown_campaign(&tmp, LifecycleKind::Warm, 0);
+
+        assert!(matches!(result, Err(MicroError::WorkerFailed { .. })));
+        assert_eq!(fs::read_to_string(arm.join("starts")).unwrap(), "warm\n");
+        assert_eq!(fs::read_to_string(arm.join("jobs")).unwrap(), "warm\n");
+        let rows = retained(&tmp.join("trial.ndjson"));
+        let [first, lost] = rows.as_slice() else {
+            panic!("expected the completed job and the missed dispatch");
+        };
+        assert_eq!(first.verified_results, 7);
+        assert_eq!(lost.verified_results, 0);
+        assert_eq!(lost.surviving_children, 0);
+        let first = first
+            .provenance
+            .as_ref()
+            .unwrap()
+            .workload
+            .as_ref()
+            .unwrap();
+        let lost = lost.provenance.as_ref().unwrap().workload.as_ref().unwrap();
+        assert_eq!(first.adapter_reported_success, Some(true));
+        assert_eq!(first.traffic.as_ref().unwrap().case_requests, 8);
+        assert_eq!(lost.adapter_reported_success, None);
+        assert_eq!(lost.traffic.as_ref().unwrap().case_requests, 0);
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cold_failure_before_any_reply_charges_the_attempt_and_continues() {
+    use std::path::PathBuf;
+
+    use crate::common::driver::{PYTHON, python_controller};
+    use crate::common::shutdown::install_at;
+
+    python_controller(|| {
+        let tmp = std::env::current_dir().unwrap();
+        let arm = tmp.join("registry/shutdown");
+        let python = PathBuf::from(std::env::var_os(PYTHON).unwrap());
+        install_at(&arm, &python, LifecycleKind::Cold, "no_reply", 1);
+
+        run_shutdown_campaign(&tmp, LifecycleKind::Cold, 0).unwrap();
+
+        let out = tmp.join("trial.ndjson");
+        assert!(!out.with_extension("partial.ndjson").exists());
+        let rows = parse_ndjson(&fs::read_to_string(out).unwrap()).unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].verified_results, 0);
+        assert!(rows[0].usage.wall_seconds > 0.0);
+        let job = rows[0]
+            .provenance
+            .as_ref()
+            .unwrap()
+            .workload
+            .as_ref()
+            .unwrap();
+        assert_eq!(job.adapter_reported_success, None);
+        assert_eq!(job.traffic.as_ref().unwrap().case_requests, 0);
+        assert!(rows[1..].iter().all(|row| row.verified_results == 7));
+        assert_eq!(
+            fs::read_to_string(arm.join("jobs")).unwrap(),
+            "cold\ncold\ncold\ncold\n"
+        );
+    });
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) mod warm {
     use std::fs;
     use std::path::PathBuf;
 
@@ -196,23 +295,35 @@ mod warm {
         shutdown_request,
     };
     use crate::common::driver::{PYTHON, python_controller};
-    use crate::common::shutdown::{Inspection, assert_inspection, install, service};
+    use crate::common::shutdown::{Inspection, assert_inspection, install_at, service};
 
     #[rstest]
-    #[case::clean("clean", None, Backend::FullBody, 0)]
-    #[case::quit_error("error", None, Backend::FullBody, 0)]
-    #[case::ignored("ignore", None, Backend::FullBody, 1)]
-    #[case::live_child("child", None, Backend::FullBody, 1)]
-    #[case::leaked("clean", Some(Inspection::Leaked), Backend::FullBody, 1)]
-    #[case::unchecked("clean", Some(Inspection::Failed), Backend::FullBody, 0)]
-    #[case::no_runtime("clean", Some(Inspection::Unavailable), Backend::FullBody, 0)]
-    #[case::host_error("clean", None, Backend::LostProbe, 0)]
-    #[case::combined("error_with_child", Some(Inspection::Failed), Backend::LostProbe, 1)]
+    #[case::clean("clean", None, false, 0, None, &[])]
+    #[case::quit_error("error", None, false, 0, Some((2, 1)), &["quit", "25"])]
+    #[case::closed("closed", None, false, 0, Some((2, 1)), &["quit", "stdin"])]
+    #[case::closed_error("closed_error", None, false, 0, Some((2, 1)), &["quit", "stdin", "25"])]
+    #[case::leaked("clean", Some(Inspection::Leaked), false, 1, Some((2, 0)), &[])]
+    #[case::unchecked("clean", Some(Inspection::Failed), false, 0, Some((2, 0)), &["inspection-failed"])]
+    #[case::no_runtime("clean", Some(Inspection::Unavailable), false, 0, Some((2, 0)), &[])]
+    #[case::host_error("clean", None, true, 0, None, &[])]
     fn campaign_shutdown_preserves_measured_work(
         #[case] exit: &str,
         #[case] inspection: Option<Inspection>,
-        #[case] backend: Backend,
+        #[case] host_failed: bool,
         #[case] survivors: u32,
+        #[case] partial: Option<(usize, u32)>,
+        #[case] causes: &[&str],
+    ) {
+        check_campaign_shutdown(exit, inspection, host_failed, survivors, partial, causes);
+    }
+
+    pub(crate) fn check_campaign_shutdown(
+        exit: &str,
+        inspection: Option<Inspection>,
+        host_failed: bool,
+        survivors: u32,
+        partial: Option<(usize, u32)>,
+        causes: &[&str],
     ) {
         python_controller(|| {
             let tmp = std::env::current_dir().unwrap();
@@ -220,7 +331,7 @@ mod warm {
             let arm = registry.join("shutdown");
             let bin = tmp.join("bin");
             let python = PathBuf::from(std::env::var_os(PYTHON).unwrap());
-            install(&arm, &python, exit);
+            install_at(&arm, &python, LifecycleKind::Warm, exit, 3);
             if let Some(outcome) = inspection {
                 service(&arm, &bin, LifecycleKind::Warm, outcome);
             }
@@ -228,13 +339,17 @@ mod warm {
             req.lifecycle = LifecycleKind::Warm;
             req.warmup_iterations = 1;
 
+            let backend = if host_failed {
+                Backend::LostProbe
+            } else {
+                Backend::NativeDriver
+            };
             let result = run_competitive_campaign_with_backend(&req, &backend);
-            let host_failed = matches!(backend, Backend::LostProbe);
             let out = req.ndjson_out.unwrap();
             let starts = fs::read_to_string(arm.join("starts")).unwrap_or_else(|error| {
                 panic!("no dispatch: {error}, {:?}", result.as_ref().err())
             });
-            if exit == "clean" && inspection.is_none() {
+            let Some((partial_rows, verified_warmups)) = partial else {
                 if host_failed {
                     assert!(matches!(result, Err(MicroError::Host(_))));
                     assert_eq!(starts, "warm\n");
@@ -247,7 +362,7 @@ mod warm {
                 }
                 assert!(!out.with_extension("partial.ndjson").exists());
                 return;
-            }
+            };
 
             let Err(MicroError::WorkerFailed { detail, .. }) = result else {
                 panic!("expected shutdown failure, got {:?}", result.as_ref().err())
@@ -256,8 +371,8 @@ mod warm {
             if host_failed {
                 assert!(detail.contains("lost probe"), "{detail}");
             }
-            if exit != "clean" {
-                assert!(detail.contains("quit"), "{detail}");
+            for cause in causes {
+                assert!(detail.contains(cause), "{detail}");
             }
             if let Some(outcome) = inspection {
                 assert_inspection(&bin, outcome, Some(&detail));
@@ -265,25 +380,31 @@ mod warm {
 
             // Do not charge the first, discarded iteration or a later cell.
             let rows = retained(&out);
-            assert_eq!(rows.len(), if host_failed { 1 } else { 2 });
+            assert_eq!(rows.len(), partial_rows);
+            let jobs = fs::read_to_string(arm.join("jobs")).unwrap();
+            assert_eq!(jobs.lines().count(), partial_rows + 1, "{jobs}");
             for row in rows {
                 assert_eq!(row.surviving_children, survivors);
                 assert_eq!(row.verified_results, 0);
                 assert!(!row.oracle_ok);
                 assert!(!row.same_work_ok);
                 let reason = row.failed_reason.unwrap();
-                if exit != "clean" {
-                    assert!(reason.contains("quit"), "{reason}");
-                }
-                if matches!(inspection, Some(Inspection::Failed)) {
-                    assert!(reason.contains("inspection-failed"), "{reason}");
+                for cause in causes {
+                    assert!(reason.contains(cause), "{reason}");
                 }
                 assert!(
                     row.delivery_timing
                         .is_none_or(|timing| timing.steady_rate_per_sec.is_none())
                 );
+                if matches!(exit, "closed" | "closed_error") {
+                    let timing = row.delivery_timing.unwrap();
+                    assert_eq!(timing.first_result_ms, Some(1.0));
+                    assert_eq!(timing.last_consumed_ms, Some(7.0));
+                    assert!(row.usage.processes_observed > 0);
+                }
                 assert!(row.usage.wall_seconds > 0.0);
                 let workload = row.provenance.unwrap().workload.unwrap();
+                assert_eq!(workload.verified_warmups, verified_warmups);
                 assert_eq!(workload.adapter_reported_success, Some(true));
                 assert_eq!(workload.traffic.unwrap().case_requests, 8);
             }

@@ -1,5 +1,8 @@
 //! Cold and warm adapter lifecycle checks with local child processes.
 
+#[cfg(target_os = "linux")]
+mod shutdown;
+
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;

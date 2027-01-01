@@ -318,6 +318,31 @@ pub enum AdapterError {
 }
 
 impl AdapterTrialExecution {
+    fn shutdown_failure(&self) -> Option<AdapterError> {
+        // Without a reply a cold crash or timeout is an ordinary failed job.
+        // Once the job has replied, even a negative result requires a clean exit.
+        let output = self.output.as_ref()?;
+        let mut detail = output
+            .teardown_error
+            .as_ref()
+            .map(|error| format!("driver reported a teardown failure: {error}"));
+        if self.lifecycle == LifecycleKind::Cold
+            && !matches!(self.termination, RunTermination::Exited { code: Some(0) })
+        {
+            append_failed_reason(
+                &mut detail,
+                &format!(
+                    "cold adapter failed after its reply: {:?}",
+                    self.termination
+                ),
+            );
+        }
+        detail.map(|detail| AdapterError::Shutdown {
+            surviving_children: 0,
+            detail,
+        })
+    }
+
     fn finish(
         mut self,
         container: bool,
@@ -329,15 +354,7 @@ impl AdapterTrialExecution {
             None if container => mark_unobserved_pod_usage(self.usage),
             None => self.usage,
         };
-        let reported = self
-            .output
-            .as_ref()
-            .and_then(|output| output.teardown_error.as_ref())
-            .map(|detail| AdapterError::Shutdown {
-                surviving_children: 0,
-                detail: format!("driver reported a teardown failure: {detail}"),
-            });
-        match shutdown_result(0, reported, cleanup) {
+        match shutdown_result(0, self.shutdown_failure(), cleanup) {
             Ok(_) => Ok((self, pod)),
             Err(source) => Err(AdapterError::Teardown {
                 execution: Box::new(self),
@@ -517,7 +534,8 @@ fn diagnostic_tail(mut pipe: impl std::io::Read) -> std::io::Result<String> {
 ///
 /// Returns [`AdapterError`] if staging files, resolving the executable, or invoking
 /// `HostBackend::run_workload` fails. [`AdapterError::Teardown`] retains a measured
-/// job when the driver reports a cleanup failure or scratch removal fails.
+/// job when the driver fails after replying, reports a cleanup failure or
+/// scratch removal fails.
 pub fn run_cold_trial(
     backend: &dyn HostBackend,
     competitor: &LoadedCompetitor,
@@ -547,7 +565,8 @@ pub fn run_cold_trial(
 ///
 /// Returns [`AdapterError`] if staging files, resolving the executable, or invoking
 /// `HostBackend::run_workload` fails. [`AdapterError::Teardown`] retains a measured
-/// job when the driver reports a cleanup failure or scratch removal fails.
+/// job when the driver fails after replying, reports a cleanup failure or
+/// scratch removal fails.
 pub fn run_cold_trial_with_pod_evidence(
     backend: &dyn HostBackend,
     competitor: &LoadedCompetitor,
@@ -902,7 +921,8 @@ impl WarmAdapterSession {
             drop(channel);
             if let Err(detail) = sent {
                 let (survivors, cleanup) = self.force_kill_recording(None);
-                return shutdown_result(survivors, Some(self.protocol_error(detail)), cleanup);
+                let error = self.protocol_error(format!("sending warm quit: {detail}"));
+                return shutdown_result(survivors, Some(error), cleanup);
             }
         }
 
@@ -2140,42 +2160,6 @@ mod tests {
         let parsed = serde_json::from_value::<AdapterTrialOutput>(output).unwrap();
         assert!(parsed.ok);
         assert!(!parsed.browser_launched);
-    }
-
-    #[test]
-    fn a_completed_reply_preserves_both_engine_and_profile_cleanup_failures() {
-        let payload = serde_json::json!({
-            "ok": false,
-            "browser_launched": true,
-            "pages_fetched": 2,
-            "error": "job failed",
-            "teardown_error": "child exited with 17"
-        });
-        let result = warm_delivery(
-            serde_json::from_value(payload).unwrap(),
-            ProcessTreeUsage {
-                wall_seconds: 0.125,
-                ..ProcessTreeUsage::default()
-            },
-        )
-        .finish(
-            false,
-            Err(AdapterError::Shutdown {
-                surviving_children: 0,
-                detail: "profile removal failed".to_owned(),
-            }),
-        )
-        .map(|(execution, _)| execution);
-        assert!(matches!(result, Err(AdapterError::Teardown { .. })));
-        let retained = MeasuredTrial::retain(result).unwrap();
-        let failures = retained.teardown_error.unwrap();
-        assert!(failures.contains("child exited with 17"), "{failures}");
-        assert!(failures.contains("profile removal failed"), "{failures}");
-        assert_eq!(retained.execution.usage.wall_seconds, 0.125);
-        let output = retained.execution.output.unwrap();
-        assert!(output.browser_launched && !output.ok);
-        assert_eq!(output.pages_fetched, 2);
-        assert_eq!(output.error.as_deref(), Some("job failed"));
     }
 
     #[test]

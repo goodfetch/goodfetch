@@ -28,6 +28,21 @@ if interrupt == "startup":
     raise SystemExit(25)
 
 if "--warm" not in sys.argv:
+    if interrupt in {"reported", "reported_exit"}:
+        scaffold = runpy.run_path(adapter)
+
+        def _decline(spec: dict[str, object]) -> dict[str, object]:
+            reply: dict[str, object] = scaffold["_run_trial"](spec)
+            reply.update(
+                ok=False,
+                browser_launched=True,
+                error="job failed",
+                teardown_error="child exited with 17",
+            )
+            return reply
+
+        status = scaffold["rt"].run_sync_adapter_cli(_decline)
+        raise SystemExit(23 if interrupt == "reported_exit" else status)
     runpy.run_path(adapter, run_name="__main__")
 else:
     _emit({"type": "ready", "protocol": 1})

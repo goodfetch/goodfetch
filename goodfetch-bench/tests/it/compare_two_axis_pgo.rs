@@ -1759,6 +1759,7 @@ enum ExtractionCompareMockBackend {
     TitleOnly,
     FullBody,
     AfterCleanup(u32),
+    CancelledAfterReply,
     #[cfg(target_os = "linux")]
     NativeDriver,
     #[cfg(target_os = "linux")]
@@ -1997,7 +1998,10 @@ impl goodfetch_bench::HostBackend for ExtractionCompareMockBackend {
 
         Ok(goodfetch_bench::types::WorkloadRun {
             launch_unix_micros: None,
-            termination: goodfetch_bench::types::RunTermination::Exited { code: Some(0) },
+            termination: match self {
+                Self::CancelledAfterReply => goodfetch_bench::types::RunTermination::Cancelled,
+                _ => goodfetch_bench::types::RunTermination::Exited { code: Some(0) },
+            },
             usage: ProcessTreeUsage {
                 wall_seconds: 0.01,
                 cpu: Metric::Measured(CpuUsage {

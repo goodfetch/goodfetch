@@ -2,7 +2,6 @@
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use super::{CompareRequest, Layer3TrialRecord, MicroError};
@@ -196,17 +195,8 @@ pub(super) fn write_ledger(path: &Path, records: &[Layer3TrialRecord]) -> Result
         context: "serializing Layer 3 NDJSON ledger".to_owned(),
         source,
     })?;
-    let error = |source| MicroError::Io {
+    goodfetch_engine::durable::replace(path, text.as_bytes()).map_err(|source| MicroError::Io {
         context: format!("writing `{}`", path.display()),
         source,
-    };
-    let folder = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let mut tmp = tempfile::NamedTempFile::new_in(folder).map_err(error)?;
-    tmp.write_all(text.as_bytes()).map_err(error)?;
-    tmp.as_file().sync_all().map_err(error)?;
-    tmp.persist(path).map_err(|err| error(err.error))?;
-    Ok(())
+    })
 }

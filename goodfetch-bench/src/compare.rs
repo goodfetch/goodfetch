@@ -4322,12 +4322,14 @@ mod tests {
         // alone cannot reveal that the requested comparison changed.
         req.scenarios.push("browser".into());
         let changed = run_competitive_campaign_with_backend(&req, &backend).unwrap_err();
-        assert!(
-            changed.to_string().contains("profile selection"),
-            "{changed}"
-        );
+        assert!(matches!(changed, MicroError::InvalidArgument(_)));
         req.scenarios.pop();
+        // A reader of the previous generation can remain open across replacement.
+        let prior = std::fs::File::open(&ledger).unwrap();
         let redo = run_competitive_campaign_with_backend(&req, &backend).unwrap();
+        let prior_records = parse_ndjson(&std::io::read_to_string(prior).unwrap()).unwrap();
+        assert_eq!(prior_records.len(), original.total_trial_records);
+        assert!(prior_records.iter().all(Layer3TrialRecord::is_active));
         assert_eq!(original.claims_manifest, redo.claims_manifest);
         let rows = parse_ndjson(&std::fs::read_to_string(ledger).unwrap()).unwrap();
         let mut attempts = BTreeSet::new();

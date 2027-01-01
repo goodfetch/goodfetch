@@ -27,7 +27,7 @@ use goodfetch_protocol::convert::{ConvertParams, ConvertResult, DOCUMENT_CONVERT
 use goodfetch_protocol::jsonrpc::META;
 use goodfetch_protocol::log::{CONNECTION_SET_LOG_LEVEL, LogLevel, LogLevelSet, SetLogLevelParams};
 use goodfetch_protocol::page::CHUNK;
-use goodfetch_protocol::settings::{ProjectSettings, TIMEOUT_CLOSE};
+use goodfetch_protocol::settings::{ProjectSettings, TIMEOUT_CLOSE_DEFAULT};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::runtime::Handle;
@@ -457,7 +457,7 @@ impl ClientConnection {
         // any executor (ADR 0081).
         let bounded = {
             let _entered = self.0.0.handle.enter();
-            tokio::time::timeout(close_timeout(), self.close_unbounded())
+            tokio::time::timeout(TIMEOUT_CLOSE_DEFAULT, self.close_unbounded())
         };
         let closed = match bounded.await {
             Ok(closed) => closed,
@@ -764,14 +764,6 @@ impl Drop for Inner {
             self.tasks.close();
         }
     }
-}
-
-/// How long a close waits: `timeout.close`'s default (ADR 0078).
-pub(crate) fn close_timeout() -> Duration {
-    let millis = (TIMEOUT_CLOSE.default)()
-        .as_u64()
-        .expect("invariant: `timeout.close` defaults to a duration in milliseconds");
-    Duration::from_millis(millis)
 }
 
 /// `params` as the call sends them.

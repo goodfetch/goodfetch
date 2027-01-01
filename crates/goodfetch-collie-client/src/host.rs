@@ -24,12 +24,13 @@ use goodfetch_protocol::run::{
     Checkpoint as WireCheckpoint, Lifecycle, RUN_ABORT, RunAbortParams, RunId, RunReport,
 };
 use goodfetch_protocol::run_trace::RunTrace as WireRunTrace;
+use goodfetch_protocol::settings::TIMEOUT_CLOSE_DEFAULT;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::call::{After, Call, Note, Query};
-use crate::connection::{BlockingRuntime, Closes, Core, SaveFile, close_timeout};
+use crate::connection::{BlockingRuntime, Closes, Core, SaveFile};
 use crate::error::Error;
 use crate::event_stream::{EventStream, Opens};
 use crate::logging;
@@ -362,7 +363,7 @@ impl<Id> Host<Id> {
                     value.closed.store(true, Ordering::Release);
                 }
             })
-            .timeout(close_timeout())
+            .timeout(TIMEOUT_CLOSE_DEFAULT)
             .map(drop)
     }
 
@@ -895,7 +896,7 @@ impl HeldRun {
                     let abort_outcome = run
                         .connection
                         .call::<RunReport>(RUN_ABORT.name, &params)
-                        .timeout(close_timeout())
+                        .timeout(TIMEOUT_CLOSE_DEFAULT)
                         .await;
                     match abort_outcome {
                         // The Connection's close ends the Run's work with it.

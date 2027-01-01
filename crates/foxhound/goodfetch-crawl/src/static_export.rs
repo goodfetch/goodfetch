@@ -866,13 +866,15 @@ mod tests {
     )]
     #[test]
     fn build_export_reports_separate_source_and_rewritten_hashes_and_unpacks_bundle() {
+        let html = b"<html><body><script>alert(1)</script><img src=\"/logo.png\"><img src=\"/gone.png\"></body></html>";
+        let png = b"\x89PNG\r\n\x1a\nBODY";
         let mut acc = SnapshotAccumulator::default();
         acc.ingest_exchange(
             "GET",
             "https://example.test/",
             200,
             vec![("content-type".to_owned(), "text/html".to_owned())],
-            b"<html><body><script>alert(1)</script><img src=\"/logo.png\"><img src=\"/gone.png\"></body></html>".to_vec(),
+            html.to_vec(),
             false,
         );
         acc.ingest_exchange(
@@ -880,7 +882,7 @@ mod tests {
             "https://example.test/logo.png",
             200,
             vec![("content-type".to_owned(), "image/png".to_owned())],
-            b"\x89PNG\r\n\x1a\nBODY".to_vec(),
+            png.to_vec(),
             false,
         );
         acc.ingest_exchange(
@@ -916,18 +918,16 @@ mod tests {
             .iter()
             .find(|f| f.local_path == "index.html")
             .unwrap();
-        // HTML had `<script>` stripped and `<img>` rewritten -> distinct hashes!
-        assert_ne!(page.source_sha256, page.rewritten_sha256);
+        assert_eq!(page.source_sha256, sha256_hex(html));
 
         let logo = built
             .files
             .iter()
             .find(|f| f.url == "https://example.test/logo.png")
             .unwrap();
-        // Binary PNG written verbatim -> matching hashes!
+        assert_eq!(logo.source_sha256, sha256_hex(png));
         assert_eq!(logo.source_sha256, logo.rewritten_sha256);
 
-        // Unpack the `GFSE` bundle into a real `PartialFolder` and verify files.
         let env = goodfetch_test_support::TestEnv::new();
         let out = env.folder().join("published");
         let mut cursor = Cursor::new(&built.bundle_bytes);
@@ -936,9 +936,52 @@ mod tests {
         let manifest_bytes = std::fs::read(out.join("manifest.json")).unwrap();
         assert_eq!(sha256_hex(&manifest_bytes), built.manifest_sha256);
         let index_html = std::fs::read_to_string(out.join("index.html")).unwrap();
+        assert_eq!(page.rewritten_sha256, sha256_hex(index_html.as_bytes()));
+        assert_eq!(std::fs::read(out.join(&logo.local_path)).unwrap(), png);
         assert!(!index_html.contains("<script"));
         assert!(index_html.contains("assets/example.test/logo.png"));
         assert!(index_html.contains("data-goodfetch-missing=\"https://example.test/gone.png\""));
+    }
+
+    #[test]
+    fn static_export_reserves_room_for_pages_and_skips_assets_that_do_not_fit() {
+        let mut captures = SnapshotAccumulator::default();
+        for (path, mime, body) in [
+            ("large.png", "image/png", "abc"),
+            ("first", "text/html", "<p>A</p>"),
+            ("second", "text/html", "B"),
+            ("small.png", "image/png", "xy"),
+        ] {
+            captures.ingest_exchange(
+                "GET",
+                &format!("https://example.test/{path}"),
+                200,
+                vec![("content-type".to_owned(), mime.to_owned())],
+                body.as_bytes().to_vec(),
+                false,
+            );
+        }
+        let built = build_export(
+            &serde_json::from_str("\"run-bounded\"").unwrap(),
+            captures.finish(1, 4, 1),
+            BuildOptions {
+                include_assets: true,
+                max_pages: Some(1),
+                max_bytes: Some(10),
+            },
+            &CountedWork::default(),
+            &|| false,
+        )
+        .unwrap_or_else(|_| panic!("bounded export should succeed"));
+
+        let urls: Vec<_> = built.files.iter().map(|file| file.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            [
+                "https://example.test/first",
+                "https://example.test/small.png"
+            ]
+        );
     }
 
     #[test]

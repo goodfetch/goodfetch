@@ -973,31 +973,93 @@ mod tests {
         );
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "synchronous test of committed WARC files across a rollover"
+    )]
     #[test]
     fn head_response_after_get_does_not_overwrite_captured_body() {
-        let mut acc = SnapshotAccumulator::default();
-        acc.ingest_exchange(
-            "GET",
-            "https://example.test/",
-            200,
-            vec![("content-type".to_owned(), "text/html".to_owned())],
-            b"<html><body><h1>Full Body</h1></body></html>".to_vec(),
-            false,
-        );
-        acc.ingest_exchange(
-            "HEAD",
-            "https://example.test/",
-            200,
-            vec![("content-type".to_owned(), "text/html".to_owned())],
-            Vec::new(),
-            false,
-        );
+        let env = goodfetch_test_support::TestEnv::new();
+        let commit = |sequence, writer: warc::Writer<Vec<u8>>| {
+            let filename = format!("captures-{sequence}.warc");
+            let bytes = writer.into_inner();
+            std::fs::write(env.folder().join(&filename), &bytes).unwrap();
+            CommittedWarcFile {
+                sequence,
+                filename,
+                committed_length: u64::try_from(bytes.len()).unwrap(),
+            }
+        };
+        let date = "2026-01-01T00:00:00Z".parse().unwrap();
+        let target_uri = "https://example.test/";
+        let response = warc::ResponseRecord {
+            record_id: "urn:original",
+            concurrent_to: None,
+            target_uri,
+            date,
+            status: 200,
+            headers: &[("content-type".to_owned(), "text/html".to_owned())],
+            body: b"<html><body><h1>Full Body</h1></body></html>",
+            truncated: None,
+        };
+        let mut first = warc::Writer::new(Vec::new(), false);
+        first.write_response(&response).unwrap();
+        first
+            .write_request(&warc::RequestRecord {
+                record_id: "urn:head",
+                concurrent_to: Some("urn:empty"),
+                target_uri,
+                date,
+                method: "HEAD",
+                headers: &[],
+                body: &[],
+            })
+            .unwrap();
 
-        let snapshot = acc.finish(1, 2, 1);
-        assert_eq!(snapshot.items.len(), 1);
+        let mut second = warc::Writer::new(Vec::new(), false);
+        second
+            .write_response(&warc::ResponseRecord {
+                record_id: "urn:empty",
+                concurrent_to: Some("urn:head"),
+                body: &[],
+                ..response
+            })
+            .unwrap();
+        let revisit = warc::RevisitRecord {
+            record_id: "urn:copy",
+            concurrent_to: None,
+            target_uri: "https://example.test/copy",
+            date,
+            refers_to: response.record_id,
+            refers_to_target_uri: Some(target_uri),
+            refers_to_date: Some(date),
+            payload_digest: &warc::sha256_digest(response.body),
+            status: 304,
+            headers: &[],
+        };
+        second.write_revisit(&revisit).unwrap();
+
+        let snapshot = load_snapshot(
+            SnapshotPlan {
+                run_epoch: 1,
+                warc_folder: env.folder().to_path_buf(),
+                warc_files: vec![commit(1, first), commit(2, second)],
+                recorded: Vec::new(),
+            },
+            &|| false,
+        )
+        .unwrap();
+        let captures: Vec<_> = snapshot
+            .items
+            .iter()
+            .map(|item| (item.url.as_str(), item.raw_body.as_slice()))
+            .collect();
         assert_eq!(
-            snapshot.items[0].raw_body,
-            b"<html><body><h1>Full Body</h1></body></html>"
+            captures,
+            [
+                (target_uri, response.body),
+                (revisit.target_uri, response.body)
+            ]
         );
     }
 }

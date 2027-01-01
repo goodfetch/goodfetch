@@ -347,6 +347,12 @@ pub struct RowStoreSink<D> {
     schema_counters: SchemaCounters,
 }
 
+#[derive(Clone, Copy)]
+enum ProbePass {
+    Initial,
+    Recheck,
+}
+
 impl<D: fmt::Debug> fmt::Debug for RowStoreSink<D> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RowStoreSink")
@@ -359,8 +365,6 @@ impl<D: fmt::Debug> fmt::Debug for RowStoreSink<D> {
 }
 
 impl<D> RowStoreSink<D> {
-    /// Wraps `dialect` in a [`RowStoreSink`] targeting `target` under `mode`
-    /// and `schema_settings`.
     pub(crate) fn from_dialect(
         dialect: D,
         target: String,
@@ -380,17 +384,14 @@ impl<D> RowStoreSink<D> {
         }
     }
 
-    /// Borrows the underlying SQL dialect.
     pub(crate) const fn dialect(&self) -> &D {
         &self.dialect
     }
 
-    /// Mutably borrows the underlying SQL dialect alongside the target table name.
     pub(crate) fn target_and_dialect_mut(&mut self) -> (&str, &mut D) {
         (&self.target, &mut self.dialect)
     }
 
-    /// Target table name.
     pub(crate) fn target(&self) -> &str {
         &self.target
     }
@@ -407,7 +408,6 @@ impl<D> RowStoreSink<D> {
         self.schema_counters
     }
 
-    /// Updates `schema_settings` (`schema.contract` and `schema.flatten`).
     pub(crate) fn set_schema_settings(&mut self, schema_settings: SinkSchema) {
         self.schema_settings = schema_settings;
     }
@@ -454,7 +454,8 @@ impl<D: RowStoreDialect> RowStoreSink<D> {
             ReplaceOutcome::Superseded { run_epoch } => Ok(Written::Superseded { run_epoch }),
         }
     }
-    fn probe_inner(&mut self, run: &RunCopy) -> Result<Probe, D::Error> {
+
+    fn probe_inner(&mut self, run: &RunCopy, pass: ProbePass) -> Result<Probe, D::Error> {
         let config = RowStoreConfig {
             target: &self.target,
             mode: self.mode,
@@ -466,28 +467,12 @@ impl<D: RowStoreDialect> RowStoreSink<D> {
         }
         self.dialect.ensure_ready(&config)?;
         let probe = self.dialect.probe_and_fence(&config, run)?;
-        if probe.superseded_by.is_none() {
+        // Rechecks renew the fence without discarding the active schema.
+        if matches!(pass, ProbePass::Initial) && probe.superseded_by.is_none() {
             self.schema = Some(self.dialect.load_schema(&config)?);
             self.declared_applied.clear();
         }
         Ok(probe)
-    }
-
-    fn reprobe_inner(&mut self, run: &RunCopy) -> Result<ProbeOutcome, D::Error> {
-        let config = RowStoreConfig {
-            target: &self.target,
-            mode: self.mode,
-        };
-        if run.run_id.is_empty() {
-            return self
-                .dialect
-                .probe_and_fence(&config, run)
-                .map(|probe| probe.outcome());
-        }
-        self.dialect.ensure_ready(&config)?;
-        self.dialect
-            .probe_and_fence(&config, run)
-            .map(|probe| probe.outcome())
     }
 
     fn write_inner(&mut self, batch: &Batch) -> Result<Written, D::Error> {
@@ -547,12 +532,13 @@ impl<D: RowStoreDialect> Primitives for RowStoreSink<D> {
     }
 
     fn probe(&mut self, run: &RunCopy) -> Result<Probe, Failure> {
-        self.probe_inner(run)
+        self.probe_inner(run, ProbePass::Initial)
             .map_err(|error| self.dialect.map_failure(error))
     }
 
     fn reprobe(&mut self, run: &RunCopy) -> Result<ProbeOutcome, Failure> {
-        self.reprobe_inner(run)
+        self.probe_inner(run, ProbePass::Recheck)
+            .map(|probe| probe.outcome())
             .map_err(|error| self.dialect.map_failure(error))
     }
 

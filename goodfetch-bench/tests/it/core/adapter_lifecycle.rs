@@ -10,20 +10,55 @@ use goodfetch_bench::adapter::{
 };
 use goodfetch_bench::competitor::{
     CompileAxis, GuaranteeAxis, LifecycleKind, LoadedCompetitor, ProfileMapping,
-    load_competitor_dir,
+    load_competitor_dir, resolve_executable_on_path,
 };
 use goodfetch_bench::container_pod::ContainerPodEvidence;
 use goodfetch_bench::session::native_backend;
 use goodfetch_bench::{HostBackend, PageCacheMode, RunTermination};
+use goodfetch_test_support::{TestEnv, current_test};
 use serde_json::Value;
 use tempfile::TempDir;
+
+use crate::common::driver::controller;
+
+const PYTHON: &str = "GOODFETCH_BENCH_TEST_PYTHON";
+
+// The native adapter inherits its controller's environment. Run this exact
+// case in a cleared process so it exercises the real launch and cleanup paths.
+fn python_controller(check: impl FnOnce()) {
+    let case = current_test();
+    let receipt = Path::new("adapter-case.receipt");
+    // An ambient interpreter variable alone must never select the child path.
+    if std::env::var_os(PYTHON).is_some() && receipt.try_exists().unwrap() {
+        check();
+        std::fs::write(receipt, case).unwrap();
+    } else {
+        let env = TestEnv::new();
+        let receipt = env.folder().join(receipt);
+        std::fs::File::create_new(&receipt).unwrap();
+        let interpreter = if cfg!(windows) { "python" } else { "python3" };
+        let python = resolve_executable_on_path(interpreter).expect("Python for the adapter");
+        let output = controller(&env, &std::env::current_exe().unwrap())
+            .args(["--exact", &case, "--nocapture"])
+            .env(PYTHON, std::path::absolute(python).unwrap())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "controller for {case} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // libtest also exits successfully when an exact filter matched no case.
+        assert_eq!(std::fs::read_to_string(receipt).unwrap(), case);
+    }
+}
 
 fn scripted_competitor(dir: &Path, script_body: &str) -> (LoadedCompetitor, ProfileMapping) {
     let comp_dir = dir.join("adapter-fixture");
     std::fs::create_dir_all(&comp_dir).expect("create fixture dir");
     let script_path = comp_dir.join("adapter.py");
     std::fs::write(&script_path, script_body).expect("write python fixture");
-    let python = if cfg!(windows) { "python" } else { "python3" };
+    let python = serde_json::to_string(&std::env::var(PYTHON).unwrap()).unwrap();
     let script_json = serde_json::to_string(&script_path).expect("json path");
     let manifest = format!(
         r#"name = "adapter-fixture"
@@ -40,7 +75,7 @@ lifecycles = ["cold", "warm"]
 default = []
 
 [run_cmd]
-default = ["{python}", {script_json}]
+default = [{python}, {script_json}]
 
 [profiles.base_matched]
 allocator = "system"
@@ -78,23 +113,25 @@ guarantees = ["no-browser-on-http"]
 
 #[test]
 fn build_failure_keeps_a_bounded_tail_from_both_pipes() {
-    let tmp = TempDir::new().unwrap();
-    let (mut competitor, profile) = scripted_competitor(
-        tmp.path(),
-        r#"import sys
+    python_controller(|| {
+        let tmp = TempDir::new().unwrap();
+        let (mut competitor, profile) = scripted_competitor(
+            tmp.path(),
+            r#"import sys
 sys.stdout.write("x" * 200000 + "last-stdout")
 sys.stderr.write("y" * 200000 + "last-stderr")
 sys.exit(1)
 "#,
-    );
-    competitor.manifest.build_cmd = competitor.manifest.run_cmd.clone();
-    let failure = build_competitor(&competitor, &profile, Duration::from_secs(30));
-    let Err(AdapterError::BuildFailed { detail, .. }) = failure else {
-        panic!("unexpected build result: {failure:?}");
-    };
-    assert!(detail.ends_with("last-stdout"));
-    assert!(detail.contains("last-stderr"));
-    assert!(detail.len() < 33 * 1024, "retained {} bytes", detail.len());
+        );
+        competitor.manifest.build_cmd = competitor.manifest.run_cmd.clone();
+        let failure = build_competitor(&competitor, &profile, Duration::from_secs(30));
+        let Err(AdapterError::BuildFailed { detail, .. }) = failure else {
+            panic!("unexpected build result: {failure:?}");
+        };
+        assert!(detail.ends_with("last-stdout"));
+        assert!(detail.contains("last-stderr"));
+        assert!(detail.len() < 33 * 1024, "retained {} bytes", detail.len());
+    });
 }
 
 fn trial_spec(timeout_ms: u64) -> AdapterTrialSpec {
@@ -117,10 +154,11 @@ fn trial_spec(timeout_ms: u64) -> AdapterTrialSpec {
 
 #[test]
 fn cold_adapter_reports_host_launch_before_the_child_starts() {
-    let tmp = TempDir::new().expect("tempdir");
-    let (comp, profile) = scripted_competitor(
-        tmp.path(),
-        r"import json
+    python_controller(|| {
+        let tmp = TempDir::new().expect("tempdir");
+        let (comp, profile) = scripted_competitor(
+            tmp.path(),
+            r"import json
 import sys
 import time
 started = time.time_ns() // 1000
@@ -131,58 +169,61 @@ with open(observation, 'w', encoding='utf-8') as f:
 with open(sys.argv[sys.argv.index('--out') + 1], 'w', encoding='utf-8') as out:
     json.dump({'ok': True, 'browser_launched': False, 'launch_unix_micros': 1}, out)
 ",
-    );
-    let observation = tmp.path().join("child-start.txt");
-    let mut spec = trial_spec(10_000);
-    spec.extra
-        .insert("observation".to_owned(), serde_json::json!(observation));
-    let backend = native_backend();
-    let before = goodfetch_engine::clock::Clock::system()
-        .wall()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_micros();
+        );
+        let observation = tmp.path().join("child-start.txt");
+        let mut spec = trial_spec(10_000);
+        spec.extra
+            .insert("observation".to_owned(), serde_json::json!(observation));
+        let backend = native_backend();
+        let before = goodfetch_engine::clock::Clock::system()
+            .wall()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros();
 
-    let exec = run_cold_trial(
-        backend.as_ref(),
-        &comp,
-        &profile,
-        &spec,
-        PageCacheMode::Unchanged,
-        &[],
-    )
-    .expect("cold execution");
+        let exec = run_cold_trial(
+            backend.as_ref(),
+            &comp,
+            &profile,
+            &spec,
+            PageCacheMode::Unchanged,
+            &[],
+        )
+        .expect("cold execution");
 
-    assert!(exec.output.as_ref().is_some_and(|output| output.ok));
-    let child_start: u128 = std::fs::read_to_string(observation)
-        .unwrap()
-        .parse()
-        .unwrap();
-    let result = serde_json::to_value(exec).unwrap();
-    let launch = result["launch_unix_micros"]
-        .as_u64()
-        .expect("host launch stamp");
-    assert!((before..=child_start).contains(&u128::from(launch)));
+        assert!(exec.output.as_ref().is_some_and(|output| output.ok));
+        let child_start: u128 = std::fs::read_to_string(observation)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let result = serde_json::to_value(exec).unwrap();
+        let launch = result["launch_unix_micros"]
+            .as_u64()
+            .expect("host launch stamp");
+        assert!((before..=child_start).contains(&u128::from(launch)));
+    });
 }
 
 #[test]
 fn cold_adapter_obeys_the_same_subsecond_timeout_as_warm() {
-    let tmp = TempDir::new().expect("tempdir");
-    let (comp, profile) = scripted_competitor(tmp.path(), "import time\ntime.sleep(0.3)\n");
-    let backend = native_backend();
-    let exec = run_cold_trial(
-        backend.as_ref(),
-        &comp,
-        &profile,
-        &trial_spec(50),
-        PageCacheMode::Unchanged,
-        &[],
-    )
-    .expect("cold execution");
-    assert_eq!(exec.termination, RunTermination::TimedOut);
-    assert!(exec.output.is_none());
-    assert!(exec.launch_unix_micros.is_some());
-    assert_eq!(exec.surviving_children, 0);
+    python_controller(|| {
+        let tmp = TempDir::new().expect("tempdir");
+        let (comp, profile) = scripted_competitor(tmp.path(), "import time\ntime.sleep(0.3)\n");
+        let backend = native_backend();
+        let exec = run_cold_trial(
+            backend.as_ref(),
+            &comp,
+            &profile,
+            &trial_spec(50),
+            PageCacheMode::Unchanged,
+            &[],
+        )
+        .expect("cold execution");
+        assert_eq!(exec.termination, RunTermination::TimedOut);
+        assert!(exec.output.is_none());
+        assert!(exec.launch_unix_micros.is_some());
+        assert_eq!(exec.surviving_children, 0);
+    });
 }
 
 fn start_warm(
@@ -217,40 +258,46 @@ fn warm_trial(
 
 #[test]
 fn warm_session_startup_failure_includes_stderr_tail() {
-    let tmp = TempDir::new().expect("tempdir");
-    let failure = start_warm(
-        native_backend().as_ref(),
-        tmp.path(),
-        "import sys\nsys.stderr.write('x' * 20000 + '\\nboom-startup-diagnostic\\n')\nsys.stderr.flush()\nsys.exit(1)\n",
-    );
-    let Err(AdapterError::Protocol { detail, .. }) = failure else {
-        panic!("expected a startup protocol error");
-    };
-    assert!(detail.contains("boom-startup-diagnostic"), "{detail}");
-    assert!(detail.len() <= 20_000, "retained {} bytes", detail.len());
+    python_controller(|| {
+        let tmp = TempDir::new().expect("tempdir");
+        let failure = start_warm(
+            native_backend().as_ref(),
+            tmp.path(),
+            "import sys\nsys.stderr.write('x' * 20000 + '\\nboom-startup-diagnostic\\n')\nsys.stderr.flush()\nsys.exit(1)\n",
+        );
+        let Err(AdapterError::Protocol { detail, .. }) = failure else {
+            panic!("expected a startup protocol error");
+        };
+        assert!(detail.contains("boom-startup-diagnostic"), "{detail}");
+        assert!(detail.len() <= 20_000, "retained {} bytes", detail.len());
+    });
 }
 
 #[test]
 fn warm_rejects_malformed_ready_and_keeps_stderr() {
-    let tmp = TempDir::new().expect("tempdir");
-    let failure = start_warm(
-        native_backend().as_ref(),
-        tmp.path(),
-        "import sys\nprint('bad-handshake', file=sys.stderr, flush=True)\nprint('invalid', flush=True)\n",
-    );
-    let Err(AdapterError::Protocol { detail, .. }) = failure else {
-        panic!("expected a handshake protocol error");
-    };
-    assert!(detail.contains("bad-handshake"), "{detail}");
+    python_controller(|| {
+        let tmp = TempDir::new().expect("tempdir");
+        let failure = start_warm(
+            native_backend().as_ref(),
+            tmp.path(),
+            "import sys\nprint('bad-handshake', file=sys.stderr, flush=True)\nprint('invalid', flush=True)\n",
+        );
+        let Err(AdapterError::Protocol { detail, .. }) = failure else {
+            panic!("expected a handshake protocol error");
+        };
+        assert!(detail.contains("bad-handshake"), "{detail}");
+    });
 }
 
 #[rstest::rstest]
 #[case::cold(LifecycleKind::Cold)]
 #[case::warm(LifecycleKind::Warm)]
 fn an_interrupted_driver_leaves_no_temporary_profile(#[case] lifecycle: LifecycleKind) {
-    let tmp = TempDir::new().unwrap();
-    let backend = native_backend();
-    let script = r"import json
+    python_controller(|| {
+        let tmp = TempDir::new().unwrap();
+        let backend = native_backend();
+        let script = r"import json
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -264,50 +311,56 @@ else:
 profile = Path(tempfile.mkdtemp(prefix='browser-profile-'))
 (profile / 'Preferences').write_bytes(b'{}')
 root = profile.parent
+assert not {'PYTHONHOME', 'NODE_OPTIONS', 'GOODFETCH_BENCH_PARENT_MARKER'} & os.environ.keys()
+assert root == Path(os.environ['TMPDIR']) == Path(os.environ['TMP']) == Path(os.environ['TEMP'])
 Path(__file__).with_suffix('.root').write_text(str(root), encoding='utf-8')
 sys.exit(1)
 ";
-    let spec = trial_spec(10_000);
+        let spec = trial_spec(10_000);
 
-    let execution = match lifecycle {
-        LifecycleKind::Cold => {
-            let (comp, profile) = scripted_competitor(tmp.path(), script);
-            run_cold_trial(
-                backend.as_ref(),
-                &comp,
-                &profile,
-                &spec,
-                PageCacheMode::Unchanged,
-                &[],
-            )
-            .expect("cold trial")
-        }
-        LifecycleKind::Warm => {
-            let mut session = start_warm(backend.as_ref(), tmp.path(), script).expect("ready");
-            let result = session
-                .run_trial(backend.as_ref(), "interrupted", &spec)
-                .unwrap();
-            assert_eq!(session.close().unwrap(), 0);
-            result
-        }
-    };
+        let execution = match lifecycle {
+            LifecycleKind::Cold => {
+                let (comp, profile) = scripted_competitor(tmp.path(), script);
+                run_cold_trial(
+                    backend.as_ref(),
+                    &comp,
+                    &profile,
+                    &spec,
+                    PageCacheMode::Unchanged,
+                    &[],
+                )
+                .expect("cold trial")
+            }
+            LifecycleKind::Warm => {
+                let mut session = start_warm(backend.as_ref(), tmp.path(), script).expect("ready");
+                let result = session
+                    .run_trial(backend.as_ref(), "interrupted", &spec)
+                    .unwrap();
+                assert_eq!(session.close().unwrap(), 0);
+                result
+            }
+        };
 
-    assert!(execution.output.is_none());
-    assert_eq!(execution.surviving_children, 0);
-    let receipt = std::fs::read_to_string(tmp.path().join("adapter-fixture/adapter.root")).unwrap();
-    let root = Path::new(&receipt);
-    assert!(root.is_absolute());
-    assert!(
-        !root.try_exists().unwrap(),
-        "driver scratch directory survived teardown"
-    );
+        assert!(execution.output.is_none());
+        assert_eq!(execution.surviving_children, 0);
+        let receipt =
+            std::fs::read_to_string(tmp.path().join("adapter-fixture/adapter.root")).unwrap();
+        let root = Path::new(&receipt);
+        assert!(root.is_absolute());
+        assert_eq!(root.parent(), tmp.path().parent());
+        assert!(
+            !root.try_exists().unwrap(),
+            "driver scratch directory survived teardown"
+        );
+    });
 }
 
 #[test]
 fn warm_session_mid_trial_crash_includes_stderr_tail() {
-    let (exec, _) = warm_trial(
-        &trial_spec(10_000),
-        r"import json
+    python_controller(|| {
+        let (exec, _) = warm_trial(
+            &trial_spec(10_000),
+            r"import json
 import sys
 print(json.dumps({'type': 'ready', 'protocol': 1}), flush=True)
 request = json.loads(sys.stdin.readline())
@@ -315,24 +368,26 @@ assert request['type'] == 'run' and request['id'] == 'attempt-1'
 print('boom-mid-trial-diagnostic', file=sys.stderr, flush=True)
 sys.exit(1)
 ",
-    );
-    assert_eq!(exec.termination, RunTermination::Exited { code: None });
-    assert!(exec.output.is_none());
-    assert_eq!(exec.surviving_children, 0);
-    assert!(
-        exec.diagnostic
-            .is_some_and(|tail| tail.contains("boom-mid-trial-diagnostic"))
-    );
+        );
+        assert_eq!(exec.termination, RunTermination::Exited { code: None });
+        assert!(exec.output.is_none());
+        assert_eq!(exec.surviving_children, 0);
+        assert!(
+            exec.diagnostic
+                .is_some_and(|tail| tail.contains("boom-mid-trial-diagnostic"))
+        );
+    });
 }
 
 #[test]
 fn a_negative_delivery_leaves_the_warm_session_ready_for_another_job() {
-    let tmp = TempDir::new().expect("tempdir");
-    let backend = native_backend();
-    let mut session = start_warm(
-        backend.as_ref(),
-        tmp.path(),
-        r"import json
+    python_controller(|| {
+        let tmp = TempDir::new().expect("tempdir");
+        let backend = native_backend();
+        let mut session = start_warm(
+            backend.as_ref(),
+            tmp.path(),
+            r"import json
 import sys
 from pathlib import Path
 
@@ -345,55 +400,59 @@ for attempt, ok in [('first', False), ('second', True)]:
 closing = json.loads(sys.stdin.readline())
 Path(__file__).with_suffix('.closed').write_text(closing['type'], encoding='utf-8')
 ",
-    )
-    .expect("ready");
-    let spec = trial_spec(10_000);
+        )
+        .expect("ready");
+        let spec = trial_spec(10_000);
 
-    let first = session.run_trial(backend.as_ref(), "first", &spec).unwrap();
-    let second = session
-        .run_trial(backend.as_ref(), "second", &spec)
-        .unwrap();
-    let survivors = session.close().expect("close");
+        let first = session.run_trial(backend.as_ref(), "first", &spec).unwrap();
+        let second = session
+            .run_trial(backend.as_ref(), "second", &spec)
+            .unwrap();
+        let survivors = session.close().expect("close");
 
-    assert_eq!(first.termination, RunTermination::Exited { code: Some(0) });
-    assert!(!first.output.unwrap().ok);
-    assert!(second.output.unwrap().ok);
-    assert_eq!(survivors, 0);
-    let closed = tmp.path().join("adapter-fixture/adapter.closed");
-    assert_eq!(std::fs::read_to_string(closed).unwrap(), "quit");
+        assert_eq!(first.termination, RunTermination::Exited { code: Some(0) });
+        assert!(!first.output.unwrap().ok);
+        assert!(second.output.unwrap().ok);
+        assert_eq!(survivors, 0);
+        let closed = tmp.path().join("adapter-fixture/adapter.closed");
+        assert_eq!(std::fs::read_to_string(closed).unwrap(), "quit");
+    });
 }
 
 #[test]
 fn a_failed_warm_quit_reports_the_child_diagnostic() {
-    let tmp = TempDir::new().expect("tempdir");
-    let backend = native_backend();
-    let session = start_warm(
-        backend.as_ref(),
-        tmp.path(),
-        r"import json
+    python_controller(|| {
+        let tmp = TempDir::new().expect("tempdir");
+        let backend = native_backend();
+        let session = start_warm(
+            backend.as_ref(),
+            tmp.path(),
+            r"import json
 import sys
 print(json.dumps({'type': 'ready', 'protocol': 1}), flush=True)
 assert json.loads(sys.stdin.readline()) == {'type': 'quit'}
 print('quit-marker', file=sys.stderr, flush=True)
 sys.exit(1)
 ",
-    )
-    .expect("ready");
-    let failure = session.close();
-    assert!(matches!(
-        failure,
-        Err(AdapterError::Protocol { detail, .. }) if detail.contains("quit-marker")
-    ));
+        )
+        .expect("ready");
+        let failure = session.close();
+        assert!(matches!(
+            failure,
+            Err(AdapterError::Protocol { detail, .. }) if detail.contains("quit-marker")
+        ));
+    });
 }
 
 #[test]
 fn a_warm_protocol_error_keeps_stderr_and_closes_the_session() {
-    let tmp = TempDir::new().expect("tempdir");
-    let backend = native_backend();
-    let mut session = start_warm(
-        backend.as_ref(),
-        tmp.path(),
-        r"import json
+    python_controller(|| {
+        let tmp = TempDir::new().expect("tempdir");
+        let backend = native_backend();
+        let mut session = start_warm(
+            backend.as_ref(),
+            tmp.path(),
+            r"import json
 import sys
 print(json.dumps({'type': 'ready', 'protocol': 1}), flush=True)
 request = json.loads(sys.stdin.readline())
@@ -402,29 +461,31 @@ print('protocol-marker', file=sys.stderr, flush=True)
 print(json.dumps({'type': 'error', 'id': request['id'], 'message': 'failed'}), flush=True)
 sys.stdin.readline()
 ",
-    )
-    .expect("ready");
-    let spec = trial_spec(10_000);
-    let first = session.run_trial(backend.as_ref(), "first", &spec).unwrap();
-    let second = session.run_trial(backend.as_ref(), "second", &spec);
+        )
+        .expect("ready");
+        let spec = trial_spec(10_000);
+        let first = session.run_trial(backend.as_ref(), "first", &spec).unwrap();
+        let second = session.run_trial(backend.as_ref(), "second", &spec);
 
-    assert_eq!(first.termination, RunTermination::Exited { code: Some(1) });
-    assert!(first.output.is_none());
-    assert_eq!(first.surviving_children, 0);
-    assert!(
-        first
-            .diagnostic
-            .is_some_and(|tail| tail.contains("protocol-marker"))
-    );
-    assert!(matches!(second, Err(AdapterError::Protocol { .. })));
-    assert_eq!(session.close().expect("close"), 0);
+        assert_eq!(first.termination, RunTermination::Exited { code: Some(1) });
+        assert!(first.output.is_none());
+        assert_eq!(first.surviving_children, 0);
+        assert!(
+            first
+                .diagnostic
+                .is_some_and(|tail| tail.contains("protocol-marker"))
+        );
+        assert!(matches!(second, Err(AdapterError::Protocol { .. })));
+        assert_eq!(session.close().expect("close"), 0);
+    });
 }
 
 #[test]
 fn warm_rejects_an_unterminated_reply_and_keeps_stderr() {
-    let (exec, _) = warm_trial(
-        &trial_spec(10_000),
-        r"import json
+    python_controller(|| {
+        let (exec, _) = warm_trial(
+            &trial_spec(10_000),
+            r"import json
 import sys
 print(json.dumps({'type': 'ready', 'protocol': 1}), flush=True)
 request = json.loads(sys.stdin.readline())
@@ -433,14 +494,15 @@ print('truncated-reply', file=sys.stderr, flush=True)
 result = {'ok': True, 'browser_launched': False}
 sys.stdout.write(json.dumps({'type': 'done', 'id': request['id'], 'result': result}))
 ",
-    );
-    assert_eq!(exec.termination, RunTermination::Exited { code: None });
-    assert!(exec.output.is_none());
-    assert_eq!(exec.surviving_children, 0);
-    assert!(
-        exec.diagnostic
-            .is_some_and(|tail| tail.contains("truncated-reply"))
-    );
+        );
+        assert_eq!(exec.termination, RunTermination::Exited { code: None });
+        assert!(exec.output.is_none());
+        assert_eq!(exec.surviving_children, 0);
+        assert!(
+            exec.diagnostic
+                .is_some_and(|tail| tail.contains("truncated-reply"))
+        );
+    });
 }
 
 fn warm_with_backpressure(timeout_ms: u64) -> AdapterTrialExecution {
@@ -472,24 +534,28 @@ assert json.loads(sys.stdin.buffer.readline()) == {'type': 'quit'}
 
 #[test]
 fn warm_dispatch_delivers_the_full_command_under_backpressure() {
-    let exec = warm_with_backpressure(10_000);
-    assert_eq!(exec.termination, RunTermination::Exited { code: Some(0) });
-    assert!(exec.launch_unix_micros.is_none());
-    assert!(exec.output.is_some_and(|output| output.ok));
-    assert_eq!(exec.surviving_children, 0);
+    python_controller(|| {
+        let exec = warm_with_backpressure(10_000);
+        assert_eq!(exec.termination, RunTermination::Exited { code: Some(0) });
+        assert!(exec.launch_unix_micros.is_none());
+        assert!(exec.output.is_some_and(|output| output.ok));
+        assert_eq!(exec.surviving_children, 0);
+    });
 }
 
 #[test]
 fn warm_timeout_covers_the_blocked_command_write() {
-    let exec = warm_with_backpressure(50);
-    assert!(exec.launch_unix_micros.is_none());
-    assert_eq!(exec.termination, RunTermination::TimedOut);
-    assert!(exec.output.is_none());
-    assert_eq!(exec.surviving_children, 0);
-    assert!(
-        exec.diagnostic
-            .is_some_and(|tail| tail.contains("backpressure-marker"))
-    );
+    python_controller(|| {
+        let exec = warm_with_backpressure(50);
+        assert!(exec.launch_unix_micros.is_none());
+        assert_eq!(exec.termination, RunTermination::TimedOut);
+        assert!(exec.output.is_none());
+        assert_eq!(exec.surviving_children, 0);
+        assert!(
+            exec.diagnostic
+                .is_some_and(|tail| tail.contains("backpressure-marker"))
+        );
+    });
 }
 
 fn warm_pod_reply(container_pod: &str) -> (AdapterTrialExecution, Option<ContainerPodEvidence>) {
@@ -511,26 +577,30 @@ sys.stdin.readline()
 
 #[test]
 fn decode_warm_done_line_rejects_malformed_container_pod_json() {
-    let (exec, pod_evidence) = warm_pod_reply(r#"{"pod_name":42}"#);
-    assert_eq!(exec.termination, RunTermination::Exited { code: Some(1) });
-    assert!(exec.output.is_none());
-    assert!(pod_evidence.is_none());
-    assert_eq!(exec.surviving_children, 0);
-    assert!(
-        exec.diagnostic
-            .is_some_and(|tail| tail.contains("pod-marker"))
-    );
+    python_controller(|| {
+        let (exec, pod_evidence) = warm_pod_reply(r#"{"pod_name":42}"#);
+        assert_eq!(exec.termination, RunTermination::Exited { code: Some(1) });
+        assert!(exec.output.is_none());
+        assert!(pod_evidence.is_none());
+        assert_eq!(exec.surviving_children, 0);
+        assert!(
+            exec.diagnostic
+                .is_some_and(|tail| tail.contains("pod-marker"))
+        );
+    });
 }
 
 #[test]
 fn decode_warm_done_line_parses_typed_container_pod_evidence() {
-    let (exec, pod_evidence) = warm_pod_reply(
-        r#"{"deployment_shape":"standalone-zero-db-local","pod_name":"gf-bench-pod-1","executable":"lightpanda","image_digest":"sha256:abc123","accounted_containers":["primary"],"total_peak_sum_pss_bytes":1024,"total_ram_gb_seconds":0.25,"total_cpu_user_seconds":0.1,"total_cpu_system_seconds":0.05,"total_cpu_total_seconds":0.15,"total_processes_observed":2,"surviving_containers":0}"#,
-    );
-    assert_eq!(exec.termination, RunTermination::Exited { code: Some(0) });
-    let output = exec.output.expect("valid warm output must parse");
-    assert_eq!(output.container_pod, pod_evidence);
-    let pod = pod_evidence.expect("typed container_pod must be populated");
-    assert_eq!(pod.pod_name, "gf-bench-pod-1");
-    assert_eq!(pod.total_peak_sum_pss_bytes, 1024);
+    python_controller(|| {
+        let (exec, pod_evidence) = warm_pod_reply(
+            r#"{"deployment_shape":"standalone-zero-db-local","pod_name":"gf-bench-pod-1","executable":"lightpanda","image_digest":"sha256:abc123","accounted_containers":["primary"],"total_peak_sum_pss_bytes":1024,"total_ram_gb_seconds":0.25,"total_cpu_user_seconds":0.1,"total_cpu_system_seconds":0.05,"total_cpu_total_seconds":0.15,"total_processes_observed":2,"surviving_containers":0}"#,
+        );
+        assert_eq!(exec.termination, RunTermination::Exited { code: Some(0) });
+        let output = exec.output.expect("valid warm output must parse");
+        assert_eq!(output.container_pod, pod_evidence);
+        let pod = pod_evidence.expect("typed container_pod must be populated");
+        assert_eq!(pod.pod_name, "gf-bench-pod-1");
+        assert_eq!(pod.total_peak_sum_pss_bytes, 1024);
+    });
 }

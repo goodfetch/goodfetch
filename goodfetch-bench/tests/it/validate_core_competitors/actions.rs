@@ -115,9 +115,12 @@ guarantees = ["executes-java-script"]
             let dispatch: Dispatch = serde_json::from_str(line).unwrap();
             assert!(dispatch.inherited.is_empty(), "{:?}", dispatch.inherited);
             assert_eq!(dispatch.home, env.home());
-            let [root, tmp, temp] = dispatch.scratch;
-            assert_eq!(root, tmp);
-            assert_eq!(root, temp);
+            let [root, aliases @ ..] = &dispatch.scratch;
+            assert!(
+                aliases.iter().all(|path| path == root),
+                "{:?}",
+                dispatch.scratch
+            );
             assert_eq!(root.parent().unwrap(), dir.join("tmp"));
             assert!(!root.try_exists().unwrap());
             dispatch.extra

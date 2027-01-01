@@ -9,11 +9,12 @@ mod table;
 mod tests;
 
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_engine::CallError;
 use goodfetch_engine::events::Events;
+use goodfetch_engine::runs::{AttendedSessionGuard, RunAttended};
 use goodfetch_engine::tasks::TaskStarter;
 use goodfetch_protocol::page::SessionId;
 use goodfetch_protocol::page::attended::{
@@ -83,12 +84,22 @@ impl TurnSnapshot {
     }
 }
 
+/// Link from an Attended Session's [`SessionTurn`] to its owning Run's
+/// [`RunAttended`] tracker, holding the RAII registration guard until
+/// [`SessionTurn::on_session_ended`] runs or the turn is dropped.
+#[derive(Debug)]
+struct AttendedLink {
+    run: RunAttended,
+    session_guard: crate::sync::Mutex<Option<AttendedSessionGuard>>,
+}
+
 /// Runtime coordinator for one Attended Session's turn. Clones share state.
 #[derive(Clone, Debug)]
 pub(crate) struct SessionTurn {
     session_id: SessionId,
     state: Arc<watch::Sender<TurnSnapshot>>,
     work: CountedWork,
+    run_attended: Option<Arc<AttendedLink>>,
 }
 
 /// RAII guard for one in-flight Automation call on an Attended Session.
@@ -109,11 +120,22 @@ impl SessionTurn {
     ///
     /// When `publisher` is provided, spawns a lightweight task that publishes
     /// coalesced `session.control` telemetry events whenever subscribers exist.
+    /// When `run_attended` is provided, registers the open Attended Session on
+    /// its Run's [`RunAttended`] tracker with its resolved
+    /// `session.attended.unwatched_stop` (ADRs 0078 and 0151).
     pub(crate) fn new(
         session_id: SessionId,
         work: CountedWork,
         publisher: Option<(RunId, Events, TaskStarter, CancellationToken)>,
+        run_attended: Option<(RunAttended, Option<Duration>)>,
     ) -> Self {
+        let run_attended = run_attended.map(|(run, unwatched_stop)| {
+            let guard = run.register_session(session_id.clone(), unwatched_stop);
+            Arc::new(AttendedLink {
+                run,
+                session_guard: crate::sync::Mutex::new(Some(guard)),
+            })
+        });
         let initial = TurnSnapshot {
             state: TurnState::Waiting,
             position: 1,
@@ -129,6 +151,14 @@ impl SessionTurn {
             session_id,
             state: Arc::new(tx),
             work,
+            run_attended,
+        }
+    }
+
+    fn sync_run_attended(&self, flags: Option<(bool, usize, bool)>) {
+        if let (Some(link), Some((held, watchers, automation))) = (&self.run_attended, flags) {
+            link.run
+                .update_session_turn(&self.session_id, held, watchers, automation);
         }
     }
 
@@ -187,11 +217,17 @@ impl SessionTurn {
         };
         let mut outcome: Result<TurnEffect, (TurnState, Option<String>, &'static str)> =
             Ok(TurnEffect::Nothing);
+        let mut sync = None;
         self.state
             .send_if_modified(|snap| match transition(snap.state, event) {
                 Ok((next, effect)) => {
+                    let before = attended_flags(snap);
                     let acting_changed = acting_kind(snap.state) != acting_kind(next);
                     snap.state = next;
+                    let after = attended_flags(snap);
+                    if before != after {
+                        sync = Some(after);
+                    }
                     outcome = Ok(effect);
                     if acting_changed {
                         snap.position += 1;
@@ -209,6 +245,7 @@ impl SessionTurn {
                     false
                 }
             });
+        self.sync_run_attended(sync);
         match outcome {
             Ok(TurnEffect::Serve) => Ok(AutomationTurnGuard { turn: self.clone() }),
             Ok(other) => Err(invalid_transition(
@@ -235,12 +272,18 @@ impl SessionTurn {
     }
 
     fn leave_automation(&self) {
+        let mut sync = None;
         self.state.send_if_modified(|snap| {
             match transition(snap.state, TurnEvent::CallEnded) {
                 Ok((next, _)) => {
+                    let before = attended_flags(snap);
                     let changed = acting_kind(snap.state) != acting_kind(next)
                         || stopping_count(snap.state) != stopping_count(next);
                     snap.state = next;
+                    let after = attended_flags(snap);
+                    if before != after {
+                        sync = Some(after);
+                    }
                     if changed {
                         snap.position += 1;
                         true
@@ -254,10 +297,12 @@ impl SessionTurn {
                 }
             }
         });
+        self.sync_run_attended(sync);
     }
 
     /// Notifies the turn that the Control lock was taken (or changed holder).
     pub(crate) fn on_lock_taken(&self, lock: ControlLockSnapshot) {
+        let mut sync = None;
         self.state.send_if_modified(|snap| {
             let event = match snap.state {
                 TurnState::Held(_) => TurnEvent::LockHolderChanged,
@@ -267,9 +312,14 @@ impl SessionTurn {
             };
             match transition(snap.state, event) {
                 Ok((next, _)) => {
+                    let before = attended_flags(snap);
                     let changed = snap.state != next || snap.lock != lock;
                     snap.state = next;
                     snap.lock = lock;
+                    let after = attended_flags(snap);
+                    if before != after {
+                        sync = Some(after);
+                    }
                     if changed {
                         snap.position += 1;
                         true
@@ -283,16 +333,23 @@ impl SessionTurn {
                 }
             }
         });
+        self.sync_run_attended(sync);
     }
 
     /// Notifies the turn that the Control lock left `Held`.
     pub(crate) fn on_lock_released(&self, release: TurnRelease, lock: ControlLockSnapshot) {
+        let mut sync = None;
         self.state.send_if_modified(|snap| {
             match transition(snap.state, TurnEvent::LockReleased(release)) {
                 Ok((next, _)) => {
+                    let before = attended_flags(snap);
                     let changed = snap.state != next || snap.lock != lock;
                     snap.state = next;
                     snap.lock = lock;
+                    let after = attended_flags(snap);
+                    if before != after {
+                        sync = Some(after);
+                    }
                     if changed {
                         snap.position += 1;
                         true
@@ -306,19 +363,27 @@ impl SessionTurn {
                 }
             }
         });
+        self.sync_run_attended(sync);
     }
 
     /// Updates Control lock metadata (such as pending requests or Live view
     /// watcher list) without changing lock ownership.
     pub(crate) fn on_lock_metadata_changed(&self, lock: ControlLockSnapshot) {
+        let mut sync = None;
         self.state.send_if_modified(|snap| {
             if snap.state == TurnState::Ended || snap.lock == lock {
                 return false;
             }
+            let before = attended_flags(snap);
             snap.lock = lock;
+            let after = attended_flags(snap);
+            if before != after {
+                sync = Some(after);
+            }
             snap.position += 1;
             true
         });
+        self.sync_run_attended(sync);
     }
 
     /// Updates the count of active Human pauses on pages of this Session.
@@ -334,8 +399,11 @@ impl SessionTurn {
     }
 
     /// Marks the Session ended (`last: true`), waking any `session.control`
-    /// followers.
+    /// followers and releasing its registration on [`RunAttended`].
     pub(crate) fn on_session_ended(&self) {
+        if let Some(link) = &self.run_attended {
+            drop(link.session_guard.lock().take());
+        }
         self.state.send_if_modified(
             |snap| match transition(snap.state, TurnEvent::SessionEnded) {
                 Ok((next, _)) => {
@@ -382,6 +450,14 @@ impl SessionTurn {
             .await;
         rx.borrow().to_protocol(&self.session_id, acts_for_model)
     }
+}
+
+fn attended_flags(snap: &TurnSnapshot) -> (bool, usize, bool) {
+    (
+        matches!(snap.state, TurnState::Held(_)),
+        snap.lock.watchers.len(),
+        matches!(snap.state, TurnState::Automation(_)),
+    )
 }
 
 fn acting_kind(state: TurnState) -> u8 {

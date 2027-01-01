@@ -508,6 +508,16 @@ impl Serving {
         {
             return routed;
         }
+        let attended_watch = match run.as_ref() {
+            Some(run_id) => self
+                .daemon
+                .runs
+                .live(run_id.clone())
+                .await
+                .ok()
+                .map(|parts| parts.attended.watch()),
+            None => None,
+        };
         let Some(stream) = open_sse_stream(
             &self.daemon.events,
             after,
@@ -515,6 +525,7 @@ impl Serving {
             Surface::HttpListener.acts_for_model(),
             self.daemon.dispatch.masks.clone(),
             &self.owner,
+            attended_watch,
         )
         .await
         else {

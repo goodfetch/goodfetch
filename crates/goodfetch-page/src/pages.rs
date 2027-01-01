@@ -1097,7 +1097,18 @@ fn with_route_handlers(
                     || Err(sessions::page_closed(&params.page_id)),
                     |owner| owner.arm_route(&params.url, context.client(), &context.id()),
                 );
+                let handler_guard = armed
+                    .is_ok()
+                    .then(|| {
+                        route_sessions
+                            .page_run_attended(&params.page_id)
+                            .and_then(|attended| {
+                                attended.arm_program_handler(context.runs().connection_id())
+                            })
+                    })
+                    .flatten();
                 async move {
+                    let _handler_guard = handler_guard;
                     let armed = armed?;
                     if let Some(owner) = owner {
                         owner.ensure_fetch().await?;
@@ -1121,7 +1132,18 @@ fn with_route_handlers(
                         )
                     },
                 );
+                let handler_guard = armed
+                    .is_ok()
+                    .then(|| {
+                        sessions
+                            .session_run_attended(&params.session_id)
+                            .and_then(|attended| {
+                                attended.arm_program_handler(context.runs().connection_id())
+                            })
+                    })
+                    .flatten();
                 async move {
+                    let _handler_guard = handler_guard;
                     let armed = armed?;
                     if let Ok(session) = session {
                         session.ensure_fetch_all().await?;
@@ -1220,7 +1242,20 @@ fn with_dialog_handlers(
                     .page_owner(&params.page_id)
                     .ok_or_else(|| sessions::page_closed(&params.page_id))
                     .and_then(|owner| owner.arm_dialog(context.client(), &context.id()));
-                async move { armed?.ended().await }
+                let handler_guard = armed
+                    .is_ok()
+                    .then(|| {
+                        arming
+                            .page_run_attended(&params.page_id)
+                            .and_then(|attended| {
+                                attended.arm_program_handler(context.runs().connection_id())
+                            })
+                    })
+                    .flatten();
+                async move {
+                    let _handler_guard = handler_guard;
+                    armed?.ended().await
+                }
             },
         ))
         .with_handler(Handler::new(

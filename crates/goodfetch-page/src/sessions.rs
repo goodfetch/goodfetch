@@ -103,8 +103,8 @@ use goodfetch_protocol::live_view::{
 };
 use goodfetch_protocol::page::access_mode::{IDENTIFIED_SIGNATURE_AGENT, IDENTIFIED_SIGNING_KEY};
 use goodfetch_protocol::page::attended::{
-    SESSION_ATTENDED, SessionControlParams, SessionControlState, SessionHandedBack,
-    TakeControlOutcome,
+    SESSION_ATTENDED, SESSION_ATTENDED_UNWATCHED_STOP, SessionControlParams, SessionControlState,
+    SessionHandedBack, TakeControlOutcome,
 };
 use goodfetch_protocol::page::borrow::RUN_BORROW;
 use goodfetch_protocol::page::proxy::PROXY_PROVIDER;
@@ -2158,6 +2158,28 @@ impl Sessions {
     /// The owner of the open page `page_id`, if it is open.
     pub(crate) fn page_owner(&self, page_id: &PageId) -> Option<PageOwner> {
         self.index.page(page_id).map(|page| page.owner.clone())
+    }
+
+    /// The owning Run's [`goodfetch_engine::runs::RunAttended`] tracker for
+    /// the open page `page_id`, if it is open.
+    pub(crate) fn page_run_attended(
+        &self,
+        page_id: &PageId,
+    ) -> Option<goodfetch_engine::runs::RunAttended> {
+        self.index
+            .page(page_id)
+            .map(|page| page.run.attended.clone())
+    }
+
+    /// The owning Run's [`goodfetch_engine::runs::RunAttended`] tracker for
+    /// the open Session `session_id`, if it is open.
+    pub(crate) fn session_run_attended(
+        &self,
+        session_id: &SessionId,
+    ) -> Option<goodfetch_engine::runs::RunAttended> {
+        self.index
+            .session(session_id)
+            .map(|session| session.run.attended.clone())
     }
 
     /// The wait until no init script of the open page `page_id` is on its way
@@ -4666,6 +4688,7 @@ impl Sessions {
         params: SessionControlParams,
         context: &CallContext,
     ) -> Result<SessionControlState, CallError> {
+        let mut _watch_guard = None;
         let turn = match self.session(&params.session_id, context).await {
             Ok(open) => {
                 let Some(turn) = open.turn.clone() else {
@@ -4680,6 +4703,11 @@ impl Sessions {
                     && open.life.state() != SessionState::Closing
                 {
                     return Err(error);
+                }
+                if params.after.is_some() {
+                    _watch_guard = Some(open.run.attended.watch());
+                } else {
+                    open.run.attended.touch_activity();
                 }
                 turn
             }
@@ -7753,6 +7781,13 @@ fn session_attended(settings: &Values, run: &BrowserRun) -> bool {
     session_attended_with_layer(settings, run).0
 }
 
+fn session_unwatched_stop(settings: &Values, run: &BrowserRun) -> Option<Duration> {
+    let resolved =
+        SessionSettings::new(settings, run.identity.settings().map(RunSettings::resolved));
+    let (value, _) = resolved.scoped(&SESSION_ATTENDED_UNWATCHED_STOP);
+    value_as::<Option<Duration>>(&SESSION_ATTENDED_UNWATCHED_STOP, value)
+}
+
 fn build_session_turn(
     session: SessionId,
     settings: &Values,
@@ -7772,6 +7807,7 @@ fn build_session_turn(
             TaskStarter::clone(owner),
             owner.token().clone(),
         )),
+        Some((run.attended.clone(), session_unwatched_stop(settings, run))),
     ))
 }
 

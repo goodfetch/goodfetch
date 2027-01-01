@@ -16761,6 +16761,17 @@
       ]
     },
     {
+      "id": "setting:session.attended.unwatched_stop",
+      "kind": "setting",
+      "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "setting:session.http_credentials",
       "kind": "setting",
       "area": 5,

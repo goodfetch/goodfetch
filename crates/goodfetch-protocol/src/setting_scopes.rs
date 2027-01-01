@@ -31,7 +31,7 @@ use crate::foxhound::frontier::{CRAWL_KEEP_URL_FRAGMENT, CRAWL_TRAP_LINKS_AVOID}
 use crate::foxhound::session_pool::SESSION_POOL_SOURCES;
 use crate::live_view::{CONTROL_IDLE_RELEASE, CONTROL_IDLE_WARNING, CONTROL_REQUEST_TIMEOUT};
 use crate::page::access_mode::{BROWSER_ACCESS_MODE, IDENTIFIED_ITEMS, STEALTH_ITEMS};
-use crate::page::attended::SESSION_ATTENDED;
+use crate::page::attended::{SESSION_ATTENDED, SESSION_ATTENDED_UNWATCHED_STOP};
 use crate::page::emulation::EMULATION_SETTINGS;
 use crate::page::{
     ACTION_FORCE, BROWSER_BLOCK_RESOURCES, BROWSER_HEADLESS, BROWSER_SERVICE_WORKERS,
@@ -56,7 +56,7 @@ const PROXY_PREFIX: &str = "proxy.";
 /// whether its sites' service workers run, whether its Live
 /// view hides, its page check (ADR 0121) and its Secret placeholders'
 /// bindings, so that each Session logs in to its own account (ADR 0092).
-const SESSION_SETTINGS: [&Setting; 20] = [
+const SESSION_SETTINGS: [&Setting; 21] = [
     &FILTER_LISTS_ADS,
     &FILTER_LISTS_TRACKERS,
     &FILTER_LISTS_ANNOYANCES,
@@ -68,6 +68,7 @@ const SESSION_SETTINGS: [&Setting; 20] = [
     &CONTROL_IDLE_WARNING,
     &CONTROL_IDLE_RELEASE,
     &CONTROL_REQUEST_TIMEOUT,
+    &SESSION_ATTENDED_UNWATCHED_STOP,
     &SESSION_PAGE_CHECK,
     &SESSION_HTTP_CREDENTIALS,
     &SESSION_RECOVERY_HUMAN_PAUSE,

@@ -108,6 +108,9 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
+pub use self::attended::{
+    AttendedSessionGuard, AttendedWatchGuard, ProgramHandlerGuard, RunAttended, RunConnectionId,
+};
 pub use self::clean_up::{
     Answering, Chosen, CleanUpRefresher, CleanUpVersions, Fallback, Holding, RulesContext, Switched,
 };
@@ -1759,6 +1762,9 @@ enum Command {
     Uses(RunId, Product),
     Ended(RunId, Box<Ended>),
     StopAll(Cause, oneshot::Sender<Vec<watch::Receiver<Option<Ended>>>>),
+    /// A Daemon Connection is starting teardown (before `cancel_in_flight`):
+    /// latch any armed program handlers on its owned Runs (ADRs 0078 and 0151).
+    ConnectionClosing(ConnectionId, oneshot::Sender<()>),
     StopConnection(ConnectionId, oneshot::Sender<ConnectionEnded>),
     Outlive(ConnectionId),
     SetSdkHandlers(Option<ConnectionId>, SdkHandlers),
@@ -1997,7 +2003,10 @@ impl Command {
             | Self::Edit(run_id, _)
             | Self::RunStorage(run_id, _) => Reach::Run(run_id.clone()),
             Self::Outlive(_) | Self::SetSdkHandlers(..) | Self::SdkHandlers(..) => Reach::InOrder,
-            Self::Drain(..) | Self::StopAll(..) | Self::StopConnection(..) => Reach::Every,
+            Self::Drain(..)
+            | Self::StopAll(..)
+            | Self::ConnectionClosing(..)
+            | Self::StopConnection(..) => Reach::Every,
             Self::Ended(..)
             | Self::Checkpointed(..)
             | Self::Discarded(..)
@@ -2226,6 +2235,9 @@ struct Shared {
     /// Its process Plugins, each started as a call first names it, the
     /// Plugin kinds' module's (ADR 0145).
     plugins: Arc<RunPlugins>,
+    /// Its open Attended Sessions, watchers, control-lock activity, and
+    /// armed program handlers (ADRs 0078 and 0151).
+    attended: RunAttended,
 }
 
 /// A live Run as the registry hands it to its driver and to the calls that
@@ -2267,6 +2279,9 @@ pub struct RunParts {
     pub send_window: RunSendWindow,
     /// Its process Plugins, each started as a call first names it.
     pub plugins: Arc<RunPlugins>,
+    /// Its open Attended Sessions, watchers, control-lock activity, and
+    /// armed program handlers (ADRs 0078 and 0151).
+    pub attended: RunAttended,
 }
 
 impl std::fmt::Debug for RunParts {
@@ -2297,6 +2312,7 @@ fn parts(run: &LiveRun) -> RunParts {
         trace: shared.trace.clone(),
         send_window: shared.send_window.clone(),
         plugins: Arc::clone(&shared.plugins),
+        attended: shared.attended.clone(),
     }
 }
 
@@ -2399,6 +2415,85 @@ fn watch_safe_points(run: &LiveRun, timeout: Option<Duration>, ended_by: EndedBy
             }
         });
     }
+}
+
+/// Watches an Attended Session Run that outlived its owning SDK Connection
+/// on a Daemon and stops it at a safe point (`StopReason::Pause`,
+/// resumable with a Checkpoint) once `session.attended.unwatched_stop`
+/// elapses with nobody watching and nobody holding control (ADR 0151).
+fn watch_unwatched_stop(run: LiveRun) {
+    run.identity.clone().spawn(async move {
+        let clock = run.identity.clock();
+        let mut changes = run.shared.attended.subscribe();
+        let mut deadline: Option<Instant> = None;
+        let mut last_activity: Option<u64> = None;
+        let mut last_unwatched_stop: Option<Option<Duration>> = None;
+        loop {
+            // Mark the current watch generation seen BEFORE reading
+            // `unwatched_status()` so no concurrent change can be missed.
+            let _ = *changes.borrow_and_update();
+            let status = run.shared.attended.unwatched_status();
+            if last_activity != Some(status.activity)
+                || last_unwatched_stop != Some(status.unwatched_stop)
+            {
+                last_activity = Some(status.activity);
+                last_unwatched_stop = Some(status.unwatched_stop);
+                deadline = None;
+            }
+            if status.active {
+                deadline = None;
+                tokio::select! {
+                    biased;
+                    () = run.owner.cancelled() => return,
+                    changed = changes.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                }
+                continue;
+            }
+            let Some(duration) = status.unwatched_stop else {
+                deadline = None;
+                tokio::select! {
+                    biased;
+                    () = run.owner.cancelled() => return,
+                    changed = changes.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                }
+                continue;
+            };
+            let until = *deadline
+                .get_or_insert_with(|| crate::waits::saturating_deadline(clock.now(), duration));
+            if clock.now() >= until {
+                stop_at_safe_point(&run, StopReason::Pause);
+                return;
+            }
+            tokio::select! {
+                biased;
+                () = run.owner.cancelled() => return,
+                changed = changes.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+                () = clock.sleep_until(until) => {
+                    let latest = run.shared.attended.unwatched_status();
+                    if !latest.active
+                        && latest.activity == status.activity
+                        && latest.unwatched_stop == Some(duration)
+                    {
+                        stop_at_safe_point(&run, StopReason::Pause);
+                        return;
+                    }
+                    deadline = None;
+                }
+            }
+        }
+    });
 }
 
 /// Records the first actual essential write failure on `sender` so a
@@ -4500,6 +4595,13 @@ impl Runs {
         result
     }
 
+    /// The Daemon Connection that owns Runs started through this handle, or
+    /// `None` on an Attached engine (whose Runs end with the engine).
+    #[must_use]
+    pub fn connection_id(&self) -> Option<RunConnectionId> {
+        self.connection.map(RunConnectionId)
+    }
+
     /// The same Runs, each Run started through them belonging to the
     /// Daemon's Connection `connection`.
     pub(crate) fn on_connection(&self, connection: ConnectionId) -> Self {
@@ -4533,6 +4635,31 @@ impl Runs {
         Self {
             behind_gateway: Arc::new(crate::sync::AtomicBool::new(behind_gateway)),
             ..self.clone()
+        }
+    }
+
+    /// Records which live Runs owned by this Daemon Connection currently hold
+    /// armed program handlers (such as `page.route`, `session.route`,
+    /// `page.on_dialog`, or `session.on_login`) right before `rpc::serve`
+    /// cancels in-flight calls on disconnect (ADRs 0078 and 0151). No-op on an
+    /// Attached engine.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future may leave active handlers unlatched for this
+    /// Connection.
+    pub(crate) async fn connection_closing(&self) {
+        let Some(connection) = self.connection else {
+            return;
+        };
+        let (done, waited) = oneshot::channel();
+        if self
+            .commands
+            .send(Command::ConnectionClosing(connection, done))
+            .await
+            .is_ok()
+        {
+            let _ = waited.await;
         }
     }
 
@@ -5666,6 +5793,10 @@ impl Registry {
             Command::Uses(run_id, product) => self.uses(&run_id, product),
             Command::Ended(run_id, ended) => self.ended(run_id, *ended),
             Command::StopAll(cause, answer) => _ = answer.send(self.stop_all(cause).await),
+            Command::ConnectionClosing(connection, done) => {
+                self.connection_closing(connection);
+                let _ = done.send(());
+            }
             Command::StopConnection(connection, answer) => {
                 _ = answer.send(self.connection_ended(connection).await);
             }
@@ -6447,34 +6578,79 @@ impl Registry {
         let _ = self.end_or_report(run_id, end).await;
     }
 
-    /// The live Runs that stop as the Daemon's Connection `connection`
-    /// ends: those its Client started or resumed, unless they outlive it,
-    /// as a CLI command's do, or the engine drains, leaving each Run to its
-    /// drain, which a Client's leaving does not abort.
-    fn stopping_with(&mut self, connection: ConnectionId) -> Vec<RunId> {
-        if self.outliving.remove(&connection) || self.draining {
-            return Vec::new();
+    /// Latches active program handlers for every live Run owned by
+    /// `connection` before `rpc::serve` cancels in-flight calls (ADRs 0078
+    /// and 0151).
+    fn connection_closing(&self, connection: ConnectionId) {
+        for live in self
+            .live
+            .values()
+            .filter(|live| live.connection == Some(connection))
+        {
+            if let Some(run) = &live.run {
+                run.shared.attended.mark_connection_closing(connection);
+            }
         }
-        self.runs_of(connection)
+    }
+
+    /// Whether the live Run `run_id` outlives its owning SDK Connection
+    /// `connection` because it holds an open Attended Session and no handler
+    /// in the program (ADRs 0078 and 0151).
+    fn attended_outlives(&self, run_id: &RunId, connection: ConnectionId) -> bool {
+        let Some(live) = self.live.get(run_id) else {
+            return false;
+        };
+        if live.lifecycle != Lifecycle::Running {
+            return false;
+        }
+        let Some(run) = live.run.as_ref() else {
+            return false;
+        };
+        if !run.shared.attended.has_open_sessions() {
+            return false;
+        }
+        if run.shared.plugins.sdk_handlers().is_some() {
+            return false;
+        }
+        if run.shared.attended.had_program_handler_on(connection) {
+            return false;
+        }
+        true
     }
 
     /// Ends the Daemon's Connection `connection`: stops the live Runs that
-    /// stop with it, and answers their ends and those of the Runs that
-    /// outlive it, unless the engine drains, whose drain ends them.
+    /// stop with it, lets CLI/Kennel Runs and Attended Session Runs without
+    /// program handlers outlive it, and answers their ends unless the engine
+    /// drains, whose drain ends them (ADRs 0078 and 0151).
     async fn connection_ended(&mut self, connection: ConnectionId) -> ConnectionEnded {
         self.sdk_handlers.remove(&Some(connection));
-        let outlives = self.outliving.contains(&connection) && !self.draining;
-        let stopping = self.stopping_with(connection);
+        let conn_outlives = self.outliving.remove(&connection);
+        if self.draining {
+            return ConnectionEnded::default();
+        }
+        let owned = self.runs_of(connection);
+        let mut stopping = Vec::new();
+        let mut outliving = Vec::new();
+        for run_id in owned {
+            if conn_outlives {
+                if let Some(live) = self.live.get(&run_id) {
+                    outliving.push(live.report.subscribe());
+                }
+                continue;
+            }
+            if self.attended_outlives(&run_id, connection) {
+                if let Some(live) = self.live.get_mut(&run_id) {
+                    live.connection = None;
+                    if let Some(run) = live.run.clone() {
+                        watch_unwatched_stop(run);
+                    }
+                    outliving.push(live.report.subscribe());
+                }
+            } else {
+                stopping.push(run_id);
+            }
+        }
         let stopping = self.stop_by_client(stopping).await;
-        let outliving = if outlives {
-            self.runs_of(connection)
-                .iter()
-                .filter_map(|run_id| self.live.get(run_id))
-                .map(|live| live.report.subscribe())
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
         ConnectionEnded {
             stopping,
             outliving: Outliving(outliving),
@@ -7053,6 +7229,7 @@ impl Registry {
                 trace,
                 entropy: RunEntropy::owned(self.setup.entropy.fork(), owner.state_owner()),
                 send_window,
+                attended: RunAttended::owned(owner.state_owner()),
             }),
             identity,
             state: args.state,
@@ -10140,6 +10317,7 @@ async fn write_end_and_notify(
     }
     written
 }
+mod attended;
 mod beside;
 mod clean_up;
 mod discard;

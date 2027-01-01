@@ -224,6 +224,7 @@ store = []
 
 # Which of `runs`'s own modules may import which.
 [submodules.runs]
+attended = []
 beside = []
 clean_up = []
 discard = ["writer"]

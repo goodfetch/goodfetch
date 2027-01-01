@@ -1289,6 +1289,25 @@
           "session": {
             "additionalProperties": false,
             "properties": {
+              "attended": {
+                "additionalProperties": false,
+                "properties": {
+                  "unwatched_stop": {
+                    "anyOf": [
+                      {
+                        "description": "A duration in milliseconds.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "How long a Run holding an Attended Session with no handler in the program stays live on a Daemon after its Connection drops with nobody watching and nobody holding control before it checkpoints and stops at a safe point as `run.pause` does, resumable (ADR 0151): 1 hour by default, `null` to never stop unwatched. Settable at every layer."
+                  }
+                },
+                "type": "object"
+              },
               "pool": {
                 "additionalProperties": false,
                 "properties": {
@@ -8407,6 +8426,19 @@
                   "enabled": {
                     "description": "Whether this Session is an Attended Session, where a person and the program's Automation calls take turns through the Session's Control lock (ADR 0151): off by default, with zero overhead when off. Fixed when the Session opens and unchanging across a resume; refused with `setting_not_applicable` on a crawl's Session pool. Settable at every layer.",
                     "type": "boolean"
+                  },
+                  "unwatched_stop": {
+                    "anyOf": [
+                      {
+                        "description": "A duration in milliseconds.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "How long a Run holding an Attended Session with no handler in the program stays live on a Daemon after its Connection drops with nobody watching and nobody holding control before it checkpoints and stops at a safe point as `run.pause` does, resumable (ADR 0151): 1 hour by default, `null` to never stop unwatched. Settable at every layer."
                   }
                 },
                 "type": "object"
@@ -16765,6 +16797,19 @@
                   "enabled": {
                     "description": "Whether this Session is an Attended Session, where a person and the program's Automation calls take turns through the Session's Control lock (ADR 0151): off by default, with zero overhead when off. Fixed when the Session opens and unchanging across a resume; refused with `setting_not_applicable` on a crawl's Session pool. Settable at every layer.",
                     "type": "boolean"
+                  },
+                  "unwatched_stop": {
+                    "anyOf": [
+                      {
+                        "description": "A duration in milliseconds.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "How long a Run holding an Attended Session with no handler in the program stays live on a Daemon after its Connection drops with nobody watching and nobody holding control before it checkpoints and stops at a safe point as `run.pause` does, resumable (ADR 0151): 1 hour by default, `null` to never stop unwatched. Settable at every layer."
                   }
                 },
                 "type": "object"

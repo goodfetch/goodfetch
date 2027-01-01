@@ -1329,6 +1329,12 @@ class ConnectionSessionAttendedSettings(TypedDict):
     `session.attended.enabled`.
     """
 
+    unwatched_stop: NotRequired[timedelta | None]
+    """How long a Run holding an Attended Session with no handler in the program stays live on a Daemon after its Connection drops with nobody watching and nobody holding control before it checkpoints and stops at a safe point as `run.pause` does, resumable (ADR 0151): 1 hour by default, `null` to never stop unwatched. Settable at every layer.
+
+    `session.attended.unwatched_stop`.
+    """
+
 
 class SessionHTTPCredentialsItem(TypedDict):
     """One entry of `session.http_credentials` (ADR 0092)."""
@@ -2910,6 +2916,12 @@ class RunSessionAttendedSettings(TypedDict):
     `session.attended.enabled`.
     """
 
+    unwatched_stop: NotRequired[timedelta | None]
+    """How long a Run holding an Attended Session with no handler in the program stays live on a Daemon after its Connection drops with nobody watching and nobody holding control before it checkpoints and stops at a safe point as `run.pause` does, resumable (ADR 0151): 1 hour by default, `null` to never stop unwatched. Settable at every layer.
+
+    `session.attended.unwatched_stop`.
+    """
+
 
 class RunSessionRecoverySettings(TypedDict):
     """The `session.recovery` settings of `RunSettings`."""
@@ -3590,6 +3602,12 @@ class SessionSessionAttendedSettings(TypedDict):
     """Whether this Session is an Attended Session, where a person and the program's Automation calls take turns through the Session's Control lock (ADR 0151): off by default, with zero overhead when off. Fixed when the Session opens and unchanging across a resume; refused with `setting_not_applicable` on a crawl's Session pool. Settable at every layer.
 
     `session.attended.enabled`.
+    """
+
+    unwatched_stop: NotRequired[timedelta | None]
+    """How long a Run holding an Attended Session with no handler in the program stays live on a Daemon after its Connection drops with nobody watching and nobody holding control before it checkpoints and stops at a safe point as `run.pause` does, resumable (ADR 0151): 1 hour by default, `null` to never stop unwatched. Settable at every layer.
+
+    `session.attended.unwatched_stop`.
     """
 
 

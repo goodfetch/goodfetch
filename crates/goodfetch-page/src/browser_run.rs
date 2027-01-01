@@ -17,7 +17,9 @@ use goodfetch_engine::run_files::RunFiles;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_state::RunState;
 use goodfetch_engine::run_trace::RunTrace;
-use goodfetch_engine::runs::{Progress, ReportWarnings, RunKeys, RunParts, RunSendWindow};
+use goodfetch_engine::runs::{
+    Progress, ReportWarnings, RunAttended, RunKeys, RunParts, RunSendWindow,
+};
 
 /// A live Run, as the page crate holds it: no method of its own reaches a
 /// power, each field is the power's value (ADR 0145).
@@ -50,6 +52,9 @@ pub struct BrowserRun {
     pub send_window: RunSendWindow,
     /// Its process Plugins, which its pages' Extractors start.
     pub plugins: Arc<RunPlugins>,
+    /// Its open Attended Sessions, watchers, control-lock activity, and armed
+    /// program handlers (ADRs 0078 and 0151).
+    pub attended: RunAttended,
     /// Its compiled Wall detection rules and per-Run Wall allowance state
     /// (ADR 0052; ticket #757).
     pub walls: crate::wall_state::RunWalls,
@@ -79,6 +84,7 @@ impl BrowserRun {
             progress: parts.progress.clone(),
             send_window: parts.send_window.clone(),
             plugins: Arc::clone(&parts.plugins),
+            attended: parts.attended.clone(),
             walls: crate::wall_state::RunWalls::default(),
             navigation_provenance: crate::navigation_provenance::NavigationProvenance::new(),
             engine: engine.clone(),

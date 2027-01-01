@@ -66596,6 +66596,33 @@
       },
       {
         "arrived_in": "0.1",
+        "authority": "every",
+        "clearable": true,
+        "default": 3600000,
+        "deprecated": null,
+        "description": "How long a Run holding an Attended Session with no handler in the program stays live on a Daemon after its Connection drops with nobody watching and nobody holding control before it checkpoints and stops at a safe point as `run.pause` does, resumable (ADR 0151): 1 hour by default, `null` to never stop unwatched. Settable at every layer.",
+        "fixed_for_run": false,
+        "name": "session.attended.unwatched_stop",
+        "product": "collie",
+        "products": [
+          "collie",
+          "foxhound"
+        ],
+        "scopes": [
+          "connection",
+          "run",
+          "session"
+        ],
+        "value": {
+          "description": "A duration in milliseconds.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "weakening": null,
+        "weakens": false
+      },
+      {
+        "arrived_in": "0.1",
         "authority": "not_by_recipe_or_model",
         "clearable": false,
         "default": [],

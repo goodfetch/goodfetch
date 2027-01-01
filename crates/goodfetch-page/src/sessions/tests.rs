@@ -8647,6 +8647,7 @@ async fn attended_control_lifecycle(
             goodfetch_engine::tasks::TaskStarter::clone(&isolated_owner),
             isolated_owner.token().clone(),
         )),
+        None,
     );
     tokio::time::timeout(Duration::from_secs(2), isolated_owner.stop())
         .await

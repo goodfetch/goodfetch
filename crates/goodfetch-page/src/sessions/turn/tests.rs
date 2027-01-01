@@ -228,7 +228,7 @@ fn ended(#[case] event: TurnEvent, #[case] expected: Outcome) {
 fn concurrent_automation_calls_transition_waiting_automation_waiting_and_follow_coalesces() {
     runtime().block_on(async {
         let session_id = SessionId("s-turn-test".to_owned());
-        let turn = SessionTurn::new(session_id.clone(), CountedWork::default(), None);
+        let turn = SessionTurn::new(session_id.clone(), CountedWork::default(), None, None);
 
         let initial = turn.read(None, false).await;
         assert_eq!(initial.session_id, session_id);
@@ -264,7 +264,7 @@ fn concurrent_automation_calls_transition_waiting_automation_waiting_and_follow_
 fn held_control_refuses_automation_and_redacts_for_model() {
     runtime().block_on(async {
         let session_id = SessionId("s-turn-held".to_owned());
-        let turn = SessionTurn::new(session_id, CountedWork::default(), None);
+        let turn = SessionTurn::new(session_id, CountedWork::default(), None, None);
         let taken_at = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
 
         turn.on_lock_taken(ControlLockSnapshot {
@@ -321,7 +321,7 @@ fn held_control_refuses_automation_and_redacts_for_model() {
 fn session_ended_wakes_followed_reader_with_last_true() {
     runtime().block_on(async {
         let session_id = SessionId("s-turn-end".to_owned());
-        let turn = SessionTurn::new(session_id, CountedWork::default(), None);
+        let turn = SessionTurn::new(session_id, CountedWork::default(), None, None);
         let pos = turn.read(None, false).await.position;
 
         let (final_state, ()) = tokio::join!(turn.read(Some(pos), false), async {
@@ -345,6 +345,7 @@ fn check_automation_allowed_refuses_when_held_without_entering_automation() {
         let turn = SessionTurn::new(
             SessionId("s-preflight".to_owned()),
             CountedWork::default(),
+            None,
             None,
         );
         turn.check_automation_allowed(false)

@@ -1669,9 +1669,10 @@ fn serve_connection(
         drop(opening);
         its_owner.stop().await;
         let outliving = runs.stop_connection(id).await;
-        // A Run that outlives the CLI command that started it holds the
-        // Daemon from its idle stop until it ends, so it runs to its end
-        // with no Client connected (ADR 0024's #1183 note).
+        // A Run that outlives the CLI command, Kennel, or Attended Session
+        // Connection that started it holds the Daemon from its idle stop until
+        // it ends, so it runs to its end or `unwatched_stop` with no Client
+        // connected (ADR 0024's #1183 note; ADR 0151).
         let held = (!outliving.is_empty()).then(|| shared.hold_outliving_run());
         // Once the Daemon's loop stops receiving, during a drain or at the
         // Daemon's end, its channel may stay full: the Daemon's end cancels

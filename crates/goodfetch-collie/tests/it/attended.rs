@@ -1194,3 +1194,322 @@ fn cli_session_control_and_attached_engine_attended_session() {
         let _ = engine.finish();
     }
 }
+
+/// Polls `run.report` until `lifecycle` equals `expected`, or panics past
+/// `deadline`.
+fn wait_for_run_lifecycle(
+    client: &mut DaemonClient,
+    id_counter: &mut i64,
+    run_id: &str,
+    expected: &str,
+    deadline: Duration,
+) -> Value {
+    let until = Instant::now() + deadline;
+    loop {
+        *id_counter += 1;
+        let report = client.call(*id_counter, "run.report", &json!({ "run_id": run_id }));
+        if report["result"]["lifecycle"] == json!(expected) {
+            return report;
+        }
+        assert!(
+            Instant::now() < until,
+            "timed out waiting for `{run_id}` lifecycle `{expected}`; last report: {report}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Attended Session outliving a dropped SDK Connection (#1964; ADRs 0078 and
+/// 0151) end-to-end on Collie Daemon against real browsers and the Proving
+/// ground:
+/// - Dropping the owning SDK Connection leaves an Attended Session and its
+///   page open without reloading; `daemon.status` counts it as live; a new
+///   Connection reads `session.control`, takes control, and observes the
+///   unchanged JS context.
+/// - An Attended Run with an armed `page.route` handler stops immediately
+///   with its Connection (ADR 0078).
+/// - An unattended Run (without `session.attended.enabled`) stops immediately
+///   with its Connection as before.
+/// - A Live view viewer or Control lock holder keeps an outliving Attended
+///   Run alive past `session.attended.unwatched_stop`; once unwatched and
+///   unheld past `unwatched_stop`, it stops `stopped` (`pause`), writes its
+///   Checkpoint, and resumes cleanly via `run.resume`.
+/// - `session.attended.unwatched_stop: null` never stops an outliving
+///   Attended Run.
+///
+/// Covers: `setting:session.attended.unwatched_stop`, `setting:session.attended.enabled`, `operation:session.control`, `operation:session.take_control`, `operation:session.hand_back`, `operation:page.route`, `operation:daemon.status`, `operation:run.resume`
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "single Daemon + Proving ground lifecycle covering all #1964 outliving and unwatched_stop invariants end-to-end"
+)]
+fn attended_dropped_connection_preserves_page_route_handler_stops_and_unwatched_stop_resumes() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED + 10).unwrap();
+    env.user_configuration(&format!(
+        "daemon.address = \"{ANY_PORT}\"\n{}",
+        proving_ground.description().reaching()
+    ));
+    let cache = browser_cache(&env).unwrap();
+    let mut daemon = Foreground::start(
+        &env,
+        COLLIE,
+        &[("GOODFETCH_BROWSERS_PATH", cache.to_str().unwrap())],
+    );
+    let endpoint = daemon.serving();
+    let DaemonEndpoint::Tcp(address) = endpoint else {
+        panic!("`daemon run` listens on TCP");
+    };
+    let daemon_tok = token(&env);
+    let keys_url = proving_ground.url("1.keys.test", "/type");
+    let mut req_id: i64 = 100;
+
+    // 1) Dropped SDK Connection leaves Attended Session & page open without reloading;
+    //    `daemon.status` counts it; holding control and Live view watching keep it alive
+    //    past `unwatched_stop`; once unwatched and unheld it checkpoints & stops resumably.
+    let mut c1 = opened(&env, &endpoint);
+    let run_outlive = "attended-outlive-1964";
+    let started = c1.call(
+        1,
+        "run.start",
+        &json!({
+            "run_id": run_outlive,
+            "settings": {
+                "session": {
+                    "attended": {
+                        "enabled": true,
+                        "unwatched_stop": 1000
+                    }
+                }
+            }
+        }),
+    );
+    assert!(started.get("result").is_some(), "{started}");
+    let s1 =
+        c1.call(2, "run.new_session", &json!({ "run_id": run_outlive }))["result"]["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    let p1 = c1.call(3, "session.new_page", &json!({ "session_id": s1 }))["result"]["page_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        c1.call(4, "page.goto", &json!({ "page_id": p1, "url": keys_url }))
+            .get("result")
+            .is_some()
+    );
+    let marked = c1.call(
+        5,
+        "page.evaluate",
+        &json!({
+            "page_id": p1,
+            "function": "() => { window.__marker_1964 = 'never-reloaded'; return window.__marker_1964; }"
+        }),
+    );
+    assert_eq!(
+        marked["result"]["value"],
+        json!("never-reloaded"),
+        "{marked}"
+    );
+
+    // Drop owning SDK Connection without finishing the Run.
+    drop(c1);
+
+    // New SDK Connection checks daemon status, reads session.control, takes control,
+    // and proves the page never reloaded.
+    let mut c2 = opened(&env, &endpoint);
+    let status = c2.call(10, "daemon.status", &json!({}));
+    assert_eq!(status["result"]["live_runs"], json!(1), "{status}");
+    let ctrl = c2.call(11, "session.control", &json!({ "session_id": s1 }));
+    assert_eq!(ctrl["result"]["acting"], json!("waiting"), "{ctrl}");
+    assert_eq!(ctrl["result"]["last"], json!(false), "{ctrl}");
+    let taken = c2.call(12, "session.take_control", &json!({ "session_id": s1 }));
+    assert_eq!(taken["result"], json!({ "status": "granted" }), "{taken}");
+    let still_there = c2.call(
+        13,
+        "page.evaluate",
+        &json!({
+            "page_id": p1,
+            "function": "() => window.__marker_1964"
+        }),
+    );
+    assert_eq!(
+        still_there["result"]["value"],
+        json!("never-reloaded"),
+        "page must never have reloaded after Connection drop: {still_there}"
+    );
+
+    // Holding control keeps the Run alive past 1000ms `unwatched_stop`.
+    std::thread::sleep(Duration::from_millis(1250));
+    let status_held = c2.call(14, "daemon.status", &json!({}));
+    assert_eq!(
+        status_held["result"]["live_runs"],
+        json!(1),
+        "{status_held}"
+    );
+
+    // Live view watcher keeps the Run alive past 1000ms even after hand_back.
+    let mut lv = open_channel(address, &daemon_tok, &s1);
+    assert_eq!(await_kind(&mut lv, "opened")["session"], json!(s1));
+    assert!(
+        c2.call(15, "session.hand_back", &json!({ "session_id": s1 }))
+            .get("result")
+            .is_some()
+    );
+    std::thread::sleep(Duration::from_millis(1250));
+    let status_lv = c2.call(16, "daemon.status", &json!({}));
+    assert_eq!(status_lv["result"]["live_runs"], json!(1), "{status_lv}");
+
+    // Drop Live view -> nobody watching or holding -> checkpoints & stops resumably.
+    drop(lv);
+    let stopped_report = wait_for_run_lifecycle(
+        &mut c2,
+        &mut req_id,
+        run_outlive,
+        "stopped",
+        MESSAGE_DEADLINE,
+    );
+    assert_eq!(
+        stopped_report["result"]["stop_reason"]["kind"],
+        json!("pause"),
+        "unwatched stop must stop as pause: {stopped_report}"
+    );
+    let checkpoint_location = stopped_report["result"]["checkpoint"]["location"]
+        .as_str()
+        .unwrap_or_else(|| panic!("unwatched stop must write a Checkpoint: {stopped_report}"));
+    assert!(
+        Path::new(checkpoint_location).exists(),
+        "Checkpoint file must exist on disk at {checkpoint_location}"
+    );
+    req_id += 1;
+    let resumed = c2.call(req_id, "run.resume", &json!({ "run_id": run_outlive }));
+    assert_eq!(
+        resumed["result"]["started_as"],
+        json!("resumed"),
+        "{resumed}"
+    );
+    req_id += 1;
+    let finished = c2.call(req_id, "run.finish", &json!({ "run_id": run_outlive }));
+    assert_eq!(
+        finished["result"]["lifecycle"],
+        json!("finished"),
+        "{finished}"
+    );
+
+    // 2) Attended Run with an armed `page.route` stops with its Connection (ADR 0078).
+    let mut c_route = opened(&env, &endpoint);
+    let run_route = "attended-route-stop-1964";
+    assert!(
+        c_route
+            .call(
+                1,
+                "run.start",
+                &json!({
+                    "run_id": run_route,
+                    "settings": { "session": { "attended": { "enabled": true } } }
+                }),
+            )
+            .get("result")
+            .is_some()
+    );
+    let s_route =
+        c_route.call(2, "run.new_session", &json!({ "run_id": run_route }))["result"]["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    let p_route = c_route.call(3, "session.new_page", &json!({ "session_id": s_route }))["result"]
+        ["page_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    c_route.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "page.route",
+        "params": {
+            "page_id": p_route,
+            "url": { "kind": "glob", "pattern": "**/*" }
+        }
+    }));
+    // Follow-up round-trip guarantees `page.route` arrived and armed synchronously (and did not fail).
+    let barrier = c_route.call(5, "engine.info", &json!({}));
+    assert_eq!(
+        barrier["id"],
+        json!(5),
+        "page.route must remain armed without returning an error: {barrier}"
+    );
+    drop(c_route);
+
+    let route_report =
+        wait_for_run_lifecycle(&mut c2, &mut req_id, run_route, "stopped", MESSAGE_DEADLINE);
+    assert_eq!(
+        route_report["result"]["stop_reason"]["kind"],
+        json!("abort"),
+        "route-handler Run must stop as client abort: {route_report}"
+    );
+    assert_eq!(
+        route_report["result"]["stop_reason"]["by"],
+        json!("client"),
+        "{route_report}"
+    );
+
+    // 3) Without `session.attended.enabled`, a Run ends with its Connection as before.
+    let mut c_plain = opened(&env, &endpoint);
+    let run_plain = "unattended-drop-1964";
+    assert!(
+        c_plain
+            .call(1, "run.start", &json!({ "run_id": run_plain }))
+            .get("result")
+            .is_some()
+    );
+    let _ = c_plain.call(2, "run.new_session", &json!({ "run_id": run_plain }));
+    drop(c_plain);
+
+    let plain_report =
+        wait_for_run_lifecycle(&mut c2, &mut req_id, run_plain, "stopped", MESSAGE_DEADLINE);
+    assert_eq!(
+        plain_report["result"]["stop_reason"]["kind"],
+        json!("abort"),
+        "{plain_report}"
+    );
+
+    // 4) `session.attended.unwatched_stop: null` never stops the outliving Run.
+    let mut c_null = opened(&env, &endpoint);
+    let run_null = "attended-null-stop-1964";
+    assert!(
+        c_null
+            .call(
+                1,
+                "run.start",
+                &json!({
+                    "run_id": run_null,
+                    "settings": {
+                        "session": {
+                            "attended": {
+                                "enabled": true,
+                                "unwatched_stop": null
+                            }
+                        }
+                    }
+                }),
+            )
+            .get("result")
+            .is_some()
+    );
+    let s_null =
+        c_null.call(2, "run.new_session", &json!({ "run_id": run_null }))["result"]["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    drop(c_null);
+    std::thread::sleep(Duration::from_millis(250));
+    req_id += 1;
+    let null_ctrl = c2.call(req_id, "session.control", &json!({ "session_id": s_null }));
+    assert_eq!(null_ctrl["result"]["last"], json!(false), "{null_ctrl}");
+    req_id += 1;
+    let _ = c2.call(req_id, "run.finish", &json!({ "run_id": run_null }));
+
+    drop(c2);
+    assert!(daemon.terminate());
+}

@@ -609,6 +609,7 @@ const SPELLING: Spelling = {
     allowedSources: "allowed_sources",
     attended: ["attended", {
       enabled: "enabled",
+      unwatchedStop: "unwatched_stop",
     }],
     httpCredentials: "http_credentials",
     pageCheck: { setting: "page_check", value: { fields: { "expected_page": "expectedPage", "login_page": "loginPage" } } },

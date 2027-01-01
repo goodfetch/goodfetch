@@ -102,6 +102,15 @@ async fn subscribe(
             }
         }
     }
+    let _attended_watch = match params.run_id.as_ref() {
+        Some(run_id) => context
+            .runs()
+            .live(run_id.clone())
+            .await
+            .ok()
+            .map(|parts| parts.attended.watch()),
+        None => None,
+    };
     let Some(mut subscription) = context
         .events()
         .subscribe_for_run(
@@ -201,6 +210,7 @@ pub(crate) async fn open_sse_stream(
     for_model: bool,
     masks: Masks,
     owner: &TaskOwner,
+    attended_watch: Option<crate::runs::AttendedWatchGuard>,
 ) -> Option<SseStream> {
     let mut subscription = events
         .subscribe_for_run(after, run, false, for_model)
@@ -211,6 +221,7 @@ pub(crate) async fn open_sse_stream(
     let pump_credits = credits.clone();
     let stopping = owner.token().clone();
     owner.spawn(async move {
+        let _attended_watch = attended_watch;
         loop {
             let granted = tokio::select! {
                 biased;

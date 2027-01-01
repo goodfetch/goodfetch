@@ -28,6 +28,10 @@ fn off() -> Value {
     Value::Bool(false)
 }
 
+fn one_hour() -> Value {
+    Value::from(3_600_000_u64)
+}
+
 /// `session.attended.enabled` (ADR 0151).
 pub const SESSION_ATTENDED: Setting = Setting {
     name: "session.attended.enabled",
@@ -35,6 +39,21 @@ pub const SESSION_ATTENDED: Setting = Setting {
     kind: ValueKind::Boolean,
     default: off,
     clearable: false,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// `session.attended.unwatched_stop` (ADR 0151).
+pub const SESSION_ATTENDED_UNWATCHED_STOP: Setting = Setting {
+    name: "session.attended.unwatched_stop",
+    description: "How long a Run holding an Attended Session with no handler in the program stays live on a Daemon after its Connection drops with nobody watching and nobody holding control before it checkpoints and stops at a safe point as `run.pause` does, resumable (ADR 0151): 1 hour by default, `null` to never stop unwatched. Settable at every layer.",
+    kind: ValueKind::Duration,
+    default: one_hour,
+    clearable: true,
     authority: Authority::Every,
     weakens: None,
     fixed_for_run: false,
@@ -271,7 +290,7 @@ pub const ENTRIES: Entries = Entries {
     error_codes: &[SESSION_CONTROL_HELD],
     plugin_kinds: &[],
     metrics: &[],
-    settings: &[SESSION_ATTENDED],
+    settings: &[SESSION_ATTENDED, SESSION_ATTENDED_UNWATCHED_STOP],
     hook_stages: &[],
     shared_type_values: &[],
 };

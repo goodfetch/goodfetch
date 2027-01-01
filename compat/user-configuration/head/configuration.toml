@@ -231,6 +231,7 @@ http_credentials = [{ domains = ["example.com"], password = "env:SITE_PASSWORD",
 
 [settings.session.attended]
 enabled = true
+unwatched_stop = 30000
 
 [settings.session.recovery]
 human_pause = true

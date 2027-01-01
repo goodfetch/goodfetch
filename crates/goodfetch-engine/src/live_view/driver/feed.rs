@@ -113,6 +113,16 @@ impl Feed {
                     watchers: Vec::new(),
                 });
             }
+        } else if !self.mailboxes.is_empty()
+            && let Some(observer) = &self.control_observer
+        {
+            observer.lock_updated(ControlLockUpdate {
+                kind: ControlLockUpdateKind::MetadataChanged,
+                holder: None,
+                since: None,
+                pending_request: None,
+                watchers: Vec::new(),
+            });
         }
         self.stop_capture().await;
         let Self { kept, showing, .. } = self;

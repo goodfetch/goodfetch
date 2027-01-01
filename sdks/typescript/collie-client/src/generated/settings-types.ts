@@ -894,6 +894,12 @@ export interface Settings {
        * `session.attended.enabled`.
        */
       readonly enabled?: boolean;
+      /**
+       * How long a Run holding an Attended Session with no handler in the program stays live on a Daemon after its Connection drops with nobody watching and nobody holding control before it checkpoints and stops at a safe point as `run.pause` does, resumable (ADR 0151): 1 hour by default, `null` to never stop unwatched. Settable at every layer.
+       *
+       * `session.attended.unwatched_stop`.
+       */
+      readonly unwatchedStop?: number | null;
     };
     /**
      * HTTP Basic and Digest authentication credentials for a Session, each `{ username, password, domains }` with `password` a Secret reference and `domains` required: answers a site's 401 challenge only from a listed registrable domain (or `*`), never on a browser other code may read or a host reached through `tls.accept_invalid_certs`. Set only by the program's own code, configuration or an Operator policy — never by a Recipe or a Client acting for a model.
@@ -2034,6 +2040,12 @@ export interface RunSettings {
        * `session.attended.enabled`.
        */
       readonly enabled?: boolean;
+      /**
+       * How long a Run holding an Attended Session with no handler in the program stays live on a Daemon after its Connection drops with nobody watching and nobody holding control before it checkpoints and stops at a safe point as `run.pause` does, resumable (ADR 0151): 1 hour by default, `null` to never stop unwatched. Settable at every layer.
+       *
+       * `session.attended.unwatched_stop`.
+       */
+      readonly unwatchedStop?: number | null;
     };
     /**
      * HTTP Basic and Digest authentication credentials for a Session, each `{ username, password, domains }` with `password` a Secret reference and `domains` required: answers a site's 401 challenge only from a listed registrable domain (or `*`), never on a browser other code may read or a host reached through `tls.accept_invalid_certs`. Set only by the program's own code, configuration or an Operator policy — never by a Recipe or a Client acting for a model.
@@ -2582,6 +2594,12 @@ export interface SessionSettings {
        * `session.attended.enabled`.
        */
       readonly enabled?: boolean;
+      /**
+       * How long a Run holding an Attended Session with no handler in the program stays live on a Daemon after its Connection drops with nobody watching and nobody holding control before it checkpoints and stops at a safe point as `run.pause` does, resumable (ADR 0151): 1 hour by default, `null` to never stop unwatched. Settable at every layer.
+       *
+       * `session.attended.unwatched_stop`.
+       */
+      readonly unwatchedStop?: number | null;
     };
     /**
      * HTTP Basic and Digest authentication credentials for a Session, each `{ username, password, domains }` with `password` a Secret reference and `domains` required: answers a site's 401 challenge only from a listed registrable domain (or `*`), never on a browser other code may read or a host reached through `tls.accept_invalid_certs`. Set only by the program's own code, configuration or an Operator policy — never by a Recipe or a Client acting for a model.

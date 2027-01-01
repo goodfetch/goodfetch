@@ -231,6 +231,7 @@ http_credentials = [{ domains = ["example.com"], password = "env:SITE_PASSWORD",
 
 [settings.session.attended]
 enabled = true
+unwatched_stop = 30000
 
 [settings.session.recovery]
 human_pause = true
@@ -923,6 +924,7 @@ http_credentials = [{ domains = ["example.com"], password = "env:SITE_PASSWORD",
 
 [lock.session.attended]
 enabled = true
+unwatched_stop = 30000
 
 [lock.session.recovery]
 human_pause = true
@@ -1474,6 +1476,16 @@ attempt_delay = 30000
 max_size = 4
 max_age_ceiling = 30000
 
+[cap.session.attended]
+unwatched_stop = 30000
+
+[cap.session.pool]
+max_size = 4
+max_uses = 4
+max_age = 30000
+max_error_score = 4
+session_concurrency = 4
+
 [cap.proxy]
 sticky_lifetime = 30000
 
@@ -1631,13 +1643,6 @@ max_size = 4
 
 [cap.export.json]
 indent = 4
-
-[cap.session.pool]
-max_size = 4
-max_uses = 4
-max_age = 30000
-max_error_score = 4
-session_concurrency = 4
 
 [cap.escalation]
 trial_interval = 30000

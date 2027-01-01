@@ -112,6 +112,12 @@ pub(super) fn with_recovery_handlers(contribution: Contribution, pages: &Pages) 
                 let _ = sessions
                     .source_domains_of(&params.session_id, &context)
                     .await?;
+                let _handler_guard =
+                    sessions
+                        .session_run_attended(&params.session_id)
+                        .and_then(|attended| {
+                            attended.arm_program_handler(context.runs().connection_id())
+                        });
                 let _guard = ladder.arm(
                     params.session_id.clone(),
                     context.id(),

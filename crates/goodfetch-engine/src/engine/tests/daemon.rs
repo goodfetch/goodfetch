@@ -31,6 +31,7 @@ use crate::runs::{EndedBy, RunParts, Start, Started};
 use crate::tasks::BlockingPolicy;
 use crate::transport::{self, InMemoryDialer, Network};
 
+mod attended_outliving;
 mod listener;
 
 pub(super) const TOKEN: &str = "the-launch-token";

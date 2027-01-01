@@ -2252,6 +2252,19 @@ pub mod session {
                 ::goodfetch_protocol::catalog::SettingScope::Session,
             ],
         );
+
+        /// How long a Run holding an Attended Session with no handler in the program stays live on a Daemon after its Connection drops with nobody watching and nobody holding control before it checkpoints and stops at a safe point as `run.pause` does, resumable (ADR 0151): 1 hour by default, `null` to never stop unwatched. Settable at every layer.
+        ///
+        /// `session.attended.unwatched_stop`. `None` clears it.
+        pub const UNWATCHED_STOP: crate::settings::Setting<Option<::std::time::Duration>> =
+            crate::settings::Setting::new(
+                "session.attended.unwatched_stop",
+                &[
+                    ::goodfetch_protocol::catalog::SettingScope::Connection,
+                    ::goodfetch_protocol::catalog::SettingScope::Run,
+                    ::goodfetch_protocol::catalog::SettingScope::Session,
+                ],
+            );
     }
 
     /// The `session.recovery.*` settings.

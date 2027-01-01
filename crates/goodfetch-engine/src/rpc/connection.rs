@@ -888,6 +888,7 @@ async fn serve_carried(
     }
     let authenticated = session.connection.surface.get().is_some();
     logging.cancel();
+    session.connection.runs.connection_closing().await;
     session.cancel_in_flight();
     session.close_requests().await;
     release_rpc_live_view_control(&session.connection).await;
@@ -1287,7 +1288,10 @@ impl<'owner> Session<'owner> {
                 if !lost {
                     lost = true;
                     match self.transition(ConnectionEvent::ClientLost) {
-                        Ok(ConnectionEffect::CancelCalls) => self.cancel_in_flight(),
+                        Ok(ConnectionEffect::CancelCalls) => {
+                            self.connection.runs.connection_closing().await;
+                            self.cancel_in_flight();
+                        }
                         Ok(
                             ConnectionEffect::Handshake
                             | ConnectionEffect::Serve

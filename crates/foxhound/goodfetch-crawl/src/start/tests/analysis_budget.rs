@@ -837,62 +837,41 @@ fn all_bodies_is_validated_layered_locked_explained_and_refuses_invalid_combinat
         "{explained_entry}"
     );
 
-    // Invalid choice value refused.
     assert_eq!(
         invalid_choice["error"]["data"]["code"],
         json!("setting_invalid"),
         "{invalid_choice}"
     );
 
-    // Setting `all_bodies` alone at catalog defaults (64 MiB > 16 MiB) refused.
-    assert_eq!(
-        alone_at_defaults["error"]["data"]["code"],
-        json!("setting_invalid"),
-        "{alone_at_defaults}"
+    let check_refusal = |reply: &Value, cause: &[&str], remedy: &str| {
+        let error = &reply["error"];
+        let details = &error["data"];
+        assert_eq!(details["code"], "setting_invalid", "{reply}");
+        assert_eq!(details["key"], "crawl.analysis.budget_scope", "{reply}");
+        assert_eq!(details["layer"], "run", "{reply}");
+        let message = error["message"].as_str().expect("setting refusal message");
+        assert!(
+            message.contains("crawl.analysis.budget_scope")
+                && message.contains("crawl.analysis.max_pending_bytes")
+                && message.contains("run")
+                && cause.iter().all(|text| message.contains(*text)),
+            "{reply}"
+        );
+        let fix = details["fix"].as_str().expect("how to fix the budget");
+        assert!(
+            fix.contains("crawl.analysis.max_pending_bytes")
+                && fix.contains("network.max_body_size")
+                && fix.contains(remedy),
+            "{reply}"
+        );
+    };
+    check_refusal(
+        &alone_at_defaults,
+        &["network.max_body_size", "default"],
+        &goodfetch_protocol::response_limits::DEFAULT_MAX_BODY_SIZE.to_string(),
     );
-    let msg_defaults = alone_at_defaults["error"]["message"]
-        .as_str()
-        .unwrap_or_default();
-    assert!(
-        msg_defaults.contains("crawl.analysis.budget_scope")
-            && msg_defaults.contains("network.max_body_size")
-            && msg_defaults.contains("crawl.analysis.max_pending_bytes")
-            && msg_defaults.contains("run")
-            && msg_defaults.contains("default"),
-        "expected both settings and their layers in refusal: {msg_defaults}"
-    );
-
-    // Explicit `network.max_body_size` > `crawl.analysis.max_pending_bytes` refused.
-    assert_eq!(
-        body_gt_budget["error"]["data"]["code"],
-        json!("setting_invalid"),
-        "{body_gt_budget}"
-    );
-    let msg_gt = body_gt_budget["error"]["message"]
-        .as_str()
-        .unwrap_or_default();
-    assert!(
-        msg_gt.contains("network.max_body_size")
-            && msg_gt.contains("crawl.analysis.max_pending_bytes")
-            && msg_gt.contains("run"),
-        "expected both settings and their layers in refusal: {msg_gt}"
-    );
-
-    // `all_bodies` with unset budget refused.
-    assert_eq!(
-        unset_budget["error"]["data"]["code"],
-        json!("setting_invalid"),
-        "{unset_budget}"
-    );
-    let msg_unset = unset_budget["error"]["message"]
-        .as_str()
-        .unwrap_or_default();
-    assert!(
-        msg_unset.contains("crawl.analysis.budget_scope")
-            && msg_unset.contains("crawl.analysis.max_pending_bytes")
-            && msg_unset.contains("run"),
-        "expected both settings and their layers in refusal: {msg_unset}"
-    );
+    check_refusal(&body_gt_budget, &["network.max_body_size", "4096"], "8192");
+    check_refusal(&unset_budget, &[], "waiting");
 
     // Operator policy locks `crawl.analysis.budget_scope`.
     let locked_env = TestEnv::new();

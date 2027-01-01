@@ -11,11 +11,20 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use goodfetch_protocol::catalog::Product;
+use goodfetch_protocol::catalog::{Event, Product};
 use goodfetch_protocol::connection::{CancelledBy, cancelled_call};
+use goodfetch_protocol::events::{EVENTS, EventBatch, EventEnvelope, Position, RESYNC, Resync};
 use goodfetch_protocol::group::RUN_MOVED;
 use goodfetch_protocol::jsonrpc::{ErrorObject, Request, RequestId, TraceContext};
+use goodfetch_protocol::needs_you::{
+    CONSENT_WALL, NEEDS_YOU_ALLOW_CONSENT_DOMAIN, NEEDS_YOU_CHANGED, NeedsYouChange, NeedsYouItem,
+};
 use goodfetch_protocol::page::{Navigated, PageResponse};
+use goodfetch_protocol::point_in_time;
+use goodfetch_protocol::run::{
+    Lifecycle, ProgressMessage, RUN_PROGRESS, RunAxes, RunId, RunProgress, RunReport, RunUsage,
+    RunWriter,
+};
 use rmcp::model::CallToolRequestParams;
 use rmcp::service::{RoleClient, RunningService, ServiceExt as _};
 use serde_json::{Map, Value, json};
@@ -1695,33 +1704,96 @@ async fn read_subscription(peer: &mut FakeEngine) -> Request {
     sub
 }
 
-fn progress_event(position: u64, message: &str) -> Value {
-    json!({
-        "position": position,
-        "event": "run.progress",
-        "data": {
-            "run_id": VALID_RUN_ID,
-            "position": position,
-            "at": "2026-01-01T00:00:00Z",
-            "lifecycle": "running",
-            "writer": "live",
-            "epoch": 1,
-            "pauses": [],
-            "last": false,
-            "message": message,
-        }
-    })
+const EVENT_AT: &str = "2026-01-01T00:00:00Z";
+
+async fn complete_report(
+    primary: &mut FakeEngine,
+    id: &RequestId,
+    call: JoinHandle<Result<Value, ErrorObject>>,
+) {
+    primary
+        .reply_ok(
+            id,
+            json!({
+                "run_id": VALID_RUN_ID,
+                "lifecycle": "finished",
+                "verdict": "verified",
+                "completeness": "complete",
+                "started_at": EVENT_AT,
+                "ended_at": EVENT_AT,
+                "usage": RunUsage::default(),
+            }),
+        )
+        .await;
+    let reply = call.await.unwrap().expect("report completes");
+    let report: RunReport = serde_json::from_value(reply).expect("run.report result");
+    assert_eq!(report.run_id.as_str(), VALID_RUN_ID);
+    assert_eq!(report.lifecycle, Lifecycle::Finished);
 }
 
-async fn send_events(peer: &mut FakeEngine, id: &RequestId, events: &[Value]) {
+fn event(position: u64, definition: &Event, payload: impl serde::Serialize) -> EventEnvelope {
+    EventEnvelope {
+        position: Position(position),
+        event: definition.name.to_owned(),
+        data: serde_json::to_value(payload).unwrap(),
+        dropped: 0,
+    }
+}
+
+fn progress(position: u64, lifecycle: Lifecycle, message: &str) -> RunProgress {
+    let last = lifecycle == Lifecycle::Finished;
+    RunProgress {
+        run_id: RunId::parse(VALID_RUN_ID).unwrap(),
+        run_instance: None,
+        position,
+        at: point_in_time::from_rfc3339(EVENT_AT).unwrap(),
+        lifecycle,
+        writer: if last {
+            RunWriter::Absent
+        } else {
+            RunWriter::Live
+        },
+        epoch: 1,
+        checkpoint_at: None,
+        pauses: Vec::new(),
+        message: Some(ProgressMessage::parse(message).unwrap()),
+        storage: None,
+        warning: None,
+        stop_reason: None,
+        last,
+        raw_cdp_attaches: Vec::new(),
+        kind_parts: Map::new(),
+    }
+}
+
+fn listed_consent_wall() -> NeedsYouChange {
+    NeedsYouChange::Listed {
+        item: NeedsYouItem {
+            id: format!("{CONSENT_WALL}:example.test"),
+            kind: CONSENT_WALL.to_owned(),
+            since: point_in_time::from_rfc3339(EVENT_AT).unwrap(),
+            run: Some(RunId::parse(VALID_RUN_ID).unwrap()),
+            schedule: None,
+            summary: "example.test showed a consent wall.".to_owned(),
+            actions: vec![NEEDS_YOU_ALLOW_CONSENT_DOMAIN.name.to_owned()],
+            details: obj(json!({ "domain": "example.test" })),
+        },
+    }
+}
+
+async fn send_events(peer: &mut FakeEngine, id: &RequestId, events: Vec<EventEnvelope>) {
+    let credits = u32::try_from(events.len()).unwrap();
+    let batch = EventBatch {
+        id: id.clone(),
+        events,
+    };
     peer.write_json(&json!({
         "jsonrpc": "2.0",
-        "method": "$/events",
-        "params": { "id": id, "events": events }
+        "method": EVENTS,
+        "params": batch,
     }))
     .await;
-    peer.expect_credit(id, u32::try_from(events.len()).unwrap())
-        .await;
+    peer.expect_credit(id, credits).await;
 }
 
 async fn expect_progress(rx: &mut mpsc::Receiver<ProgressUpdate>, expected: &str) {
@@ -1753,7 +1825,11 @@ fn shared_run_subscription_resumes_progress_and_closes_when_the_last_report_fini
         send_events(
             &mut primary,
             &subscription.id,
-            &[progress_event(4, "primary-progress")],
+            vec![event(
+                4,
+                &RUN_PROGRESS,
+                progress(31, Lifecycle::Running, "primary-progress"),
+            )],
         )
         .await;
         expect_progress(&mut first_progress, "primary-progress").await;
@@ -1774,34 +1850,50 @@ fn shared_run_subscription_resumes_progress_and_closes_when_the_last_report_fini
             json!({ "engine_instance": "primary-member", "position": 4 })
         );
         target.expect_credit(&resumed.id, 16).await;
-        let approval = json!({
-            "position": 10,
-            "event": "needs_you.changed",
-            "data": { "run_id": VALID_RUN_ID, "kind": "approval" }
-        });
+        // The target cannot continue from a different engine's cursor.
+        let resync = Resync {
+            runs: vec![RunAxes {
+                run_id: RunId::parse(VALID_RUN_ID).unwrap(),
+                lifecycle: Lifecycle::Running,
+                verdict: None,
+                completeness: None,
+            }],
+            needs_you: Vec::new(),
+        };
+        send_events(&mut target, &resumed.id, vec![event(8, &RESYNC, resync)]).await;
         send_events(
             &mut target,
             &resumed.id,
-            &[progress_event(9, "redirected-run-progress"), approval],
+            vec![
+                event(
+                    9,
+                    &RUN_PROGRESS,
+                    progress(32, Lifecycle::Running, "redirected-run-progress"),
+                ),
+                event(10, &NEEDS_YOU_CHANGED, listed_consent_wall()),
+            ],
         )
         .await;
         for rx in [&mut first_progress, &mut second_progress] {
             expect_progress(rx, "redirected-run-progress").await;
-            expect_progress(rx, "Waiting for a person (approval)").await;
+            expect_progress(rx, "Waiting for a person").await;
         }
 
-        primary.reply_ok(&first_id, json!({ "done": 1 })).await;
-        first.await.unwrap().expect("first report");
+        complete_report(&mut primary, &first_id, first).await;
+        // Final progress on the target can arrive after the primary reports the end.
         send_events(
             &mut target,
             &resumed.id,
-            &[progress_event(11, "after-first-call-ended")],
+            vec![event(
+                11,
+                &RUN_PROGRESS,
+                progress(33, Lifecycle::Finished, "last-progress"),
+            )],
         )
         .await;
-        expect_progress(&mut second_progress, "after-first-call-ended").await;
+        expect_progress(&mut second_progress, "last-progress").await;
 
-        primary.reply_ok(&second_id, json!({ "done": 2 })).await;
-        second.await.unwrap().expect("second report");
+        complete_report(&mut primary, &second_id, second).await;
         target.expect_cancel(&resumed.id).await;
         target.expect_eof().await;
         assert_eq!(urls.lock().as_slice(), &["ws://127.0.0.1:9060"]);
@@ -1843,10 +1935,7 @@ fn second_stream_redirect_closes_the_target_and_leaves_the_report_running() {
             )
             .await;
         target.expect_eof().await;
-        primary.reply_ok(&report, json!({ "ok": true })).await;
-        call.await
-            .unwrap()
-            .expect("primary report finishes cleanly");
+        complete_report(&mut primary, &report, call).await;
         assert_eq!(urls.lock().as_slice(), &["ws://127.0.0.1:9061"]);
         link.close().await;
         tasks.close();
@@ -1863,8 +1952,7 @@ fn one_in_flight_slot_goes_to_the_report_without_a_subscription() {
                 .await;
         let (call, _progress) = report_with_progress(&tasks, &link);
         let report = read_report(&mut primary).await;
-        primary.reply_ok(&report, json!({ "ok": true })).await;
-        call.await.unwrap().expect("report completes at cap one");
+        complete_report(&mut primary, &report, call).await;
         link.close().await;
         tasks.close();
         tasks.wait().await;

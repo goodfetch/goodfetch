@@ -84,8 +84,7 @@
                 "event": "session.page",
                 "data": {
                   "page_id": "page-from-a",
-                  "session_id": "sess-1",
-                  "url": "https://a.test"
+                  "session_id": "sess-1"
                 }
               }
             ]

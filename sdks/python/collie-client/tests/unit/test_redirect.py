@@ -538,7 +538,6 @@ async def test_redirected_session_resumes_at_the_cursor_until_the_last_listener_
         if method == "events.subscribe":
             target_subscriptions.append(msg)
             await credit_arrived.wait()
-            resync_data: dict[str, object] = {}
             await peer.send_json(
                 {
                     "method": "$/events",
@@ -548,7 +547,12 @@ async def test_redirected_session_resumes_at_the_cursor_until_the_last_listener_
                             {
                                 "position": 1,
                                 "event": "events.resync",
-                                "data": resync_data,
+                                "data": {
+                                    "runs": [
+                                        {"run_id": "run-sr-1", "lifecycle": "running"}
+                                    ],
+                                    "needs_you": [],
+                                },
                             },
                             {
                                 "position": 2,
@@ -556,7 +560,6 @@ async def test_redirected_session_resumes_at_the_cursor_until_the_last_listener_
                                 "data": {
                                     "page_id": "page-from-b",
                                     "session_id": "sess-1",
-                                    "url": "https://b.test",
                                 },
                             },
                         ],
@@ -655,29 +658,31 @@ async def test_second_stream_redirect_closes_the_first_target_without_redialing(
         assert target.accepted_connections == 1
 
 
+async def _check_refused_subscription(tmp_path: Path, url: str) -> None:
+    async with _subscription_client(
+        tmp_path, "subscription-redirect.json", url
+    ) as connection:
+        with pytest.raises(RunMovedError) as error:
+            await connection.stream_events({"run_id": "run-sr-1"}, lambda _m, _p: None)
+        assert error.value.details.get("advertise_url") == url
+
+
 @pytest.mark.anyio
-@pytest.mark.parametrize(
-    "address",
-    [
-        pytest.param("ws://10.0.0.9:7700", id="non-loopback"),
-        pytest.param("{target}/unexpected", id="path"),
-    ],
-)
-async def test_subscription_rejects_an_invalid_redirect_without_dialing(
-    tmp_path: Path, address: str
+async def test_subscription_preserves_a_refused_non_loopback_address(
+    tmp_path: Path,
 ) -> None:
     """The refusal keeps the advertised address available for diagnostics."""
+    await _check_refused_subscription(tmp_path, "ws://10.0.0.9:7700")
+
+
+@pytest.mark.anyio
+async def test_subscription_rejects_a_redirect_path_before_dialing(
+    tmp_path: Path,
+) -> None:
+    """An invalid path must not open a socket on the advertised listener."""
     async with _LoopbackWsServer(_stall_hello).running() as target:
-        url = address.format(target=target.url)
-        async with _subscription_client(
-            tmp_path, "subscription-redirect.json", url
-        ) as connection:
-            with pytest.raises(RunMovedError) as error:
-                await connection.stream_events(
-                    {"run_id": "run-sr-1"}, lambda _m, _p: None
-                )
-            assert error.value.details.get("advertise_url") == url
-            assert target.accepted_connections == 0
+        await _check_refused_subscription(tmp_path, f"{target.url}/unexpected")
+        assert target.accepted_connections == 0
 
 
 @pytest.mark.anyio

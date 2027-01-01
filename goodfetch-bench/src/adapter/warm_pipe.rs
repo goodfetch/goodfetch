@@ -1,16 +1,13 @@
 //! Persistent NDJSON pipes. The controller must be able to enforce the same
 //! deadline while a worker is blocked reading stdin or producing its reply.
 
-use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Read as _, Write as _};
+use std::io::{BufRead, BufReader, Write as _};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use super::{AdapterError, WARM_PROTOCOL_VERSION, WarmMessageIn, WarmMessageOut};
-
-const STDERR_LIMIT: usize = 16 * 1024;
 
 #[derive(Default)]
 pub(super) struct PipeThreads {
@@ -194,33 +191,6 @@ fn read_lines(stdout: ChildStdout, events: &SyncSender<Reply>) {
     }
 }
 
-fn stderr_tail(mut pipe: ChildStderr) -> String {
-    let mut ring = VecDeque::new();
-    let mut buf = [0_u8; 4096];
-    loop {
-        match pipe.read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => push_bounded_tail(&mut ring, &buf[..n]),
-        }
-    }
-    String::from_utf8_lossy(ring.make_contiguous())
-        .trim()
-        .to_owned()
-}
-
-fn push_bounded_tail(ring: &mut VecDeque<u8>, chunk: &[u8]) {
-    if chunk.is_empty() {
-        return;
-    }
-    if chunk.len() >= STDERR_LIMIT {
-        ring.clear();
-        let start = chunk.len() - STDERR_LIMIT;
-        ring.extend(&chunk[start..]);
-        return;
-    }
-    let excess = (ring.len() + chunk.len()).saturating_sub(STDERR_LIMIT);
-    if excess > 0 {
-        ring.drain(..excess);
-    }
-    ring.extend(chunk);
+fn stderr_tail(pipe: ChildStderr) -> String {
+    super::diagnostic_tail(pipe).unwrap_or_else(|err| format!("reading stderr: {err}"))
 }

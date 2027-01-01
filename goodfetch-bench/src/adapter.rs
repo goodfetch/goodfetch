@@ -42,6 +42,7 @@ use crate::competitor::{
 use crate::container_pod::{
     ContainerPodEvidence, mark_unobserved_pod_usage, merge_pod_evidence_into_usage,
 };
+use crate::platform::BlockingWorker;
 use crate::types::{
     CommandSpec, ExecutionClass, HostError, PageCacheMode, ProcessTreeUsage,
     RenderedLifetimeEvidence, RenderedPageEvidence, RunTermination,
@@ -321,8 +322,21 @@ pub fn build_competitor(
 
     // Drain stdout and stderr concurrently on reader threads so verbose build
     // logs (> 64 KiB) never deadlock the child process on a full OS pipe buffer.
-    let stdout_handle = spawn_pipe_drainer(child.stdout.take());
-    let stderr_handle = spawn_pipe_drainer(child.stderr.take());
+    let failed_start = |child: &mut Child, source| {
+        let _ = child.kill();
+        let _ = child.wait();
+        AdapterError::Io {
+            context: format!(
+                "starting build pipe readers for `{}`",
+                competitor.manifest.name
+            ),
+            source,
+        }
+    };
+    let stdout_handle = spawn_pipe_drainer("build-stdout", child.stdout.take())
+        .map_err(|err| failed_start(&mut child, err))?;
+    let stderr_handle = spawn_pipe_drainer("build-stderr", child.stderr.take())
+        .map_err(|err| failed_start(&mut child, err))?;
 
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -332,8 +346,6 @@ pub fn build_competitor(
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = join_pipe_drainer(stdout_handle);
-                    let _ = join_pipe_drainer(stderr_handle);
                     return Err(AdapterError::BuildFailed {
                         competitor: competitor.manifest.name.clone(),
                         detail: format!("build timed out after {}s", timeout.as_secs()),
@@ -344,8 +356,6 @@ pub fn build_competitor(
             Err(source) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = join_pipe_drainer(stdout_handle);
-                let _ = join_pipe_drainer(stderr_handle);
                 return Err(AdapterError::Io {
                     context: format!("waiting for build of `{}`", competitor.manifest.name),
                     source,
@@ -354,13 +364,11 @@ pub fn build_competitor(
         }
     };
 
-    let stdout_bytes = join_pipe_drainer(stdout_handle);
-    let stderr_bytes = join_pipe_drainer(stderr_handle);
+    let stdout = join_pipe_drainer(stdout_handle)?;
+    let stderr = join_pipe_drainer(stderr_handle)?;
     if status.success() {
         return Ok(());
     }
-    let stderr = String::from_utf8_lossy(&stderr_bytes);
-    let stdout = String::from_utf8_lossy(&stdout_bytes);
     let tail: String = stderr
         .lines()
         .chain(stdout.lines())
@@ -377,20 +385,51 @@ pub fn build_competitor(
     })
 }
 
-fn spawn_pipe_drainer<R: std::io::Read + Send + 'static>(
-    pipe: Option<R>,
-) -> Option<std::thread::JoinHandle<Vec<u8>>> {
-    pipe.map(|mut reader| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut reader, &mut buf);
-            buf
-        })
-    })
+fn spawn_pipe_drainer(
+    name: &str,
+    pipe: Option<impl std::io::Read + Send + 'static>,
+) -> std::io::Result<BlockingWorker<std::io::Result<String>>> {
+    let pipe = pipe.ok_or_else(|| std::io::Error::other("missing build pipe"))?;
+    BlockingWorker::spawn(name, move || diagnostic_tail(pipe))
 }
 
-fn join_pipe_drainer(handle: Option<std::thread::JoinHandle<Vec<u8>>>) -> Vec<u8> {
-    handle.and_then(|h| h.join().ok()).unwrap_or_default()
+fn join_pipe_drainer(
+    handle: BlockingWorker<std::io::Result<String>>,
+) -> Result<String, AdapterError> {
+    handle
+        .join()
+        .and_then(std::convert::identity)
+        .map_err(|source| AdapterError::Io {
+            context: "draining build output".into(),
+            source,
+        })
+}
+
+/// Drain the entire pipe even if there is no newline. Only the last 16 KiB
+/// can enter the adapter diagnostic.
+fn diagnostic_tail(mut pipe: impl std::io::Read) -> std::io::Result<String> {
+    let mut buffer = [0; 16 * 1024];
+    let mut end = 0;
+    let mut full = false;
+    loop {
+        match pipe.read(&mut buffer[end..]) {
+            Ok(0) => break,
+            Ok(n) => end += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+        if end == buffer.len() {
+            full = true;
+            end = 0;
+        }
+    }
+    let tail = if full {
+        buffer.rotate_left(end);
+        &buffer[..]
+    } else {
+        &buffer[..end]
+    };
+    Ok(String::from_utf8_lossy(tail).trim().to_owned())
 }
 
 /// Executes a single `cold` trial inside `backend.run_workload` (`run_cmd --spec <json> --out <json>`).
@@ -2143,6 +2182,27 @@ guarantees = ["no-browser-on-http"]
             .expect("base_matched profile")
             .clone();
         (loaded, profile)
+    }
+
+    #[test]
+    fn build_failure_keeps_a_bounded_tail_from_both_pipes() {
+        let tmp = TempDir::new().unwrap();
+        let (mut competitor, profile) = load_python_warm_script_competitor(
+            tmp.path(),
+            r#"import sys
+sys.stdout.write("x" * 200000 + "last-stdout")
+sys.stderr.write("y" * 200000 + "last-stderr")
+sys.exit(1)
+"#,
+        );
+        competitor.manifest.build_cmd = competitor.manifest.run_cmd.clone();
+        let failure = build_competitor(&competitor, &profile, Duration::from_secs(30));
+        let Err(AdapterError::BuildFailed { detail, .. }) = failure else {
+            panic!("unexpected build result: {failure:?}");
+        };
+        assert!(detail.ends_with("last-stdout"));
+        assert!(detail.contains("last-stderr"));
+        assert!(detail.len() < 33 * 1024, "retained {} bytes", detail.len());
     }
 
     #[test]

@@ -18,6 +18,9 @@ pub mod macos;
 mod memory;
 mod timing;
 pub mod windows;
+mod worker;
+
+pub(crate) use worker::BlockingWorker;
 
 /// Process groups used by Linux fallback launches and macOS warm adapters.
 #[cfg(any(target_os = "linux", target_os = "macos"))]

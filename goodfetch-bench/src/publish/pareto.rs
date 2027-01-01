@@ -550,27 +550,22 @@ fn build_reference_box(feasible: &[FeasibleArm<'_>]) -> Pareto6dReferenceBox {
     let stealth_active = feasible
         .iter()
         .any(|arm| arm.objectives.stealth_score.is_some());
-    let max_pss = feasible
+    let nadir = |max: f64| if max > 0.0 { max * 1.1 } else { 1.0 };
+    let nadir_pss_bytes = feasible
         .iter()
         .filter_map(|arm| arm.objectives.peak_sum_pss_bytes.map(|b| b as f64))
-        .fold(None, |acc: Option<f64>, v| {
-            Some(acc.map_or(v, |a| a.max(v)))
-        });
-    let nadir_pss_bytes = max_pss.map(|m| if m > 0.0 { m * 1.1 } else { 1.0 });
-    let max_cost = feasible
+        .reduce(f64::max)
+        .map(nadir);
+    let nadir_cost_usd_per_1k = feasible
         .iter()
         .filter_map(|arm| arm.objectives.compute_cost_usd_per_1k)
-        .fold(None, |acc: Option<f64>, v| {
-            Some(acc.map_or(v, |a| a.max(v)))
-        });
-    let nadir_cost_usd_per_1k = max_cost.map(|m| if m > 0.0 { m * 1.1 } else { 1.0 });
-    let max_lat = feasible
+        .reduce(f64::max)
+        .map(nadir);
+    let nadir_tail_latency_ms = feasible
         .iter()
         .filter_map(|arm| arm.objectives.tail_latency_p99_ms)
-        .fold(None, |acc: Option<f64>, v| {
-            Some(acc.map_or(v, |a| a.max(v)))
-        });
-    let nadir_tail_latency_ms = max_lat.map(|m| if m > 0.0 { m * 1.1 } else { 1.0 });
+        .reduce(f64::max)
+        .map(nadir);
 
     Pareto6dReferenceBox {
         ideal_goodput,

@@ -2,12 +2,82 @@
 //! review. Take these readings outside all measured intervals.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
-use super::{LoadedCompetitor, MicroError};
+use super::{CampaignTier, LoadedCompetitor, MicroError, canonical_competitor_name};
+use crate::competitor::{CompetitorTier, discover_competitors};
 use crate::publication_inputs::{
     GitInspector, SystemGitInspector, competitor_config_digest_at_commit,
     compute_competitor_config_digest, normalize_git_rel_path,
 };
+
+pub(super) fn select(
+    workspace_root: &Path,
+    registry_dir: &Path,
+    tier: CampaignTier,
+    explicit: &[String],
+    excluded: &[String],
+) -> Result<Vec<LoadedCompetitor>, MicroError> {
+    let all = discover_competitors(registry_dir, workspace_root)
+        .map_err(|err| MicroError::InvalidArgument(format!("discovering competitors: {err}")))?;
+    let alias_is_core = all.iter().any(|c| {
+        c.manifest.name == "puppeteer-stagehand" && c.manifest.tier == CompetitorTier::Core
+    });
+    let mut normalized_excluded = Vec::with_capacity(excluded.len());
+    for raw in excluded {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(MicroError::InvalidArgument(
+                "exclude_competitors entry must not be empty or whitespace".to_owned(),
+            ));
+        }
+        if !all
+            .iter()
+            .any(|c| trimmed.eq_ignore_ascii_case(&c.manifest.name))
+        {
+            let known = all
+                .iter()
+                .map(|c| c.manifest.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(MicroError::InvalidArgument(format!(
+                "unknown competitor `{trimmed}` in exclude_competitors (discovered: {known})"
+            )));
+        }
+        normalized_excluded.push(canonical_competitor_name(trimmed));
+    }
+
+    let is_excluded = |c: &LoadedCompetitor| {
+        c.manifest.name == "puppeteer-stagehand"
+            || normalized_excluded
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(&c.manifest.name))
+    };
+    if !explicit.is_empty() {
+        return Ok(all
+            .into_iter()
+            .filter(|c| {
+                !is_excluded(c)
+                    && explicit
+                        .iter()
+                        .any(|name| canonical_competitor_name(name) == c.manifest.name)
+            })
+            .collect());
+    }
+    Ok(all
+        .into_iter()
+        .filter(|c| {
+            !is_excluded(c)
+                && match tier {
+                    CampaignTier::Core => {
+                        c.manifest.tier == CompetitorTier::Core
+                            || (alias_is_core && c.manifest.name == "puppeteer")
+                    }
+                    CampaignTier::Full => c.manifest.tier != CompetitorTier::Scaffold,
+                }
+        })
+        .collect())
+}
 
 pub(super) fn capture(
     competitors: &[LoadedCompetitor],

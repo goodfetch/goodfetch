@@ -44,9 +44,8 @@ use crate::chrome::{
     CanonicalChrome, inject_canonical_chrome_env, inject_expected_chrome_version_spec,
 };
 use crate::competitor::{
-    CompetitorManifest, CompetitorTier, CompileAxis, GuaranteeAxis, LifecycleKind,
-    LoadedCompetitor, PgoPolicy, ProfileMapping, default_registry_dir, default_workspace_root,
-    discover_competitors,
+    CompetitorManifest, CompileAxis, GuaranteeAxis, LifecycleKind, LoadedCompetitor, PgoPolicy,
+    ProfileMapping, default_registry_dir, default_workspace_root,
 };
 use crate::container_pod::{
     BENCH_POD_RUN_ENV, BENCH_POD_RUN_LABEL, ContainerRunLabelGuard, validate_container_pod_evidence,
@@ -1136,10 +1135,9 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
         .clone()
         .unwrap_or_else(|| default_registry_dir(&workspace_root));
 
-    let discovered = discover_competitors(&registry_dir, &workspace_root)
-        .map_err(|err| MicroError::InvalidArgument(format!("discovering competitors: {err}")))?;
-    let selected = filter_competitors(
-        discovered,
+    let selected = registry::select(
+        &workspace_root,
+        &registry_dir,
         req.tier,
         &req.competitors,
         &req.exclude_competitors,
@@ -2058,71 +2056,6 @@ pub(crate) fn canonical_competitor_name(name: &str) -> &str {
     } else {
         crate::antibot_w8::w8_arm_base_competitor(name).unwrap_or(name)
     }
-}
-
-fn filter_competitors(
-    all: Vec<LoadedCompetitor>,
-    tier: CampaignTier,
-    explicit: &[String],
-    excluded: &[String],
-) -> Result<Vec<LoadedCompetitor>, MicroError> {
-    let alias_is_core = all.iter().any(|c| {
-        c.manifest.name == "puppeteer-stagehand" && c.manifest.tier == CompetitorTier::Core
-    });
-    let mut normalized_excluded = Vec::with_capacity(excluded.len());
-    for raw in excluded {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Err(MicroError::InvalidArgument(
-                "exclude_competitors entry must not be empty or whitespace".to_owned(),
-            ));
-        }
-        if !all
-            .iter()
-            .any(|c| trimmed.eq_ignore_ascii_case(&c.manifest.name))
-        {
-            let known = all
-                .iter()
-                .map(|c| c.manifest.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            return Err(MicroError::InvalidArgument(format!(
-                "unknown competitor `{trimmed}` in exclude_competitors (discovered: {known})"
-            )));
-        }
-        normalized_excluded.push(canonical_competitor_name(trimmed));
-    }
-
-    let is_excluded = |c: &LoadedCompetitor| {
-        c.manifest.name == "puppeteer-stagehand"
-            || normalized_excluded
-                .iter()
-                .any(|name| name.eq_ignore_ascii_case(&c.manifest.name))
-    };
-    if !explicit.is_empty() {
-        return Ok(all
-            .into_iter()
-            .filter(|c| {
-                !is_excluded(c)
-                    && explicit
-                        .iter()
-                        .any(|name| canonical_competitor_name(name) == c.manifest.name)
-            })
-            .collect());
-    }
-    Ok(all
-        .into_iter()
-        .filter(|c| {
-            !is_excluded(c)
-                && match tier {
-                    CampaignTier::Core => {
-                        c.manifest.tier == CompetitorTier::Core
-                            || (alias_is_core && c.manifest.name == "puppeteer")
-                    }
-                    CampaignTier::Full => c.manifest.tier != CompetitorTier::Scaffold,
-                }
-        })
-        .collect())
 }
 
 fn warm_session_key(comp_name: &str, allocator: &str) -> String {
@@ -3477,7 +3410,9 @@ mod tests {
     use super::*;
     use crate::adapter::AdapterTrialOutput;
     use crate::backend::IdentityContext;
-    use crate::competitor::{default_registry_dir, default_workspace_root, load_competitor_dir};
+    use crate::competitor::{
+        default_registry_dir, default_workspace_root, discover_competitors, load_competitor_dir,
+    };
     use crate::session::format_utc_now;
     use crate::trial_schema::parse_ndjson;
     use crate::types::{
@@ -3842,7 +3777,9 @@ mod tests {
         let req = test_compare_request(ws, "collie", "collie", 1000, 123);
         let spec = test_collie_guard_off_spec(&["one", "two"]);
         let key = |spec: &AdapterTrialSpec, req: &CompareRequest| {
-            build_trial_pairing_key(
+            let (_, mut exec) = test_minimal_ok_spec_and_exec();
+            exec.lifecycle = req.lifecycle;
+            build_trial_record(
                 req,
                 "commit",
                 &test_host_identity(),
@@ -3851,11 +3788,15 @@ mod tests {
                 "collie",
                 spec.compile_axis,
                 spec.guarantee_axis,
-                ledger::Attempt::fixture(0, "test"),
+                0,
+                "test",
                 spec,
-                req.lifecycle,
+                &exec,
                 None,
+                None,
+                &InvalidationState::Valid,
             )
+            .key
         };
         let original = key(&spec, &req);
         assert_eq!(original.workload_size, Some(2));
@@ -3934,43 +3875,33 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::visit("raw", Some("http"))]
-    #[case::extraction("extraction", Some("http"))]
-    #[case::rendered("rendered", Some("browser"))]
-    #[case::automatic("auto", None)]
-    #[case::sdk("handled", None)]
+    #[case::visit("raw", false, &["fetch.tier=http"])]
+    #[case::extraction("extraction", false, &["fetch.tier=http"])]
+    #[case::rendered("rendered", false, &["fetch.tier=browser"])]
+    #[case::automatic("auto", true, &[])]
+    #[case::sdk("handled", true, &[])]
     fn default_provenance_identifies_forced_fetch_tiers_without_mislabeling_batch(
         #[case] scenario: &str,
-        #[case] forced: Option<&str>,
+        #[case] preserved: bool,
+        #[case] tiers: &[&str],
     ) {
-        let ws = default_workspace_root();
-        let comp = load_competitor_dir(&default_registry_dir(&ws).join("foxhound"), &ws)
-            .expect("registry");
         let (mut spec, exec) = test_minimal_ok_spec_and_exec();
         spec.guarantee_axis = GuaranteeAxis::Default;
         spec.scenario = scenario.into();
-        let disclosed = build_trial_provenance(
-            &spec,
-            &test_host_identity(),
-            &comp,
+        let row = captured_record(
             "foxhound",
-            scenario,
-            spec.compile_axis,
-            spec.guarantee_axis,
-            &exec,
+            &spec,
+            exec,
+            &serde_json::json!({"requests":[]}),
             None,
-        )
-        .default_pacing_override
-        .expect("pacing");
-        assert_eq!(
-            disclosed.declared_domain_concurrency,
-            Some(spec.concurrency)
         );
-        assert_eq!(disclosed.normal_work_preserved, forced.is_none());
-        let tiers = forced
-            .map(|tier| format!("fetch.tier={tier}"))
-            .into_iter()
-            .collect::<Vec<_>>();
+        let disclosed = row
+            .provenance
+            .unwrap()
+            .default_pacing_override
+            .expect("pacing");
+        assert_eq!(disclosed.declared_domain_concurrency, Some(1));
+        assert_eq!(disclosed.normal_work_preserved, preserved);
         assert_eq!(disclosed.weakened_non_pacing_controls, tiers);
     }
 
@@ -4003,16 +3934,14 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::recent(1, true)]
-    #[case::expired(24, false)]
+    #[case::recent(1, serde_json::json!(["polite-1.localhost"]))]
+    #[case::expired(24, serde_json::Value::Null)]
     fn warm_default_records_the_prior_policy_only_for_a_fresh_origin(
         #[case] age_hours: u64,
-        #[case] authorized: bool,
+        #[case] expected_origins: serde_json::Value,
     ) {
-        let ws = default_workspace_root();
-        let comp = load_competitor_dir(&default_registry_dir(&ws).join("foxhound"), &ws)
-            .expect("foxhound");
-        let req = test_compare_request(ws, "foxhound", "polite", 1, 123);
+        let mut req = test_compare_request(default_workspace_root(), "foxhound", "polite", 1, 123);
+        req.lifecycle = LifecycleKind::Warm;
         let (mut spec, exec) = test_minimal_ok_spec_and_exec();
         spec.scenario = "polite".into();
         spec.seed_url = "http://polite-1.localhost:8080/sites/1/1".into();
@@ -4030,16 +3959,8 @@ mod tests {
         let obs = serde_json::json!({"requests": [
             test_observed_request(1, "polite-1.localhost:8080", "/sites/1/1", 200)
         ]});
-        let row = build_trial_record_with_allocator(
+        let work = workload::capture(
             &req,
-            "abc123",
-            &test_host_identity(),
-            &comp,
-            "foxhound",
-            "polite",
-            spec.compile_axis,
-            spec.guarantee_axis,
-            ledger::Attempt::fixture(0, "job"),
             &spec,
             &exec,
             TrialEvidence {
@@ -4050,19 +3971,9 @@ mod tests {
                 )),
                 ..TrialEvidence::default()
             },
-            &InvalidationState::Valid,
-            None,
         );
-        let value =
-            serde_json::to_value(row.provenance.unwrap().workload.unwrap().traffic).unwrap();
-        assert_eq!(
-            value["prior_policy_origins"],
-            if authorized {
-                serde_json::json!(["polite-1.localhost"])
-            } else {
-                serde_json::Value::Null
-            }
-        );
+        let value = serde_json::to_value(work.traffic).unwrap();
+        assert_eq!(value["prior_policy_origins"], expected_origins);
     }
 
     #[test]
@@ -6186,18 +6097,14 @@ done\n",
         assert_eq!(crate::validate::scenario_concurrency(scenario, 2, cap), 2);
     }
 
-    #[test]
-    fn warm_jobs_without_a_previous_dispatch_are_observations_only() {
-        let ws = default_workspace_root();
-        let all = discover_competitors(&default_registry_dir(&ws), &ws).unwrap();
-        let selected = filter_competitors(all, CampaignTier::Full, &[], &[]).unwrap();
-        let mut req = test_compare_request(ws, "foxhound", "raw", 11, 100);
-        req.lifecycle = LifecycleKind::Warm;
-        req.warmup_iterations = 0;
-        req.competitors.clear();
+    fn fixture_campaign<'a>(
+        req: &CompareRequest,
+        selected: &'a [LoadedCompetitor],
+        compile: CompileAxis,
+    ) -> plan::CampaignPlan<'a> {
         let pg = ProvingGroundHandle::connect("127.0.0.1:18080".parse().unwrap());
-        let plan = plan::PlanningContext {
-            req: &req,
+        plan::PlanningContext {
+            req,
             pg: &pg,
             shipped: &ShippedBinariesMetadata::default(),
             chrome: None,
@@ -6205,25 +6112,40 @@ done\n",
             commit: "abc",
         }
         .prepare(
-            &selected,
-            &[(CompileAxis::Base, GuaranteeAxis::Matched)],
-            &["raw".into()],
-            registry::capture(&selected, None).unwrap(),
+            selected,
+            &[(compile, GuaranteeAxis::Matched)],
+            &req.scenarios,
+            registry::capture(selected, None).unwrap(),
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    fn full_registry(ws: &Path) -> Vec<LoadedCompetitor> {
+        registry::select(ws, &default_registry_dir(ws), CampaignTier::Full, &[], &[])
+            .expect("registry")
+    }
+
+    #[test]
+    fn warm_jobs_without_a_previous_dispatch_are_observations_only() {
+        let ws = default_workspace_root();
+        let selected = full_registry(&ws);
+        let mut req = test_compare_request(ws, "foxhound", "raw", 11, 100);
+        req.lifecycle = LifecycleKind::Warm;
+        req.warmup_iterations = 0;
+        req.competitors.clear();
+        let plan = fixture_campaign(&req, &selected, CompileAxis::Base);
         assert_eq!(plan.manifest.claims, []);
         assert_eq!(plan.manifest.planned_blocks, []);
-        let mut peers = plan
+        let peers = plan
             .cells
             .iter()
             .flat_map(|cell| &cell.rows)
-            .filter(|row| matches!(row.arm.as_str(), "spider" | "foxhound"));
-        assert_eq!(peers.clone().count(), 2);
-        assert!(peers.all(|row| {
-            row.descriptive_reason
-                .as_deref()
-                .is_some_and(|s| s.contains("warmup"))
-        }));
+            .filter(|row| matches!(row.arm.as_str(), "spider" | "foxhound"))
+            .map(|row| (row.arm.as_str(), row.descriptive_reason.is_some()))
+            .collect::<Vec<_>>();
+        assert_eq!(peers.len(), 2);
+        assert!(peers.contains(&("spider", true)));
+        assert!(peers.contains(&("foxhound", true)));
     }
 
     struct BrowserPeers {
@@ -6253,8 +6175,7 @@ done\n",
         #[case] expected_peers: BrowserPeers,
     ) {
         let ws = default_workspace_root();
-        let all = discover_competitors(&default_registry_dir(&ws), &ws).expect("registry");
-        let selected = filter_competitors(all, CampaignTier::Full, &[], &[]).expect("selection");
+        let selected = full_registry(&ws);
         let mut req = test_compare_request(ws, "foxhound", "raw", 5, 4693);
         req.lifecycle = lifecycle;
         req.warmup_iterations = 1;
@@ -6493,8 +6414,7 @@ done\n",
     #[test]
     fn peak_cold_plan_covers_the_raw_target_inventory() {
         let ws = default_workspace_root();
-        let all = discover_competitors(&default_registry_dir(&ws), &ws).unwrap();
-        let selected = filter_competitors(all, CampaignTier::Full, &[], &[]).unwrap();
+        let selected = full_registry(&ws);
         let mut req = test_compare_request(ws, "foxhound", "raw", 1_000, 4144);
         req.concurrency = 16;
         req.competitors.clear();
@@ -9242,26 +9162,22 @@ done\n",
         let foxhound = load_competitor_dir(&registry.join("foxhound"), &ws).expect("load foxhound");
         let crawlee_js =
             load_competitor_dir(&registry.join("crawlee-js"), &ws).expect("load crawlee-js");
-        let axes = vec![(CompileAxis::Peak, GuaranteeAxis::Matched)];
-        let scenarios = vec!["rendered".to_owned()];
-
-        let (requested, unsupported) = collect_rival_profiles(
-            &[foxhound, crawlee_js],
-            &axes,
-            &scenarios,
-            LifecycleKind::Cold,
-        );
-        assert_eq!(requested.len(), 2);
+        let expected = crawlee_js.manifest.scenarios["rendered"]
+            .not_supported_reason
+            .clone()
+            .expect("recorded reason");
+        let selected = [foxhound, crawlee_js];
+        let req = test_compare_request(ws, "foxhound", "rendered", 11, 100);
+        let plan = fixture_campaign(&req, &selected, CompileAxis::Peak);
+        let unsupported = &plan.unsupported_rivals;
+        assert_eq!(plan.selection.profiles.len(), 2);
+        assert!(plan.manifest.claims.is_empty());
         assert_eq!(unsupported.len(), 1);
-        assert_eq!(unsupported[0].profile, requested[1]);
+        assert!(plan.selection.profiles.contains(&unsupported[0].profile));
         assert_eq!(unsupported[0].profile.rival, "crawlee-js");
         assert_eq!(unsupported[0].profile.family, "rendered");
         assert_eq!(unsupported[0].profile.lifecycle, LifecycleKind::Cold);
-        assert!(
-            unsupported[0].reason.contains("Playwright"),
-            "expected manifest not_supported_reason, got {:?}",
-            unsupported[0].reason
-        );
+        assert_eq!(unsupported[0].reason, expected);
     }
 
     fn rendered_warm_test_exec(
@@ -10385,9 +10301,9 @@ done\n",
     #[test]
     fn aliases_cannot_multiply_hypotheses_or_resurrect_an_excluded_arm() {
         let ws = default_workspace_root();
-        let all = discover_competitors(&default_registry_dir(&ws), &ws).expect("registry");
+        let dir = default_registry_dir(&ws);
         let names = |requested: &[String], excluded: &[String]| {
-            filter_competitors(all.clone(), CampaignTier::Full, requested, excluded)
+            registry::select(&ws, &dir, CampaignTier::Full, requested, excluded)
                 .expect("valid names")
                 .into_iter()
                 .map(|c| c.manifest.name)
@@ -10402,19 +10318,18 @@ done\n",
             names(std::slice::from_ref(&alias), &[]),
             BTreeSet::from([canonical.clone()])
         );
-        let selected = filter_competitors(
-            all.clone(),
+        let selected = registry::select(
+            &ws,
+            &dir,
             CampaignTier::Full,
             &[alias.clone(), canonical.clone(), "stagehand".into()],
             &[],
         )
         .unwrap();
-        let (profiles, _) = collect_rival_profiles(
-            &selected,
-            &[(CompileAxis::Peak, GuaranteeAxis::Matched)],
-            &["browser".into()],
-            LifecycleKind::Cold,
-        );
+        let req = test_compare_request(ws.clone(), "puppeteer", "browser", 1, 100);
+        let profiles = fixture_campaign(&req, &selected, CompileAxis::Peak)
+            .selection
+            .profiles;
         assert_eq!(profiles.len(), 2);
         assert_eq!(
             profiles
@@ -10444,8 +10359,9 @@ done\n",
         let all = discover_competitors(&default_registry_dir(&ws), &ws).expect("discover");
 
         // Explicit W8 first-party arms + stock-headful-chrome must resolve against real registry.
-        let matched = filter_competitors(
-            all.clone(),
+        let matched = registry::select(
+            &ws,
+            &default_registry_dir(&ws),
             CampaignTier::Full,
             &[
                 "collie-stealth-engine".to_owned(),

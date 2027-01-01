@@ -30,10 +30,12 @@ notes = "Pure Python stdlib HTTP/1.1 scaffold with zero third-party dependencies
 
 [scenarios.raw]
 supported = true
+max_concurrency = 1
 guarantees = ["no-browser-on-http"]
 
 [scenarios.polite]
 supported = true
+max_concurrency = 1
 guarantees = ["respects-robots-txt", "no-browser-on-http"]
 
 [scenarios.rendered]

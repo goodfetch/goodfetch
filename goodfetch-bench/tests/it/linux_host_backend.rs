@@ -52,7 +52,7 @@ fn assert_allowed_cpus_unsupported(result: Result<WorkloadRun, HostError>) {
 fn assert_strict_warm_unsupported(result: Result<WarmAdapterSession, AdapterError>) {
     let err = match result {
         Ok(session) => {
-            let _ = session.close();
+            session.close().expect("close unexpected warm session");
             panic!("strict-exclusive warm session without rootless cgroup v2 must fail closed");
         }
         Err(err) => err,
@@ -480,7 +480,7 @@ fn linux_warm_cgroup_v2_captures_process_group_child_memory_and_count() {
         exec.usage.ram_gb_seconds
     );
 
-    let survivors = session.close();
+    let survivors = session.close().expect("close warm session");
     assert_eq!(survivors, 0, "clean warm shutdown must report 0 survivors");
     let child_pid: i32 = std::fs::read_to_string(&pid_file)
         .expect("child pid written")
@@ -509,7 +509,7 @@ fn linux_warm_absent_cgroup_v2_fails_closed_strict_and_emits_partial_dev_isolate
         ExecutionClass::StrictExclusive,
     ) {
         Ok(session) => {
-            let _ = session.close();
+            session.close().expect("close unexpected warm session");
             panic!("strict-exclusive warm session without cgroup v2 must fail closed");
         }
         Err(err) => err,
@@ -572,7 +572,7 @@ fn linux_warm_absent_cgroup_v2_fails_closed_strict_and_emits_partial_dev_isolate
         "expected Partial ram_gb_seconds metric in dev-isolated fallback, got {:?}",
         exec.usage.ram_gb_seconds
     );
-    assert_eq!(session.close(), 0);
+    assert_eq!(session.close().expect("close warm session"), 0);
 }
 
 #[test]
@@ -623,7 +623,7 @@ fn linux_warm_close_detects_leaked_pgroup_descendant_and_kills_via_cgroup_kill()
         "leaked child PID {leaked_pid} must be alive before close()"
     );
 
-    let survivors = session.close();
+    let survivors = session.close().expect("close warm session");
     assert!(
         survivors >= 1,
         "close() must report non-zero surviving_children for leaked descendant, got {survivors}"
@@ -1655,7 +1655,7 @@ fn linux_warm_trial_refreshes_mid_block_baseline_and_records_force_killed_scope_
         backend.completed_cgroup_calls.load(Ordering::Relaxed) >= 1,
         "force-killed warm trial must record its scope PSI via record_completed_sut_cgroup"
     );
-    let _ = session.close();
+    assert_eq!(session.close().expect("close after timeout"), 0);
 }
 
 #[test]

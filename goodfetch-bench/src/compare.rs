@@ -1517,8 +1517,7 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
             for warmup_idx in 0..req.warmup_iterations {
                 for row in scheduled_rows {
                     if let Err(err) = pg.reset_observations() {
-                        close_warm_sessions(warm_sessions);
-                        return Err(err);
+                        return Err(close_warm_sessions(warm_sessions, err));
                     }
                     let warmup_attempt_id =
                         row.attempt_id(&trial_order.suffix(&format!("warmup{warmup_idx}")));
@@ -1585,8 +1584,7 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
             ) {
                 Ok(decision) => decision,
                 Err(err) => {
-                    close_warm_sessions(warm_sessions);
-                    return Err(MicroError::Host(err));
+                    return Err(close_warm_sessions(warm_sessions, MicroError::Host(err)));
                 }
             };
             let (block_cores, mut block_invalidation) = match block_decision {
@@ -1619,8 +1617,7 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                 let arm_name = &row.arm;
                 let spec = &row.spec;
                 if let Err(err) = pg.reset_observations() {
-                    close_warm_sessions(warm_sessions);
-                    return Err(err);
+                    return Err(close_warm_sessions(warm_sessions, err));
                 }
                 let mut effective_profile = row.profile.clone();
                 let attempt_id = row.attempt_id(&trial_order.suffix(&format!("b{block}")));
@@ -1735,8 +1732,10 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                         {
                             Ok(probe) => probe,
                             Err(err) => {
-                                close_warm_sessions(warm_sessions);
-                                return Err(MicroError::Host(err));
+                                return Err(close_warm_sessions(
+                                    warm_sessions,
+                                    MicroError::Host(err),
+                                ));
                             }
                         };
                     last_host_probe = Some(probe.clone());
@@ -1748,8 +1747,10 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                     ) {
                         let (invalidated_identity, host_err) = *boxed;
                         if !req.allow_invalidated_artifact {
-                            close_warm_sessions(warm_sessions);
-                            return Err(MicroError::Host(host_err));
+                            return Err(close_warm_sessions(
+                                warm_sessions,
+                                MicroError::Host(host_err),
+                            ));
                         }
                         any_invalidation = true;
                         host_identity = invalidated_identity;
@@ -1768,7 +1769,9 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
         }
 
         for (session_key, warm) in warm_sessions {
-            let survivors = warm.close();
+            let survivors = warm.close().map_err(|error| {
+                interrupted_session(req, &mut new_records, &session_key, error.to_string())
+            })?;
             if survivors > 0 {
                 for record in &mut new_records[cell_records_start..] {
                     if warm_session_key(
@@ -2032,10 +2035,19 @@ fn sleep_seconds(secs: u64) {
     std::thread::sleep(Duration::from_secs(secs));
 }
 
-fn close_warm_sessions(warm_sessions: BTreeMap<String, WarmAdapterSession>) {
-    for (_, warm) in warm_sessions {
-        let _ = warm.close();
+fn close_warm_sessions(
+    warm_sessions: BTreeMap<String, WarmAdapterSession>,
+    mut cause: MicroError,
+) -> MicroError {
+    for (brick, warm) in warm_sessions {
+        if let Err(error) = warm.close() {
+            cause = MicroError::WorkerFailed {
+                brick,
+                detail: format!("{cause}; closing warm session: {error}"),
+            };
+        }
     }
+    cause
 }
 
 // The historic shared launcher selects Puppeteer unless a distinct

@@ -1,23 +1,25 @@
 //! Persistent NDJSON pipes. The controller must be able to enforce the same
 //! deadline while a worker is blocked reading stdin or producing its reply.
 
-use std::io::{BufReader, Write as _};
-use std::process::{Child, ChildStderr, ChildStdin, ChildStdout};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
-use std::thread::JoinHandle;
+use std::io::{self, BufReader, Read, Write};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::time::{Duration, Instant};
 
-use super::{AdapterError, WARM_PROTOCOL_VERSION, WarmMessageIn, WarmMessageOut};
+use super::{
+    AdapterError, WARM_PROTOCOL_VERSION, WarmMessageIn, WarmMessageOut,
+    append_stderr_tail_to_detail, diagnostic_tail,
+};
+use crate::platform::BlockingWorker;
 
 #[derive(Default)]
-pub(super) struct PipeThreads {
-    reader: Option<JoinHandle<()>>,
-    writer: Option<JoinHandle<()>>,
-    stderr: Option<JoinHandle<String>>,
+pub(super) struct PipeWorkers {
+    reader: Option<BlockingWorker<()>>,
+    writer: Option<BlockingWorker<()>>,
+    stderr: Option<BlockingWorker<io::Result<String>>>,
 }
 
 pub(super) struct WarmChannel {
-    commands: Sender<Vec<u8>>,
+    commands: SyncSender<Vec<u8>>,
     replies: Receiver<Reply>,
 }
 
@@ -31,26 +33,28 @@ pub(super) enum Failure {
     Pipe(String),
 }
 
-impl PipeThreads {
-    /// Keep partial thread handles on the session so its Drop guard still
-    /// terminates the child and joins every started thread on setup failure.
+impl PipeWorkers {
+    /// Keep partially started workers on the session so it can wake them by
+    /// terminating the child before joining, even if a later spawn fails.
     pub(super) fn attach(
         &mut self,
-        child: &mut Child,
         name: &str,
+        stdin: Option<impl Write + Send + 'static>,
+        stdout: Option<impl Read + Send + 'static>,
+        stderr: Option<impl Read + Send + 'static>,
     ) -> Result<WarmChannel, AdapterError> {
         let missing = |pipe| AdapterError::Protocol {
             competitor: name.to_owned(),
             detail: format!("warm adapter {pipe} pipe unavailable"),
         };
-        let stderr = child.stderr.take().ok_or_else(|| missing("stderr"))?;
-        let stdin = child.stdin.take().ok_or_else(|| missing("stdin"))?;
-        let stdout = child.stdout.take().ok_or_else(|| missing("stdout"))?;
-        let (commands, requests) = mpsc::channel();
+        let stderr = stderr.ok_or_else(|| missing("stderr"))?;
+        let stdin = stdin.ok_or_else(|| missing("stdin"))?;
+        let stdout = stdout.ok_or_else(|| missing("stdout"))?;
+        let (commands, requests) = mpsc::sync_channel(1);
         // The controller has one outstanding request. Avoid retaining a
         // backlog of full-size frames if a worker emits unsolicited output.
         let (events, replies) = mpsc::sync_channel(1);
-        self.stderr = Some(spawn(name, "stderr", move || stderr_tail(stderr))?);
+        self.stderr = Some(spawn(name, "stderr", move || diagnostic_tail(stderr))?);
         let output = events.clone();
         self.reader = Some(spawn(name, "stdout", move || read_lines(stdout, &output))?);
         self.writer = Some(spawn(name, "stdin", move || {
@@ -59,17 +63,45 @@ impl PipeThreads {
         Ok(WarmChannel { commands, replies })
     }
 
-    pub(super) fn join(&mut self) -> String {
-        for handle in [self.writer.take(), self.reader.take()]
-            .into_iter()
-            .flatten()
-        {
-            let _ = handle.join();
-        }
-        self.stderr
+    pub(super) fn has_panicked(&self) -> bool {
+        self.reader
+            .as_ref()
+            .is_some_and(BlockingWorker::has_panicked)
+            || self
+                .writer
+                .as_ref()
+                .is_some_and(BlockingWorker::has_panicked)
+            || self
+                .stderr
+                .as_ref()
+                .is_some_and(BlockingWorker::has_panicked)
+    }
+
+    /// Join all three before returning an error. A failing writer or reader
+    /// must still leave the child's last diagnostic available to the caller.
+    pub(super) fn join(&mut self) -> Result<String, AdapterError> {
+        let writer = self.writer.take().map(BlockingWorker::join).transpose();
+        let reader = self.reader.take().map(BlockingWorker::join).transpose();
+        let stderr = self
+            .stderr
             .take()
-            .and_then(|handle| handle.join().ok())
-            .unwrap_or_default()
+            .map(|worker| worker.join().and_then(std::convert::identity))
+            .transpose()
+            .map_err(|source| AdapterError::Io {
+                context: "draining warm stderr".into(),
+                source,
+            })?
+            .unwrap_or_default();
+        for (pipe, result) in [("stdin", writer), ("stdout", reader)] {
+            result.map_err(|source| AdapterError::Io {
+                context: append_stderr_tail_to_detail(
+                    format!("joining warm {pipe} worker"),
+                    &stderr,
+                ),
+                source,
+            })?;
+        }
+        Ok(stderr)
     }
 }
 
@@ -77,14 +109,13 @@ fn spawn<T: Send + 'static>(
     name: &str,
     pipe: &str,
     task: impl FnOnce() -> T + Send + 'static,
-) -> Result<JoinHandle<T>, AdapterError> {
-    std::thread::Builder::new()
-        .name(format!("bench-warm-{pipe}-{name}"))
-        .spawn(task)
-        .map_err(|source| AdapterError::Io {
-            context: format!("spawning warm {pipe} thread"),
+) -> Result<BlockingWorker<T>, AdapterError> {
+    BlockingWorker::spawn(&format!("bench-warm-{pipe}-{name}"), task).map_err(|source| {
+        AdapterError::Io {
+            context: format!("spawning warm {pipe} worker"),
             source,
-        })
+        }
+    })
 }
 
 pub(super) fn encode(message: &WarmMessageIn) -> Result<Vec<u8>, AdapterError> {
@@ -97,16 +128,21 @@ pub(super) fn encode(message: &WarmMessageIn) -> Result<Vec<u8>, AdapterError> {
 }
 
 impl WarmChannel {
-    pub(super) fn wait_for_ready(&self, started: Instant, timeout: Duration) -> Result<(), String> {
-        let (_, line) = self
-            .receive(started, timeout, |_| {})
-            .map_err(|error| match error {
-                Failure::Timeout => format!(
-                    "timed out after {}ms awaiting warm handshake",
-                    timeout.as_millis()
-                ),
-                Failure::Pipe(detail) => detail,
-            })?;
+    pub(super) fn wait_for_ready(
+        &self,
+        workers: &PipeWorkers,
+        started: Instant,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let (_, line) =
+            self.receive(workers, started, timeout, |_| {})
+                .map_err(|error| match error {
+                    Failure::Timeout => format!(
+                        "timed out after {}ms awaiting warm handshake",
+                        timeout.as_millis()
+                    ),
+                    Failure::Pipe(detail) => detail,
+                })?;
         match serde_json::from_str::<WarmMessageOut>(&line) {
             Ok(WarmMessageOut::Ready {
                 protocol: WARM_PROTOCOL_VERSION,
@@ -120,15 +156,19 @@ impl WarmChannel {
     }
 
     pub(super) fn send(&self, command: Vec<u8>) -> Result<(), Failure> {
-        self.commands
-            .send(command)
-            .map_err(|_| Failure::Pipe("warm adapter stdin closed".to_owned()))
+        self.commands.try_send(command).map_err(|error| {
+            Failure::Pipe(match error {
+                TrySendError::Disconnected(_) => "warm adapter stdin closed".to_owned(),
+                TrySendError::Full(_) => "warm adapter command already queued".to_owned(),
+            })
+        })
     }
 
     /// The reader timestamps the complete line before parsing or controller
     /// sampling. Always inspect the queue before declaring a deadline missed.
     pub(super) fn receive(
         &self,
+        workers: &PipeWorkers,
         started: Instant,
         timeout: Duration,
         mut tick: impl FnMut(Instant),
@@ -136,7 +176,11 @@ impl WarmChannel {
         loop {
             let remaining = timeout.saturating_sub(started.elapsed());
             let interval = remaining.min(Duration::from_millis(15));
-            match self.replies.recv_timeout(interval) {
+            let reply = self.replies.recv_timeout(interval);
+            if workers.has_panicked() {
+                return Err(Failure::Pipe("warm pipe worker panicked".into()));
+            }
+            match reply {
                 Ok(Reply { finished, line }) => {
                     let elapsed = finished.checked_duration_since(started).ok_or_else(|| {
                         Failure::Pipe("warm adapter replied before the command was sent".to_owned())
@@ -158,7 +202,7 @@ impl WarmChannel {
     }
 }
 
-fn write_commands(mut stdin: ChildStdin, requests: Receiver<Vec<u8>>, events: &SyncSender<Reply>) {
+fn write_commands(mut stdin: impl Write, requests: Receiver<Vec<u8>>, events: &SyncSender<Reply>) {
     // One writer owns the pipe for the entire session, including quit.
     for command in requests {
         if let Err(error) = stdin.write_all(&command).and_then(|()| stdin.flush()) {
@@ -171,7 +215,7 @@ fn write_commands(mut stdin: ChildStdin, requests: Receiver<Vec<u8>>, events: &S
     }
 }
 
-fn read_lines(stdout: ChildStdout, events: &SyncSender<Reply>) {
+fn read_lines(stdout: impl Read, events: &SyncSender<Reply>) {
     let mut reader = BufReader::new(stdout);
     loop {
         let read = super::read_warm_reply(&mut reader);
@@ -188,6 +232,60 @@ fn read_lines(stdout: ChildStdout, events: &SyncSender<Reply>) {
     }
 }
 
-fn stderr_tail(pipe: ChildStderr) -> String {
-    super::diagnostic_tail(pipe).unwrap_or_else(|err| format!("reading stderr: {err}"))
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::time::{Duration, Instant};
+
+    use super::{AdapterError, Failure, PipeWorkers};
+
+    struct CrashingPipe;
+
+    impl io::Read for CrashingPipe {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            panic!("simulated pipe panic");
+        }
+    }
+
+    #[test]
+    fn a_stderr_worker_panic_fails_shutdown() {
+        let mut pipes = PipeWorkers::default();
+        let channel = pipes
+            .attach(
+                "fixture",
+                Some(io::sink()),
+                Some(io::empty()),
+                Some(CrashingPipe),
+            )
+            .unwrap();
+        drop(channel);
+        assert!(matches!(
+            pipes.join(),
+            Err(AdapterError::Io { source, .. }) if source.kind() == io::ErrorKind::Other
+        ));
+    }
+
+    #[test]
+    fn a_reader_panic_interrupts_the_wait_and_preserves_stderr() {
+        let mut pipes = PipeWorkers::default();
+        let channel = pipes
+            .attach(
+                "fixture",
+                Some(io::sink()),
+                Some(CrashingPipe),
+                Some("child-marker".as_bytes()),
+            )
+            .unwrap();
+        // The writer is still listening. Only the owner's panic notification
+        // can interrupt the wait while its reply sender is live.
+        let reply = channel.receive(&pipes, Instant::now(), Duration::MAX, |_| {});
+        drop(channel);
+        let result = pipes.join();
+        assert!(matches!(reply, Err(Failure::Pipe(_))));
+        assert!(matches!(
+            result,
+            Err(AdapterError::Io { context, source })
+                if source.kind() == io::ErrorKind::Other && context.contains("child-marker")
+        ));
+    }
 }

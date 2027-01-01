@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tempfile::TempDir;
 use thiserror::Error;
-use warm_pipe::{Failure, PipeThreads, WarmChannel};
+use warm_pipe::{Failure, PipeWorkers, WarmChannel};
 
 use crate::backend::HostBackend;
 use crate::collie_actions::CollieActionSummary;
@@ -604,7 +604,7 @@ pub struct WarmAdapterSession {
     competitor_name: String,
     child: Child,
     channel: Option<WarmChannel>,
-    pipes: PipeThreads,
+    pipes: PipeWorkers,
     stderr_tail: String,
     root_pid: u32,
     pinned_cores: Vec<u32>,
@@ -686,7 +686,7 @@ impl WarmAdapterSession {
             competitor_name: competitor.manifest.name.clone(),
             child,
             channel: None,
-            pipes: PipeThreads::default(),
+            pipes: PipeWorkers::default(),
             stderr_tail: String::new(),
             root_pid,
             pinned_cores: pinned_cores.to_vec(),
@@ -694,21 +694,40 @@ impl WarmAdapterSession {
             is_container_scaffold: competitor.manifest.container.is_some(),
             closed: false,
         };
-        let channel = session
-            .pipes
-            .attach(&mut session.child, &session.competitor_name)?;
-        let ready = channel.wait_for_ready(started, startup_timeout);
+        let channel = match session.pipes.attach(
+            &session.competitor_name,
+            session.child.stdin.take(),
+            session.child.stdout.take(),
+            session.child.stderr.take(),
+        ) {
+            Ok(channel) => channel,
+            Err(error) => {
+                session.force_kill()?;
+                return Err(match error {
+                    AdapterError::Io { context, source } => AdapterError::Io {
+                        context: session.append_stderr_tail(context),
+                        source,
+                    },
+                    other => other,
+                });
+            }
+        };
+        let ready = channel.wait_for_ready(&session.pipes, started, startup_timeout);
         session.channel = Some(channel);
         if let Err(detail) = ready {
-            let _ = session.force_kill();
+            session.force_kill()?;
             return Err(AdapterError::Protocol {
                 competitor: competitor.manifest.name.clone(),
                 detail: session.append_stderr_tail(detail),
             });
         }
-        session
+        if let Err(error) = session
             .containment
-            .finalize_after_ready(root_pid, execution_class)?;
+            .finalize_after_ready(root_pid, execution_class)
+        {
+            session.force_kill()?;
+            return Err(error);
+        }
         Ok(session)
     }
 
@@ -725,7 +744,8 @@ impl WarmAdapterSession {
     ///
     /// # Errors
     ///
-    /// Returns [`AdapterError`] for a closed session or an invalid request.
+    /// Returns [`AdapterError`] for a closed session, an invalid request or
+    /// a failed pipe worker.
     pub fn run_trial(
         &mut self,
         backend: &dyn HostBackend,
@@ -742,7 +762,8 @@ impl WarmAdapterSession {
     ///
     /// # Errors
     ///
-    /// Returns [`AdapterError`] for a closed session or an invalid request.
+    /// Returns [`AdapterError`] for a closed session, an invalid request or
+    /// a failed pipe worker.
     pub fn run_trial_with_pod_evidence(
         &mut self,
         backend: &dyn HostBackend,
@@ -780,7 +801,7 @@ impl WarmAdapterSession {
         let mut last_tick = started;
         let mut last_psi_refresh = started;
         let reply = channel.send(command).and_then(|()| {
-            channel.receive(started, timeout, |tick| {
+            channel.receive(&self.pipes, started, timeout, |tick| {
                 let dt = tick.saturating_duration_since(last_tick).as_secs_f64();
                 last_tick = tick;
                 self.containment
@@ -810,7 +831,7 @@ impl WarmAdapterSession {
             }
             Err(error) => {
                 let usage = sampler.finish_without_cpu(started.elapsed().as_secs_f64());
-                let survivors = self.force_kill_recording(Some(backend));
+                let survivors = self.force_kill_recording(Some(backend))?;
                 let (termination, detail) = match error {
                     Failure::Timeout => (
                         RunTermination::TimedOut,
@@ -839,10 +860,13 @@ impl WarmAdapterSession {
     /// descendants surviving graceful shutdown, terminates all residual
     /// processes cleanly via `cgroup.kill` (or OS-equivalent), and returns the
     /// leaked/surviving-child count (`0` expected on clean shutdown).
-    #[must_use]
-    pub fn close(mut self) -> u32 {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AdapterError::Io`] if a pipe worker failed.
+    pub fn close(mut self) -> Result<u32, AdapterError> {
         if self.closed {
-            return 0;
+            return Ok(0);
         }
         // Snapshot live members before quit so reparented leaks remain visible
         // even on non-cgroup platforms.
@@ -860,7 +884,7 @@ impl WarmAdapterSession {
             Duration::from_secs(2)
         };
         let grace_deadline = Instant::now() + grace;
-        while Instant::now() < grace_deadline {
+        while !self.pipes.has_panicked() && Instant::now() < grace_deadline {
             if matches!(self.child.try_wait(), Ok(Some(_))) {
                 self.closed = true;
                 // Allow concurrently exiting well-behaved children a brief settle window
@@ -875,8 +899,8 @@ impl WarmAdapterSession {
                     leaked = leaked.max(self.containment.terminate_residuals(self.root_pid));
                 }
                 // Descendants may inherit the pipes, so reap them before joining.
-                self.stderr_tail = self.pipes.join();
-                return leaked;
+                self.pipes.join()?;
+                return Ok(leaked);
             }
             std::thread::sleep(Duration::from_millis(15));
         }
@@ -887,21 +911,24 @@ impl WarmAdapterSession {
             .containment
             .count_all_live_members(self.root_pid)
             .max(1);
-        let post_kill = self.force_kill();
-        pre_kill.max(post_kill)
+        let post_kill = self.force_kill()?;
+        Ok(pre_kill.max(post_kill))
     }
 
     fn append_stderr_tail(&self, detail: String) -> String {
         append_stderr_tail_to_detail(detail, &self.stderr_tail)
     }
 
-    fn force_kill(&mut self) -> u32 {
+    fn force_kill(&mut self) -> Result<u32, AdapterError> {
         self.force_kill_recording(None)
     }
 
-    fn force_kill_recording(&mut self, backend: Option<&dyn HostBackend>) -> u32 {
+    fn force_kill_recording(
+        &mut self,
+        backend: Option<&dyn HostBackend>,
+    ) -> Result<u32, AdapterError> {
         if self.closed {
-            return 0;
+            return Ok(0);
         }
         self.channel.take();
         self.containment.record_live_pids(self.root_pid);
@@ -920,8 +947,8 @@ impl WarmAdapterSession {
         #[cfg(not(target_os = "linux"))]
         let _ = backend;
         self.closed = true;
-        self.stderr_tail = self.pipes.join();
-        survivors
+        self.stderr_tail = self.pipes.join()?;
+        Ok(survivors)
     }
 }
 
@@ -2350,7 +2377,7 @@ sys.stdin.buffer.readline()
         let exec = session
             .run_trial(backend.as_ref(), "blocked", &spec)
             .expect("execution");
-        assert_eq!(session.close(), 0);
+        assert_eq!(session.close().expect("close"), 0);
         exec
     }
 
@@ -2431,7 +2458,7 @@ sys.stdout.write(json.dumps({'type':'done','id':req['id'],'result':{'ok':True,'b
             exec.diagnostic
                 .is_some_and(|detail| detail.contains("truncated-reply"))
         );
-        assert_eq!(session.close(), 0);
+        assert_eq!(session.close().expect("close"), 0);
     }
 
     #[test]

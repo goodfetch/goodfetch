@@ -772,7 +772,10 @@ impl ValidationSite<'_> {
             }
             Ok(report)
         });
-        let survivors = session.close();
+        let survivors = match session.close() {
+            Ok(survivors) => survivors,
+            Err(error) => return Ok(arm.failure(scenario, lifecycle, error.to_string())),
+        };
         if survivors > 0 {
             violations.push(format!(
                 "warm {scenario} session left {survivors} surviving child process(es) after quit"

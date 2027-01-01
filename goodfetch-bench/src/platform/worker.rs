@@ -39,9 +39,14 @@ impl<T: Send + 'static> BlockingWorker<T> {
         })
     }
 
+    /// The actor reports a panic on its own thread, before the owner joins.
+    pub(crate) fn has_panicked(&self) -> bool {
+        self.owner.has_panicked()
+    }
+
     pub(crate) fn join(mut self) -> io::Result<T> {
         self.wait();
-        if self.owner.has_panicked() {
+        if self.has_panicked() {
             return Err(io::Error::other("host worker panicked"));
         }
         self.result

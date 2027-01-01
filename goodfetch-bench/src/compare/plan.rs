@@ -11,9 +11,8 @@ use super::{
     apply_competitor_controls, build_smoke_spec_with_w8_options, collie,
     inject_canonical_chrome_env, inject_expected_chrome_version_spec, workload, write_pretty_json,
 };
-use crate::competitor::{
-    CompetitorManifest, DeclaredGuarantee, LifecycleKind, ProfileMapping, RowClass,
-};
+use crate::competitor::{CompetitorManifest, DeclaredGuarantee, ProfileMapping, RowClass};
+use crate::trial_schema::warmup_exclusion;
 use crate::types::is_first_party_arm_name;
 use crate::validate::{scenario_concurrency, uses_chrome};
 use crate::witness::rendered::expected_lifetime_condition;
@@ -101,13 +100,6 @@ pub(crate) fn required_guarantees(scenario: &str, product: &str) -> &'static [De
         "browser" | "rendered" | "collie" | "w8-antibot" => &[ExecutesJavaScript],
         _ => &[],
     }
-}
-
-/// Starting a worker does not prime the product. A first dispatch can still
-/// initialize a browser, a runtime, an engine or the connection pools.
-pub(crate) fn warmup_exclusion(lifecycle: LifecycleKind, count: u32) -> Option<String> {
-    (lifecycle == LifecycleKind::Warm && count == 0)
-        .then(|| "warm jobs require a prior warmup dispatch".to_owned())
 }
 
 /// Use the same eligibility boundary at planning time and on replay.

@@ -410,7 +410,7 @@ fn validate_recorded_profile<'a>(
     builds.verify(row, &manifest.name, profile)?;
     let work = crate::compare::workload::verify_recorded(row)?;
     if let Some(reason) =
-        crate::compare::plan::warmup_exclusion(row.lifecycle, work.inputs.warmup_iterations)
+        crate::trial_schema::warmup_exclusion(row.lifecycle, work.inputs.warmup_iterations)
     {
         return Err(invalid(&reason));
     }

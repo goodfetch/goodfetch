@@ -1248,9 +1248,13 @@ fn release_input(report: &CompetitiveReport, trials: &[Layer3TrialRecord]) -> Re
 
 /// Covers: story:2-20, story:2-22
 #[rstest::rstest]
-#[case::unprimed(true)]
-#[case::reverse(false)]
-fn complete_plans_still_require_a_primed_session_and_first_party_candidate(#[case] unprimed: bool) {
+#[case::unprimed(Some(0), false)]
+#[case::reverse(None, false)]
+#[case::excess_warmup(Some(1), true)]
+fn complete_plans_still_require_a_primed_session_and_first_party_candidate(
+    #[case] verified_warmups: Option<u32>,
+    #[case] oracle_invalidated: bool,
+) {
     let tmp = tempfile::tempdir().unwrap();
     let run = tmp.path().join("run");
     let root = tmp.path().join("repo");
@@ -1263,7 +1267,7 @@ fn complete_plans_still_require_a_primed_session_and_first_party_candidate(#[cas
         true,
     );
     let plan = report.claims_manifest.as_mut().unwrap();
-    if unprimed {
+    if let Some(verified_warmups) = verified_warmups {
         report.warmup_iterations_configured = 0;
         report.warmup_iterations_discarded = 0;
         let mut replacements = BTreeMap::new();
@@ -1271,16 +1275,10 @@ fn complete_plans_still_require_a_primed_session_and_first_party_candidate(#[cas
             .iter_mut()
             .filter(|row| row.lifecycle == LifecycleKind::Warm)
         {
-            let inputs = &mut row
-                .provenance
-                .as_mut()
-                .unwrap()
-                .workload
-                .as_mut()
-                .unwrap()
-                .inputs;
-            inputs.warmup_iterations = 0;
-            let digest = inputs.comparison_digest(
+            let work = recorded_workload(row.provenance.as_mut().unwrap());
+            work.verified_warmups = verified_warmups;
+            work.inputs.warmup_iterations = 0;
+            let digest = work.inputs.comparison_digest(
                 &row.family,
                 row.key.workload_size.unwrap(),
                 row.key.concurrency,
@@ -1321,6 +1319,14 @@ fn complete_plans_still_require_a_primed_session_and_first_party_candidate(#[cas
     assert_invalid_claims(&req, &git);
     let gate = evaluate_fixture_input(&release_input(&report, &trials), ReleaseGateMode::Release);
     assert_invalid_manifest(&gate);
+    // The named site tasks still have a bound job in the unprimed case.
+    // A count mismatch independently invalidates their delivery evidence.
+    assert_eq!(
+        gate.blocking_reasons
+            .iter()
+            .any(|reason| reason.kind == "invalidated_oracle"),
+        oracle_invalidated
+    );
 }
 
 /// Covers: story:2-20, story:2-22

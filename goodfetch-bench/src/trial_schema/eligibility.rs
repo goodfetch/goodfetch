@@ -184,7 +184,14 @@ impl Layer3TrialRecord {
                 "trial {attempt} workload differs from its pairing digest"
             ));
         }
-        if self.lifecycle == LifecycleKind::Cold && job.inputs.warmup_iterations != 0 {
+        let warmups = job.inputs.warmup_iterations;
+        if self.scheduled_adapter()
+            && !self.is_descriptive()
+            && let Some(reason) = super::warmup_exclusion(self.lifecycle, warmups)
+        {
+            return Err(format!("trial {attempt}: {reason}"));
+        }
+        if self.lifecycle == LifecycleKind::Cold && warmups != 0 {
             return Err(format!("trial {attempt} assigns warmups to a cold job"));
         }
         if let Some(control) = job.inputs.controls.get(EXECUTABLE_PAGE_CACHE)

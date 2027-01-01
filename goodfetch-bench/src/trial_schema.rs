@@ -226,6 +226,13 @@ impl InvalidationState {
     }
 }
 
+/// Starting a worker does not prime the product. A first dispatch can still
+/// initialize a browser, a runtime, an engine or the connection pools.
+pub(crate) fn warmup_exclusion(lifecycle: LifecycleKind, count: u32) -> Option<String> {
+    (lifecycle == LifecycleKind::Warm && count == 0)
+        .then(|| "warm jobs require a prior warmup dispatch".to_owned())
+}
+
 fn checked_warmups(job: Option<&TrialWorkload>) -> Result<&TrialWorkload, String> {
     let job = job.ok_or_else(|| "lacks workload evidence".to_owned())?;
     if job.verified_warmups != job.inputs.warmup_iterations {

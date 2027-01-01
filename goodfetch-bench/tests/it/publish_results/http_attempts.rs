@@ -7,9 +7,16 @@ use super::{
     evaluate_fixture_input, publish_run_with_git, recorded_workload, release_input, sample_host,
     setup_repo_competitors, write_announced_spider_and_crawlee, write_campaign_with_selection,
 };
-use crate::common::{capture_fixture_workload, fixture_warmups, plan_fixture_workloads};
+use crate::common::{
+    TrialBuilder, capture_fixture_workload, fixture_warmups, manifest_from_fixture_standings,
+    plan_fixture_workloads,
+};
 use goodfetch_bench::publish::PublishedTrialSummary;
-use goodfetch_bench::trial_schema::OpenLoopTimestamps;
+use goodfetch_bench::stats::{
+    PairedStatsConfig, StandingComparison, StandingVerdict, compare_campaign_claims,
+    compare_paired_blocks,
+};
+use goodfetch_bench::trial_schema::{OpenLoopTimestamps, parse_ndjson, serialize_ndjson};
 use goodfetch_bench::types::{ExecutableCacheEvidence, Metric, PageCacheMode, SiteTraffic};
 use goodfetch_bench::views::{ComputeRateCard, FeasibilityStatus, build_views};
 
@@ -137,6 +144,123 @@ fn unprimed(row: &mut Layer3TrialRecord) {
 }
 
 fn unchanged(_: &mut Layer3TrialRecord) {}
+
+fn raw_pair(
+    lifecycle: LifecycleKind,
+    prepare: fn(&mut Layer3TrialRecord),
+) -> Vec<Layer3TrialRecord> {
+    let mut rows = Vec::new();
+    for block in 0..12 {
+        for (arm, wall) in [("foxhound", 100.0), ("spider", 300.0)] {
+            let mut row = TrialBuilder::new("raw", arm, arm, block)
+                .task("primary")
+                .window_and_wall_ms(wall, wall)
+                .build();
+            row.lifecycle = lifecycle;
+            assert!(capture_fixture_workload(&mut row));
+            prepare(&mut row);
+            rows.push(row);
+        }
+    }
+    parse_ndjson(&serialize_ndjson(&rows).unwrap()).unwrap()
+}
+
+fn declared_pair(
+    rows: &[Layer3TrialRecord],
+    config: &PairedStatsConfig,
+) -> Vec<StandingComparison> {
+    let manifest = manifest_from_fixture_standings(&compare_paired_blocks(rows, config), rows);
+    compare_campaign_claims(rows, &manifest, config).unwrap()
+}
+
+#[rstest::rstest]
+#[case::paired_blocks(compare_paired_blocks)]
+#[case::declared_claims(declared_pair)]
+fn an_unprimed_matched_pair_has_no_estimates_even_with_a_bound_plan(
+    #[case] compare: fn(&[Layer3TrialRecord], &PairedStatsConfig) -> Vec<StandingComparison>,
+) {
+    let rows = raw_pair(LifecycleKind::Warm, unprimed);
+
+    let standings = compare(&rows, &PairedStatsConfig::confirmatory("foxhound"));
+
+    let [pair] = standings.as_slice() else {
+        panic!("one matched pair expected")
+    };
+    assert_eq!(pair.verdict, StandingVerdict::Invalidated);
+    assert!(!pair.publishable);
+    assert_eq!(pair.blocks_total, 12);
+    assert_eq!(pair.candidate_blocks_ok, 0);
+    assert_eq!(pair.rival_blocks_ok, 0);
+    assert_eq!(pair.candidate_completion_rate, None);
+    assert_eq!(pair.rival_completion_rate, None);
+    assert_eq!(pair.candidate_completion_ci95, None);
+    assert_eq!(pair.rival_completion_ci95, None);
+    assert_eq!(pair.candidate_feasibility, FeasibilityStatus::Unavailable);
+    assert_eq!(pair.rival_feasibility, FeasibilityStatus::Unavailable);
+    assert_eq!(pair.candidate_absolute, None);
+    assert_eq!(pair.rival_absolute, None);
+    assert_eq!(pair.effect_ratio_geomean, None);
+}
+
+#[rstest::rstest]
+#[case::primed(LifecycleKind::Warm, unchanged)]
+#[case::cold(LifecycleKind::Cold, unchanged)]
+#[case::twice_primed(LifecycleKind::Warm, |row: &mut Layer3TrialRecord| {
+    let job = recorded_workload(row.provenance.as_mut().unwrap());
+    job.inputs.warmup_iterations = 2;
+    job.verified_warmups = 2;
+    bind_inputs(row);
+})]
+fn correctly_prepared_matched_pairs_can_earn_a_standing(
+    #[case] lifecycle: LifecycleKind,
+    #[case] prepare: fn(&mut Layer3TrialRecord),
+) {
+    let rows = raw_pair(lifecycle, prepare);
+    let config = PairedStatsConfig::confirmatory("foxhound");
+
+    let standings = compare_paired_blocks(&rows, &config);
+
+    assert_eq!(standings.len(), 1);
+    let pair = &standings[0];
+    assert_eq!(pair.verdict, StandingVerdict::Ahead);
+    assert!(pair.publishable);
+    assert_eq!(pair.candidate_blocks_ok, 12);
+    assert_eq!(pair.rival_blocks_ok, 12);
+    assert_eq!(pair.candidate_completion_rate, Some(1.0));
+    assert_eq!(pair.rival_completion_rate, Some(1.0));
+    assert_eq!(
+        declared_pair(&rows, &config)[0].verdict,
+        StandingVerdict::Ahead
+    );
+}
+
+#[rstest::rstest]
+#[case::matched(unprimed, None, None, FeasibilityStatus::Unavailable)]
+#[case::descriptive(|row: &mut Layer3TrialRecord| {
+    unprimed(row);
+    row.provenance.as_mut().unwrap().descriptive_reason = Some("unprimed".into());
+}, Some(1.0), Some(1_000.0), FeasibilityStatus::MeetsFloor)]
+fn unprimed_warm_jobs_only_supply_descriptive_delivery_estimates(
+    #[case] prepare: fn(&mut Layer3TrialRecord),
+    #[case] completion: Option<f64>,
+    #[case] throughput: Option<f64>,
+    #[case] feasibility: FeasibilityStatus,
+) {
+    let rows = raw_pair(LifecycleKind::Warm, prepare);
+
+    let views = build_views(&rows, &ComputeRateCard::default_public()).unwrap();
+
+    assert_eq!(views.len(), 2);
+    let view = views.iter().find(|view| view.arm == "foxhound").unwrap();
+    assert_eq!(view.blocks_total, 12);
+    assert_eq!(view.invalidation.is_valid(), completion.is_some());
+    assert_estimates(
+        &serde_json::to_value(view).unwrap(),
+        completion,
+        throughput,
+        feasibility,
+    );
+}
 
 fn http_attempt(
     trials: &mut [Layer3TrialRecord],

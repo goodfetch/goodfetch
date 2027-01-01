@@ -1065,16 +1065,10 @@ fn counted(registry: &prometheus::Registry, shared_path: &str, work: &str) -> Op
         .map(|metric| metric.get_counter().get_value())
 }
 
-/// Deterministic gated transport for paused-clock `all_bodies` wake and hedge
-/// proofs: records every sent hop path and holds each response on a per-send
-/// channel until the test releases it, then delegates to `inner`.
 struct GatedTransport {
     inner: MemorySite,
-    sent: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-    gates: std::sync::Arc<
-        std::sync::Mutex<std::collections::VecDeque<tokio::sync::oneshot::Receiver<()>>>,
-    >,
-    notify_sent: std::sync::Arc<tokio::sync::Notify>,
+    sent: tokio::sync::watch::Sender<usize>,
+    releases: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
 impl goodfetch_fetch_tier::Transport for GatedTransport {
@@ -1083,19 +1077,12 @@ impl goodfetch_fetch_tier::Transport for GatedTransport {
         hop: &'a goodfetch_fetch_tier::Hop,
         reuse: goodfetch_fetch_tier::Reuse,
     ) -> goodfetch_fetch_tier::Sending<'a, goodfetch_fetch_tier::Sent> {
-        let path = hop.url.path().to_owned();
-        if path == "/robots.txt" {
+        if hop.url.path() == "/robots.txt" {
             return self.inner.send(hop, reuse);
         }
-        let gate = {
-            self.sent.lock().unwrap().push(path);
-            self.notify_sent.notify_waiters();
-            self.gates.lock().unwrap().pop_front()
-        };
+        self.sent.send_modify(|count| *count += 1);
         Box::pin(async move {
-            if let Some(rx) = gate {
-                let _ = rx.await;
-            }
+            self.releases.acquire().await.unwrap().forget();
             self.inner.send(hop, reuse).await
         })
     }
@@ -1119,21 +1106,12 @@ fn all_bodies_download_completion_wakes_actor_before_any_attempt_ends() {
     assert_eq!(quarter_body.len(), max_body / 4);
     let budget = (max_body * 4) as u64;
 
-    let mut releasers = Vec::new();
-    let mut gates = std::collections::VecDeque::new();
-    for _ in 0..6 {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        releasers.push(tx);
-        gates.push_back(rx);
-    }
-    let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let notify_sent = std::sync::Arc::new(tokio::sync::Notify::new());
-    let body_for_site = quarter_body;
+    let (sent, mut started_downloads) = tokio::sync::watch::channel(0);
+    let releases = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
     let transport = std::sync::Arc::new(GatedTransport {
-        inner: MemorySite::new(move |_| Page::html(body_for_site.clone())),
-        sent: std::sync::Arc::clone(&sent),
-        gates: std::sync::Arc::new(std::sync::Mutex::new(gates)),
-        notify_sent: std::sync::Arc::clone(&notify_sent),
+        inner: MemorySite::new(move |_| Page::html(quarter_body.clone())),
+        sent,
+        releases: std::sync::Arc::clone(&releases),
     });
 
     let registry = prometheus::Registry::new();
@@ -1147,114 +1125,105 @@ fn all_bodies_download_completion_wakes_actor_before_any_attempt_ends() {
     let tiers = goodfetch_fetch_tier::FetchTiers::serving(transport);
     let engine = engine_with(tiers).with_metrics(Metrics::new(&provider.meter(METER)));
 
-    let sent_ref = std::sync::Arc::clone(&sent);
-    let notify_ref = std::sync::Arc::clone(&notify_sent);
-    let (sent_initial, sent_after_first, sent_after_second, handlers_held_at_fifth, report) =
-        crawl_on(
-            &engine,
-            || dependencies(&env, RunStateOptions::default()),
-            async move |client| {
-                let seeds: Vec<_> = (1..=6)
-                    .map(|i| json!({ "url": format!("https://shop.test/p{i}"), "label": "page" }))
-                    .collect();
-                let started = client
-                    .call(
-                        "crawl.start",
-                        json!({
-                            "run_id": "all-bodies-wake",
-                            "seeds": seeds,
-                            "settings": {
-                                "crawl": {
-                                    "handler": { "concurrency": 16 },
-                                    "analysis": {
-                                        "budget_scope": "all_bodies",
-                                        "max_pending_bytes": budget,
-                                    },
+    let (report, _) = crawl_on(
+        &engine,
+        || dependencies(&env, RunStateOptions::default()),
+        async move |client| {
+            const PAGES: usize = 6;
+            let seeds: Vec<_> = (1..=PAGES)
+                .map(|i| json!({ "url": format!("https://shop.test/p{i}"), "label": "page" }))
+                .collect();
+            let started = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "all-bodies-wake",
+                        "seeds": seeds,
+                        "settings": {
+                            "crawl": {
+                                "handler": { "concurrency": 16 },
+                                "analysis": {
+                                    "budget_scope": "all_bodies",
+                                    "max_pending_bytes": budget,
                                 },
-                                "network": { "max_body_size": max_body },
-                                "site_preferences": { "respect_robots_txt": false },
                             },
-                            "labels": { "page": {} },
-                        }),
-                        &mut |_| Reply::Silent,
-                    )
-                    .await;
-                assert!(started["result"].is_object(), "{started}");
-
-                // Wait for the 4 initial downloads to be in flight.
-                while sent_ref.lock().unwrap().len() < 4 {
-                    notify_ref.notified().await;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                let sent_initial = sent_ref.lock().unwrap().len();
-
-                // 1st download completes (0.25 * max_body): 3 + 0.25 + 1 = 4.25 > 4.
-                let mut releasers = releasers.into_iter();
-                releasers.next().unwrap().send(()).unwrap();
-                while client.handled.is_empty() {
-                    let msg = client.next().await.expect("engine closed early");
-                    let _ = client
-                        .dispatch_engine_message(msg, &mut |_| Reply::Silent)
-                        .await;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                let sent_after_first = sent_ref.lock().unwrap().len();
-
-                // 2nd download completes (0.25 * max_body): 2 + 0.5 + 1 = 3.5 <= 4.
-                // A 5th request must start BEFORE either held handler answers!
-                releasers.next().unwrap().send(()).unwrap();
-                while client.handled.len() < 2 {
-                    let msg = client.next().await.expect("engine closed early");
-                    let _ = client
-                        .dispatch_engine_message(msg, &mut |_| Reply::Silent)
-                        .await;
-                }
-                while sent_ref.lock().unwrap().len() < 5 {
-                    notify_ref.notified().await;
-                }
-                let sent_after_second = sent_ref.lock().unwrap().len();
-                let handlers_held_at_fifth = client.silent.len();
-
-                // Release all remaining downloads and held handlers.
-                for tx in releasers {
-                    let _ = tx.send(());
-                }
-                for id in std::mem::take(&mut client.silent) {
-                    client
-                        .send(&json!({ "jsonrpc": "2.0", "id": id, "result": {} }))
-                        .await;
-                }
-                let report = client
-                    .call(
-                        "run.finish",
-                        json!({ "run_id": "all-bodies-wake" }),
-                        &mut |_| Reply::Records(vec![json!({ "ok": true })]),
-                    )
-                    .await;
-                (
-                    sent_initial,
-                    sent_after_first,
-                    sent_after_second,
-                    handlers_held_at_fifth,
-                    report,
+                            "network": { "max_body_size": max_body },
+                            "site_preferences": { "respect_robots_txt": false },
+                        },
+                        "labels": { "page": {} },
+                    }),
+                    &mut |_| Reply::Silent,
                 )
-            },
-        )
-        .0;
+                .await;
+            assert!(started["result"].is_object(), "{started}");
 
-    assert_eq!(sent_initial, 4, "4 initial downloads start");
-    assert_eq!(
-        sent_after_first, 4,
-        "no 5th request may start at 1st completion (3 + 0.25 + 1 = 4.25 > 4)"
+            let quiet_window = std::time::Duration::from_millis(50);
+            assert_eq!(
+                *started_downloads
+                    .wait_for(|count| *count >= 4)
+                    .await
+                    .unwrap(),
+                4,
+                "4 initial downloads start"
+            );
+            assert!(
+                tokio::time::timeout(quiet_window, started_downloads.changed())
+                    .await
+                    .is_err(),
+                "a fifth request started before any download completed"
+            );
+
+            releases.add_permits(1);
+            while client.handled.is_empty() {
+                let msg = client.next().await.expect("engine closed early");
+                let _ = client
+                    .dispatch_engine_message(msg, &mut |_| Reply::Silent)
+                    .await;
+            }
+            assert!(
+                tokio::time::timeout(quiet_window, started_downloads.changed())
+                    .await
+                    .is_err(),
+                "no 5th request may start at 1st completion (3 + 0.25 + 1 = 4.25 > 4)"
+            );
+
+            releases.add_permits(1);
+            while client.handled.len() < 2 {
+                let msg = client.next().await.expect("engine closed early");
+                let _ = client
+                    .dispatch_engine_message(msg, &mut |_| Reply::Silent)
+                    .await;
+            }
+            assert_eq!(
+                *started_downloads
+                    .wait_for(|count| *count >= 5)
+                    .await
+                    .unwrap(),
+                5,
+                "5th request must start at 2nd completion (2 + 0.5 + 1 = 3.5 <= 4)"
+            );
+            assert_eq!(
+                client.silent.len(),
+                2,
+                "5th request must start before any attempt ends"
+            );
+
+            releases.add_permits(PAGES - 2);
+            for id in std::mem::take(&mut client.silent) {
+                client
+                    .send(&json!({ "jsonrpc": "2.0", "id": id, "result": {} }))
+                    .await;
+            }
+            client
+                .call(
+                    "run.finish",
+                    json!({ "run_id": "all-bodies-wake" }),
+                    &mut |_| Reply::Records(vec![json!({ "ok": true })]),
+                )
+                .await
+        },
     );
-    assert_eq!(
-        sent_after_second, 5,
-        "5th request must start at 2nd completion (2 + 0.5 + 1 = 3.5 <= 4)"
-    );
-    assert_eq!(
-        handlers_held_at_fifth, 2,
-        "5th request must start before any attempt ends"
-    );
+
     assert_eq!(report["result"]["lifecycle"], json!("finished"), "{report}");
     assert_eq!(
         value_of(&registry, "goodfetch_crawl_analysis_pending_bytes_bytes"),

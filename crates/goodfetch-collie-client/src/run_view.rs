@@ -6,14 +6,7 @@
 //! Python's `run_view.py` and TypeScript's `run-view.ts` are its twins.
 
 use std::path::Path;
-use std::pin::Pin;
-use std::task::{Context, Poll};
 
-use goodfetch_protocol::key_value_store::{
-    KEY_VALUE_STORE_GET, KEY_VALUE_STORE_GET_BYTES, KEY_VALUE_STORE_KEYS, KeyValueStoreBytesValue,
-    KeyValueStoreKeyParams, KeyValueStoreKeysParams, KeyValueStoreValue, Refused, VALUE_INVALID,
-    ValueInvalidDetails, ValueInvalidReason,
-};
 use goodfetch_protocol::run::{
     RECORDING_SAVE_AS, RUN_PROGRESS_READ, RUN_REPORT, RUN_STOP, RecordingSaveAsParams,
     RecordingSaved, RunId, RunParams, RunProgress, RunReport, RunStopParams,
@@ -21,65 +14,16 @@ use goodfetch_protocol::run::{
 use goodfetch_protocol::run_trace::{
     RUN_TIMELINE, RUN_TRACE, RunTimelineParams, RunTimelineResult, RunTraceResult,
 };
-use goodfetch_protocol::schema_validator::{SCHEMA_VALIDATOR_FAILED, SchemaValidatorFailedDetails};
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::answer::Answer;
 use crate::call::Call;
 use crate::connection::{BlockingRuntime, ClientConnection, Core, SaveFile};
 use crate::error::Error;
 use crate::event_stream::EventStream;
+use crate::key_value_store::KeyValueStoreView;
 use crate::markers::warn_operation;
 use crate::run::Following;
 use crate::run_copies::RunTrace;
-use crate::schema::{self, Schema, SchemaError, ValidateError};
-
-/// The notification carrying one key from `key_value_store.keys`.
-pub(crate) const KEY_NOTIFICATION: &str = "$/key";
-
-/// One `$/key` notification payload.
-#[derive(Deserialize)]
-pub(crate) struct KeyNotification {
-    pub(crate) key: String,
-}
-
-/// Maps `$/key` notification payloads to their key strings.
-pub(crate) struct KeyStream(pub(crate) EventStream<KeyNotification>);
-
-impl futures_core::Stream for KeyStream {
-    type Item = Result<String, Error>;
-
-    fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Pin::new(&mut self.0)
-            .poll_next(context)
-            .map(|item| item.map(|result| result.map(|notice| notice.key)))
-    }
-}
-
-/// Bytes a Key-value store holds for a key, with their content type.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct StoredBytes {
-    /// The bytes.
-    pub content: Vec<u8>,
-    /// Their content type, as `set_bytes` gave it, such as `image/png`.
-    pub content_type: String,
-}
-
-#[cfg(feature = "test-util")]
-impl StoredBytes {
-    /// Builds a fake [`StoredBytes`] for a program's unit tests (ADR 0105),
-    /// behind the `test-util` feature.
-    #[must_use]
-    pub fn fake(content: impl Into<Vec<u8>>, content_type: impl Into<String>) -> Self {
-        Self {
-            content: content.into(),
-            content_type: content_type.into(),
-        }
-    }
-}
 
 /// A Run named by its Run ID, opened as a view: one another program
 /// started, such as a detached Run. It takes no writer role.
@@ -212,10 +156,7 @@ impl RunView {
     /// `get`, `get_with`, `get_bytes` and `keys`, taking no writer lock.
     #[must_use]
     pub fn key_value_store(&self) -> KeyValueStoreView {
-        KeyValueStoreView {
-            core: self.core.clone(),
-            run_id: self.run_id.clone(),
-        }
+        KeyValueStoreView::new(self.core.clone(), self.run_id.clone())
     }
 
     /// Saves a Run's recorded Response recording as a WARC 1.1 file, whole or
@@ -254,231 +195,6 @@ impl RunView {
     pub fn close(self) {}
 }
 
-/// A read-only view of a Run's Key-value store, reached through
-/// [`RunView::key_value_store`] (ADRs 0102 and 0103): reads `get`, `get_with`,
-/// `get_bytes` and `keys` without taking a writer lock.
-#[derive(Clone, Debug)]
-pub struct KeyValueStoreView {
-    core: Core,
-    run_id: RunId,
-}
-
-impl KeyValueStoreView {
-    /// The narrow runtime handle its blocking twin uses to wait on calls.
-    pub(crate) fn runtime(&self) -> BlockingRuntime {
-        self.core.runtime()
-    }
-
-    fn key_params(&self, key: String) -> KeyValueStoreKeyParams {
-        KeyValueStoreKeyParams {
-            run_id: self.run_id.clone(),
-            key,
-            attempt: None,
-        }
-    }
-
-    /// Answers the JSON value a Run's Key-value store holds for a key, as
-    /// committed, or null when the key is absent. A key holding bytes fails
-    /// with `value_invalid`, naming `getBytes`. Takes no writer lock, so it
-    /// reads a Run no program holds without resuming it. Through a crawl
-    /// attempt (`attempt`), it reads what the attempt staged first.
-    ///
-    /// Experimental: outside semver until it is promoted (ADR 0030).
-    pub fn get<T: DeserializeOwned + Send + 'static>(
-        &self,
-        key: impl Into<String>,
-    ) -> Call<Option<T>, KeyValueStoreKeyParams> {
-        warn_operation(KEY_VALUE_STORE_GET.name);
-        let key = key.into();
-        self.core
-            .view_call(KEY_VALUE_STORE_GET.name, self.key_params(key.clone()))
-            .try_map(move |held: KeyValueStoreValue| read_back(&key, held.value))
-    }
-
-    /// Answers the JSON value a Run's Key-value store holds for a key, as
-    /// committed, or null when the key is absent, validated against `schema`.
-    ///
-    /// Experimental: outside semver until it is promoted (ADR 0030).
-    pub fn get_with<T: Serialize + DeserializeOwned + Send + 'static>(
-        &self,
-        key: impl Into<String>,
-        schema: &Schema<T>,
-    ) -> Call<Option<T>, KeyValueStoreKeyParams> {
-        warn_operation(KEY_VALUE_STORE_GET.name);
-        let key = key.into();
-        let schema = schema.clone();
-        self.core
-            .view_call(KEY_VALUE_STORE_GET.name, self.key_params(key.clone()))
-            .try_map(move |held: KeyValueStoreValue| {
-                if held.value.is_null() {
-                    return Ok(None);
-                }
-                validate_stored(&key, &held.value, &schema)?;
-                read_back(&key, held.value)
-            })
-    }
-
-    /// Answers the bytes and content type a Run's Key-value store holds for a
-    /// key, as committed, or null when the key is absent. A key holding JSON
-    /// fails with `value_invalid`, naming `get`. Takes no writer lock. Through
-    /// a crawl attempt (`attempt`), it reads what the attempt staged first.
-    ///
-    /// Experimental: outside semver until it is promoted (ADR 0030).
-    pub fn get_bytes(
-        &self,
-        key: impl Into<String>,
-    ) -> Call<Option<StoredBytes>, KeyValueStoreKeyParams> {
-        warn_operation(KEY_VALUE_STORE_GET_BYTES.name);
-        self.core
-            .view_call(KEY_VALUE_STORE_GET_BYTES.name, self.key_params(key.into()))
-            .map(|held: KeyValueStoreBytesValue| {
-                held.bytes.map(|bytes| StoredBytes {
-                    content: bytes.content.into_bytes(),
-                    content_type: bytes.content_type,
-                })
-            })
-    }
-
-    /// Sends the committed keys of a Run's Key-value store that start with
-    /// `prefix`, in the order of their Unicode scalar values, in `$/key`
-    /// notifications, one per credit granted with `$/credit`, then answers how
-    /// many it sent. Takes no writer lock.
-    ///
-    /// Experimental: outside semver until it is promoted (ADR 0030).
-    pub fn keys(&self, prefix: Option<&str>) -> EventStream<String> {
-        warn_operation(KEY_VALUE_STORE_KEYS.name);
-        let params = KeyValueStoreKeysParams {
-            run_id: self.run_id.clone(),
-            prefix: prefix.map(str::to_owned),
-        };
-        let stream: EventStream<KeyNotification> =
-            self.core
-                .stream(KEY_VALUE_STORE_KEYS.name, &params, KEY_NOTIFICATION);
-        EventStream::from_items(KeyStream(stream))
-    }
-}
-
-/// Validates a stored Key-value store value against `schema`, distinguishing
-/// an invalid schema from a value violation.
-pub(crate) fn validate_stored<T: Serialize + DeserializeOwned>(
-    key: &str,
-    value: &Value,
-    schema: &Schema<T>,
-) -> Result<(), Error> {
-    match schema.validate(value) {
-        Ok(()) => Ok(()),
-        Err(ValidateError::InvalidSchema(message)) => Err(invalid_schema(key, message)),
-        Err(ValidateError::Violation { path, message }) => Err(invalid(
-            key,
-            &format!("The schema rejected the value stored for {key:?}: {message}."),
-            "Read it with the schema it was stored under, or as `serde_json::Value`, \
-             and store it again in the new shape.",
-            ValueInvalidReason::ValueSchema,
-            path,
-        )),
-    }
-}
-
-/// Validates a value being written to the Key-value store against `schema`,
-/// distinguishing an invalid schema from a value violation.
-pub(crate) fn validate_given<T: Serialize + DeserializeOwned>(
-    key: &str,
-    value: &Value,
-    schema: &Schema<T>,
-) -> Result<(), Error> {
-    match schema.validate(value) {
-        Ok(()) => Ok(()),
-        Err(ValidateError::InvalidSchema(message)) => Err(invalid_schema(key, message)),
-        Err(ValidateError::Violation { path, message }) => Err(invalid(
-            key,
-            &format!("The schema rejected the value given for {key:?}: {message}."),
-            "Give a value the schema accepts.",
-            ValueInvalidReason::ValueSchema,
-            path,
-        )
-        .mark_local_validation()),
-    }
-}
-
-/// Reports a malformed JSON Schema distinctly from a value-schema violation
-/// (`schema_validator_failed`, never `value_invalid` / `value_schema`).
-fn invalid_schema(key: &str, message: String) -> Error {
-    Error::of_sdk(
-        &SCHEMA_VALIDATOR_FAILED,
-        &format!(
-            "The schema for Key-value store key {key:?} is not a valid JSON Schema: {message}."
-        ),
-        "Fix the JSON Schema passed to `Schema::json` so it compiles as a valid JSON Schema.",
-        &SchemaValidatorFailedDetails {
-            schema: None,
-            path: None,
-            exception_type: "InvalidSchema".to_owned(),
-            exception_message: message,
-        },
-    )
-    .mark_local_validation()
-}
-
-/// What `get` answers of `held`, the value the engine answered for `key`:
-/// null is an absent key, which the store never holds.
-pub(crate) fn read_back<T: DeserializeOwned>(key: &str, held: Value) -> Result<Option<T>, Error> {
-    if held.is_null() {
-        return Ok(None);
-    }
-    schema::decode(held).map(Some).map_err(|error| {
-        invalid(
-            key,
-            &format!("The type read does not accept the value stored for {key:?}: {error}."),
-            "Read it as the type it was stored from, or as `serde_json::Value`, and store it \
-             again in the new shape.",
-            ValueInvalidReason::ValueSchema,
-            String::new(),
-        )
-    })
-}
-
-/// The `value_invalid` of the value given for `key`, which `error` refused
-/// before anything was sent.
-pub(crate) fn refused(key: &str, error: &SchemaError) -> Error {
-    let (reason, path) = match error {
-        SchemaError::NotJson { path, .. } => (ValueInvalidReason::ValueNotJson, path.clone()),
-        SchemaError::ChangesOnReadBack { path, .. } => {
-            (ValueInvalidReason::ValueSchema, path.clone())
-        }
-        _ => (ValueInvalidReason::ValueSchema, String::new()),
-    };
-    invalid(
-        key,
-        &format!("The Key-value store refused the value of {key:?}: {error}."),
-        "Give a value that is JSON and that its type's `Deserialize` reads back as it was given.",
-        reason,
-        path,
-    )
-    .mark_local_validation()
-}
-
-/// The `value_invalid` of `key`'s value, refused for `reason` at `path`.
-pub(crate) fn invalid(
-    key: &str,
-    what_failed: &str,
-    fix: &str,
-    reason: ValueInvalidReason,
-    path: String,
-) -> Error {
-    Error::of_sdk(
-        &VALUE_INVALID,
-        what_failed,
-        fix,
-        &ValueInvalidDetails {
-            key: key.to_owned(),
-            refused: Refused::Value,
-            reason,
-            path: Some(path),
-            fix: fix.to_owned(),
-        },
-    )
-}
-
 impl ClientConnection {
     /// Opens a view of the Run `run_id` names, one another program started
     /// such as a detached Run, with no round trip (ADR 0102). The view takes
@@ -505,6 +221,4 @@ impl ClientConnection {
 const _: () = {
     const fn send_sync_static<T: Send + Sync + 'static>() {}
     send_sync_static::<RunView>();
-    send_sync_static::<KeyValueStoreView>();
-    send_sync_static::<StoredBytes>();
 };

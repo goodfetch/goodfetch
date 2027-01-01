@@ -1,501 +1,360 @@
-//! Reference-counted per-Run and global `events.subscribe` subscription
-//! lifecycle and single-hop `StreamRedirect` forwarding for [`Actor`]
-//! (ADR 0055).
+//! Reference-counted per-Run and global progress subscriptions. Only a
+//! local stream can redirect, carrying its last read position to the Run
+//! owner (ADR 0055).
 
+use std::collections::{BTreeMap, btree_map::Entry};
 use std::sync::Arc;
 
+use goodfetch_protocol::connection::EngineInstance;
 use goodfetch_protocol::events::{
     EVENTS, EVENTS_SUBSCRIBE, EventBatch, EventEnvelope, EventsSubscribeParams, LastRead,
     StreamRedirect, SubscriptionEnded,
 };
-use goodfetch_protocol::jsonrpc::{Message, RequestId};
+use goodfetch_protocol::jsonrpc::{ErrorObject, Message, RequestId};
 use goodfetch_protocol::run::RunId;
+use goodfetch_rpc_client::error::WireError;
+use goodfetch_rpc_client::in_flight::InFlightCap;
 use goodfetch_rpc_client::redirect::GreetedRedirect;
 use goodfetch_rpc_client::wire::{encode_cancel_line, encode_credit_line, encode_request_line};
 use goodfetch_rpc_client::write_queue::WriteQueue;
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, Lines};
 use tokio::sync::mpsc;
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 use tokio_util::task::TaskTracker;
 
-use super::EVENT_CREDITS;
-use super::actor::{Actor, build_hello_params};
+use super::admission::Admission;
 use super::redirect::{RedirectContext, TrackerCloseGuard};
+use super::{FIRST_SUBSCRIPTION_ID, write_direct};
 
-/// Bounded channel capacity for events forwarded from single-hop redirected
-/// per-Run `events.subscribe` tasks back to the primary correlation actor.
-pub(super) const REDIRECTED_SUB_CHANNEL_CAPACITY: usize = 64;
+const EVENT_CREDITS: u32 = 16;
+const REDIRECTED_SUB_CHANNEL_CAPACITY: usize = 64;
 
-/// Request ID used for `events.subscribe` on a dedicated temporary redirected
-/// WebSocket (`id = 1` is consumed by `hello`).
-const REDIRECTED_SUB_ID: i64 = 2;
-
-/// Scope key for a reference-counted `events.subscribe` Subscription.
+/// `None` names the persistent global subscription.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum SubscriptionKey {
-    Global,
-    Run(String),
+pub(super) struct SubscriptionKey(Option<String>);
+
+struct Subscription {
+    refs: usize,
+    stream: Stream,
 }
 
-impl SubscriptionKey {
-    pub(super) fn from_run_id(run_id: Option<String>) -> Self {
-        match run_id {
-            Some(id) => Self::Run(id),
-            None => Self::Global,
-        }
-    }
-
-    pub(super) fn run_id(&self) -> Option<&str> {
-        match self {
-            Self::Global => None,
-            Self::Run(id) => Some(id.as_str()),
-        }
-    }
-}
-
-pub(super) struct ManagedSubscription {
-    pub(super) refs: usize,
-    pub(super) last_read: Option<LastRead>,
-    pub(super) state: SubscriptionState,
-}
-
-pub(super) enum SubscriptionState {
-    Local { sub_id: i64 },
-    Redirected { stop: CancellationToken },
+enum Stream {
+    Local(i64),
+    /// Dropping the last reference or closing the link stops a redirected
+    /// stream, including a dial in progress or a blocked event send.
+    Redirected {
+        _stop: DropGuard,
+    },
     Inactive,
 }
 
-pub(super) enum RedirectedSubEvent {
-    Events {
-        key: SubscriptionKey,
-        events: Vec<EventEnvelope>,
-        last_read: Option<LastRead>,
-    },
-    Ended {
-        key: SubscriptionKey,
-        last_read: Option<LastRead>,
-    },
+pub(super) struct ScopedEvents {
+    pub(super) run_id: Option<RunId>,
+    pub(super) events: Vec<EventEnvelope>,
 }
 
-struct RedirectedSubscriptionArgs {
-    context: Arc<RedirectContext>,
-    key: SubscriptionKey,
-    run_id: RunId,
-    url: String,
-    owner: String,
-    last_read: Option<LastRead>,
-    stop: CancellationToken,
-    shutdown: CancellationToken,
-    events_tx: mpsc::Sender<RedirectedSubEvent>,
+pub(super) struct Subscriptions {
+    scopes: BTreeMap<SubscriptionKey, Subscription>,
+    local: BTreeMap<i64, EventsSubscribeParams>,
+    initial_id: Option<i64>,
+    instance: EngineInstance,
+    redirect: Option<Arc<RedirectContext>>,
+    tasks: TaskTracker,
+    events_tx: mpsc::Sender<ScopedEvents>,
+    events_rx: mpsc::Receiver<ScopedEvents>,
 }
 
-impl Actor {
-    /// Acquires a reference-counted `events.subscribe` Subscription for `key`
-    /// (`SubscriptionKey::Run(run_id)` for Run-scoped calls,
-    /// `SubscriptionKey::Global` for local non-Run calls).
-    ///
-    /// Preserves the `max_calls_in_flight == 1` local guard and requires at
-    /// least two free slots before opening a new local `events.subscribe` so
-    /// the subscription never starves the call currently dispatching.
-    pub(super) fn acquire_subscription(
+impl Subscriptions {
+    pub(super) fn new(
+        instance: EngineInstance,
+        redirect: Option<Arc<RedirectContext>>,
+        tasks: TaskTracker,
+    ) -> Self {
+        let (events_tx, events_rx) = mpsc::channel(REDIRECTED_SUB_CHANNEL_CAPACITY);
+        Self {
+            scopes: BTreeMap::new(),
+            local: BTreeMap::new(),
+            initial_id: Some(FIRST_SUBSCRIPTION_ID),
+            instance,
+            redirect,
+            tasks,
+            events_tx,
+            events_rx,
+        }
+    }
+
+    pub(super) fn acquire(
         &mut self,
-        key: SubscriptionKey,
+        run_id: Option<&str>,
+        in_flight: &mut InFlightCap,
+        admission: &Admission,
         writes: &WriteQueue,
     ) -> Result<Option<SubscriptionKey>, ()> {
-        if let Some(existing) = self.subscriptions.get_mut(&key) {
+        let key = SubscriptionKey(run_id.map(str::to_owned));
+        if let Some(existing) = self.scopes.get_mut(&key) {
             existing.refs += 1;
             return Ok(Some(key));
         }
-        if self.in_flight.is_single_slot() {
-            tracing::debug!("skipping events.subscribe because max_calls_in_flight == 1");
-            return Ok(None);
-        }
-        if !self.in_flight.has_places(2) {
+        // Reserve a slot for the progress-bearing call even on a single-slot link.
+        if !in_flight.has_places(2) {
             tracing::debug!(
                 "skipping new events.subscribe because fewer than two in-flight slots are free"
             );
             return Ok(None);
         }
-        let sub_id = self.open_subscription(key.run_id(), writes)?;
-        let Some(sub_id) = sub_id else {
+
+        let id = self
+            .initial_id
+            .take()
+            .unwrap_or_else(|| admission.alloc_id());
+        let run_id = match run_id.map(RunId::parse).transpose() {
+            Ok(valid) => valid,
+            Err(error) => {
+                tracing::warn!(%error, run_id, "skipping events.subscribe for invalid run_id");
+                return Ok(None);
+            }
+        };
+        let params = EventsSubscribeParams {
+            after: None,
+            system_info: false,
+            run_id,
+        };
+        let Ok(line) = subscription_line(id, &params) else {
             return Ok(None);
         };
-        self.subscription_by_id.insert(sub_id, key.clone());
-        self.subscriptions.insert(
+        writes.send_control(line).map_err(|_| ())?;
+        in_flight.sent(id);
+        writes.grant_credit(id, EVENT_CREDITS);
+        self.local.insert(id, params);
+        self.scopes.insert(
             key.clone(),
-            ManagedSubscription {
+            Subscription {
                 refs: 1,
-                last_read: None,
-                state: SubscriptionState::Local { sub_id },
+                stream: Stream::Local(id),
             },
         );
         Ok(Some(key))
     }
 
-    pub(super) fn release_subscription(&mut self, key: &SubscriptionKey, writes: &WriteQueue) {
-        let should_remove = match self.subscriptions.get_mut(key) {
-            Some(entry) => {
-                entry.refs = entry.refs.saturating_sub(1);
-                // Keep the local global (`Global`) Subscription persistent for
-                // non-Run progress calls without open/cancel churn; tear down
-                // per-Run Subscriptions immediately once their last active
-                // progress call completes (ADR 0055).
-                matches!(key, SubscriptionKey::Run(_)) && entry.refs == 0
-            }
-            None => false,
+    pub(super) fn release(&mut self, key: SubscriptionKey, writes: &WriteQueue) {
+        let Entry::Occupied(mut entry) = self.scopes.entry(key) else {
+            return;
         };
-        if !should_remove {
+        let sub = entry.get_mut();
+        sub.refs = sub.refs.saturating_sub(1);
+        // Keep the global stream open between calls to avoid cancel/reopen churn.
+        if sub.refs != 0 || entry.key().0.is_none() {
             return;
         }
-        let Some(removed) = self.subscriptions.remove(key) else {
-            return;
-        };
-        match removed.state {
-            SubscriptionState::Local { sub_id } => {
-                self.subscription_by_id.remove(&sub_id);
-                writes.send_cancel(sub_id);
-            }
-            SubscriptionState::Redirected { stop } => {
-                stop.cancel();
-            }
-            SubscriptionState::Inactive => {}
+        if let Stream::Local(id) = entry.remove().stream {
+            self.local.remove(&id);
+            writes.send_cancel(id);
         }
     }
 
-    fn open_subscription(
-        &mut self,
-        run_id: Option<&str>,
-        writes: &WriteQueue,
-    ) -> Result<Option<i64>, ()> {
-        let sub_id = self
-            .initial_subscription_id
-            .take()
-            .unwrap_or_else(|| self.admission.alloc_id());
-        let parsed_run_id = match run_id {
-            Some(id) => match RunId::parse(id) {
-                Ok(parsed) => Some(parsed),
-                Err(error) => {
-                    tracing::warn!(%error, run_id = id, "skipping events.subscribe for invalid run_id");
-                    return Ok(None);
-                }
-            },
-            None => None,
-        };
-        let sub_params = serde_json::to_value(EventsSubscribeParams {
-            after: None,
-            system_info: false,
-            run_id: parsed_run_id,
-        })
-        .expect("invariant: EventsSubscribeParams serializes");
-        let Ok(req_line) = encode_request_line(sub_id, EVENTS_SUBSCRIBE.name, &sub_params) else {
-            return Ok(None);
-        };
-        if writes.send_control(req_line).is_err() {
-            return Err(());
-        }
-        self.in_flight.sent(sub_id);
-        writes.grant_credit(sub_id, EVENT_CREDITS);
-        Ok(Some(sub_id))
+    pub(super) fn close(&mut self) {
+        self.local.clear();
+        self.scopes.clear();
     }
 
-    pub(super) fn handle_subscription_response(
-        &mut self,
-        key: SubscriptionKey,
-        id: i64,
-        result: Value,
-    ) {
-        let Some(sub) = self.subscriptions.get_mut(&key) else {
+    pub(super) fn receive(&mut self, batch: EventBatch, writes: &WriteQueue) -> ScopedEvents {
+        let run_id = if let RequestId::Number(id) = batch.id
+            && let Some(params) = self.local.get_mut(&id)
+        {
+            writes.grant_credit(id, credits(&batch.events));
+            if let Some(last) = batch.events.last() {
+                params.after = Some(LastRead {
+                    engine_instance: self.instance.clone(),
+                    position: last.position,
+                });
+            }
+            params.run_id.clone()
+        } else {
+            None
+        };
+        ScopedEvents {
+            run_id,
+            events: batch.events,
+        }
+    }
+
+    pub(super) async fn next_redirected(&mut self) -> Option<ScopedEvents> {
+        self.events_rx.recv().await
+    }
+
+    pub(super) fn finish(&mut self, id: i64, result: Result<Value, ErrorObject>) {
+        let Some(params) = self.local.remove(&id) else {
             return;
         };
-        if !matches!(sub.state, SubscriptionState::Local { sub_id } if sub_id == id) {
+        let key = SubscriptionKey(params.run_id.as_ref().map(ToString::to_string));
+        let Some(sub) = self.scopes.get_mut(&key) else {
             return;
-        }
-        if let Ok(SubscriptionEnded {
-            redirect: Some(StreamRedirect { url, owner }),
-        }) = serde_json::from_value::<SubscriptionEnded>(result)
-            && let Some(run_id) = key.run_id().and_then(|r| RunId::parse(r).ok())
-            && let Some(redirect_ctx) = self.redirect.as_ref()
-            && sub.refs > 0
+        };
+        sub.stream = Stream::Inactive;
+        let result = match result {
+            Ok(result) => result,
+            Err(error) => {
+                tracing::debug!(code = %error.data.code, "events.subscribe ended");
+                return;
+            }
+        };
+        if params.run_id.is_some()
+            && let Some(context) = &self.redirect
+            && let Ok(SubscriptionEnded {
+                redirect: Some(target),
+            }) = serde_json::from_value::<SubscriptionEnded>(result)
         {
             let stop = CancellationToken::new();
-            let last_read = sub.last_read.clone();
-            sub.state = SubscriptionState::Redirected { stop: stop.clone() };
-            self.tasks
-                .spawn(run_redirected_subscription(RedirectedSubscriptionArgs {
-                    context: Arc::clone(redirect_ctx),
-                    key,
-                    run_id,
-                    url,
-                    owner,
-                    last_read,
-                    stop,
-                    shutdown: self.shutdown.clone(),
-                    events_tx: self.sub_events_tx.clone(),
-                }));
-            return;
-        }
-        sub.state = SubscriptionState::Inactive;
-    }
-
-    pub(super) fn handle_redirected_sub_event(&mut self, event: RedirectedSubEvent) {
-        match event {
-            RedirectedSubEvent::Events {
-                key,
-                events,
-                last_read,
-            } => {
-                if let Some(sub) = self.subscriptions.get_mut(&key)
-                    && last_read.is_some()
-                {
-                    sub.last_read = last_read;
-                }
-                for envelope in events {
-                    self.dispatch_event(key.run_id(), &envelope.event, &envelope.data);
-                }
-            }
-            RedirectedSubEvent::Ended { key, last_read } => {
-                if let Some(sub) = self.subscriptions.get_mut(&key) {
-                    if last_read.is_some() {
-                        sub.last_read = last_read;
-                    }
-                    if matches!(sub.state, SubscriptionState::Redirected { .. }) {
-                        sub.state = SubscriptionState::Inactive;
-                    }
-                }
-            }
+            sub.stream = Stream::Redirected {
+                _stop: stop.clone().drop_guard(),
+            };
+            self.tasks.spawn(run_redirected(
+                Arc::clone(context),
+                target,
+                params,
+                stop,
+                self.events_tx.clone(),
+            ));
         }
     }
 }
 
-/// Runs one single-hop redirected `events.subscribe { run_id, after }` on a
-/// temporary WebSocket opened via `RedirectOrchestrator::open_greeted`,
-/// forwarding received events to the primary actor and closing the temporary
-/// link immediately on refcount-0 cancellation, `EngineLink` shutdown, or any
-/// fail-closed single-hop error (invalid/refused URL, `timeout.connect`,
-/// second `StreamRedirect`, or `run_moved`; ADR 0055).
-#[expect(
-    clippy::too_many_lines,
-    reason = "single select loop keeps handshake cancellation, credit replenishment, single-hop guardrails, and teardown together"
-)]
-async fn run_redirected_subscription(args: RedirectedSubscriptionArgs) {
-    let RedirectedSubscriptionArgs {
-        context,
-        key,
-        run_id,
-        url,
-        owner,
-        mut last_read,
-        stop,
-        shutdown,
-        events_tx,
-    } = args;
-    let hello_params = build_hello_params(&context.temp_config);
-    let tracker_guard = TrackerCloseGuard::new(TaskTracker::new());
+fn subscription_line(id: i64, params: &EventsSubscribeParams) -> Result<Vec<u8>, WireError> {
+    let params = serde_json::to_value(params).expect("invariant: EventsSubscribeParams serializes");
+    encode_request_line(id, EVENTS_SUBSCRIBE.name, &params)
+}
+
+fn credits(events: &[EventEnvelope]) -> u32 {
+    u32::try_from(events.len()).unwrap_or(1).max(1)
+}
+
+async fn run_redirected(
+    context: Arc<RedirectContext>,
+    target: StreamRedirect,
+    params: EventsSubscribeParams,
+    stop: CancellationToken,
+    events: mpsc::Sender<ScopedEvents>,
+) {
+    let hello = context.temp_config.hello_params();
+    let tracker = TrackerCloseGuard::new(TaskTracker::new());
     let runtime = tokio::runtime::Handle::current();
-    let greeted = tokio::select! {
+    let opened = tokio::select! {
         biased;
-        () = stop.cancelled() => {
-            tracker_guard.close_and_wait().await;
-            return;
-        }
-        () = shutdown.cancelled() => {
-            tracker_guard.close_and_wait().await;
-            return;
-        }
-        res = context.orchestrator.open_greeted(
-            &url,
-            &hello_params,
+        () = stop.cancelled() => None,
+        result = context.orchestrator.open_greeted(
+            &target.url,
+            &hello,
             None,
             &runtime,
-            tracker_guard.tracker(),
+            tracker.tracker(),
             None,
-        ) => match res {
-            Ok(greeted) => greeted,
-            Err(error) => {
-                tracing::debug!(
-                    %owner,
-                    %url,
-                    %error,
-                    "MCP StreamRedirect handshake failed closed"
-                );
-                tracker_guard.close_and_wait().await;
-                let _ = events_tx
-                    .send(RedirectedSubEvent::Ended { key, last_read })
-                    .await;
-                return;
-            }
+        ) => Some(result),
+    };
+    tracker.close_and_wait().await;
+    let Some(opened) = opened else {
+        return;
+    };
+    let mut link = match opened {
+        Ok(link) => link,
+        Err(error) => {
+            tracing::debug!(owner = %target.owner, url = %target.url, %error,
+                "MCP StreamRedirect handshake failed closed");
+            return;
         }
     };
-    tracker_guard.close_and_wait().await;
+    forward(&mut link, params, &stop, &events).await;
+    let _ = link.writer.shutdown().await;
+}
 
-    let GreetedRedirect {
-        reader,
-        mut writer,
-        hello,
-    } = greeted;
-    let target_instance = hello.engine_instance;
-    let sub_params = serde_json::to_value(EventsSubscribeParams {
-        after: last_read.clone(),
-        system_info: false,
-        run_id: Some(run_id),
-    })
-    .expect("invariant: EventsSubscribeParams serializes");
-    if write_request_direct(
-        &mut writer,
-        REDIRECTED_SUB_ID,
-        EVENTS_SUBSCRIBE.name,
-        &sub_params,
-    )
-    .await
-    .is_err()
-        || write_bytes_direct(
-            &mut writer,
-            encode_credit_line(REDIRECTED_SUB_ID, EVENT_CREDITS),
-        )
+async fn forward(
+    link: &mut GreetedRedirect,
+    params: EventsSubscribeParams,
+    stop: &CancellationToken,
+    events: &mpsc::Sender<ScopedEvents>,
+) {
+    let id = FIRST_SUBSCRIPTION_ID;
+    let writer = &mut link.writer;
+    if write_direct(writer, subscription_line(id, &params))
         .await
         .is_err()
+        || write_direct(writer, encode_credit_line(id, EVENT_CREDITS))
+            .await
+            .is_err()
     {
-        let _ = writer.shutdown().await;
-        let _ = events_tx
-            .send(RedirectedSubEvent::Ended { key, last_read })
-            .await;
         return;
     }
 
-    let mut lines = BufReader::new(reader).lines();
-    let expected_id = RequestId::Number(REDIRECTED_SUB_ID);
+    let mut lines = BufReader::new(&mut link.reader).lines();
+    let expected = RequestId::Number(id);
     loop {
+        // Only interrupt between frames. Cancelling a partial write would
+        // corrupt the following cancel notification.
+        let batch = tokio::select! {
+            biased;
+            () = stop.cancelled() => break,
+            batch = next_batch(&mut lines, &expected) => batch,
+        };
+        let Some(batch) = batch else {
+            return;
+        };
+        if write_direct(writer, encode_credit_line(id, credits(&batch)))
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let update = ScopedEvents {
+            run_id: params.run_id.clone(),
+            events: batch,
+        };
         tokio::select! {
             biased;
-            () = stop.cancelled() => {
-                let _ = write_bytes_direct(&mut writer, encode_cancel_line(REDIRECTED_SUB_ID)).await;
-                let _ = writer.shutdown().await;
+            () = stop.cancelled() => break,
+            sent = events.send(update) => if sent.is_err() {
                 return;
-            }
-            () = shutdown.cancelled() => {
-                let _ = write_bytes_direct(&mut writer, encode_cancel_line(REDIRECTED_SUB_ID)).await;
-                let _ = writer.shutdown().await;
-                return;
-            }
-            line = lines.next_line() => {
-                let Ok(Some(text)) = line else {
-                    break;
-                };
-                if text.trim().is_empty() {
-                    continue;
-                }
-                let Ok(message) = serde_json::from_str::<Message>(&text) else {
-                    continue;
-                };
-                match message {
-                    Message::Notification(notification) if notification.method == EVENTS => {
-                        let Some(params) = notification.params else {
-                            continue;
-                        };
-                        let Ok(batch) = serde_json::from_value::<EventBatch>(params) else {
-                            continue;
-                        };
-                        if batch.id != expected_id {
-                            continue;
-                        }
-                        let count = u32::try_from(batch.events.len()).unwrap_or(1).max(1);
-                        if write_bytes_direct(
-                            &mut writer,
-                            encode_credit_line(REDIRECTED_SUB_ID, count),
-                        )
-                        .await
-                        .is_err()
-                        {
-                            break;
-                        }
-                        if let Some(last) = batch.events.last() {
-                            last_read = Some(LastRead {
-                                engine_instance: target_instance.clone(),
-                                position: last.position,
-                            });
-                        }
-                        let send_fut = events_tx.send(RedirectedSubEvent::Events {
-                            key: key.clone(),
-                            events: batch.events,
-                            last_read: last_read.clone(),
-                        });
-                        tokio::select! {
-                            biased;
-                            () = stop.cancelled() => {
-                                let _ = write_bytes_direct(&mut writer, encode_cancel_line(REDIRECTED_SUB_ID)).await;
-                                let _ = writer.shutdown().await;
-                                return;
-                            }
-                            () = shutdown.cancelled() => {
-                                let _ = write_bytes_direct(&mut writer, encode_cancel_line(REDIRECTED_SUB_ID)).await;
-                                let _ = writer.shutdown().await;
-                                return;
-                            }
-                            res = send_fut => {
-                                if res.is_err() {
-                                    let _ = writer.shutdown().await;
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                    Message::Response(response) if response.id == expected_id => {
-                        if let Ok(SubscriptionEnded {
-                            redirect: Some(second),
-                        }) = serde_json::from_value::<SubscriptionEnded>(response.result)
-                        {
-                            tracing::debug!(
-                                owner = %second.owner,
-                                url = %second.url,
-                                "failing closed on second consecutive MCP StreamRedirect"
-                            );
-                        }
-                        break;
-                    }
-                    Message::Error(failure)
-                        if failure.id.is_none() || failure.id.as_ref() == Some(&expected_id) =>
-                    {
-                        tracing::debug!(
-                            code = %failure.error.data.code,
-                            "MCP redirected events.subscribe ended with error"
-                        );
-                        break;
-                    }
-                    _ => {}
-                }
             }
         }
     }
-
-    let _ = writer.shutdown().await;
-    let _ = events_tx
-        .send(RedirectedSubEvent::Ended { key, last_read })
-        .await;
+    let _ = write_direct(writer, encode_cancel_line(id)).await;
 }
 
-pub(super) async fn write_request_direct<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    id: i64,
-    method: &str,
-    params: &Value,
-) -> Result<(), String> {
-    let bytes = encode_request_line(id, method, params).map_err(|err| err.to_string())?;
-    writer
-        .write_all(&bytes)
-        .await
-        .map_err(|err| err.to_string())?;
-    writer.flush().await.map_err(|err| err.to_string())
-}
-
-async fn write_bytes_direct<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    bytes: Result<Vec<u8>, goodfetch_rpc_client::error::WireError>,
-) -> Result<(), String> {
-    let bytes = bytes.map_err(|err| err.to_string())?;
-    writer
-        .write_all(&bytes)
-        .await
-        .map_err(|err| err.to_string())?;
-    writer.flush().await.map_err(|err| err.to_string())
+async fn next_batch<R: AsyncBufRead + Unpin>(
+    lines: &mut Lines<R>,
+    expected: &RequestId,
+) -> Option<Vec<EventEnvelope>> {
+    while let Ok(Some(line)) = lines.next_line().await {
+        let Ok(message) = serde_json::from_str::<Message>(&line) else {
+            continue;
+        };
+        match message {
+            Message::Notification(notification) if notification.method == EVENTS => {
+                if let Some(params) = notification.params
+                    && let Ok(batch) = serde_json::from_value::<EventBatch>(params)
+                    && batch.id == *expected
+                {
+                    return Some(batch.events);
+                }
+            }
+            Message::Response(response) if response.id == *expected => {
+                if let Ok(SubscriptionEnded {
+                    redirect: Some(second),
+                }) = serde_json::from_value::<SubscriptionEnded>(response.result)
+                {
+                    tracing::debug!(owner = %second.owner, url = %second.url,
+                        "failing closed on second consecutive MCP StreamRedirect");
+                }
+                break;
+            }
+            Message::Error(failure)
+                if failure.id.is_none() || failure.id.as_ref() == Some(expected) =>
+            {
+                tracing::debug!(code = %failure.error.data.code,
+                    "MCP redirected events.subscribe ended with error");
+                break;
+            }
+            _ => {}
+        }
+    }
+    None
 }

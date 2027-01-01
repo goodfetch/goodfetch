@@ -16,6 +16,7 @@
 
 use std::collections::BTreeMap;
 use std::future::poll_fn;
+use std::sync::Arc;
 use std::time::Duration;
 
 use goodfetch_protocol::catalog::wire_millis;
@@ -242,7 +243,7 @@ pub fn resolve_expires_at(started_at: Instant, after: Duration) -> Option<Instan
 /// Resolved `timeout.*` settings from `hello` and bounded local call timers
 /// owned by a Connection's Tokio runtime.
 pub struct Deadlines<T> {
-    timeouts: BTreeMap<String, SettingLimit>,
+    timeouts: Arc<BTreeMap<String, SettingLimit>>,
     timers: DelayQueue<T>,
     wheel_start: Option<Instant>,
 }
@@ -259,7 +260,7 @@ impl<T> Deadlines<T> {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            timeouts: BTreeMap::new(),
+            timeouts: Arc::default(),
             timers: DelayQueue::new(),
             wheel_start: None,
         }
@@ -267,16 +268,18 @@ impl<T> Deadlines<T> {
 
     /// Replaces the resolved `hello.timeouts` map.
     pub fn set_timeouts(&mut self, timeouts: Vec<SettingLimit>) {
-        self.timeouts = timeouts
-            .into_iter()
-            .map(|limit| (limit.key.clone(), limit))
-            .collect();
+        self.timeouts = Arc::new(
+            timeouts
+                .into_iter()
+                .map(|limit| (limit.key.clone(), limit))
+                .collect(),
+        );
     }
 
-    /// Returns the resolved `hello.timeouts` map.
+    /// Shares this link's resolved settings with callers outside the timer task.
     #[must_use]
-    pub const fn timeouts(&self) -> &BTreeMap<String, SettingLimit> {
-        &self.timeouts
+    pub fn timeouts(&self) -> Arc<BTreeMap<String, SettingLimit>> {
+        Arc::clone(&self.timeouts)
     }
 
     /// Resolves `timeout` at `started_at` against `hello.timeouts`, returning

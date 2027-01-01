@@ -7,59 +7,38 @@ use std::collections::{BTreeMap, VecDeque, btree_map::Entry};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use goodfetch_protocol::connection::{
-    CALL_CANCELLED, EngineInstance, Form, HELLO, HelloParams, HelloResult, Surface, WaitedFor,
-};
-use goodfetch_protocol::events::{EVENTS, EventBatch, LastRead, RESYNC};
+use goodfetch_protocol::connection::{CALL_CANCELLED, HELLO, HelloResult};
+use goodfetch_protocol::events::{EVENTS, EventBatch, RESYNC};
 use goodfetch_protocol::jsonrpc::{ErrorObject, Message, Notification, RequestId};
 use goodfetch_protocol::log::{LOG, LogEvent, LogLevel};
 use goodfetch_protocol::needs_you::NEEDS_YOU_CHANGED;
 use goodfetch_protocol::run::{RUN_PROGRESS, RunProgress};
-use goodfetch_rpc_client::deadline::{ActiveDeadline, Deadlines, now};
+use goodfetch_rpc_client::call_bounds::CallBounds;
 use goodfetch_rpc_client::in_flight::InFlightCap;
 use goodfetch_rpc_client::redirect::{HELLO_ID, HelloLine, classify_hello_line};
-use goodfetch_rpc_client::write_queue::{QueuedLines, WriteQueue, run_writer};
+use goodfetch_rpc_client::wire::encode_request_line;
+use goodfetch_rpc_client::write_queue::{Unwritten, WriteQueue, run_writer, write_queue};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
-use tokio_util::time::delay_queue;
 
 use super::admission::{
-    ActorEvent, Admission, CallFailure, CancelReply, PendingCall, Permit, QueueTicket,
-    connection_closed_error,
+    ActorEvent, Admission, CallFailure, CancelReply, Permit, connection_closed_error,
 };
-use super::redirect::RedirectContext;
+use super::queue::{CallQueue, ReadyCall};
 use super::sequence::{CallOutcome, SequenceAction, SequenceCollector};
-use super::subscription::{
-    ManagedSubscription, REDIRECTED_SUB_CHANNEL_CAPACITY, RedirectedSubEvent, SubscriptionKey,
-    SubscriptionState, write_request_direct,
-};
+use super::subscription::{ScopedEvents, SubscriptionKey, Subscriptions};
 use super::{
-    CHUNK_NOTIFICATION, EngineLinkConfig, EngineLinkError, HelloOutcome, ProgressUpdate,
-    RECORD_NOTIFICATION, SEQUENCE_CREDITS, TimeoutMap, build_clean_link, format_human_pause,
+    CHUNK_NOTIFICATION, EngineLink, EngineLinkConfig, EngineLinkError, ProgressUpdate,
+    RECORD_NOTIFICATION, SEQUENCE_CREDITS, build_clean_link, format_human_pause, write_direct,
 };
-
-struct QueuedCall {
-    call: PendingCall,
-    cancellable: bool,
-    deadline: Option<ActiveDeadline>,
-    delay_key: Option<delay_queue::Key>,
-}
-
-impl QueuedCall {
-    fn disarm_timer(&mut self, deadlines: &mut Deadlines<QueueTicket>) {
-        deadlines.stop(self.delay_key.take());
-    }
-}
 
 struct ActiveCall {
     reply: oneshot::Sender<Result<CallOutcome, CallFailure>>,
     run_id: Option<String>,
     progress: Option<mpsc::Sender<ProgressUpdate>>,
-    /// Key in `Actor.subscriptions` whose refcount this active call holds, if
-    /// it acquired one on dispatch.
     subscribed_key: Option<SubscriptionKey>,
     /// Reduced explicit wire timeout written on first dispatch, if any
     /// (ADR 0038, 2026-12-28).
@@ -72,195 +51,157 @@ struct ActiveCall {
     permit: Permit,
 }
 
-/// Builds the canonical `Surface::Mcp` `hello` params shared between primary
-/// connections and single-hop `run_moved` redirected connections (ADR 0055).
-pub(super) fn build_hello_params(config: &EngineLinkConfig) -> HelloParams {
-    HelloParams {
-        form: Some(Form::Tool),
-        token: config.token.clone(),
-        needs: Some(config.product),
-        log_level: Some(LogLevel::Warn),
-        ..HelloParams::new(Surface::Mcp, config.product_version.clone())
-    }
-}
+impl ActiveCall {
+    fn finish(self, result: Result<Value, ErrorObject>, release: impl FnOnce(SubscriptionKey)) {
+        let sequence_items_received = self
+            .sequence
+            .as_ref()
+            .is_some_and(SequenceCollector::received_any);
+        let outcome = match (self.sequence, result) {
+            (None, Ok(value)) => Ok(CallOutcome::Unary(value)),
+            (Some(collector), Ok(value)) => collector.finish_response(value),
+            // Only a collector that cancelled first can turn call_cancelled
+            // into a local outcome, such as a truncated set of Records.
+            (Some(collector), Err(error))
+                if !self.caller_cancelled && error.data.code == CALL_CANCELLED.name =>
+            {
+                collector.finish_cancelled().unwrap_or(Err(error))
+            }
+            (_, Err(error)) => Err(error),
+        }
+        .map_err(|error| CallFailure {
+            error,
+            sequence_items_received,
+            first_dispatched_timeout_ms: self.first_dispatched_timeout_ms,
+        });
 
-/// Indexes `hello.timeouts` by setting key for O(log n) lookup.
-pub(super) fn hello_timeout_map(hello: &HelloResult) -> TimeoutMap {
-    Arc::new(
-        hello
-            .timeouts
-            .iter()
-            .map(|limit| (limit.key.clone(), limit.clone()))
-            .collect(),
-    )
+        drop(self.permit);
+        drop(self.progress);
+        if let Some(key) = self.subscribed_key {
+            release(key);
+        }
+        let _ = self.reply.send(outcome);
+    }
 }
 
 pub(super) struct Actor {
     config: EngineLinkConfig,
-    pub(super) admission: Arc<Admission>,
+    admission: Arc<Admission>,
     wake_rx: mpsc::Receiver<()>,
-    pub(super) tasks: TaskTracker,
-    pub(super) shutdown: CancellationToken,
-    pub(super) redirect: Option<Arc<RedirectContext>>,
-    engine_instance: Option<EngineInstance>,
-    pub(super) in_flight: InFlightCap,
-    queued: BTreeMap<QueueTicket, QueuedCall>,
-    queued_by_id: BTreeMap<i64, QueueTicket>,
-    deadlines: Deadlines<QueueTicket>,
+    shutdown: CancellationToken,
+    writes: WriteQueue,
+    in_flight: InFlightCap,
+    queue: CallQueue,
     active: BTreeMap<i64, ActiveCall>,
-    pub(super) subscriptions: BTreeMap<SubscriptionKey, ManagedSubscription>,
-    pub(super) subscription_by_id: BTreeMap<i64, SubscriptionKey>,
-    pub(super) sub_events_tx: mpsc::Sender<RedirectedSubEvent>,
-    sub_events_rx: mpsc::Receiver<RedirectedSubEvent>,
-    pub(super) initial_subscription_id: Option<i64>,
+    subscriptions: Subscriptions,
 }
 
 impl Actor {
-    pub(super) fn new(
+    pub(super) async fn connect<R, W>(
+        reader: R,
+        mut writer: W,
         config: EngineLinkConfig,
-        admission: Arc<Admission>,
-        wake_rx: mpsc::Receiver<()>,
-        tasks: TaskTracker,
-        shutdown: CancellationToken,
-        redirect: Option<Arc<RedirectContext>>,
-    ) -> Self {
-        let (sub_events_tx, sub_events_rx) = mpsc::channel(REDIRECTED_SUB_CHANNEL_CAPACITY);
-        Self {
+        bounds: CallBounds,
+        tasks: &TaskTracker,
+    ) -> Result<(EngineLink, HelloResult), EngineLinkError>
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        let (mut send, receive) = oneshot::channel();
+        let owner = tasks.clone();
+        tasks.spawn(async move {
+            let mut lines = BufReader::new(reader).lines();
+            let hello = tokio::select! {
+                outcome = greet(&mut lines, &mut writer, &config) => match outcome {
+                    Ok(hello) => hello,
+                    Err(error) => {
+                        let _ = send.send(Err(error));
+                        let _ = writer.shutdown().await;
+                        return;
+                    }
+                },
+                () = send.closed() => {
+                    let _ = writer.shutdown().await;
+                    return;
+                }
+            };
+            let (actor, link) = Self::pair(writer, config, bounds, &hello, &owner);
+            if let Err(Ok((link, _))) = send.send(Ok((link, hello))) {
+                link.close_now();
+            }
+            actor.run(lines).await;
+        });
+        receive.await.map_err(|_| {
+            EngineLinkError::Transport("engine link stopped before hello".to_owned())
+        })?
+    }
+
+    /// The handle, writer and actor must account for the same bytes and
+    /// resolve deadlines against the same settings on every connection.
+    pub(super) fn pair<W: AsyncWrite + Unpin + Send + 'static>(
+        writer: W,
+        mut config: EngineLinkConfig,
+        bounds: CallBounds,
+        hello: &HelloResult,
+        tasks: &TaskTracker,
+    ) -> (Self, EngineLink) {
+        let (writes, writer_rx) = write_queue();
+        let (wake_tx, wake_rx) = mpsc::channel(1);
+        let admission = Admission::new(
+            bounds,
+            Unwritten::new(),
+            writes.unwritten(),
+            wake_tx,
+            tokio::runtime::Handle::current(),
+        );
+        let shutdown = CancellationToken::new();
+        tasks.spawn(run_writer(writer_rx, writer, Some(shutdown.clone())));
+        let mut queue = CallQueue::default();
+        let link = EngineLink {
+            admission: Arc::clone(&admission),
+            tasks: tasks.clone(),
+            hello_timeouts: queue.set_timeouts(hello.timeouts.clone()),
+            redirect: config.take_redirect(bounds),
+        };
+        let actor = Self {
             config,
             admission,
             wake_rx,
-            tasks,
             shutdown,
-            redirect,
-            engine_instance: None,
-            in_flight: InFlightCap::Uncapped,
-            queued: BTreeMap::new(),
-            queued_by_id: BTreeMap::new(),
-            deadlines: Deadlines::new(),
+            writes,
+            in_flight: InFlightCap::on_link(hello.max_calls_in_flight),
+            queue,
             active: BTreeMap::new(),
-            subscriptions: BTreeMap::new(),
-            subscription_by_id: BTreeMap::new(),
-            sub_events_tx,
-            sub_events_rx,
-            initial_subscription_id: Some(2),
-        }
-    }
-
-    pub(super) async fn run<R, W>(
-        mut self,
-        read_half: R,
-        mut write_half: W,
-        writes: WriteQueue,
-        writer_rx: QueuedLines,
-        mut hello_tx: oneshot::Sender<HelloOutcome>,
-    ) where
-        R: AsyncRead + Unpin + Send + 'static,
-        W: AsyncWrite + Unpin + Send + 'static,
-    {
-        let mut lines = BufReader::new(read_half).lines();
-
-        let hello_params = build_hello_params(&self.config);
-        let hello_value =
-            serde_json::to_value(&hello_params).expect("invariant: HelloParams serializes");
-        let wrote = tokio::select! {
-            result = write_request_direct(&mut write_half, HELLO_ID, HELLO, &hello_value) => result,
-            () = hello_tx.closed() => {
-                let _ = self.admission.mark_closed_and_drain();
-                let _ = write_half.shutdown().await;
-                return;
-            }
+            subscriptions: Subscriptions::new(
+                hello.engine_instance.clone(),
+                link.redirect.clone(),
+                tasks.clone(),
+            ),
         };
-        if let Err(err) = wrote {
-            let _ = self.admission.mark_closed_and_drain();
-            let _ = hello_tx.send(Err(EngineLinkError::Transport(err)));
-            return;
-        }
-
-        let hello_outcome = tokio::select! {
-            outcome = await_hello(&mut lines, HELLO_ID) => outcome,
-            () = hello_tx.closed() => {
-                let _ = self.admission.mark_closed_and_drain();
-                let _ = write_half.shutdown().await;
-                return;
-            }
-        };
-        let hello = match hello_outcome {
-            Ok(result) => result,
-            Err(err) => {
-                let _ = self.admission.mark_closed_and_drain();
-                let _ = hello_tx.send(Err(err));
-                let _ = write_half.shutdown().await;
-                return;
-            }
-        };
-
-        let timeouts = self.configure_from_hello(&hello);
-        let _ = hello_tx.send(Ok((hello, timeouts)));
-
-        self.run_loop(lines, write_half, writes, writer_rx).await;
+        (actor, link)
     }
 
-    /// Runs the correlation actor on a stream whose `hello` (`id = 1`) has
-    /// already been completed by `RedirectOrchestrator::open_greeted`.
-    pub(super) async fn run_greeted<R, W>(
-        mut self,
-        read_half: R,
-        write_half: W,
-        hello: HelloResult,
-        writes: WriteQueue,
-        writer_rx: QueuedLines,
-    ) where
-        R: AsyncRead + Unpin + Send + 'static,
-        W: AsyncWrite + Unpin + Send + 'static,
-    {
-        let _timeouts = self.configure_from_hello(&hello);
-        let lines = BufReader::new(read_half).lines();
-        self.run_loop(lines, write_half, writes, writer_rx).await;
-    }
-
-    fn configure_from_hello(&mut self, hello: &HelloResult) -> TimeoutMap {
-        self.engine_instance = Some(hello.engine_instance.clone());
-        self.in_flight = InFlightCap::on_link(hello.max_calls_in_flight);
-        self.deadlines.set_timeouts(hello.timeouts.clone());
-        hello_timeout_map(hello)
-    }
-
-    async fn run_loop<R, W>(
+    pub(super) async fn run<R: AsyncRead + Unpin>(
         mut self,
         mut lines: tokio::io::Lines<BufReader<R>>,
-        write_half: W,
-        writes: WriteQueue,
-        writer_rx: QueuedLines,
-    ) where
-        R: AsyncRead + Unpin + Send + 'static,
-        W: AsyncWrite + Unpin + Send + 'static,
-    {
-        self.tasks.spawn(run_writer(
-            writer_rx,
-            write_half,
-            Some(self.shutdown.clone()),
-        ));
-
+    ) {
         let mut inbox_batch = VecDeque::new();
         loop {
             tokio::select! {
                 wake = self.wake_rx.recv() => {
                     match wake {
                         Some(()) => {
-                            if !self.process_inbox(&writes, &mut inbox_batch) {
+                            if !self.process_inbox(&mut inbox_batch) {
                                 break;
                             }
                         }
                         None => break,
                     }
                 }
-                expired = self.deadlines.next_expired(), if !self.deadlines.is_empty() => {
-                    if let Some(ticket) = expired {
-                        self.expire_queued(ticket);
-                    }
-                }
-                Some(sub_event) = self.sub_events_rx.recv() => {
-                    self.handle_redirected_sub_event(sub_event);
+                Some(()) = self.queue.expire_next() => {}
+                Some(events) = self.subscriptions.next_redirected() => {
+                    self.dispatch_events(events);
                 }
                 line = lines.next_line() => {
                     match line {
@@ -270,7 +211,7 @@ impl Actor {
                             }
                             match serde_json::from_str::<Message>(&text) {
                                 Ok(message) => {
-                                    if !self.handle_message(message, &writes) {
+                                    if !self.handle_message(message) {
                                         break;
                                     }
                                 }
@@ -286,7 +227,7 @@ impl Actor {
                         }
                     }
                 }
-                () = writes.closed() => {
+                () = self.writes.closed() => {
                     tracing::debug!("engine writer task stopped");
                     break;
                 }
@@ -294,63 +235,30 @@ impl Actor {
         }
 
         self.fail_all_remaining("The engine connection closed.");
-        drop(writes);
+        drop(self.writes);
         self.shutdown.cancel();
     }
 
-    fn process_inbox(&mut self, writes: &WriteQueue, batch: &mut VecDeque<ActorEvent>) -> bool {
+    fn process_inbox(&mut self, batch: &mut VecDeque<ActorEvent>) -> bool {
         self.admission.drain_inbox(batch);
         while let Some(event) = batch.pop_front() {
             match event {
                 ActorEvent::Submit(submit) => {
-                    let ticket = submit.ticket;
-                    let deadline = submit
-                        .deadline
-                        .and_then(|submitted| self.deadlines.resolve_submitted(submitted));
-                    if let Some(active_deadline) = deadline.as_ref() {
-                        let current = now();
-                        if active_deadline.is_expired(current) {
-                            let err = active_deadline
-                                .expired_error(current, WaitedFor::CALLS_IN_FLIGHT)
-                                .to_error_object();
-                            submit.call.fail(err);
-                            continue;
-                        }
-                    }
-                    self.queued.insert(
-                        ticket,
-                        QueuedCall {
-                            call: submit.call,
-                            cancellable: submit.meta.cancellable,
-                            deadline,
-                            delay_key: None,
-                        },
-                    );
-                    self.queued_by_id.insert(ticket.id, ticket);
-                    if !self.drain_queue(writes) {
+                    if let Some(ready) = self.queue.submit(*submit, &self.in_flight)
+                        && !self.dispatch(ready)
+                    {
                         return false;
                     }
-                    // Arm timer only if the call remained queued after drain.
-                    if let Some(queued) = self.queued.get_mut(&ticket)
-                        && queued.delay_key.is_none()
-                        && let Some(active_deadline) = queued.deadline.as_ref()
-                    {
-                        queued.delay_key = self.deadlines.arm_resolved(ticket, active_deadline);
-                    }
                 }
-                ActorEvent::Cancel { id, reply } => self.handle_cancel(id, reply, writes),
+                ActorEvent::Cancel { id, reply } => self.handle_cancel(id, reply),
                 ActorEvent::Close => return false,
             }
         }
         true
     }
 
-    fn handle_cancel(&mut self, id: i64, reply: CancelReply, writes: &WriteQueue) {
-        if let Some(ticket) = self.queued_by_id.remove(&id)
-            && let Some(mut queued) = self.queued.remove(&ticket)
-        {
-            queued.disarm_timer(&mut self.deadlines);
-            queued.call.cancel(reply);
+    fn handle_cancel(&mut self, id: i64, reply: CancelReply) {
+        if self.queue.cancel(id, reply) {
             return;
         }
         let Entry::Occupied(mut entry) = self.active.entry(id) else {
@@ -366,7 +274,7 @@ impl Actor {
         }
         if active.cancellable && !active.cancel_sent {
             active.cancel_sent = true;
-            writes.send_cancel(id);
+            self.writes.send_cancel(id);
         }
         // Both policies retain the in-flight slot until the engine replies or
         // the connection ends. Only an abandoned wait releases its Permit and
@@ -374,97 +282,33 @@ impl Actor {
         if reply == CancelReply::Discard {
             let removed = entry.remove();
             if let Some(sub_key) = removed.subscribed_key {
-                self.release_subscription(&sub_key, writes);
+                self.subscriptions.release(sub_key, &self.writes);
             }
         }
     }
 
-    fn expire_queued(&mut self, ticket: QueueTicket) {
-        let Some(queued) = self.queued.remove(&ticket) else {
-            return;
-        };
-        self.queued_by_id.remove(&ticket.id);
-        let Some(deadline) = queued.deadline else {
-            return;
-        };
-        let err = deadline
-            .expired_error(now(), WaitedFor::CALLS_IN_FLIGHT)
-            .to_error_object();
-        queued.call.fail(err);
-    }
-
-    fn drain_queue(&mut self, writes: &WriteQueue) -> bool {
-        loop {
-            let Some((&ticket, front)) = self.queued.first_key_value() else {
-                return true;
-            };
-            if front.call.reply.is_closed() {
-                if let Some((removed_ticket, mut cancelled)) = self.queued.pop_first() {
-                    self.queued_by_id.remove(&removed_ticket.id);
-                    cancelled.disarm_timer(&mut self.deadlines);
-                    // Withdraw unsent: drop Frame + Permit + progress, send NO $/cancel.
-                    drop(cancelled);
-                }
-                continue;
-            }
-            let current = now();
-            let expired_err = front
-                .deadline
-                .as_ref()
-                .filter(|deadline| deadline.is_expired(current))
-                .map(|deadline| {
-                    deadline
-                        .expired_error(current, WaitedFor::CALLS_IN_FLIGHT)
-                        .to_error_object()
-                });
-            if let Some(err) = expired_err {
-                if let Some(mut expired) = self.queued.remove(&ticket) {
-                    self.queued_by_id.remove(&ticket.id);
-                    expired.disarm_timer(&mut self.deadlines);
-                    expired.call.fail(err);
-                }
-                continue;
-            }
-            if !self.in_flight.has_place() {
-                return true;
-            }
-            let Some((popped_ticket, mut queued)) = self.queued.pop_first() else {
-                return true;
-            };
-            self.queued_by_id.remove(&popped_ticket.id);
-            queued.disarm_timer(&mut self.deadlines);
-            if !self.dispatch_queued(popped_ticket.id, queued, current, writes) {
+    fn drain_queue(&mut self) -> bool {
+        while let Some(ready) = self.queue.next_ready(&self.in_flight) {
+            if !self.dispatch(ready) {
                 return false;
             }
         }
+        true
     }
 
-    fn dispatch_queued(
-        &mut self,
-        id: i64,
-        queued: QueuedCall,
-        current: tokio::time::Instant,
-        writes: &WriteQueue,
-    ) -> bool {
-        let mut call = queued.call;
-        let mut first_dispatched_timeout_ms = None;
-        if let Some(deadline) = queued.deadline.as_ref() {
-            match deadline.prepare_first_dispatch(
-                &mut call.frame,
-                current,
-                WaitedFor::CALLS_IN_FLIGHT,
-            ) {
-                Ok(rewritten) => first_dispatched_timeout_ms = rewritten,
-                Err(err) => {
-                    call.fail(err.to_error_object());
-                    return true;
-                }
-            }
-        }
+    fn dispatch(&mut self, ready: ReadyCall) -> bool {
+        let ReadyCall {
+            id,
+            mut call,
+            first_dispatched_timeout_ms,
+        } = ready;
         let subscribed_key = if call.progress.is_some() {
-            let Ok(key) = self
-                .acquire_subscription(SubscriptionKey::from_run_id(call.run_id.clone()), writes)
-            else {
+            let Ok(key) = self.subscriptions.acquire(
+                call.run_id.as_deref(),
+                &mut self.in_flight,
+                &self.admission,
+                &self.writes,
+            ) else {
                 call.fail(connection_closed_error(
                     "The engine connection closed before opening events.subscribe.",
                 ));
@@ -475,9 +319,9 @@ impl Actor {
             None
         };
         self.admission.dispatch_frame(&mut call.frame);
-        if let Err(frame) = writes.send_frame(call.frame) {
+        if let Err(frame) = self.writes.send_frame(call.frame) {
             if let Some(sub_key) = subscribed_key {
-                self.release_subscription(&sub_key, writes);
+                self.subscriptions.release(sub_key, &self.writes);
             }
             call.frame = frame;
             call.fail(connection_closed_error(
@@ -487,7 +331,7 @@ impl Actor {
         }
         self.in_flight.sent(id);
         let sequence = call.sequence.map(|spec| {
-            writes.grant_credit(id, SEQUENCE_CREDITS);
+            self.writes.grant_credit(id, SEQUENCE_CREDITS);
             SequenceCollector::new(spec)
         });
         self.active.insert(
@@ -500,7 +344,7 @@ impl Actor {
                 first_dispatched_timeout_ms,
                 sequence,
                 seq: 0,
-                cancellable: queued.cancellable,
+                cancellable: call.cancellable,
                 cancel_sent: false,
                 caller_cancelled: false,
                 permit: call.permit,
@@ -515,120 +359,42 @@ impl Actor {
         // `connection_lost` immediately see `link.is_closed() == true` and
         // active continuations have already transitioned to `lost`.
         let drained = self.admission.mark_closed_and_drain();
-        self.deadlines.clear();
-        self.queued_by_id.clear();
-        self.subscription_by_id.clear();
-        for (_, sub) in std::mem::take(&mut self.subscriptions) {
-            if let SubscriptionState::Redirected { stop } = sub.state {
-                stop.cancel();
-            }
-        }
+        self.subscriptions.close();
         for (_, active) in std::mem::take(&mut self.active) {
-            let sequence_items_received = active
-                .sequence
-                .as_ref()
-                .is_some_and(SequenceCollector::received_any);
-            let reply = active.reply;
-            drop(active.permit);
-            drop(active.progress);
-            let _ = reply.send(Err(CallFailure {
-                error: connection_closed_error(message),
-                sequence_items_received,
-                first_dispatched_timeout_ms: active.first_dispatched_timeout_ms,
-            }));
+            active.finish(Err(connection_closed_error(message)), |_| {});
         }
-        for (_, queued) in std::mem::take(&mut self.queued) {
-            queued.call.fail(connection_closed_error(message));
-        }
+        self.queue.fail_all(message);
         for call in drained {
             call.fail(connection_closed_error(message));
         }
     }
 
-    fn handle_message(&mut self, message: Message, writes: &WriteQueue) -> bool {
-        match message {
-            Message::Response(response) => {
-                if let RequestId::Number(id) = response.id {
-                    if let Some(key) = self.subscription_by_id.remove(&id) {
-                        self.in_flight.answered(id);
-                        self.handle_subscription_response(key, id, response.result);
-                        return self.drain_queue(writes);
-                    }
-                    let released = self.in_flight.answered(id);
-                    if let Some(active) = self.active.remove(&id) {
-                        let first_dispatched_timeout_ms = active.first_dispatched_timeout_ms;
-                        let subscribed_key = active.subscribed_key;
-                        let settled = match active.sequence {
-                            Some(collector) => {
-                                let received_any = collector.received_any();
-                                collector.finish_response(response.result).map_err(|error| {
-                                    CallFailure {
-                                        error,
-                                        sequence_items_received: received_any,
-                                        first_dispatched_timeout_ms,
-                                    }
-                                })
-                            }
-                            None => Ok(CallOutcome::Unary(response.result)),
-                        };
-                        let reply = active.reply;
-                        drop(active.permit);
-                        drop(active.progress);
-                        if let Some(sub_key) = subscribed_key {
-                            self.release_subscription(&sub_key, writes);
-                        }
-                        let _ = reply.send(settled);
-                    }
-                    if released || !self.queued.is_empty() {
-                        return self.drain_queue(writes);
-                    }
-                }
-            }
-            Message::Error(failure) => {
-                if let Some(RequestId::Number(id)) = failure.id {
-                    if let Some(key) = self.subscription_by_id.remove(&id) {
-                        self.in_flight.answered(id);
-                        if let Some(sub) = self.subscriptions.get_mut(&key)
-                            && matches!(sub.state, SubscriptionState::Local { sub_id } if sub_id == id)
-                        {
-                            sub.state = SubscriptionState::Inactive;
-                        }
-                        tracing::debug!(code = %failure.error.data.code, "events.subscribe ended");
-                        return self.drain_queue(writes);
-                    }
-                    let released = self.in_flight.answered(id);
-                    if let Some(active) = self.active.remove(&id) {
-                        let subscribed_key = active.subscribed_key;
-                        let settled = settle_error(
-                            active.sequence,
-                            active.caller_cancelled,
-                            active.first_dispatched_timeout_ms,
-                            failure.error,
-                        );
-                        let reply = active.reply;
-                        drop(active.permit);
-                        drop(active.progress);
-                        if let Some(sub_key) = subscribed_key {
-                            self.release_subscription(&sub_key, writes);
-                        }
-                        let _ = reply.send(settled);
-                    }
-                    if released || !self.queued.is_empty() {
-                        return self.drain_queue(writes);
-                    }
-                }
-            }
+    fn handle_message(&mut self, message: Message) -> bool {
+        let (id, result) = match message {
+            Message::Response(response) => (Some(response.id), Ok(response.result)),
+            Message::Error(failure) => (failure.id, Err(failure.error)),
             Message::Notification(notification) => {
-                self.handle_notification(notification, writes);
+                self.handle_notification(notification);
+                return true;
             }
             Message::Request(_) => {
                 tracing::debug!("ignoring unexpected server-initiated request from engine");
+                return true;
             }
+        };
+        let Some(RequestId::Number(id)) = id else {
+            return true;
+        };
+        self.in_flight.answered(id);
+        if let Some(active) = self.active.remove(&id) {
+            active.finish(result, |key| self.subscriptions.release(key, &self.writes));
+        } else {
+            self.subscriptions.finish(id, result);
         }
-        true
+        self.drain_queue()
     }
 
-    fn handle_notification(&mut self, notification: Notification, writes: &WriteQueue) {
+    fn handle_notification(&mut self, notification: Notification) {
         let Some(params) = notification.params else {
             return;
         };
@@ -640,12 +406,12 @@ impl Actor {
                 match sequence.ingest(&notification.method, params) {
                     SequenceAction::Ignore => {}
                     SequenceAction::GrantCredit => {
-                        writes.grant_credit(id, 1);
+                        self.writes.grant_credit(id, 1);
                     }
                     SequenceAction::Cancel => {
                         if !active.cancel_sent {
                             active.cancel_sent = true;
-                            writes.send_cancel(id);
+                            self.writes.send_cancel(id);
                         }
                     }
                 }
@@ -654,27 +420,8 @@ impl Actor {
         }
         if notification.method == EVENTS {
             if let Ok(batch) = serde_json::from_value::<EventBatch>(params) {
-                let mut scope_run_id = None;
-                if let RequestId::Number(id) = batch.id
-                    && let Some(key) = self.subscription_by_id.get(&id).cloned()
-                {
-                    let count = u32::try_from(batch.events.len()).unwrap_or(1).max(1);
-                    writes.grant_credit(id, count);
-                    if let (Some(last), Some(instance), Some(sub)) = (
-                        batch.events.last(),
-                        self.engine_instance.as_ref(),
-                        self.subscriptions.get_mut(&key),
-                    ) {
-                        sub.last_read = Some(LastRead {
-                            engine_instance: instance.clone(),
-                            position: last.position,
-                        });
-                    }
-                    scope_run_id = key.run_id().map(str::to_owned);
-                }
-                for envelope in batch.events {
-                    self.dispatch_event(scope_run_id.as_deref(), &envelope.event, &envelope.data);
-                }
+                let events = self.subscriptions.receive(batch, &self.writes);
+                self.dispatch_events(events);
             }
         } else if notification.method == LOG {
             if let Ok(event) = serde_json::from_value::<LogEvent>(params)
@@ -702,12 +449,17 @@ impl Actor {
         }
     }
 
-    pub(super) fn dispatch_event(
-        &mut self,
-        scope_run_id: Option<&str>,
-        event_name: &str,
-        data: &Value,
-    ) {
+    fn dispatch_events(&mut self, events: ScopedEvents) {
+        let scope = events
+            .run_id
+            .as_ref()
+            .map(goodfetch_protocol::run::RunId::as_str);
+        for envelope in events.events {
+            self.dispatch_event(scope, &envelope.event, &envelope.data);
+        }
+    }
+
+    fn dispatch_event(&mut self, scope_run_id: Option<&str>, event_name: &str, data: &Value) {
         if event_name == RUN_PROGRESS.name {
             if let Ok(progress) = serde_json::from_value::<RunProgress>(data.clone()) {
                 let run_id = progress.run_id.as_str().to_owned();
@@ -794,40 +546,6 @@ impl Actor {
     }
 }
 
-/// Settles an inbound `Message::Error`, applying the sequence collector's
-/// local outcome only when the engine answered `call_cancelled` after
-/// collector-initiated cancellation (and not an earlier caller cancellation).
-fn settle_error(
-    sequence: Option<SequenceCollector>,
-    caller_cancelled: bool,
-    first_dispatched_timeout_ms: Option<u64>,
-    error: ErrorObject,
-) -> Result<CallOutcome, CallFailure> {
-    let Some(collector) = sequence else {
-        return Err(CallFailure {
-            error,
-            sequence_items_received: false,
-            first_dispatched_timeout_ms,
-        });
-    };
-    let sequence_items_received = collector.received_any();
-    if error.data.code == CALL_CANCELLED.name
-        && !caller_cancelled
-        && let Some(settled) = collector.finish_cancelled()
-    {
-        return settled.map_err(|err| CallFailure {
-            error: err,
-            sequence_items_received,
-            first_dispatched_timeout_ms,
-        });
-    }
-    Err(CallFailure {
-        error,
-        sequence_items_received,
-        first_dispatched_timeout_ms,
-    })
-}
-
 fn deliver_progress(active: &mut ActiveCall, position: Option<u64>, message: &str) {
     if let Some(sink) = &active.progress {
         active.seq += 1;
@@ -844,11 +562,17 @@ fn deliver_progress(active: &mut ActiveCall, position: Option<u64>, message: &st
     }
 }
 
-async fn await_hello<R: AsyncRead + Unpin>(
+async fn greet<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     lines: &mut tokio::io::Lines<BufReader<R>>,
-    hello_id: i64,
+    writer: &mut W,
+    config: &EngineLinkConfig,
 ) -> Result<HelloResult, EngineLinkError> {
-    let expected = RequestId::Number(hello_id);
+    let params =
+        serde_json::to_value(config.hello_params()).expect("invariant: HelloParams serializes");
+    write_direct(writer, encode_request_line(HELLO_ID, HELLO, &params))
+        .await
+        .map_err(EngineLinkError::Transport)?;
+    let expected = RequestId::Number(HELLO_ID);
     while let Some(line) = lines
         .next_line()
         .await
@@ -896,7 +620,6 @@ mod tests {
     use goodfetch_protocol::catalog::Product;
     use goodfetch_protocol::connection::{CancelledBy, ProductVersion, cancelled_call};
     use goodfetch_protocol::jsonrpc::TraceContext;
-    use goodfetch_rpc_client::write_queue::{Unwritten, write_queue};
     use serde_json::{Map, json};
 
     use super::*;
@@ -1018,17 +741,6 @@ mod tests {
         let (mcp_r, mcp_w) = tokio::io::split(mcp_io);
 
         let bounds = validate_bounds(EngineLinkBounds::default()).unwrap();
-        let (writes, writer_rx) = write_queue();
-        let (wake_tx, wake_rx) = mpsc::channel(1);
-        let admission = Admission::new(
-            bounds,
-            Unwritten::new(),
-            writes.unwritten(),
-            wake_tx,
-            3,
-            tokio::runtime::Handle::current(),
-        );
-        let (hello_tx, hello_rx) = oneshot::channel();
         let config = EngineLinkConfig {
             product: Product::Foxhound,
             product_version: ProductVersion::parse("0.1.0").unwrap(),
@@ -1037,26 +749,17 @@ mod tests {
             redirect_dialer: None,
             connect_timeout: None,
         };
-        let actor = Actor::new(
-            config,
-            Arc::clone(&admission),
-            wake_rx,
-            tasks.clone(),
-            CancellationToken::new(),
-            None,
-        );
-        tasks.spawn(actor.run(mcp_r, mcp_w, writes, writer_rx, hello_tx));
-
-        engine
-            .accept_hello_blocking(
+        let (connected, ()) = tokio::join!(
+            Actor::connect(mcp_r, mcp_w, config, bounds, tasks),
+            engine.accept_hello_blocking(
                 Product::Foxhound,
                 "01actortest00000000000",
                 Some(cap),
                 &timeouts,
             )
-            .await;
-        let _ = hello_rx.await.unwrap().expect("hello ok");
-        (admission, engine)
+        );
+        let (link, _) = connected.expect("hello ok");
+        (link.admission, engine)
     }
 
     #[test]

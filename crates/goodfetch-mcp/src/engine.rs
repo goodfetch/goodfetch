@@ -7,6 +7,7 @@
 mod actor;
 mod admission;
 mod handle;
+mod queue;
 mod redirect;
 mod sequence;
 mod subscription;
@@ -18,20 +19,21 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use actor::{Actor, hello_timeout_map};
+use actor::Actor;
 pub(crate) use admission::invalid_params_error;
 use admission::{
-    Admission, CallFailure, CancelReply, SubmitError, cancelled_call_error,
-    connection_closed_error, validate_bounds,
+    Admission, CallFailure, CancelReply, SubmitError, connection_closed_error, validate_bounds,
 };
 pub use admission::{CallMeta, EngineLinkBounds};
 use goodfetch_protocol::catalog::Product;
-use goodfetch_protocol::connection::{CancelledBy, HelloResult, ProductVersion};
+use goodfetch_protocol::connection::{
+    CancelledBy, Form, HelloParams, HelloResult, ProductVersion, Surface, cancelled_call,
+};
 use goodfetch_protocol::jsonrpc::{ErrorObject, TraceContext};
+use goodfetch_protocol::log::LogLevel;
 use goodfetch_protocol::run::HumanPause;
 use goodfetch_protocol::settings::SettingLimit;
 use goodfetch_rpc_client::call_bounds::CallBounds;
-use goodfetch_rpc_client::deadline::{Deadline, redirect_engine_deadline};
 pub use goodfetch_rpc_client::error::RedirectDialError;
 pub use goodfetch_rpc_client::redirect::{
     BoxedRead, BoxedWrite, DialFuture, RedirectDialer, SharedRedirectDialer,
@@ -39,21 +41,20 @@ pub use goodfetch_rpc_client::redirect::{
 use goodfetch_rpc_client::redirect::{
     GreetedRedirect, RedirectOrchestrator, run_moved_advertise_url,
 };
-use goodfetch_rpc_client::wire::patch_map_timeout;
-use goodfetch_rpc_client::write_queue::{Unwritten, write_queue};
 pub(crate) use handle::{EngineLinkHandle, HandleCallError, LinkLossCallback};
 pub use redirect::{ExpiryBudget, SupervisedCancelHandle, SupervisedEngineCall};
 use redirect::{RedirectContext, SupervisedRedirectPayload, TempLinkGuard};
 use sequence::{CallOutcome, SequenceSpec};
 use serde_json::{Map, Value};
-use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{mpsc, oneshot};
+use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use url::Url;
 
-/// Initial credits granted to `events.subscribe`.
-pub(super) const EVENT_CREDITS: u32 = 16;
+// On each link, hello and the first subscription reserve their IDs before
+// callers can race to submit a tool call.
+const FIRST_SUBSCRIPTION_ID: i64 = goodfetch_rpc_client::redirect::HELLO_ID + 1;
 
 /// Initial credits granted to sequence calls (`run.records`, `export.stream`).
 pub(super) const SEQUENCE_CREDITS: u32 = 32;
@@ -67,6 +68,18 @@ pub(super) const RECORD_NOTIFICATION: &str = "$/record";
 
 /// Wire notification carrying one chunk for `export.stream`.
 pub(super) const CHUNK_NOTIFICATION: &str = goodfetch_protocol::page::CHUNK;
+
+async fn write_direct<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    bytes: Result<Vec<u8>, goodfetch_rpc_client::error::WireError>,
+) -> Result<(), String> {
+    let bytes = bytes.map_err(|err| err.to_string())?;
+    writer
+        .write_all(&bytes)
+        .await
+        .map_err(|err| err.to_string())?;
+    writer.flush().await.map_err(|err| err.to_string())
+}
 
 /// Progress update forwarded from the engine to an MCP `notifications/progress`.
 #[derive(Clone, Debug, PartialEq)]
@@ -96,6 +109,28 @@ pub struct EngineLinkConfig {
     pub redirect_dialer: Option<SharedRedirectDialer>,
     /// Optional `timeout.connect` bounding redirect dial + `hello` handshakes.
     pub connect_timeout: Option<Duration>,
+}
+
+impl EngineLinkConfig {
+    fn take_redirect(&mut self, bounds: CallBounds) -> Option<Arc<RedirectContext>> {
+        let dialer = self.redirect_dialer.take()?;
+        let orchestrator = RedirectOrchestrator::new(dialer, self.connect_timeout.take());
+        Some(Arc::new(RedirectContext {
+            orchestrator,
+            temp_config: self.clone(),
+            bounds,
+        }))
+    }
+
+    fn hello_params(&self) -> HelloParams {
+        HelloParams {
+            form: Some(Form::Tool),
+            token: self.token.clone(),
+            needs: Some(self.product),
+            log_level: Some(LogLevel::Warn),
+            ..HelloParams::new(Surface::Mcp, self.product_version.clone())
+        }
+    }
 }
 
 impl fmt::Debug for EngineLinkConfig {
@@ -209,7 +244,6 @@ impl SharedEngineConnector {
 }
 
 pub(super) type TimeoutMap = Arc<BTreeMap<String, SettingLimit>>;
-pub(super) type HelloOutcome = Result<(HelloResult, TimeoutMap), EngineLinkError>;
 
 /// An active handle to a Goodfetch engine JSON-RPC Connection.
 ///
@@ -222,6 +256,10 @@ pub struct EngineLink {
     tasks: TaskTracker,
     hello_timeouts: TimeoutMap,
     redirect: Option<Arc<RedirectContext>>,
+}
+
+fn tool_cancelled() -> ErrorObject {
+    cancelled_call(CancelledBy::Client, "The tool call was cancelled.")
 }
 
 struct CancelOnDrop {
@@ -262,8 +300,7 @@ impl EngineLink {
     ///
     /// # Cancel safety
     ///
-    /// Dropping the returned future before `hello` finishes stops the actor
-    /// task when its wakeup channel drops.
+    /// Dropping this future before `hello` finishes cancels the handshake.
     pub async fn connect<S>(
         stream: S,
         config: EngineLinkConfig,
@@ -285,8 +322,7 @@ impl EngineLink {
     ///
     /// # Cancel safety
     ///
-    /// Dropping the returned future before `hello` finishes stops the actor
-    /// task when its wakeup channel drops.
+    /// Dropping this future before `hello` finishes cancels the handshake.
     pub async fn connect_with_bounds<S>(
         stream: S,
         config: EngineLinkConfig,
@@ -311,8 +347,7 @@ impl EngineLink {
     ///
     /// # Cancel safety
     ///
-    /// Dropping the returned future before `hello` finishes stops the actor
-    /// task when its wakeup channel drops.
+    /// Dropping this future before `hello` finishes cancels the handshake.
     pub async fn connect_split<R, W>(
         read_half: R,
         write_half: W,
@@ -337,8 +372,7 @@ impl EngineLink {
     ///
     /// # Cancel safety
     ///
-    /// Dropping the returned future before `hello` finishes stops the actor
-    /// task when its wakeup channel drops.
+    /// Dropping this future before `hello` finishes cancels the handshake.
     pub async fn connect_split_with_bounds<R, W>(
         read_half: R,
         write_half: W,
@@ -350,66 +384,17 @@ impl EngineLink {
         W: AsyncWrite + Unpin + Send + 'static,
     {
         let validated = validate_bounds(bounds).map_err(EngineLinkError::Refused)?;
-        let redirect = config.redirect_dialer.clone().map(|dialer| {
-            let temp_config = EngineLinkConfig {
-                product: config.product,
-                product_version: config.product_version.clone(),
-                token: config.token.clone(),
-                live_view_base_url: config.live_view_base_url.clone(),
-                redirect_dialer: None,
-                connect_timeout: None,
-            };
-            Arc::new(RedirectContext {
-                orchestrator: RedirectOrchestrator::new(dialer, config.connect_timeout),
-                temp_config,
-                bounds: validated,
-            })
-        });
-        let queued_unwritten = Unwritten::new();
-        let (writes, writer_rx) = write_queue();
-        let writer_unwritten = writes.unwritten();
-        let (wake_tx, wake_rx) = mpsc::channel(1);
-        // Request ID 1 is reserved for `hello` and 2 for `events.subscribe`;
-        // admitted tool calls start at 3.
-        let admission = Admission::new(
-            validated,
-            queued_unwritten,
-            writer_unwritten,
-            wake_tx,
-            3,
-            tokio::runtime::Handle::current(),
-        );
-        let tasks = TaskTracker::new();
-        let (hello_tx, hello_rx) = oneshot::channel();
-
-        let actor = Actor::new(
+        Actor::connect(
+            read_half,
+            write_half,
             config,
-            Arc::clone(&admission),
-            wake_rx,
-            tasks.clone(),
-            CancellationToken::new(),
-            redirect.clone(),
-        );
-        tasks.spawn(actor.run(read_half, write_half, writes, writer_rx, hello_tx));
-
-        let (hello_result, hello_timeouts) = hello_rx.await.map_err(|_| {
-            EngineLinkError::Transport("engine link stopped before hello".to_owned())
-        })??;
-
-        Ok((
-            Self {
-                admission,
-                tasks,
-                hello_timeouts,
-                redirect,
-            },
-            hello_result,
-        ))
+            validated,
+            &TaskTracker::new(),
+        )
+        .await
     }
 
-    /// Constructs a temporary non-redirecting [`EngineLink`] from an already
-    /// `hello`-greeted redirect stream (`id = 1` consumed by `hello`, `id = 2`
-    /// reserved for `events.subscribe`, calls starting at `id = 3`).
+    /// Starts a temporary link after the redirect handshake has succeeded.
     pub(super) fn from_greeted(
         greeted: GreetedRedirect,
         config: EngineLinkConfig,
@@ -417,43 +402,12 @@ impl EngineLink {
         shared_across_callers: bool,
         tasks: TaskTracker,
     ) -> Self {
-        let hello_timeouts = hello_timeout_map(&greeted.hello);
-        let queued_unwritten = Unwritten::new();
-        let (writes, writer_rx) = write_queue();
-        let writer_unwritten = writes.unwritten();
-        let (wake_tx, wake_rx) = mpsc::channel(1);
-        let admission = Admission::new(
-            bounds,
-            queued_unwritten,
-            writer_unwritten,
-            wake_tx,
-            3,
-            tokio::runtime::Handle::current(),
-        );
+        let (actor, link) = Actor::pair(greeted.writer, config, bounds, &greeted.hello, &tasks);
         if shared_across_callers {
-            admission.mark_shared_across_callers();
+            link.admission.mark_shared_across_callers();
         }
-        let actor = Actor::new(
-            config,
-            Arc::clone(&admission),
-            wake_rx,
-            tasks.clone(),
-            CancellationToken::new(),
-            None,
-        );
-        tasks.spawn(actor.run_greeted(
-            greeted.reader,
-            greeted.writer,
-            greeted.hello,
-            writes,
-            writer_rx,
-        ));
-        Self {
-            admission,
-            tasks,
-            hello_timeouts,
-            redirect: None,
-        }
+        tasks.spawn(actor.run(tokio::io::BufReader::new(greeted.reader).lines()));
+        link
     }
 
     /// Returns the positive millisecond timeout resolved by the engine for
@@ -749,27 +703,19 @@ impl EngineLink {
             return Err(LinkCallError::Terminal(failure.error));
         }
         if cancel.is_cancelled() {
-            return Err(LinkCallError::Terminal(cancelled_call_error(
-                CancelledBy::Client,
-                "The tool call was cancelled.",
-            )));
+            return Err(LinkCallError::Terminal(tool_cancelled()));
         }
 
         let mut saved_args = arguments.clone();
-        let initial_deadline = meta
-            .timeout_setting
-            .and_then(|key| Deadline::from_wire_params(key, saved_args.get("timeout")));
-        let (_, call_timeout) =
-            redirect_engine_deadline(initial_deadline, failure.first_dispatched_timeout_ms);
-        if let Some(reduced_ms) = failure.first_dispatched_timeout_ms {
-            patch_map_timeout(&mut saved_args, reduced_ms);
-        }
+        let mut redirect_meta = meta;
+        let call_timeout =
+            redirect_meta.prepare_redirect(&mut saved_args, failure.first_dispatched_timeout_ms);
         let (greeted, temp_tasks) = match redirect::open_redirect_link(
             context,
             failure.error,
             call_timeout,
             &cancel,
-            "The tool call was cancelled.",
+            tool_cancelled,
         )
         .await
         {
@@ -788,13 +734,6 @@ impl EngineLink {
         // runs `CancelOnDrop` (queuing `$/cancel`) BEFORE `TempLinkGuard::drop`
         // closes the temporary link.
         let temp_guard = TempLinkGuard::new(temp_link);
-        // Preserve the exact first-dispatched wire timeout already stamped in
-        // `saved_args` instead of re-subtracting task-wakeup jitter on the
-        // single-call temporary link (ADR 0038 / #5219).
-        let redirect_meta = CallMeta {
-            timeout_setting: None,
-            ..meta
-        };
         let redirected = temp_guard
             .link()
             .call_once(
@@ -830,9 +769,9 @@ impl EngineLink {
         cancel: &CancellationToken,
     ) -> Result<CallOutcome, LinkCallFailure> {
         if cancel.is_cancelled() {
-            return Err(LinkCallFailure::Terminal(CallFailure::new(
-                cancelled_call_error(CancelledBy::Client, "The tool call was cancelled."),
-            )));
+            return Err(LinkCallFailure::Terminal(
+                CallFailure::new(tool_cancelled()),
+            ));
         }
         let (req_id, mut reply_rx) = self
             .admission
@@ -862,7 +801,7 @@ impl EngineLink {
                 drop(reply_rx);
                 self.admission.cancel(req_id, CancelReply::Discard);
                 Err(LinkCallFailure::Terminal(CallFailure::new(
-                    cancelled_call_error(CancelledBy::Client, "The tool call was cancelled."),
+                    tool_cancelled(),
                 )))
             }
         }

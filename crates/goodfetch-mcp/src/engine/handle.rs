@@ -13,16 +13,15 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use goodfetch_protocol::connection::CancelledBy;
 use goodfetch_protocol::jsonrpc::{ErrorObject, TraceContext};
 use serde_json::{Map, Value};
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
-use super::admission::{CallMeta, cancelled_call_error};
+use super::admission::CallMeta;
 use super::{
     EngineLink, EngineLinkError, LinkCallError, MAX_RECORDS_PER_CALL, ProgressUpdate,
-    SharedEngineConnector,
+    SharedEngineConnector, tool_cancelled,
 };
 use crate::sync::Mutex;
 
@@ -409,10 +408,7 @@ impl EngineLinkHandle {
     ) -> Result<AcquiredLink, HandleCallError> {
         tokio::select! {
             biased;
-            () = cancel.cancelled() => Err(HandleCallError::Call(cancelled_call_error(
-                CancelledBy::Client,
-                "The tool call was cancelled.",
-            ))),
+            () = cancel.cancelled() => Err(HandleCallError::Call(tool_cancelled())),
             outcome = self.acquire_with_eviction(evict_generation) => {
                 outcome.map_err(HandleCallError::Connect)
             }

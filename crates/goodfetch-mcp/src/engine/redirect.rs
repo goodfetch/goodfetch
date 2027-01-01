@@ -10,23 +10,18 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use goodfetch_protocol::connection::CancelledBy;
+use goodfetch_protocol::connection::{CancelledBy, cancelled_call};
 use goodfetch_protocol::jsonrpc::{ErrorObject, TraceContext};
 use goodfetch_rpc_client::call_bounds::CallBounds;
-use goodfetch_rpc_client::deadline::{Deadline, redirect_engine_deadline};
 use goodfetch_rpc_client::redirect::{
     GreetedRedirect, RedirectOrchestrator, run_moved_advertise_url,
 };
-use goodfetch_rpc_client::wire::patch_map_timeout;
 use serde_json::{Map, Value};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use super::actor::build_hello_params;
-use super::admission::{
-    Admission, CallFailure, CallMeta, CancelReply, cancelled_call_error, connection_closed_error,
-};
+use super::admission::{Admission, CallFailure, CallMeta, CancelReply, connection_closed_error};
 use super::{CallOutcome, EngineLink, EngineLinkConfig, ProgressUpdate};
 use crate::sync::Mutex;
 
@@ -396,6 +391,13 @@ impl SupervisedEngineCall {
     }
 }
 
+fn continued_redirect_cancelled() -> ErrorObject {
+    cancelled_call(
+        CancelledBy::Client,
+        "The continued call was cancelled during redirect handshake.",
+    )
+}
+
 async fn wait_redirected(
     cancel_state: &Arc<Mutex<SupervisedCancelState>>,
     guard: &mut SupervisedDropGuard,
@@ -404,21 +406,16 @@ async fn wait_redirected(
     original: ErrorObject,
     first_dispatched_timeout_ms: Option<u64>,
 ) -> Result<Value, ErrorObject> {
-    let HandshakeBudget::Open(call_timeout) = resolve_supervised_handshake_timeout(
-        &redirect_payload,
-        expiry,
-        first_dispatched_timeout_ms,
-    ) else {
-        let _ = guard.disarm_and_take_temp_link();
-        return Err(original);
-    };
-    if let Some(reduced_ms) = first_dispatched_timeout_ms {
-        patch_map_timeout(&mut redirect_payload.arguments, reduced_ms);
+    let mut call_timeout = redirect_payload
+        .meta
+        .prepare_redirect(&mut redirect_payload.arguments, first_dispatched_timeout_ms);
+    if let Some(budget) = expiry {
+        let Some(remaining) = budget.remaining() else {
+            let _ = guard.disarm_and_take_temp_link();
+            return Err(original);
+        };
+        call_timeout = Some(call_timeout.map_or(remaining, |timeout| remaining.min(timeout)));
     }
-    // Preserve the exact first-dispatched wire timeout already stamped in
-    // `redirect_payload.arguments` instead of re-subtracting task-wakeup
-    // jitter on the single-call temporary link (ADR 0038 / #5219).
-    redirect_payload.meta.timeout_setting = None;
 
     let handshake_cancel = CancellationToken::new();
     {
@@ -439,7 +436,7 @@ async fn wait_redirected(
         original.clone(),
         call_timeout,
         &handshake_cancel,
-        "The continued call was cancelled during redirect handshake.",
+        continued_redirect_cancelled,
     )
     .await
     {
@@ -465,45 +462,10 @@ async fn wait_redirected(
     }
     if cancel_state.lock().cancel_requested {
         close_disarmed(guard).await;
-        return Err(cancelled_call_error(
-            CancelledBy::Client,
-            "The continued call was cancelled during redirect handshake.",
-        ));
+        return Err(continued_redirect_cancelled());
     }
 
     run_on_redirected_link(cancel_state, guard, &temp_link, redirect_payload).await
-}
-
-enum HandshakeBudget {
-    Expired,
-    Open(Option<Duration>),
-}
-
-/// Resolves whether the continuation is still within its admission-fixed
-/// expiry budget and returns the `call_timeout` for
-/// `RedirectOrchestrator::open_for_run_moved`, clamping any reduced
-/// first-dispatched wire timeout against the continuation's remaining expiry.
-fn resolve_supervised_handshake_timeout(
-    payload: &SupervisedRedirectPayload,
-    expiry: Option<&ExpiryBudget>,
-    first_dispatched_timeout_ms: Option<u64>,
-) -> HandshakeBudget {
-    let initial_deadline = payload
-        .meta
-        .timeout_setting
-        .and_then(|key| Deadline::from_wire_params(key, payload.arguments.get("timeout")));
-    let (_, explicit_call_timeout) =
-        redirect_engine_deadline(initial_deadline, first_dispatched_timeout_ms);
-    match expiry {
-        Some(budget) => match budget.remaining() {
-            Some(remaining) => {
-                let bounded = explicit_call_timeout.map_or(remaining, |ct| remaining.min(ct));
-                HandshakeBudget::Open(Some(bounded))
-            }
-            None => HandshakeBudget::Expired,
-        },
-        None => HandshakeBudget::Open(explicit_call_timeout),
-    }
 }
 
 async fn close_disarmed(guard: &mut SupervisedDropGuard) {
@@ -563,19 +525,16 @@ pub(super) async fn open_redirect_link(
     original: ErrorObject,
     call_timeout: Option<Duration>,
     handshake_cancel: &CancellationToken,
-    cancel_message: &str,
+    cancelled: fn() -> ErrorObject,
 ) -> Result<(GreetedRedirect, TaskTracker), ErrorObject> {
-    let hello_params = build_hello_params(&context.temp_config);
+    let hello_params = context.temp_config.hello_params();
     let tracker_guard = TrackerCloseGuard::new(TaskTracker::new());
     let runtime = tokio::runtime::Handle::current();
     tokio::select! {
         biased;
         () = handshake_cancel.cancelled() => {
             drop(tracker_guard);
-            Err(cancelled_call_error(
-                CancelledBy::Client,
-                cancel_message,
-            ))
+            Err(cancelled())
         }
         res = context.orchestrator.open_for_run_moved(
             original,

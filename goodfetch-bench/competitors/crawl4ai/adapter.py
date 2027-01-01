@@ -66,6 +66,7 @@ async def run_trial(spec: dict[str, Any]) -> dict[str, Any]:
     trial = HttpTrial(spec)
     route = HttpRoute(str(spec["proving_ground_addr"]))
     config = CrawlerRunConfig(verbose=False, page_timeout=trial.timeout_ms)
+    single_attempt = spec.get("guarantee_axis", "matched") == "matched"
     async with AsyncExitStack() as stack:
         strategies: dict[str, AsyncHTTPCrawlerStrategy] = {}
 
@@ -80,9 +81,7 @@ async def run_trial(spec: dict[str, Any]) -> dict[str, Any]:
 
         def configure_request(_url: str, options: dict[str, Any]) -> None:
             options["middlewares"] = (
-                (route_request, _single_attempt)
-                if spec.get("guarantee_axis", "matched") == "matched"
-                else (route_request,)
+                (route_request, _single_attempt) if single_attempt else (route_request,)
             )
 
         async def request(url: str) -> tuple[int, str, str]:
@@ -135,7 +134,7 @@ async def run_trial(spec: dict[str, Any]) -> dict[str, Any]:
             return page
 
         await trial.crawl(fetch, fetch_rules)
-    return trial.result()
+    return trial.result(transport_retry_limit=0 if single_attempt else 1)
 
 
 async def _run_trial_entry(

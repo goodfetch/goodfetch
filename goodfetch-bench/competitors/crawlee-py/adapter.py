@@ -41,6 +41,7 @@ if TYPE_CHECKING:
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scaffolds" / "python"))
 
 import runtime as rt
+from http_frontier import http_client_evidence
 from http_route import HttpRoute
 from robots import OriginRobots
 
@@ -234,7 +235,9 @@ async def run_trial(spec: dict[str, Any]) -> dict[str, Any]:
     parsed_seed = urlparse(seed_url)
     seed_origin = f"{parsed_seed.scheme}://{parsed_seed.netloc}"
     seed_port = parsed_seed.port
-    timeout = timedelta(milliseconds=max(1, int(spec.get("timeout_ms", 30000))))
+    timeout_ms = max(1, int(spec.get("timeout_ms", 30000)))
+    timeout = timedelta(milliseconds=timeout_ms)
+    retry_limit = 0
     route = HttpRoute(str(spec["proving_ground_addr"]))
     origins: dict[str, ImpitHttpClient] = {}
 
@@ -297,6 +300,7 @@ async def run_trial(spec: dict[str, Any]) -> dict[str, Any]:
     robots = OriginRobots(fetch_rules) if respect_robots else None
     failure: str | None = None
     attempts = 0
+    budget_rejections = 0
     handler_calls = 0
 
     items: list[dict[str, Any]] = []
@@ -317,7 +321,7 @@ async def run_trial(spec: dict[str, Any]) -> dict[str, Any]:
         use_session_pool=False,
         retry_on_blocked=False,
         ignore_http_error_status_codes=[s for s in range(400, 500) if s != 429],
-        max_request_retries=0,
+        max_request_retries=retry_limit,
         # Crawlee 1.11.4 forwards this to AbstractHttpCrawler even though
         # HttpCrawler advertises only BasicCrawlerOptions. Omitting it
         # would give the rules hook and page request a one-minute budget.
@@ -332,11 +336,12 @@ async def run_trial(spec: dict[str, Any]) -> dict[str, Any]:
 
     @crawler.pre_navigation_hook
     async def before_page(context: BasicCrawlingContext) -> None:
-        nonlocal attempts
+        nonlocal attempts, budget_rejections
         url = context.request.url
         if robots is not None and not await robots.allows(url):
             raise ContextPipelineInterruptedError
         if attempts >= target:
+            budget_rejections += 1
             raise ContextPipelineInterruptedError
         attempts += 1
 
@@ -401,6 +406,19 @@ async def run_trial(spec: dict[str, Any]) -> dict[str, Any]:
         "pages_fetched": fetched,
         "items": items,
         "browser_launched": False,
+        "http_client": http_client_evidence(
+            page_attempts=attempts,
+            budget_rejections=budget_rejections,
+            worker_limit=concurrency,
+            page_budget=target,
+            request_timeout_ms=timeout_ms,
+            retry_limit=retry_limit,
+            # Impit does not expose a limit on internal transport replays.
+            transport_retry_limit=None,
+            respect_robots=robots is not None,
+            # The in-memory request queue stores no HTTP responses.
+            cache_enabled=False,
+        ),
         "elapsed_ms": close_completed_ms,
         "delivery_timing": rt.build_delivery_timing(
             fetched,

@@ -21,6 +21,7 @@ from urllib.parse import urlparse
 import scrapy
 from scrapy.exceptions import IgnoreRequest
 from scrapy.http.request import NO_CALLBACK
+from scrapy.signals import request_reached_downloader
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
@@ -33,12 +34,14 @@ if TYPE_CHECKING:
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scaffolds" / "python"))
 
 import runtime as rt
+from http_frontier import http_client_evidence
 from http_route import HttpRoute
 from robots import OriginRobots
 
 ChromeBinaryInfo = rt.ChromeBinaryInfo
 _T = TypeVar("_T")
 _REACTOR_LOOP: asyncio.AbstractEventLoop | None = None
+_TRANSPORT_RETRY_STAT = "http_client/transport_retry_limit"
 
 
 def resolve_canonical_chrome(
@@ -187,17 +190,23 @@ def build_scrapy_settings(
         settings["PLAYWRIGHT_CONTEXTS"] = {
             "default": {"ignore_https_errors": True, "viewport": viewport},
         }
-    elif spec.get("guarantee_axis", "matched") == "matched":
+    else:
         from scrapy.core.downloader.handlers.http11 import HTTP11DownloadHandler
 
-        class SingleAttemptHandler(HTTP11DownloadHandler):
+        matched = spec.get("guarantee_axis", "matched") == "matched"
+
+        class TrialHTTPHandler(HTTP11DownloadHandler):
             def __init__(self, crawler: Crawler) -> None:
                 super().__init__(crawler)
                 # Scrapy's RETRY_ENABLED does not affect Twisted's automatic
                 # replay of an idempotent request on a reused connection.
-                self._pool.retryAutomatically = False
+                if matched:
+                    self._pool.retryAutomatically = False
+                crawler.stats.set_value(
+                    _TRANSPORT_RETRY_STAT, int(self._pool.retryAutomatically)
+                )
 
-        settings["DOWNLOAD_HANDLERS"] = {"http": SingleAttemptHandler}
+        settings["DOWNLOAD_HANDLERS"] = {"http": TrialHTTPHandler}
     return settings
 
 
@@ -212,6 +221,22 @@ def _ensure_asyncio_reactor() -> asyncio.AbstractEventLoop:
     asyncioreactor.install(eventloop=loop)
     _REACTOR_LOOP = loop
     return loop
+
+
+def _http_client_evidence(crawler: Crawler, page_attempts: int) -> dict[str, Any]:
+    """Read the settings Scrapy applied and the HTTP pool Twisted actually used."""
+    settings = crawler.settings
+    return http_client_evidence(
+        page_attempts=page_attempts,
+        worker_limit=settings.getint("CONCURRENT_REQUESTS"),
+        request_timeout_ms=round(settings.getfloat("DOWNLOAD_TIMEOUT") * 1000),
+        retry_limit=settings.getint("RETRY_TIMES")
+        if settings.getbool("RETRY_ENABLED")
+        else 0,
+        transport_retry_limit=crawler.stats.get_value(_TRANSPORT_RETRY_STAT),
+        respect_robots=settings.getbool("ROBOTSTXT_OBEY"),
+        cache_enabled=settings.getbool("HTTPCACHE_ENABLED"),
+    )
 
 
 _HANDLED_FIELD_SELECTORS: tuple[tuple[str, str, str | None], ...] = (
@@ -421,9 +446,11 @@ async def run_scrapy_trial(spec: dict[str, Any]) -> dict[str, Any]:
                     yield _make_request(resolved, self.parse)
 
     runner = CrawlerRunner(settings=settings)
+    crawler = runner.create_crawler(BenchSpider)
+    page_attempts = 0
     loop = asyncio.get_running_loop()
     if render_js:
-        await runner.crawl(BenchSpider).asFuture(loop)
+        await runner.crawl(crawler).asFuture(loop)
     else:
         from twisted.internet import reactor
         from twisted.internet.defer import Deferred, succeed
@@ -432,6 +459,16 @@ async def run_scrapy_trial(spec: dict[str, Any]) -> dict[str, Any]:
 
         route = HttpRoute(str(spec["proving_ground_addr"]))
         route.connect(seed_url)
+
+        def count_page(request: scrapy.Request) -> None:
+            nonlocal page_attempts
+            # The downloader sees only requests admitted by the robots
+            # middleware. Its own policy fetch uses NO_CALLBACK.
+            if request.callback is NO_CALLBACK or request.meta.get("redirect_times"):
+                return
+            page_attempts += 1
+
+        crawler.signals.connect(count_page, signal=request_reached_downloader)
 
         @implementer(IResolverSimple)
         class TrialResolver:
@@ -445,7 +482,7 @@ async def run_scrapy_trial(spec: dict[str, Any]) -> dict[str, Any]:
         # resolution to this one job on the persistent, sequential reactor.
         previous = reactor.installResolver(TrialResolver())
         try:
-            await runner.crawl(BenchSpider).asFuture(loop)
+            await runner.crawl(crawler).asFuture(loop)
         finally:
             reactor.installResolver(previous)
 
@@ -470,6 +507,8 @@ async def run_scrapy_trial(spec: dict[str, Any]) -> dict[str, Any]:
     }
     if scenario == "handled":
         result["handler_calls"] = handler_calls
+    if not render_js:
+        result["http_client"] = _http_client_evidence(crawler, page_attempts)
     if observation is not None:
         # The warm worker retains its reactor. Scrapy creates a new crawler
         # and Playwright driver (observed above) for every rendered job.

@@ -1,4 +1,4 @@
-"""Bounded link discovery shared by the Crawl4AI and Scrapling HTTP adapters."""
+"""Report HTTP dispatches for Python crawlers and share bounded link discovery."""
 
 from __future__ import annotations
 
@@ -14,6 +14,35 @@ from robots import OriginRobots
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
+
+
+def http_client_evidence(
+    *,
+    page_attempts: int,
+    worker_limit: int,
+    request_timeout_ms: int,
+    retry_limit: int,
+    transport_retry_limit: int | None,
+    respect_robots: bool,
+    cache_enabled: bool,
+    page_budget: int | None = None,
+    budget_rejections: int | None = None,
+) -> dict[str, Any]:
+    """Describe job-local clients independently of site traffic and delivery."""
+    return {
+        "page_attempts": page_attempts,
+        "budget_rejections": budget_rejections,
+        "settings": {
+            "worker_limit": worker_limit,
+            "page_budget": page_budget,
+            "request_timeout_ms": request_timeout_ms,
+            "retry_limit": retry_limit,
+            "transport_retry_limit": transport_retry_limit,
+            "client_scope": "job",
+            "policy_scope": "job" if respect_robots else "disabled",
+            "document_cache": None if cache_enabled else "bypassed",
+        },
+    }
 
 
 @dataclass(slots=True)
@@ -51,6 +80,7 @@ class HttpTrial:
         self.first_ms: float | None = None
         self.last_ms: float | None = None
         self.handler_calls = 0
+        self.page_attempts = 0
 
     def received(self, url: str, status: int, size: int) -> HttpPage:
         """Enter the page handler before parsing, filtering or deduplication."""
@@ -90,6 +120,7 @@ class HttpTrial:
         async def visit(url: str) -> None:
             if robots is not None and not await robots.allows(url):
                 return
+            self.page_attempts += 1
             page = await fetch(url)
             if page.status != 200 and not (
                 400 <= page.status < 500 and page.status != 429
@@ -130,7 +161,7 @@ class HttpTrial:
         except* Exception as errors:
             self.failure = str(errors.exceptions[0])
 
-    def result(self) -> dict[str, Any]:
+    def result(self, *, transport_retry_limit: int | None) -> dict[str, Any]:
         """Include transport shutdown in the completed trial."""
         elapsed = (time.perf_counter() - self.started) * 1000
         count = len(self.items)
@@ -143,6 +174,18 @@ class HttpTrial:
             "pages_fetched": count,
             "items": self.items,
             "browser_launched": False,
+            # The frontier limits deliveries, not dispatches. Distinct URLs
+            # can redirect to one delivered page and leave room for more.
+            "http_client": http_client_evidence(
+                page_attempts=self.page_attempts,
+                worker_limit=self.concurrency,
+                request_timeout_ms=self.timeout_ms,
+                retry_limit=0,
+                transport_retry_limit=transport_retry_limit,
+                respect_robots=self.respect_robots,
+                # Both adapters dispatch directly to their HTTP clients.
+                cache_enabled=False,
+            ),
             "elapsed_ms": elapsed,
             "delivery_timing": rt.build_delivery_timing(
                 count, self.first_ms, self.last_ms, elapsed

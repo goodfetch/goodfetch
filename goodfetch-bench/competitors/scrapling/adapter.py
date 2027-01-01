@@ -174,7 +174,9 @@ async def run_trial(spec: dict[str, Any]) -> dict[str, Any]:
             return page
 
         await trial.crawl(fetch, fetch_rules)
-    return trial.result()
+    # FetcherSession's retries=0 controls its own loop. libcurl can still
+    # replay a failed keep-alive request and exposes no retry limit here.
+    return trial.result(transport_retry_limit=None)
 
 
 async def _run_trial_entry(

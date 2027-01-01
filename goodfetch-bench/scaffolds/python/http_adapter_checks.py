@@ -80,7 +80,10 @@ class Fixture(BaseHTTPRequestHandler):
             self.respond('<a href="/moved">moved</a><a href="/moved#again">same</a>')
         elif self.path == "/keep":
             self.respond('<a href="/disconnect">next</a>')
-        elif self.path == "/moved":
+        elif self.path == "/aliases":
+            self.respond("""<a href="/alias-1">first</a>
+                <a href="/alias-2">second</a><a href="/last">last</a>""")
+        elif self.path in {"/moved", "/alias-1", "/alias-2"}:
             self.send_response(301)
             self.send_header("Location", "/final")
             self.send_header("Content-Length", "0")
@@ -128,6 +131,10 @@ def trials(port: int) -> list[dict[str, Any]]:
         path: str,
         count: int = 1,
         host: str = "realistic.localhost",
+        *,
+        workers: int = 4,
+        axis: str = "matched",
+        timeout_ms: int = 10000,
     ) -> None:
         messages.append(
             {
@@ -138,17 +145,18 @@ def trials(port: int) -> list[dict[str, Any]]:
                     "seed_url": f"http://{host}:{port}{path}",
                     "proving_ground_addr": f"{PEER}:{port}",
                     "expected_pages": count,
-                    "concurrency": 12 if name == "fan" else 4,
+                    "concurrency": workers,
                     "respect_robots": scenario == "polite",
-                    "guarantee_axis": "matched",
+                    "guarantee_axis": axis,
                     "extract_main_content": scenario == "extraction",
-                    "timeout_ms": 10000,
+                    "timeout_ms": timeout_ms,
                 },
             }
         )
 
     for mode in ("raw", "realistic"):
         add(mode, mode, "/raw", 2)
+    add("aliases", "realistic", "/aliases", 3, "aliases.localhost", workers=1)
     for index in range(2):
         add(f"polite-{index}", "polite", "/sites/3/1", 3, "polite-1.localhost")
     for origin in ("busy", "down", "absent"):
@@ -157,13 +165,23 @@ def trials(port: int) -> list[dict[str, Any]]:
         add(status, "raw", f"/status/{status}")
     add("dropped", "raw", "/drop")
     add("keep", "raw", "/keep", 2)
+    add(
+        "default",
+        "raw",
+        "/keep",
+        2,
+        "default.localhost",
+        workers=1,
+        axis="default",
+        timeout_ms=6250,
+    )
     add("handled", "handled", "/article")
     add("handled-missing", "handled", "/status/404", host="article.localhost")
     add("handled-drop", "handled", "/drop", host="article.localhost")
     if EXTRACTION:
         add("extraction", "extraction", "/article")
     if SESSION_POOL:
-        add("fan", "raw", "/fan", 13)
+        add("fan", "raw", "/fan", 13, workers=12)
     return messages
 
 
@@ -202,6 +220,32 @@ class HttpAdapterChecks(unittest.TestCase):
         """A common network address must not merge logical HTTP origins."""
         self.assertEqual(Fixture.violations, [])
 
+    def test_matched_client_counts_pages_before_redirects(self) -> None:
+        """Two dispatches cause three HTTP requests, without three attempts."""
+        budget, rejections, transport_retries = {
+            "scrapy": (None, None, 0),
+            "crawlee-py": (2, 0, None),
+            "crawl4ai": (None, None, 0),
+            "scrapling": (None, None, None),
+        }[ADAPTER]
+        self.assertEqual(
+            self.results["raw"]["http_client"],
+            {
+                "page_attempts": 2,
+                "budget_rejections": rejections,
+                "settings": {
+                    "worker_limit": 4,
+                    "page_budget": budget,
+                    "request_timeout_ms": 10000,
+                    "retry_limit": 0,
+                    "transport_retry_limit": transport_retries,
+                    "client_scope": "job",
+                    "policy_scope": "disabled",
+                    "document_cache": "bypassed",
+                },
+            },
+        )
+
     def test_redirects(self) -> None:
         """Count each page and redirect hop once per HTTP trial."""
         for path in ("/raw", "/moved", "/final"):
@@ -209,6 +253,7 @@ class HttpAdapterChecks(unittest.TestCase):
         for mode in ("raw", "realistic"):
             result = self.results[mode]
             self.assertTrue(result.get("ok"), result)
+            self.assertEqual(result["http_client"]["page_attempts"], 2)
             for item in result["items"]:
                 self.assertTrue(item["url"].startswith("http://realistic.localhost:"))
             self.assertEqual(
@@ -216,11 +261,32 @@ class HttpAdapterChecks(unittest.TestCase):
                 ["raw", "final"],
             )
 
+    def test_delivery_target_can_differ_from_attempt_budget(self) -> None:
+        """Two distinct links lead to the same final URL on a three-page job."""
+        attempts, rejections = {
+            "scrapy": (4, None),
+            "crawlee-py": (3, 1),
+            "crawl4ai": (4, None),
+            "scrapling": (4, None),
+        }[ADAPTER]
+        client = self.results["aliases"]["http_client"]
+        self.assertEqual(client["page_attempts"], attempts)
+        self.assertEqual(client["budget_rejections"], rejections)
+        self.assertEqual(
+            sum(
+                Fixture.hits[f"aliases.localhost/{path}"]
+                for path in ("aliases", "alias-1", "alias-2", "last")
+            ),
+            attempts,
+        )
+
     def test_rules(self) -> None:
         """Check each discovered origin exactly once per warm trial."""
         for index in range(2):
             result = self.results[f"polite-{index}"]
             self.assertTrue(result.get("ok"), result)
+            self.assertEqual(result["http_client"]["page_attempts"], 3)
+            self.assertEqual(result["http_client"]["settings"]["policy_scope"], "job")
         hits = {key: n for key, n in Fixture.hits.items() if key.startswith("polite-")}
         self.assertEqual(
             hits,
@@ -243,6 +309,12 @@ class HttpAdapterChecks(unittest.TestCase):
                     Fixture.hits[f"{origin}.localhost/page"], int(status == 404)
                 )
                 self.assertEqual(result.get("ok"), status == 404, result)
+
+    def test_failed_rules_report_zero_page_dispatches(self) -> None:
+        """A policy failure precedes page admission, even on a reused worker."""
+        client = self.results["busy"]["http_client"]
+        self.assertEqual(client["page_attempts"], 0)
+        self.assertEqual(client["settings"]["policy_scope"], "job")
 
     def test_page_errors(self) -> None:
         """No page retry, false successes or network failures counted as items."""
@@ -267,12 +339,33 @@ class HttpAdapterChecks(unittest.TestCase):
         attempts = 2 if ADAPTER == "scrapling" else 1
         self.assertEqual(Fixture.hits["realistic.localhost/disconnect"], attempts)
 
+    def test_default_client_excludes_transport_replays(self) -> None:
+        """A dropped connection can produce extra site visits within one dispatch."""
+        hits, transport_retries = {
+            "scrapy": (2, 1),
+            "crawlee-py": (1, None),
+            "crawl4ai": (2, 1),
+            "scrapling": (2, None),
+        }[ADAPTER]
+        result = self.results["default"]
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(result["pages_fetched"], 1)
+        self.assertEqual(Fixture.hits["default.localhost/disconnect"], hits)
+        client = result["http_client"]
+        self.assertEqual(client["page_attempts"], 2)
+        settings = client["settings"]
+        self.assertEqual(settings["worker_limit"], 1)
+        self.assertEqual(settings["request_timeout_ms"], 6250)
+        self.assertEqual(settings["retry_limit"], 0)
+        self.assertEqual(settings["transport_retry_limit"], transport_retries)
+
     def test_handler_counts_responses_without_field_records(self) -> None:
         """A missing page still enters the handler, a lost connection does not."""
         for name, calls in (("handled-missing", 1), ("handled-drop", 0)):
             with self.subTest(name=name):
                 result = self.results[name]
                 self.assertEqual(result.get("handler_calls"), calls, result)
+                self.assertEqual(result["http_client"]["page_attempts"], 1)
                 self.assertFalse(any("fields" in item for item in result["items"]))
 
     def test_fields(self) -> None:
@@ -309,6 +402,7 @@ class HttpAdapterChecks(unittest.TestCase):
             """Check text and title without article headings or advertisements."""
             result = self.results["extraction"]
             self.assertTrue(result.get("ok"), result)
+            self.assertEqual(result["http_client"]["page_attempts"], 1)
             item = result["items"][0]
             self.assertEqual(item["format"], "text")
             self.assertEqual(item["title"], "Oak & Co.")

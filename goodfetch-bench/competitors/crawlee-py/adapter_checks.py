@@ -83,6 +83,38 @@ class _ReuseThreadingServer(socketserver.ThreadingMixIn, http.server.HTTPServer)
 class CrawleePyAdapterTests(unittest.TestCase):
     """Verify crawlee-py fairness: in-memory storage, HTTP parity, Chrome parity."""
 
+    def test_budget_refusals_do_not_count_as_dispatches(self) -> None:
+        """Only one of the seed's two links fits in a two-attempt crawl."""
+
+        class BudgetSite(_FixtureHandler):
+            requests_log: ClassVar[list[str]] = []
+
+        with _ReuseThreadingServer(("127.0.0.1", 0), BudgetSite) as server:
+            peer = f"127.0.0.1:{server.server_port}"
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                result = asyncio.run(
+                    adapter.run_trial(
+                        {
+                            "scenario": "raw",
+                            "seed_url": f"http://{peer}/sites/5/1",
+                            "proving_ground_addr": peer,
+                            "concurrency": 1,
+                            "expected_pages": 2,
+                        }
+                    )
+                )
+            finally:
+                server.shutdown()
+                thread.join()
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(len(BudgetSite.requests_log), 2)
+        client = result["http_client"]
+        self.assertEqual(client["settings"]["page_budget"], 2)
+        self.assertEqual(client["page_attempts"], 2)
+        self.assertEqual(client["budget_rejections"], 1)
+
     def test_http_transport_receives_logical_host_and_navigation_budget(self) -> None:
         """A stalled page must time out after the rules hook without a retry."""
         requests: list[tuple[str, str]] = []
@@ -119,6 +151,8 @@ class CrawleePyAdapterTests(unittest.TestCase):
         self.assertFalse(result["ok"], result)
         self.assertEqual(result["pages_fetched"], 0)
         self.assertEqual(requests, [("/robots.txt", host), ("/sites/5/1", host)])
+        self.assertEqual(result["http_client"]["page_attempts"], 1)
+        self.assertEqual(result["http_client"]["settings"]["request_timeout_ms"], 1000)
 
     def test_http_trials_create_no_temp_dirs_and_isolate_warm_runs(self) -> None:
         """Run two consecutive HTTP trials with read-only tempdir to forbid churn."""

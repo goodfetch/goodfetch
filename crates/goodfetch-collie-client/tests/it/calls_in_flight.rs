@@ -2309,7 +2309,6 @@ fn selected_runs_refusal_queued_cancel_expiry_and_overload() {
             .await
             .unwrap();
 
-            // 1. Engine refusal (`run_in_use`) on position 0 + success on position 1.
             let mut refusal_sel = RunSelection::new();
             refusal_sel.add(SelectedRunSpec::run().label("refused"));
             refusal_sel.add(SelectedRunSpec::run().label("ok"));
@@ -2328,108 +2327,109 @@ fn selected_runs_refusal_queued_cancel_expiry_and_overload() {
             ));
             drop(refusal_outcomes);
 
-            // 2. Hold the single in-flight slot (`max_calls_in_flight = 1`), then
-            //    verify queued expiry (`waited_for = calls_in_flight`) and queued
-            //    cancellation both stay `Unsent` with 0 wire sends!
-            let hold = connection.call::<Value>(ENGINE_INFO.name, &json!({}));
-            let hold_fut = hold.into_future();
-            tokio::pin!(hold_fut);
-
-            let mut queued_sel = RunSelection::new();
-            queued_sel.add(SelectedRunSpec::run().label("will-expire"));
-            let queued_review = queued_sel.review();
-
-            let mut cancel_sel = RunSelection::new();
-            cancel_sel.add(SelectedRunSpec::run().label("will-cancel"));
-            let cancel_review = cancel_sel.review();
-            let cancel = SelectionCancel::new();
-
-            let mut overload_sel = RunSelection::new();
-            overload_sel.add(SelectedRunSpec::run().label("queued-1"));
-            overload_sel.add(SelectedRunSpec::run().label("queued-2"));
-            overload_sel.add(SelectedRunSpec::run().label("overloaded-3"));
-            let overload_review = overload_sel.review();
-            let overload_cancel = SelectionCancel::new();
-
-            let ((), (expired, cancelled, overloaded)) = tokio::join!(
-                async {
-                    let _ = hold_fut.await;
-                },
-                async {
-                    hold_ready_rx.await.unwrap();
-
-                    // Queued expiry behind `max_calls_in_flight = 1`.
-                    let expired = connection
-                        .start_selection(
-                            &queued_sel,
-                            &queued_review,
-                            StartSelectionOptions::new()
-                                .dispatch_timeout(Duration::from_millis(50)),
-                        )
-                        .await
-                        .unwrap();
-
-                    // Queued cancellation behind `max_calls_in_flight = 1`.
-                    let cancel_handle = cancel.clone();
-                    let cancelled_fut = connection.start_selection(
-                        &cancel_sel,
-                        &cancel_review,
-                        StartSelectionOptions::new().cancel(cancel),
-                    );
-                    let cancelled = tokio::join!(cancelled_fut, async {
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                        cancel_handle.cancel();
-                    })
-                    .0
-                    .unwrap();
-
-                    // Overload (`max_pending_calls = 2`: hold + queued-1 + queued-2 fill
-                    // the pending bound; overloaded-3 hits `connection_overloaded` unsent!).
-                    let overload_cancel_handle = overload_cancel.clone();
-                    let overloaded = tokio::join!(
-                        connection.start_selection(
-                            &overload_sel,
-                            &overload_review,
-                            StartSelectionOptions::new()
-                                .max_concurrency(3)
-                                .cancel(overload_cancel),
-                        ),
-                        async {
-                            tokio::time::sleep(Duration::from_millis(5)).await;
-                            overload_cancel_handle.cancel();
-                        }
+            // The held call takes the only wire slot and one of two local pending places.
+            let hold = connection
+                .call::<Value>(ENGINE_INFO.name, &json!({}))
+                .into_future();
+            let cancel_queued = async |selection: &RunSelection| {
+                let cancel = SelectionCancel::new();
+                let review = selection.review();
+                let mut starts = pin!(
+                    connection.start_selection(
+                        selection,
+                        &review,
+                        StartSelectionOptions::new()
+                            .max_concurrency(3)
+                            .cancel(cancel.clone()),
                     )
-                    .0
+                );
+                std::future::poll_fn(|cx| {
+                    assert!(starts.as_mut().poll(cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                // The probe proves a start occupied the remaining place before cancellation.
+                assert_overloaded(
+                    poll_once(&mut numbered(&connection, 99)).await,
+                    OverloadedBound::PendingCalls,
+                    2,
+                );
+                cancel.cancel();
+                starts.await.unwrap()
+            };
+
+            let (held, (expired, cancelled, overloaded)) = tokio::join!(hold, async {
+                hold_ready_rx.await.unwrap();
+                let mut queued = RunSelection::new();
+                queued.add(SelectedRunSpec::run().label("will-expire"));
+                let expired = connection
+                    .start_selection(
+                        &queued,
+                        &queued.review(),
+                        StartSelectionOptions::new().dispatch_timeout(Duration::from_millis(50)),
+                    )
+                    .await
                     .unwrap();
 
-                    let _ = release_hold_tx.send(());
-                    (expired, cancelled, overloaded)
-                }
-            );
+                let mut single = RunSelection::new();
+                single.add(SelectedRunSpec::run().label("will-cancel"));
+                let cancelled = cancel_queued(&single).await;
 
-            assert!(matches!(
-                &expired[0],
-                StartRunOutcome::Unsent {
-                    reason: UnsentReason::QueueExpired { waited_for },
-                    ..
-                } if waited_for == "calls_in_flight"
-            ));
-            assert!(matches!(
-                &cancelled[0],
-                StartRunOutcome::Unsent {
-                    reason: UnsentReason::Cancelled,
-                    ..
-                }
-            ));
-            assert!(
-                overloaded.iter().any(|outcome| matches!(
-                    outcome,
-                    StartRunOutcome::Unsent {
-                        reason: UnsentReason::Overloaded,
-                        ..
-                    }
-                )),
-                "expected at least one Overloaded outcome, got {overloaded:?}"
+                let mut concurrent = RunSelection::new();
+                concurrent.add(SelectedRunSpec::run().label("queued"));
+                concurrent.add(SelectedRunSpec::run().label("overloaded-2"));
+                concurrent.add(SelectedRunSpec::run().label("overloaded-3"));
+                let overloaded = cancel_queued(&concurrent).await;
+                release_hold_tx.send(()).unwrap();
+                (expired, cancelled, overloaded)
+            });
+            assert_eq!(held.unwrap(), json!({}));
+
+            let reasons = |outcomes: Vec<StartRunOutcome>| {
+                outcomes
+                    .into_iter()
+                    .map(|outcome| {
+                        let StartRunOutcome::Unsent {
+                            reason,
+                            error: Some(error),
+                            ..
+                        } = outcome
+                        else {
+                            panic!("expected a local error after submission, got {outcome:?}");
+                        };
+                        if reason == UnsentReason::Overloaded {
+                            assert_eq!(
+                                error.details::<ConnectionOverloadedDetails>(),
+                                Some(ConnectionOverloadedDetails {
+                                    bound: OverloadedBound::PendingCalls,
+                                    value: 2,
+                                })
+                            );
+                        }
+                        (reason, error.code())
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                reasons(expired),
+                [(
+                    UnsentReason::QueueExpired {
+                        waited_for: "calls_in_flight".to_owned(),
+                    },
+                    ErrorCode::DEADLINE_EXCEEDED,
+                )]
+            );
+            assert_eq!(
+                reasons(cancelled),
+                [(UnsentReason::Cancelled, ErrorCode::CALL_CANCELLED)]
+            );
+            assert_eq!(
+                reasons(overloaded),
+                [
+                    (UnsentReason::Cancelled, ErrorCode::CALL_CANCELLED),
+                    (UnsentReason::Overloaded, ErrorCode::CONNECTION_OVERLOADED),
+                    (UnsentReason::Overloaded, ErrorCode::CONNECTION_OVERLOADED),
+                ]
             );
 
             connection.close().await.unwrap();

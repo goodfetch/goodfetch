@@ -211,7 +211,14 @@ pairs prevent confirmation.
   no delivery credit. A discarded warmup never creates a measured attempt.
   `validate` keeps the checked jobs and stops before the next dispatch.
   A missing or malformed warm reply ends the session. A complete negative
-  reply allows another job. Any cleanup failure also sets `teardown_error`.
+  reply with successful cleanup allows another job.
+- An adapter can return a complete reply before its worker exits. If
+  the worker then fails to close, the adapter preserves the job evidence
+  and sets the optional `teardown_error` string on that reply. The
+  controller stops even if the reply claims success. A failure at final
+  warm shutdown applies to all measured jobs from that session. It does
+  not change a different allocator's results. Validation reports the
+  combined cleanup diagnostics in `teardown_error`.
 - Cold drivers report survivors after process cleanup. At warm quit the
   controller also counts a driver that needs a forced stop and descendants
   still present after the grace period. A later successful cleanup does

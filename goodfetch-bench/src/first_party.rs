@@ -99,7 +99,7 @@ fn run_host_sized_in_memory_engine<T, F, Fut>(
     label: &str,
     dial_context: &str,
     drive: F,
-) -> Result<T, MicroError>
+) -> Result<shutdown::Reply<T>, MicroError>
 where
     F: FnOnce(transport::ConnectionReader, transport::ConnectionWriter) -> Fut,
     Fut: std::future::Future<Output = Result<T, MicroError>>,
@@ -118,8 +118,8 @@ where
         let (reader, writer) = conn.split();
         let outcome = drive(reader, writer).await;
         drop(dialer);
-        let ended = shutdown::join(&mut server, label).await;
-        outcome.and_then(|value| ended.map(|()| value))
+        let exit = shutdown::join(&mut server, label).await;
+        outcome.map(|value| shutdown::Reply { value, exit })
     })
 }
 
@@ -593,6 +593,7 @@ where
         write_ndjson_stdout(&ready)?;
 
         let stdin = std::io::stdin();
+        let mut teardown_failed = false;
         for line in stdin.lock().lines() {
             let raw = line.map_err(|source| MicroError::Io {
                 context: "reading warm stdin line".to_owned(),
@@ -609,6 +610,12 @@ where
                 })?;
             match msg {
                 WarmMessageIn::Quit => break,
+                WarmMessageIn::Run { id, .. } if teardown_failed => {
+                    return write_ndjson_stdout(&WarmMessageOut::Error {
+                        id: Some(id),
+                        message: "session ended after a failed job shutdown".to_owned(),
+                    });
+                }
                 WarmMessageIn::Run { id, spec } => {
                     let result = match executor(&spec) {
                         Ok(result) => result,
@@ -620,6 +627,7 @@ where
                             });
                         }
                     };
+                    teardown_failed = result.teardown_error.is_some();
                     write_ndjson_stdout(&WarmMessageOut::Done {
                         id,
                         result: Box::new(result),
@@ -1050,6 +1058,7 @@ struct PreparedFoxhoundTrial {
 struct FoxhoundTrial {
     started: Instant,
     engine_pid: u32,
+    teardown_error: Option<MicroError>,
     http_client: Option<Box<HttpClientEvidence>>,
 }
 
@@ -1062,6 +1071,7 @@ impl FoxhoundTrial {
             // A Linked engine runs in the driver. Attached transports replace
             // this with the spawned engine's PID before the first RPC.
             engine_pid: std::process::id(),
+            teardown_error: None,
             http_client: native_http.then(|| {
                 Box::new(HttpClientEvidence {
                     // Counts describe outcomes. Usage can charge an unsent
@@ -1084,6 +1094,7 @@ impl FoxhoundTrial {
         let mut output =
             foxhound_output::finish(result, self.started.elapsed().as_secs_f64() * 1000.0);
         output.http_client = self.http_client;
+        shutdown::annotate(&mut output, self.teardown_error);
         output
     }
 }
@@ -2046,7 +2057,8 @@ fn run_foxhound_linked_crawl_with_mode(
             )
         },
     );
-    foxhound_output::linked(crawl_res, &work, 0)
+    let outcome = crawl_res.map(|reply| reply.record(&mut trial.teardown_error));
+    foxhound_output::linked(outcome, &work, 0)
 }
 
 pub(super) fn spec_shipped_bin(
@@ -2147,6 +2159,7 @@ where
     run_attached_engine_with_identity(bin, home_dir, browsers_path, label, |stdout, stdin, _| {
         drive(stdout, stdin)
     })
+    .and_then(shutdown::Reply::checked)
     .map(|run| run.value)
 }
 
@@ -2237,7 +2250,7 @@ fn run_attached_engine_with_identity<T, F, Fut>(
     browsers_path: Option<&Path>,
     label: &str,
     drive: F,
-) -> Result<AttachedEngineOutcome<T>, MicroError>
+) -> Result<shutdown::Reply<AttachedEngineOutcome<T>>, MicroError>
 where
     F: FnOnce(tokio::process::ChildStdout, tokio::process::ChildStdin, u32) -> Fut,
     Fut: std::future::Future<Output = Result<T, MicroError>>,
@@ -2250,29 +2263,28 @@ where
             let _ = spawned.child.kill().await;
         }
         let status = spawned.child.wait().await;
-        let outcome = outcome.and_then(|value| shutdown::check_exit(status, label).map(|()| value));
-        match outcome {
-            Ok(value) => {
-                spawned.stderr_tasks.shutdown().await;
-                Ok(AttachedEngineOutcome {
-                    value,
-                    identity: spawned.identity,
-                })
-            }
-            Err(err) => {
-                let stderr_bytes = if let Ok(Some(Ok(bytes))) =
-                    tokio::time::timeout(STDERR_DRAIN_TIMEOUT, spawned.stderr_tasks.join_next())
-                        .await
-                {
-                    bytes
-                } else {
-                    spawned.stderr_tasks.shutdown().await;
-                    Vec::new()
-                };
-                let stderr_text = String::from_utf8_lossy(&stderr_bytes);
-                Err(append_attached_stderr(err, label, stderr_text.trim()))
-            }
-        }
+        let exit = shutdown::check_exit(status, label);
+        let stderr_bytes = if (outcome.is_err() || exit.is_err())
+            && let Ok(Some(Ok(bytes))) =
+                tokio::time::timeout(STDERR_DRAIN_TIMEOUT, spawned.stderr_tasks.join_next()).await
+        {
+            bytes
+        } else {
+            spawned.stderr_tasks.shutdown().await;
+            Vec::new()
+        };
+        let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+        let diagnostic = |error| append_attached_stderr(error, label, stderr_text.trim());
+        // A failed exchange can itself trigger the kill above. Only an
+        // independently observed late failure is a teardown error.
+        let value = outcome.map_err(&diagnostic)?;
+        Ok(shutdown::Reply {
+            value: AttachedEngineOutcome {
+                value,
+                identity: spawned.identity,
+            },
+            exit: exit.map_err(diagnostic),
+        })
     })
 }
 
@@ -2411,27 +2423,39 @@ fn run_foxhound_ts_handled_crawl(
         source,
     })?;
 
-    if !output.status.success() {
-        let stderr_tail = String::from_utf8_lossy(&output.stderr);
-        let detail = format!(
-            "TypeScript handled program exited with {}: {}",
-            output.status,
-            stderr_tail.trim()
-        );
-        return Err(MicroError::WorkerFailed {
+    let exit_error = (!output.status.success()).then(|| {
+        let start = output
+            .stderr
+            .len()
+            .saturating_sub(MAX_ATTACHED_STDERR_BYTES);
+        let tail = String::from_utf8_lossy(&output.stderr[start..]);
+        MicroError::WorkerFailed {
             brick: label.to_owned(),
-            detail,
+            detail: format!(
+                "TypeScript handled program exited with {}: {}",
+                output.status,
+                tail.trim()
+            ),
+        }
+    });
+    let reply = std::fs::read_to_string(&out_path)
+        .map_err(|source| MicroError::Io {
+            context: format!("reading handled output `{}`", out_path.display()),
+            source,
+        })
+        .and_then(|raw| {
+            serde_json::from_str::<HandledTrialOutput>(&raw).map_err(|source| MicroError::Json {
+                context: format!("decoding handled output `{}`", out_path.display()),
+                source,
+            })
         });
+    match reply {
+        Ok(mut parsed) => {
+            shutdown::annotate(&mut parsed.output, exit_error);
+            Ok(parsed)
+        }
+        Err(error) => Err(exit_error.unwrap_or(error)),
     }
-
-    let raw_json = std::fs::read_to_string(&out_path).map_err(|source| MicroError::Io {
-        context: format!("reading handled output `{}`", out_path.display()),
-        source,
-    })?;
-    serde_json::from_str(&raw_json).map_err(|source| MicroError::Json {
-        context: format!("decoding handled output `{}`", out_path.display()),
-        source,
-    })
 }
 
 fn verify_handled_delivery(
@@ -2487,6 +2511,7 @@ fn run_foxhound_attached_crawl_with_mode(
             foxhound_rpc::cold(stdout, stdin, start_url, settings, drain_mode, trial, label)
         },
     )
+    .map(|reply| reply.record(&mut trial.teardown_error))
 }
 
 mod foxhound_rpc {
@@ -2911,6 +2936,7 @@ fn execute_collie_browser(
             (item, first, browser)
         }
     };
+    let mut teardown = None;
     let ((item, first, browser), engine_process, digests) = if let Some(shipped_bin) =
         spec_shipped_bin(spec, label)?
     {
@@ -2931,6 +2957,7 @@ fn execute_collie_browser(
                 )
             },
         )?;
+        let run = run.record(&mut teardown);
         (run.value, run.identity, None)
     } else {
         let (engine, work, vfs) = build_linked_collie_engine(label)?;
@@ -2952,7 +2979,11 @@ fn execute_collie_browser(
                 )
             },
         )?;
-        (value, driver.clone(), Some(work.read(Row::CacheDigests)))
+        (
+            value.record(&mut teardown),
+            driver.clone(),
+            Some(work.read(Row::CacheDigests)),
+        )
     };
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     let cache_verify = policy.cache_verify();
@@ -2978,7 +3009,9 @@ fn execute_collie_browser(
         sandbox: browser.sandbox,
         chrome_version: Some(version),
     };
-    Ok(collie_browser_output(item, first, elapsed_ms, lifetime))
+    let mut output = collie_browser_output(item, first, elapsed_ms, lifetime);
+    shutdown::annotate(&mut output, teardown);
+    Ok(output)
 }
 
 fn collie_browser_output(
@@ -3067,17 +3100,19 @@ fn execute_collie_extraction(
         source,
     })?;
     BrowserHomeSettings::from_spec(spec)?.write_to(home_dir.path())?;
+    let mut teardown = None;
     let ((items, timing), browser_launched) =
         if let Some(shipped_bin) = spec_shipped_bin(spec, label)? {
-            let items = run_attached_engine(
+            let items = run_attached_engine_with_identity(
                 &shipped_bin,
                 home_dir.path(),
                 Some(&browsers_root),
                 label,
-                |stdout, stdin| {
+                |stdout, stdin, _| {
                     collie_extraction::drive(stdout, stdin, &urls, &settings, read, started, label)
                 },
             )?;
+            let items = items.record(&mut teardown).value;
             let launched = !items.0.is_empty();
             (items, launched)
         } else {
@@ -3096,11 +3131,11 @@ fn execute_collie_extraction(
                 },
             )?;
             let launched = linked_browser_launched(&work, 0);
-            (items, launched)
+            (items.record(&mut teardown), launched)
         };
     let pages_fetched = items.iter().filter(|item| item.status == 200).count() as u64;
     let ok = pages_fetched == spec.expected_pages && items.len() as u64 == spec.expected_pages;
-    Ok(AdapterTrialOutput {
+    let mut output = AdapterTrialOutput {
         ok,
         error: if ok {
             None
@@ -3122,7 +3157,9 @@ fn execute_collie_extraction(
         teardown_error: None,
         container_pod: None,
         http_client: None,
-    })
+    };
+    shutdown::annotate(&mut output, teardown);
+    Ok(output)
 }
 
 mod collie_extraction {

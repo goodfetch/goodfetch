@@ -14,6 +14,34 @@ use super::{
 
 const GRACE: Duration = Duration::from_secs(2);
 
+/// An RPC can finish before its worker reports a late failure. Keep the
+/// complete reply until its owner has recorded both parts of the outcome.
+#[must_use]
+pub(super) struct Reply<T> {
+    pub(super) value: T,
+    pub(super) exit: Result<(), MicroError>,
+}
+
+impl<T> Reply<T> {
+    pub(super) fn checked(self) -> Result<T, MicroError> {
+        self.exit.map(|()| self.value)
+    }
+
+    pub(super) fn record(self, error: &mut Option<MicroError>) -> T {
+        *error = self.exit.err();
+        self.value
+    }
+}
+
+pub(super) fn annotate(output: &mut super::AdapterTrialOutput, error: Option<MicroError>) {
+    if let Some(error) = error {
+        let detail = error.to_string();
+        output.ok = false;
+        crate::adapter::append_failed_reason(&mut output.error, &detail);
+        crate::adapter::append_failed_reason(&mut output.teardown_error, &detail);
+    }
+}
+
 pub(super) fn check_exit(
     status: std::io::Result<std::process::ExitStatus>,
     label: &str,
@@ -71,12 +99,11 @@ impl Session for PersistentLinkedFoxhound {
                 });
             drop(self.writer);
             let label = "warm linked Foxhound";
-            match tokio::time::timeout(GRACE, join(&mut self.server, label)).await {
-                Ok(ended) => ended.and(sent),
-                Err(_) => {
-                    self.server.shutdown().await;
-                    Err(timed_out(label))
-                }
+            if let Ok(ended) = tokio::time::timeout(GRACE, join(&mut self.server, label)).await {
+                ended.and(sent)
+            } else {
+                self.server.shutdown().await;
+                Err(timed_out(label))
             }
         })
     }
@@ -120,7 +147,7 @@ impl Session for PersistentWarmHandledNode {
             match self.child.try_wait() {
                 Ok(Some(status)) => return check_exit(Ok(status), label).and(sent),
                 Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(10))
+                    std::thread::sleep(Duration::from_millis(10));
                 }
                 Ok(None) => break timed_out(label),
                 Err(source) => {

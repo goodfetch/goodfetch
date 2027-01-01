@@ -1,4 +1,4 @@
-//! Interrupt a persistent child only after a complete, verified warm exchange.
+//! Verify per-job and session shutdown after RPC replies and interruptions.
 use std::io::Write as _;
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::process::Stdio;
@@ -41,7 +41,10 @@ fn hello() -> Exchange {
 }
 
 fn crawl(run: u8) -> [Exchange; 3] {
-    let run_id = format!("compare-layer3-warm-{run}");
+    crawl_for(&format!("compare-layer3-warm-{run}"))
+}
+
+fn crawl_for(run_id: &str) -> [Exchange; 3] {
     [
         rpc::<CrawlStarted>(
             "crawl.start",
@@ -156,13 +159,13 @@ fn warm_replies(scenario: &str, seed: &str, script: &[Exchange]) -> Vec<WarmMess
     session(scenario, seed, script, 0).0
 }
 
-fn session(
+fn scripted_driver(
+    env: &TestEnv,
     scenario: &str,
     seed: &str,
     script: &[Exchange],
     quit_code: u8,
-) -> (Vec<WarmMessageOut>, std::process::ExitStatus) {
-    let env = TestEnv::new();
+) -> (std::process::Command, AdapterTrialSpec) {
     let dir = env.folder();
     let engine = dir.join("engine");
     let python = resolve_executable_on_path("python3").expect("python3");
@@ -197,6 +200,18 @@ fn session(
         symlink(&python, dir.join("node")).expect("script runner");
         driver.env("GOODFETCH_BENCH_HANDLED_SCRIPT", &engine);
     }
+    (driver, spec)
+}
+
+fn session(
+    scenario: &str,
+    seed: &str,
+    script: &[Exchange],
+    quit_code: u8,
+) -> (Vec<WarmMessageOut>, std::process::ExitStatus) {
+    let env = TestEnv::new();
+    let dir = env.folder();
+    let (mut driver, spec) = scripted_driver(&env, scenario, seed, script, quit_code);
     let mut driver = driver
         .args(["__competitor-foxhound", "--warm"])
         .stdin(Stdio::piped())
@@ -245,6 +260,80 @@ fn session(
         );
     }
     (replies, output.status)
+}
+
+#[rstest::rstest]
+#[case::complete(0)]
+#[case::failed_exit(17)]
+fn cold_attached_preserves_delivered_pages_across_engine_exit(#[case] quit_code: u8) {
+    let env = TestEnv::new();
+    let mut script = vec![hello()];
+    script.extend(crawl_for("compare-layer3"));
+    let (mut driver, spec) = scripted_driver(&env, "raw", RAW, &script, quit_code);
+    let input = env.folder().join("spec.json");
+    let output = env.folder().join("output.json");
+    std::fs::write(&input, serde_json::to_vec(&spec).unwrap()).unwrap();
+    let status = driver
+        .args(["__competitor-foxhound", "--spec"])
+        .arg(&input)
+        .arg("--out")
+        .arg(&output)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(
+        std::fs::read_to_string(env.folder().join("closed")).unwrap(),
+        quit_code.to_string()
+    );
+    let result: AdapterTrialOutput =
+        serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
+    assert_eq!(result.pages_fetched, 1);
+    assert_eq!(result.items.len(), 1);
+    assert_eq!(result.items[0].url, RAW);
+    assert_eq!(
+        result.http_client.unwrap().settings.request_timeout_ms,
+        Some(41_500)
+    );
+    assert_eq!(result.ok, quit_code == 0);
+    if quit_code == 0 {
+        assert!(result.error.is_none() && result.teardown_error.is_none());
+    } else {
+        assert!(result.teardown_error.unwrap().contains("17"));
+        assert!(result.error.unwrap().contains("17"));
+    }
+}
+
+#[test]
+fn a_handled_teardown_retains_the_reply_and_refuses_a_queued_job() {
+    let mut broken = handled();
+    broken.1["ok"] = json!(false);
+    broken.1["error"] = json!("consumer failed");
+    broken.1["teardown_error"] = json!("engine did not close");
+    let script = [handled(), broken];
+    let replies = warm_replies("handled", ARTICLE, &script);
+    let [
+        WarmMessageOut::Ready { .. },
+        WarmMessageOut::Done { result: warmup, .. },
+        WarmMessageOut::Done { result, id },
+        WarmMessageOut::Error {
+            id: Some(refused), ..
+        },
+    ] = replies.as_slice()
+    else {
+        panic!("expected rejection after measured job: {replies:?}");
+    };
+    assert!(warmup.ok);
+    assert_eq!(id, "trial");
+    assert!(!result.ok);
+    assert_eq!(result.pages_fetched, 1);
+    assert_eq!(result.items.len(), 1);
+    assert_eq!(result.handler_calls, Some(1));
+    assert_eq!(result.error.as_deref(), Some("consumer failed"));
+    assert_eq!(
+        result.teardown_error.as_deref(),
+        Some("engine did not close")
+    );
+    assert_eq!(refused, "next");
 }
 
 fn complete_crawls() -> Vec<Exchange> {

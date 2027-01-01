@@ -193,14 +193,15 @@ pub(super) fn execute_collie_actions_trial(
         .join(COLLIE_ACTIONS_RUN_ID)
         .join(RUN_TRACE_PROVENANCE);
 
+    let mut teardown = None;
     let (page_outcomes, cdp_commands) =
         if let Some(shipped_bin) = super::spec_shipped_bin(spec, label)? {
-            let outcomes = super::run_attached_engine(
+            let outcomes = super::run_attached_engine_with_identity(
                 &shipped_bin,
                 home_dir.path(),
                 Some(&browsers_root),
                 label,
-                |stdout, stdin| {
+                |stdout, stdin, _| {
                     drive_collie_actions_jsonrpc(
                         stdout,
                         stdin,
@@ -212,7 +213,7 @@ pub(super) fn execute_collie_actions_trial(
                     )
                 },
             )?;
-            (outcomes, None)
+            (outcomes.record(&mut teardown).value, None)
         } else {
             let (engine, work, vfs) = super::build_linked_collie_engine(label)?;
             let deps = super::build_linked_engine_deps(
@@ -241,7 +242,10 @@ pub(super) fn execute_collie_actions_trial(
                 },
             )?;
             let cdp_count = work.read(Row::CdpEncodes);
-            (outcomes, (cdp_count > 0).then_some(cdp_count))
+            (
+                outcomes.record(&mut teardown),
+                (cdp_count > 0).then_some(cdp_count),
+            )
         };
 
     let resolved_provenance = find_provenance_path(&provenance_path, home_dir.path());
@@ -268,7 +272,7 @@ pub(super) fn execute_collie_actions_trial(
         })
         .collect();
 
-    Ok(AdapterTrialOutput {
+    let mut output = AdapterTrialOutput {
         ok: true,
         error: None,
         pages_fetched: pages_ran,
@@ -294,7 +298,9 @@ pub(super) fn execute_collie_actions_trial(
         teardown_error: None,
         container_pod: None,
         http_client: None,
-    })
+    };
+    super::shutdown::annotate(&mut output, teardown);
+    Ok(output)
 }
 
 fn parse_guard_mode(spec: &AdapterTrialSpec) -> CollieGuardMode {

@@ -338,7 +338,8 @@ pub(super) fn execute_collie_w8_trial(
                         reader, writer, "collie", &run_id, &prepared, started, label,
                     )
                 },
-            )?;
+            )
+            .and_then(super::shutdown::Reply::checked)?;
             let launched = super::linked_browser_launched(&work, 0);
             (items, first_ms, last_ms, launched)
         };
@@ -444,7 +445,8 @@ pub(super) fn execute_foxhound_w8_cold(
                         reader, writer, "foxhound", &run_id, &prepared, started, label,
                     )
                 },
-            )?;
+            )
+            .and_then(super::shutdown::Reply::checked)?;
             let launched = super::linked_browser_launched(&work, 0);
             (items, first_ms, last_ms, launched)
         }

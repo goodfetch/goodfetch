@@ -7014,6 +7014,12 @@ done\n",
     #[case::retained_transport(|c: &mut HttpClientEvidence| {
         c.settings.client_scope = Some(crate::types::HttpScope::Process);
     }, false)]
+    #[case::no_client(|c: &mut HttpClientEvidence| {
+        c.settings.client_scope = Some(crate::types::HttpScope::Disabled);
+    }, false)]
+    #[case::fresh_per_request(|c: &mut HttpClientEvidence| {
+        c.settings.client_scope = Some(crate::types::HttpScope::Request);
+    }, true)]
     #[case::insufficient_budget(|c: &mut HttpClientEvidence| c.settings.page_budget = Some(1), false)]
     #[case::budget_exceeded(|c: &mut HttpClientEvidence| c.page_attempts = Some(3), false)]
     #[case::too_few_dispatches(|c: &mut HttpClientEvidence| c.page_attempts = Some(1), false)]

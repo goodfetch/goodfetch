@@ -220,11 +220,15 @@ bounds the whole job, including redirects and processing. The same number
 of milliseconds does not make these intervals interchangeable.
 Foxhound applies the Matched budget to both the response head and the
 entire hop. Crawlee Python shares its navigation budget with the robots
-hook. The originating job clock always limits the remaining time.
+hook. Crawl4AI applies the full Matched request deadline without rounding
+or adding shorter connect and read limits. The originating job clock
+always limits the remaining time.
 
 A verified Matched delivery requires the assigned worker and timeout limits,
-no application retries, no known transport retry allowance, job-local client
-state, the assigned robots policy and no prepopulated response cache.
+no application retries, no known transport retry allowance, a client scoped
+to the request or job, the assigned robots policy and no prepopulated response
+cache. A fresh connection for each request uses `client_scope = "request"`.
+Only the robots policy can be `disabled` for a matched HTTP delivery.
 An unavailable transport retry ceiling remains unknown. For example, Spider
 disables the reqwest retry policy, but its pool can still retry a cancelled
 checkout. Spider, Foxhound and Colly report an unknown transport limit.

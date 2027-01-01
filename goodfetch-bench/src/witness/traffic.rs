@@ -72,11 +72,11 @@ impl HttpJob {
         {
             return Some("matched HTTP request timeout differs from the job deadline");
         }
-        if matches!(
-            config.client_scope,
-            Some(HttpScope::Process | HttpScope::Shared)
-        ) {
-            return Some("matched HTTP client state extends beyond the job");
+        if config
+            .client_scope
+            .is_some_and(|scope| !matches!(scope, HttpScope::Request | HttpScope::Job))
+        {
+            return Some("matched HTTP client must be scoped to the request or job");
         }
         if delivered && client.page_attempts.is_some_and(|n| n != self.pages) {
             return Some("matched HTTP delivery requires one page dispatch per requested page");

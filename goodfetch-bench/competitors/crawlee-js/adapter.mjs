@@ -75,10 +75,12 @@ async function runTrial(spec) {
     else callback(null, address, family);
   }
   const timeoutMs = Math.max(1, Number(spec.timeout_ms || 30000));
+  const transportRetryLimit = 0;
   // The warm driver survives a trial. Its HTTP connections must not.
   const http = new Agent({ keepAlive: true });
   let failure = null;
   let attempts = 0;
+  let budgetRejections = 0;
 
   async function loadRules(origin) {
     const url = `${origin}/robots.txt`;
@@ -86,7 +88,7 @@ async function runTrial(spec) {
       url,
       agent: { http },
       dnsLookup,
-      retry: { limit: 0 },
+      retry: { limit: transportRetryLimit },
       throwHttpErrors: false,
       timeout: { request: timeoutMs },
     });
@@ -122,9 +124,15 @@ async function runTrial(spec) {
         async (_context, options) => {
           options.agent = { http };
           options.dnsLookup = dnsLookup;
-          options.retry = { limit: 0 };
+          options.retry = { limit: transportRetryLimit };
+          options.cache = false;
           // A queue limit would count blocked URLs against the page budget.
-          if (++attempts > targetPages) throw new Error("Page request budget exceeded");
+          // This hook runs after robots and once per navigation, before redirects.
+          if (attempts >= targetPages) {
+            budgetRejections++;
+            throw new Error("Page request budget exceeded");
+          }
+          attempts++;
         },
       ],
       useSessionPool: false,
@@ -206,6 +214,20 @@ async function runTrial(spec) {
     error: ok ? null : (failure ?? `Crawlee JS fetched ${items.length}/${targetPages} pages`),
     pages_fetched: items.length,
     items,
+    http_client: {
+      page_attempts: attempts,
+      budget_rejections: budgetRejections,
+      settings: {
+        worker_limit: concurrency,
+        page_budget: targetPages,
+        request_timeout_ms: timeoutMs,
+        retry_limit: crawler.maxRequestRetries,
+        transport_retry_limit: transportRetryLimit,
+        client_scope: "job",
+        policy_scope: respectRobots ? "job" : "disabled",
+        document_cache: "bypassed",
+      },
+    },
     ...(isHandled ? { handler_calls: handlerCalls } : {}),
     browser_launched: false,
     elapsed_ms: closeCompletedMs,

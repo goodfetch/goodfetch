@@ -70,7 +70,7 @@ void test("warm trials release page and robots connections before the next job",
     const run = execFileAsync(process.execPath, [ADAPTER, "--warm"], { timeout: 15_000 });
     const commands = [
       { type: "run", id: "first", spec },
-      { type: "run", id: "second", spec },
+      { type: "run", id: "second", spec: { ...spec, concurrency: 4 } },
       { type: "quit" },
     ];
     run.child.stdin.end(commands.map((msg) => JSON.stringify(msg)).join("\n") + "\n");
@@ -89,6 +89,17 @@ void test("warm trials release page and robots connections before the next job",
     );
     assert.equal(sockets.length, 4);
     assert.ok(sockets.slice(2).every((socket) => !sockets.slice(0, 2).includes(socket)));
+    assert.deepEqual(
+      jobs.map(({ result: { http_client: client } }) => [
+        client.page_attempts,
+        client.budget_rejections,
+        client.settings.worker_limit,
+      ]),
+      [
+        [1, 0, 1],
+        [1, 0, 4],
+      ],
+    );
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
@@ -135,6 +146,45 @@ void test("polite coalesces concurrent rule reads and filters each origin indepe
   );
 });
 
+void test("polite counts admitted navigations separately from redirects and budget refusals", async () => {
+  const hits = [];
+  const out = await runPoliteTrial((req, res) => {
+    hits.push(req.url);
+    if (req.url === "/robots.txt") {
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end("User-agent: *\nDisallow: /private\n");
+    } else if (req.url === "/sites/5/1") {
+      res.writeHead(302, { location: "/index" });
+      res.end();
+    } else {
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end(
+        req.url === "/index"
+          ? '<a href="/private">private</a><a href="/a">A</a><a href="/b">B</a>'
+          : "<p>done</p>",
+      );
+    }
+  }, 2);
+  assert.equal(out.ok, false);
+  assert.deepEqual(hits.slice(0, 3), ["/robots.txt", "/sites/5/1", "/index"]);
+  assert.equal(hits.length, 4);
+  assert.ok(["/a", "/b"].includes(hits[3]));
+  assert.deepEqual(out.http_client, {
+    page_attempts: 2,
+    budget_rejections: 1,
+    settings: {
+      worker_limit: 4,
+      page_budget: 2,
+      request_timeout_ms: 5000,
+      retry_limit: 0,
+      transport_retry_limit: 0,
+      client_scope: "job",
+      policy_scope: "job",
+      document_cache: "bypassed",
+    },
+  });
+});
+
 void test("polite rejects a failed robots read without retrying or visiting a page", async () => {
   const hits = [];
   const out = await runPoliteTrial((req, res) => {
@@ -149,6 +199,8 @@ void test("polite rejects a failed robots read without retrying or visiting a pa
   }, 1);
   assert.deepEqual(hits, ["/robots.txt"]);
   assert.equal(out.ok, false);
+  assert.equal(out.http_client.page_attempts, 0);
+  assert.equal(out.http_client.budget_rejections, 0);
   assert.match(out.error, /429/);
 });
 
@@ -161,6 +213,8 @@ void test("polite permits missing rules and records a page error without retryin
   }, 1);
   assert.deepEqual(hits, ["/robots.txt", "/sites/5/1"]);
   assert.equal(out.ok, false);
+  assert.equal(out.http_client.page_attempts, 1);
+  assert.equal(out.http_client.budget_rejections, 0);
   assert.match(out.error, /429/);
 });
 
@@ -331,6 +385,8 @@ void test("one HTTP response can enter the handled callback twice but emit one i
     assert.equal(result.items.length, 1, result.error);
     assert.equal(result.items[0].fields.title, "Only once");
     assert.equal(result.handler_calls, 2);
+    assert.equal(result.http_client.page_attempts, 1);
+    assert.equal(result.http_client.settings.policy_scope, "disabled");
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
     await new Promise((done) => server.close(done));

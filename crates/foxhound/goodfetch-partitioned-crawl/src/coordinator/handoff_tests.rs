@@ -6246,22 +6246,49 @@ async fn list_domains_handler_fails_closed_before_host_handles_hydrated() {
 #[tokio::test]
 async fn eager_post_wiring_binding_serves_peer_extensions_on_first_attempt_without_warmup() {
     use goodfetch_crawl::partition::DomainHandoffSnapshot;
-    use goodfetch_protocol::home::RUNS;
 
     use crate::handoff::TransferredRefetchStop;
 
     let env = TestEnv::new();
-    let per_major = env.home().join("0.1");
     let crawl_id = RunId::parse("eager-crawl").unwrap();
     let source_run_id = RunId::parse("eager-crawl-p0").unwrap();
     let target_run_id = RunId::parse("eager-crawl-p1").unwrap();
-    let source_dir = per_major.join(RUNS).join(source_run_id.as_str());
-    let target_dir = per_major.join(RUNS).join(target_run_id.as_str());
-    std::fs::create_dir_all(&source_dir).unwrap();
-    std::fs::create_dir_all(&target_dir).unwrap();
 
-    let init_ended_run_file = |path: &Path, domain: Option<&str>| {
-        let conn = Connection::open(path).unwrap();
+    let rpc_calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let rpc_calls_peer = Arc::clone(&rpc_calls);
+    let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::new(
+        "worker-a",
+        |method, _| {
+            if method == PEER_HANDOFF_DOMAIN {
+                Ok(json!({ "accepted": true }))
+            } else {
+                Ok(json!({ "ok": true }))
+            }
+        },
+        move |method, _| {
+            rpc_calls_peer.lock().push(method.to_owned());
+            Ok(Value::Null)
+        },
+    ));
+
+    let runtime = CrawlRuntime::new(
+        MemorySite::new(|_: &Url| Page::html("<html></html>")).tiers(),
+        Sinks::new(),
+    );
+    let state = Arc::new(State::new(runtime.clone()));
+    let (engine, dependencies) = super::tests::build_coordinator_test_engine(
+        &env,
+        &runtime,
+        &state,
+        Arc::clone(&peer),
+        Clock::system(),
+        88,
+    );
+
+    let init_ended_run_file = |run_id: &RunId, domain: Option<&str>| {
+        let path = partition_run_file(&engine, &dependencies, run_id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let conn = File::new(&path, None).connect(Access::Create).unwrap();
         conn.execute_batch(
             "CREATE TABLE run (
                  id TEXT NOT NULL,
@@ -6301,8 +6328,8 @@ async fn eager_post_wiring_binding_serves_peer_extensions_on_first_attempt_witho
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO run (id, kind, needs, lifecycle, epoch) VALUES ('r', 'crawl', 'foxhound', 'finished', 1)",
-            [],
+            "INSERT INTO run (id, kind, needs, lifecycle, epoch) VALUES (?1, 'crawl', 'foxhound', 'finished', 1)",
+            [run_id.as_str()],
         )
         .unwrap();
         if let Some(domain) = domain {
@@ -6318,39 +6345,9 @@ async fn eager_post_wiring_binding_serves_peer_extensions_on_first_attempt_witho
             .unwrap();
         }
     };
-    init_ended_run_file(&source_dir.join(RUN_FILE), Some("eager.test"));
-    init_ended_run_file(&target_dir.join(RUN_FILE), None);
+    init_ended_run_file(&source_run_id, Some("eager.test"));
+    init_ended_run_file(&target_run_id, None);
 
-    let rpc_calls = Arc::new(Mutex::new(Vec::<String>::new()));
-    let rpc_calls_peer = Arc::clone(&rpc_calls);
-    let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::new(
-        "worker-a",
-        |method, _| {
-            if method == PEER_HANDOFF_DOMAIN {
-                Ok(json!({ "accepted": true }))
-            } else {
-                Ok(json!({ "ok": true }))
-            }
-        },
-        move |method, _| {
-            rpc_calls_peer.lock().push(method.to_owned());
-            Ok(Value::Null)
-        },
-    ));
-
-    let runtime = CrawlRuntime::new(
-        MemorySite::new(|_: &Url| Page::html("<html></html>")).tiers(),
-        Sinks::new(),
-    );
-    let state = Arc::new(State::new(runtime.clone()));
-    let (engine, dependencies) = super::tests::build_coordinator_test_engine(
-        &env,
-        &runtime,
-        &state,
-        Arc::clone(&peer),
-        Clock::system(),
-        88,
-    );
     let (network, dialer) = transport::in_memory();
 
     let request = ListDomainsRequest {

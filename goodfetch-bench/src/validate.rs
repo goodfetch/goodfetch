@@ -29,8 +29,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::adapter::{
-    AdapterTrialExecution, AdapterTrialSpec, MeasuredTrial, TeardownFailure, WarmAdapterSession,
-    build_competitor, run_cold_trial,
+    AdapterTrialExecution, AdapterTrialSpec, MeasuredTrial, ServiceScope, TeardownFailure,
+    WarmAdapterSession, build_competitor, run_cold_trial,
 };
 use crate::backend::HostBackend;
 use crate::chrome::{
@@ -488,12 +488,17 @@ pub fn validate_competitor_with_backend(
             for (scenario, cap) in &supported_scenarios {
                 // Check the label as soon as its driver exits. Another job in
                 // the profile must never inherit an unverified service.
-                let guard = label.as_ref().map(ContainerRunLabelGuard::new);
-                let mut report = site.check(&profile, scenario, cap, lifecycle, &mut violations)?;
-                if let Some(failure) = guard.and_then(TeardownFailure::containers) {
-                    violations.push(failure.detail.clone());
-                    report.record_shutdown(failure);
-                }
+                let mut service =
+                    ServiceScope::new(label.as_ref().map(ContainerRunLabelGuard::new));
+                let mut report = site.check(
+                    &profile,
+                    scenario,
+                    cap,
+                    lifecycle,
+                    &mut service,
+                    &mut violations,
+                )?;
+                report.finish_service(service, &mut violations);
                 let stop = report.stops_dispatch();
                 scenario_reports.push(report);
                 if stop {
@@ -599,9 +604,6 @@ fn check_container_pod_contract(
             report.passed = false;
         }
         Some(evidence) => {
-            report.surviving_children = report
-                .surviving_children
-                .saturating_add(evidence.surviving_containers);
             let pod_violations =
                 validate_container_pod_evidence(container_manifest, evidence, &report.scenario);
             if !pod_violations.is_empty() {
@@ -671,6 +673,7 @@ impl ValidationSite<'_> {
         scenario: &str,
         cap: &ScenarioCapability,
         lifecycle: LifecycleKind,
+        service: &mut ServiceScope,
         violations: &mut Vec<String>,
     ) -> Result<ValidateScenarioReport, MicroError> {
         let manifest = &self.competitor.manifest;
@@ -694,8 +697,9 @@ impl ValidationSite<'_> {
         let profile = self.competitor.scenario_profile(profile, scenario);
         let spec =
             build_validation_spec(self.req, self.competitor, scenario, self.pg, self.chrome)?;
-        let evaluate = |arm: SmokeArm<'_>, trial: MeasuredTrial, obs: &Value| {
+        let mut evaluate = |arm: SmokeArm<'_>, trial: MeasuredTrial, obs: &Value| {
             let exec = &trial.execution;
+            service.observe(exec);
             let mut report = evaluate_smoke_trial(arm, scenario, cap, &spec, exec, obs, self.pg);
             check_container_pod_contract(self.competitor, exec, &mut report);
             if let Some(error) = trial.teardown_error {

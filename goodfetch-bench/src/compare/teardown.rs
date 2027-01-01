@@ -7,7 +7,7 @@ use super::{
     interrupted_session, invalidate_delivery, invalidate_mislabeled_lifecycle_records,
     warm_session_key,
 };
-use crate::adapter::{TeardownFailure, append_failed_reason};
+use crate::adapter::{AdapterTrialExecution, ServiceScope, TeardownFailure, append_failed_reason};
 use crate::container_pod::ContainerRunLabelGuard;
 
 /// Drop warm processes before their label guards even on an unwind. A label
@@ -15,7 +15,7 @@ use crate::container_pod::ContainerRunLabelGuard;
 #[derive(Default)]
 pub(super) struct Drivers {
     pub warm: BTreeMap<String, WarmAdapterSession>,
-    pub labels: BTreeMap<String, ContainerRunLabelGuard>,
+    pub services: BTreeMap<String, ServiceScope>,
     pub cold: Option<ContainerRunLabelGuard>,
 }
 
@@ -27,8 +27,31 @@ pub(super) fn stopped(id: &str, detail: String) -> MicroError {
 }
 
 pub(super) fn reject(record: &mut Layer3TrialRecord, failure: &TeardownFailure) {
-    record.surviving_children = record.surviving_children.saturating_add(failure.survivors);
-    invalidate_delivery(record, &failure.detail);
+    failure.account(&mut record.surviving_children);
+    invalidate_delivery(record, Some(&failure.detail));
+}
+
+fn finish_service<'a>(
+    service: ServiceScope,
+    records: impl IntoIterator<Item = &'a mut Layer3TrialRecord>,
+) -> Option<String> {
+    let inspection = service.finish()?;
+    for record in records {
+        inspection.account(&mut record.surviving_children);
+        invalidate_delivery(record, inspection.detail.as_deref());
+    }
+    inspection.detail
+}
+
+fn session_records<'a>(
+    records: &'a mut [Layer3TrialRecord],
+    session: &'a str,
+) -> impl Iterator<Item = &'a mut Layer3TrialRecord> {
+    records.iter_mut().filter(move |record| {
+        let key = &record.key;
+        record.lifecycle == LifecycleKind::Warm
+            && warm_session_key(&key.arm, key.allocator.as_deref().unwrap_or_default()) == session
+    })
 }
 
 pub(super) fn reject_session(
@@ -36,27 +59,29 @@ pub(super) fn reject_session(
     session: &str,
     failure: &TeardownFailure,
 ) {
-    for record in records {
-        let key = &record.key;
-        if record.lifecycle == LifecycleKind::Warm
-            && warm_session_key(&key.arm, key.allocator.as_deref().unwrap_or_default()) == session
-        {
-            reject(record, failure);
-        }
+    for record in session_records(records, session) {
+        reject(record, failure);
     }
 }
 
 impl Drivers {
-    /// The current attempt owns its cold label, including when a separate
-    /// process or profile cleanup error has already interrupted it.
-    pub(super) fn finish_cold(
+    /// A warm service remains live until quit. A cold service belongs only
+    /// to this attempt, including when another cleanup error interrupted it.
+    pub(super) fn finish_job(
         &mut self,
+        session: &str,
+        execution: &AdapterTrialExecution,
         record: &mut Layer3TrialRecord,
         interruption: &mut Option<String>,
     ) {
-        if let Some(failure) = self.cold.take().and_then(TeardownFailure::containers) {
-            reject(record, &failure);
-            append_failed_reason(interruption, &failure.detail);
+        if let Some(service) = self.services.get_mut(session) {
+            service.observe(execution);
+            return;
+        }
+        let mut service = ServiceScope::new(self.cold.take());
+        service.observe(execution);
+        if let Some(detail) = finish_service(service, [record]) {
+            append_failed_reason(interruption, &detail);
         }
     }
 }
@@ -72,21 +97,21 @@ pub(super) fn run_cell(
     let mut drivers = Drivers::default();
     let mut error = run(&mut drivers, records).err();
     let cell = &mut records[start..];
-    let mut failed = |id: &str, failure: TeardownFailure| {
-        reject_session(cell, id, &failure);
+    let mut failed = |id: &str, detail: String| {
         error = Some(match error.take() {
-            None => stopped(id, failure.detail),
-            Some(cause) => stopped(id, format!("{cause}; {}", failure.detail)),
+            None => stopped(id, detail),
+            Some(cause) => stopped(id, format!("{cause}; {detail}")),
         });
     };
     for (id, session) in drivers.warm {
         if let Some(failure) = TeardownFailure::warm(session) {
-            failed(&id, failure);
+            reject_session(cell, &id, &failure);
+            failed(&id, failure.detail);
         }
     }
-    for (id, guard) in drivers.labels {
-        if let Some(failure) = TeardownFailure::containers(guard) {
-            failed(&id, failure);
+    for (id, service) in drivers.services {
+        if let Some(detail) = finish_service(service, session_records(cell, &id)) {
+            failed(&id, detail);
         }
     }
     // A cold dispatch that did not produce a measurement still owns its
@@ -94,7 +119,7 @@ pub(super) fn run_cell(
     if let Some(guard) = drivers.cold {
         let id = guard.run_label().to_owned();
         if let Some(failure) = TeardownFailure::containers(guard) {
-            failed(&id, failure);
+            failed(&id, failure.detail);
         }
     }
 

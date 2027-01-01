@@ -19,9 +19,7 @@ pub(super) fn verified_warmup(
 ) -> bool {
     if exec.surviving_children != 0
         || !exec.output.as_ref().is_some_and(|o| o.ok)
-        || !super::evaluate_container_pod_contract(comp, exec, &spec.scenario)
-            .0
-            .is_empty()
+        || !super::evaluate_container_pod_contract(comp, exec, &spec.scenario).is_empty()
     {
         return false;
     }

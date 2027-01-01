@@ -20,6 +20,24 @@ pub(crate) fn install_at(
     shutdown: &str,
     job: u32,
 ) {
+    install_driver(
+        dir,
+        python,
+        first,
+        shutdown,
+        job,
+        include_bytes!("../../fixtures/warm_shutdown.py"),
+    );
+}
+
+fn install_driver(
+    dir: &Path,
+    python: &Path,
+    first: LifecycleKind,
+    shutdown: &str,
+    job: u32,
+    script: &[u8],
+) {
     let ws = default_workspace_root();
     let source = default_scaffolds_dir(&ws).join("python");
     let mut manifest = load_competitor_dir(&source, &ws).unwrap().manifest;
@@ -44,11 +62,7 @@ pub(crate) fn install_at(
         toml::to_string(&manifest).unwrap(),
     )
     .unwrap();
-    fs::write(
-        dir.join("driver.py"),
-        include_bytes!("../../fixtures/warm_shutdown.py"),
-    )
-    .unwrap();
+    fs::write(dir.join("driver.py"), script).unwrap();
 }
 
 pub(crate) const CLEANUP: &str = "job worker exited 17";
@@ -93,9 +107,7 @@ fn service_with_responses(
     pod.containerfile = None;
     let mut manifest = load_competitor_dir(dir, &ws).unwrap().manifest;
     manifest.container = Some(pod);
-    if first == LifecycleKind::Cold {
-        manifest.lifecycles.reverse();
-    }
+    manifest.lifecycles.sort_by_key(|life| *life != first);
     fs::write(
         dir.join("competitor.toml"),
         toml::to_string(&manifest).unwrap(),

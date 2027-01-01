@@ -24,7 +24,7 @@ mod teardown;
 mod warm_pipe;
 
 use teardown::shutdown_result;
-pub(crate) use teardown::{MeasuredTrial, TeardownFailure, append_failed_reason};
+pub(crate) use teardown::{MeasuredTrial, ServiceScope, TeardownFailure, append_failed_reason};
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;

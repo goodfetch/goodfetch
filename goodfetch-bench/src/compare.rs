@@ -38,7 +38,7 @@ use goodfetch_protocol::connection::ProductVersion;
 use serde::{Deserialize, Serialize};
 
 use crate::adapter::{
-    AdapterTrialExecution, AdapterTrialSpec, MeasuredTrial, WarmAdapterSession,
+    AdapterTrialExecution, AdapterTrialSpec, MeasuredTrial, ServiceScope, WarmAdapterSession,
     append_failed_reason, build_competitor, run_cold_trial,
 };
 use crate::backend::HostBackend;
@@ -1460,16 +1460,16 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                     let session_key = warm_session_key(&row.arm, &row.profile.allocator);
                     let mut effective_profile = row.profile.clone();
                     let container_scope = row.attempt_id(&trial_order.suffix("warm"));
-                    if let Some(run_label) = inject_compare_container_run_label(
+                    let label = inject_compare_container_run_label(
                         comp,
                         &mut effective_profile,
                         pg.address().port(),
                         &container_scope,
-                    ) {
-                        drivers
-                            .labels
-                            .insert(session_key.clone(), ContainerRunLabelGuard::new(run_label));
-                    }
+                    );
+                    drivers.services.insert(
+                        session_key.clone(),
+                        ServiceScope::new(label.map(ContainerRunLabelGuard::new)),
+                    );
                     let warm_startup_timeout = if comp.manifest.container.is_some() {
                         Duration::from_secs(120)
                     } else {
@@ -1682,6 +1682,8 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                             provenance.descriptive_reason = Some(reason.clone());
                         }
                     }
+                    let mut interrupted = interruption_reason(&exec, teardown_error.as_deref());
+                    drivers.finish_job(&policy_key, &exec, &mut record, &mut interrupted);
                     if spec.tracks_policy_origins(req.lifecycle)
                         && record.same_work_ok
                         && record.oracle_ok
@@ -1689,8 +1691,6 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                     {
                         policies.entry(policy_key).or_default().learn(obs, began);
                     }
-                    let mut interrupted = interruption_reason(&exec, teardown_error.as_deref());
-                    drivers.finish_cold(&mut record, &mut interrupted);
                     new_records.push(record);
                     if let Some(detail) = interrupted {
                         return Err(teardown::stopped(&attempt_id, detail));
@@ -2199,7 +2199,7 @@ pub(crate) fn invalidate_mislabeled_lifecycle_records(
         for idx in indices {
             let rec = &mut cell_records[idx];
             rec.invalidation = rec.invalidation.combine(&breach);
-            invalidate_delivery(rec, &detail);
+            invalidate_delivery(rec, Some(&detail));
         }
     }
     any_invalidated
@@ -2226,39 +2226,35 @@ pub(crate) fn inject_compare_container_run_label(
     Some(label)
 }
 
-fn invalidate_delivery(row: &mut Layer3TrialRecord, reason: &str) {
+fn invalidate_delivery(row: &mut Layer3TrialRecord, reason: Option<&str>) {
     row.same_work_ok = false;
     row.oracle_ok = false;
     row.verified_results = 0;
     if let Some(timing) = &mut row.delivery_timing {
         timing.steady_rate_per_sec = None;
     }
-    append_failed_reason(&mut row.failed_reason, reason);
+    if let Some(reason) = reason {
+        append_failed_reason(&mut row.failed_reason, reason);
+    }
 }
 
 fn evaluate_container_pod_contract(
     comp: &LoadedCompetitor,
     exec: &AdapterTrialExecution,
     scenario: &str,
-) -> (Vec<String>, u32) {
+) -> Vec<String> {
     let Some(container_manifest) = &comp.manifest.container else {
-        return (Vec::new(), 0);
+        return Vec::new();
     };
     let Some(output) = &exec.output else {
-        return (Vec::new(), 0);
+        return Vec::new();
     };
     match &output.container_pod {
-        None => (
-            vec![
-                "container scaffold trial did not emit `container_pod` telemetry and completeness evidence"
-                    .to_owned(),
-            ],
-            0,
-        ),
-        Some(evidence) => {
-            let violations = validate_container_pod_evidence(container_manifest, evidence, scenario);
-            (violations, evidence.surviving_containers)
-        }
+        None => vec![
+            "container scaffold trial did not emit `container_pod` telemetry and completeness evidence"
+                .to_owned(),
+        ],
+        Some(evidence) => validate_container_pod_evidence(container_manifest, evidence, scenario),
     }
 }
 
@@ -2648,8 +2644,7 @@ fn build_trial_record_with_allocator(
         allocator_override,
     );
 
-    let (container_violations, container_survivors) =
-        evaluate_container_pod_contract(comp, exec, scenario);
+    let container_violations = evaluate_container_pod_contract(comp, exec, scenario);
     let mut verified_results = w.verified;
     let mut same_work_ok = w.same_work_ok;
     let mut oracle_ok = w.oracle_ok;
@@ -2658,7 +2653,6 @@ fn build_trial_record_with_allocator(
         verified_results = 0;
         append_failed_reason(&mut failed_reason, error);
     }
-    let surviving_children = exec.surviving_children.saturating_add(container_survivors);
     if !container_violations.is_empty() {
         verified_results = 0;
         same_work_ok = false;
@@ -2702,7 +2696,7 @@ fn build_trial_record_with_allocator(
         usage: exec.usage.clone(),
         client_usage: None,
         external_service_charge_usd: None,
-        surviving_children,
+        surviving_children: exec.surviving_children,
         open_loop: None,
         latency_histogram: None,
         invalidation,
@@ -9939,7 +9933,7 @@ done\n",
         let host = test_host_identity();
         let (spec, obs, exec_missing_pod) = sample_firecrawl_local_raw_fixture();
         let build_rec = |attempt: &str, exec: &AdapterTrialExecution| {
-            build_trial_record_with_allocator(
+            let mut record = build_trial_record_with_allocator(
                 &req,
                 "0000000",
                 &host,
@@ -9957,7 +9951,9 @@ done\n",
                 },
                 &InvalidationState::Valid,
                 Some("mimalloc"),
-            )
+            );
+            teardown::Drivers::default().finish_job(attempt, exec, &mut record, &mut None);
+            record
         };
 
         let rec = build_rec("firecrawl-local-b0", &exec_missing_pod);
@@ -9998,7 +9994,7 @@ done\n",
         let mut bad_exec = exec_missing_pod;
         bad_exec.output.as_mut().expect("output").container_pod =
             Some(sample_invalid_pod_evidence(manifest));
-        let mut bad_rec = build_rec("firecrawl-local-b1", &bad_exec);
+        let bad_rec = build_rec("firecrawl-local-b1", &bad_exec);
         assert!(!bad_rec.same_work_ok);
         assert!(!bad_rec.oracle_ok);
         assert_eq!(bad_rec.verified_results, 0);
@@ -10012,15 +10008,10 @@ done\n",
             bad_rec.failed_reason
         );
 
-        // Surviving container propagation from post-teardown label scan.
-        teardown::reject(
-            &mut bad_rec,
-            &crate::adapter::TeardownFailure {
-                survivors: 1,
-                detail: "container scaffold left 1 surviving container(s)".to_owned(),
-            },
-        );
-        assert_eq!(bad_rec.surviving_children, 3);
+        // A separate surviving process is disjoint from the reported service.
+        bad_exec.surviving_children = 1;
+        let with_process = build_rec("firecrawl-local-b2", &bad_exec);
+        assert_eq!(with_process.surviving_children, 3);
     }
 
     #[cfg(unix)]

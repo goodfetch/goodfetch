@@ -1,7 +1,7 @@
 //! Check consecutive jobs dispatched through a single warm adapter session.
 
 use super::ValidateScenarioReport;
-use crate::adapter::{TeardownFailure, append_failed_reason};
+use crate::adapter::{ServiceScope, TeardownFailure, append_failed_reason};
 use crate::competitor::LifecycleKind;
 use crate::schema::MicroError;
 
@@ -16,8 +16,19 @@ impl ValidateScenarioReport {
     }
 
     pub(super) fn record_shutdown(&mut self, failure: TeardownFailure) {
-        self.surviving_children = self.surviving_children.saturating_add(failure.survivors);
+        failure.account(&mut self.surviving_children);
         self.fail_teardown(failure.detail);
+    }
+
+    pub(super) fn finish_service(&mut self, service: ServiceScope, violations: &mut Vec<String>) {
+        let Some(inspection) = service.finish() else {
+            return;
+        };
+        inspection.account(&mut self.surviving_children);
+        if let Some(detail) = inspection.detail {
+            violations.push(detail.clone());
+            self.fail_teardown(detail);
+        }
     }
 
     pub(super) fn fail_teardown(&mut self, reason: String) {

@@ -36,24 +36,66 @@ impl MeasuredTrial {
         if let Some(failure) = TeardownFailure::remaining(execution.surviving_children) {
             append_failed_reason(&mut teardown_error, &failure.detail);
         }
-        if let Some(pod) = execution
-            .output
-            .as_ref()
-            .and_then(|o| o.container_pod.as_ref())
-            && pod.surviving_containers > 0
-        {
+        let reported = reported_containers(&execution);
+        if reported > 0 {
             append_failed_reason(
                 &mut teardown_error,
-                &format!(
-                    "{} surviving container(s) reported by the driver",
-                    pod.surviving_containers
-                ),
+                &format!("{reported} surviving container(s) reported by the driver"),
             );
         }
         Ok(Self {
             execution,
             teardown_error,
         })
+    }
+}
+
+fn reported_containers(execution: &AdapterTrialExecution) -> u32 {
+    execution
+        .output
+        .as_ref()
+        .and_then(|output| output.container_pod.as_ref())
+        .map_or(0, |pod| pod.surviving_containers)
+}
+
+/// One cold attempt or one warm session. Without driver-reported identities
+/// the two observations of this service can overlap completely.
+pub(crate) struct ServiceScope {
+    guard: Option<ContainerRunLabelGuard>,
+    reported: u32,
+}
+
+impl ServiceScope {
+    pub(crate) fn new(guard: Option<ContainerRunLabelGuard>) -> Self {
+        Self { guard, reported: 0 }
+    }
+
+    pub(crate) fn observe(&mut self, execution: &AdapterTrialExecution) {
+        self.reported = self.reported.max(reported_containers(execution));
+    }
+
+    pub(crate) fn finish(self) -> Option<ServiceInspection> {
+        let failure = self.guard.and_then(TeardownFailure::containers);
+        if self.reported == 0 && failure.is_none() {
+            return None;
+        }
+        let observed = failure.as_ref().map_or(0, |failure| failure.survivors);
+        Some(ServiceInspection {
+            survivors: self.reported.max(observed),
+            // MeasuredTrial recorded the driver's own diagnostic at dispatch.
+            detail: failure.map(|f| f.detail),
+        })
+    }
+}
+
+pub(crate) struct ServiceInspection {
+    survivors: u32,
+    pub detail: Option<String>,
+}
+
+impl ServiceInspection {
+    pub(crate) fn account(&self, processes: &mut u32) {
+        *processes = processes.saturating_add(self.survivors);
     }
 }
 
@@ -64,6 +106,10 @@ pub(crate) struct TeardownFailure {
 }
 
 impl TeardownFailure {
+    pub(crate) fn account(&self, total: &mut u32) {
+        *total = total.saturating_add(self.survivors);
+    }
+
     pub(crate) fn containers(guard: ContainerRunLabelGuard) -> Option<Self> {
         let label = format!("{BENCH_POD_RUN_LABEL}={}", guard.run_label());
         match guard.verify_and_cleanup() {

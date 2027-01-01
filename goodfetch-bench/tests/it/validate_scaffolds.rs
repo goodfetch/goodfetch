@@ -78,13 +78,18 @@ fn installed_ecosystem_scaffold_passes_validate_against_proving_ground(
         4,
         "expected cold+warm x raw+polite for `{ecosystem}`"
     );
-    for sc in &report.scenarios {
-        let expected = if sc.lifecycle == LifecycleKind::Warm {
-            2
-        } else {
-            1
-        };
-        assert_eq!(sc.jobs.len(), expected, "{sc:#?}");
+    for (scenario, lifecycle, jobs, requests) in [
+        ("raw", LifecycleKind::Cold, 1, 8),
+        ("raw", LifecycleKind::Warm, 2, 8),
+        ("polite", LifecycleKind::Cold, 1, 7),
+        ("polite", LifecycleKind::Warm, 2, 7),
+    ] {
+        let sc = report
+            .scenarios
+            .iter()
+            .find(|sc| sc.scenario == scenario && sc.lifecycle == lifecycle)
+            .unwrap_or_else(|| panic!("missing {ecosystem}/{scenario}/{lifecycle:?}"));
+        assert_eq!(sc.jobs.len(), jobs, "{sc:#?}");
         for job in &sc.jobs {
             let client = job.http_client.as_ref().expect("native HTTP controls");
             let traffic = job.traffic.as_ref().expect("site receipts");
@@ -95,10 +100,7 @@ fn installed_ecosystem_scaffold_passes_validate_against_proving_ground(
             assert_eq!(client.settings.page_budget, None);
             assert_eq!(client.budget_rejections, None);
             assert_eq!(client.page_attempts, Some(7));
-            assert_eq!(
-                traffic.case_requests,
-                if sc.scenario == "raw" { 8 } else { 7 }
-            );
+            assert_eq!(traffic.case_requests, requests);
             assert_eq!(job.observed_pages, 7);
         }
         assert!(

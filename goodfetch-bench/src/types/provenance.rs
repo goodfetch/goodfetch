@@ -230,8 +230,8 @@ pub struct HttpClientEvidence {
 
 #[cfg(test)]
 impl HttpClientEvidence {
-    pub(crate) fn fixture(workers: u32, timeout_ms: u64) -> Box<Self> {
-        Box::new(Self {
+    pub(crate) fn fixture(workers: u32, timeout_ms: u64) -> Self {
+        Self {
             page_attempts: None,
             budget_rejections: None,
             settings: HttpClientSettings {
@@ -244,7 +244,7 @@ impl HttpClientEvidence {
                 policy_scope: Some(HttpScope::Disabled),
                 document_cache: Some(DocumentCacheState::Bypassed),
             },
-        })
+        }
     }
 }
 

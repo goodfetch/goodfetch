@@ -5124,14 +5124,14 @@ printf '%s\n' "$FIXTURE_INTERPRETER"
         assert_eq!(requests.len(), request_count);
         if missing {
             assert!(matches!(result, Err(MicroError::InvalidArgument(_))));
-            assert!(backend.recorded_cores().is_empty());
+            assert_eq!(backend.recorded_cores(), Vec::<Vec<u32>>::new());
             return;
         }
         if let Some(path) = backend.refuse_cache_for.as_ref() {
             assert!(matches!(result, Err(MicroError::WorkerFailed { .. })));
             assert_eq!(requests.first().unwrap().0, interpreter);
             assert_eq!(&requests.last().unwrap().0, path);
-            assert!(backend.recorded_cores().is_empty());
+            assert_eq!(backend.recorded_cores(), Vec::<Vec<u32>>::new());
             return;
         }
         result.unwrap();
@@ -5266,7 +5266,7 @@ printf '%s\n' "$FIXTURE_INTERPRETER"
             Vec::<(PathBuf, PageCacheMode)>::new()
         );
         assert!(matches!(result, Err(MicroError::InvalidArgument(_))));
-        assert!(backend.recorded_cores().is_empty());
+        assert_eq!(backend.recorded_cores(), Vec::<Vec<u32>>::new());
         assert_eq!(
             std::fs::read(dir.path().join("base")).unwrap(),
             std::fs::read(dir.path().join("peak")).unwrap()
@@ -6993,7 +6993,7 @@ done\n",
         assert!(!smoke.passed && !smoke.comparison_ineligible.is_empty());
     }
 
-    fn http_article_client() -> Box<HttpClientEvidence> {
+    fn http_article_client() -> HttpClientEvidence {
         let mut client = HttpClientEvidence::fixture(1, 10_000);
         client.page_attempts = Some(2);
         client.budget_rejections = Some(0);
@@ -7002,47 +7002,48 @@ done\n",
     }
 
     #[rstest::rstest]
-    #[case::observed(|_: &mut HttpClientEvidence| {}, true)]
-    #[case::unknown_worker_limit(|c: &mut HttpClientEvidence| c.settings.worker_limit = None, false)]
+    #[case::observed(|_: &mut HttpClientEvidence| {}, true, 2)]
+    #[case::unknown_worker_limit(|c: &mut HttpClientEvidence| c.settings.worker_limit = None, false, 0)]
     #[case::unobserved_dispatches(|c: &mut HttpClientEvidence| {
         c.settings.page_budget = None;
         c.page_attempts = None;
         c.budget_rejections = None;
-    }, true)]
-    #[case::parallelism(|c: &mut HttpClientEvidence| c.settings.worker_limit = Some(2), false)]
-    #[case::timeout(|c: &mut HttpClientEvidence| c.settings.request_timeout_ms = Some(9_000), false)]
+    }, true, 2)]
+    #[case::parallelism(|c: &mut HttpClientEvidence| c.settings.worker_limit = Some(2), false, 0)]
+    #[case::timeout(|c: &mut HttpClientEvidence| c.settings.request_timeout_ms = Some(9_000), false, 0)]
     #[case::retained_transport(|c: &mut HttpClientEvidence| {
         c.settings.client_scope = Some(crate::types::HttpScope::Process);
-    }, false)]
+    }, false, 0)]
     #[case::no_client(|c: &mut HttpClientEvidence| {
         c.settings.client_scope = Some(crate::types::HttpScope::Disabled);
-    }, false)]
+    }, false, 0)]
     #[case::fresh_per_request(|c: &mut HttpClientEvidence| {
         c.settings.client_scope = Some(crate::types::HttpScope::Request);
-    }, true)]
-    #[case::insufficient_budget(|c: &mut HttpClientEvidence| c.settings.page_budget = Some(1), false)]
-    #[case::budget_exceeded(|c: &mut HttpClientEvidence| c.page_attempts = Some(3), false)]
-    #[case::too_few_dispatches(|c: &mut HttpClientEvidence| c.page_attempts = Some(1), false)]
+    }, true, 2)]
+    #[case::insufficient_budget(|c: &mut HttpClientEvidence| c.settings.page_budget = Some(1), false, 0)]
+    #[case::budget_exceeded(|c: &mut HttpClientEvidence| c.page_attempts = Some(3), false, 0)]
+    #[case::too_few_dispatches(|c: &mut HttpClientEvidence| c.page_attempts = Some(1), false, 0)]
     #[case::retried_pages(|c: &mut HttpClientEvidence| {
         c.settings.page_budget = None;
         c.page_attempts = Some(3);
-    }, false)]
-    #[case::automatic_retry(|c: &mut HttpClientEvidence| c.settings.retry_limit = Some(1), false)]
-    #[case::transport_retry(|c: &mut HttpClientEvidence| c.settings.transport_retry_limit = Some(1), false)]
-    #[case::robots_on(|c: &mut HttpClientEvidence| c.settings.policy_scope = Some(crate::types::HttpScope::Job), false)]
+    }, false, 0)]
+    #[case::automatic_retry(|c: &mut HttpClientEvidence| c.settings.retry_limit = Some(1), false, 0)]
+    #[case::transport_retry(|c: &mut HttpClientEvidence| c.settings.transport_retry_limit = Some(1), false, 0)]
+    #[case::robots_on(|c: &mut HttpClientEvidence| c.settings.policy_scope = Some(crate::types::HttpScope::Job), false, 0)]
     #[case::warm_documents(|c: &mut HttpClientEvidence| {
         c.settings.document_cache = Some(crate::types::DocumentCacheState::Warm);
-    }, false)]
+    }, false, 0)]
     fn matched_http_controls_preserve_the_oracle_and_constrain_credit(
         #[case] change: fn(&mut HttpClientEvidence),
         #[case] eligible: bool,
+        #[case] credit: u64,
     ) {
         let (answers, obs) = sample_extraction_answers_and_obs();
         let spec = article_test_spec("extraction", true);
         let mut exec = extracted_articles(&answers);
         let mut client = http_article_client();
         change(&mut client);
-        exec.output.as_mut().unwrap().http_client = Some(client.clone());
+        exec.output.as_mut().unwrap().http_client = Some(Box::new(client));
         let ws = default_workspace_root();
         let peer = load_competitor_dir(&default_registry_dir(&ws).join("crawlee-js"), &ws)
             .expect("pinned client");
@@ -7060,11 +7061,11 @@ done\n",
         assert_eq!(row.false_success_count, 0);
         assert_eq!(row.witness_eligibility.is_eligible(), eligible);
         assert_eq!(row.same_work_ok, eligible);
-        assert_eq!(row.verified_results, if eligible { 2 } else { 0 });
+        assert_eq!(row.verified_results, credit);
         assert_eq!(row.failed_reason.is_none(), eligible);
         assert_eq!(smoke.comparison_ineligible.is_empty(), eligible);
         assert_eq!(smoke.passed, eligible);
-        assert_eq!(smoke.jobs[0].http_client.as_ref(), Some(&client));
+        assert_eq!(smoke.jobs[0].http_client.as_deref(), Some(&client));
     }
 
     #[rstest::rstest]
@@ -7152,7 +7153,9 @@ done\n",
             },
             "camoufox" => SandboxCondition::Unknown,
             "firecrawl" => SandboxCondition::Disabled,
-            _ => unreachable!("unexpected arm"),
+            _ => unreachable!(
+                "invariant: each alternative browser case names a known arm, got {arm}"
+            ),
         };
         for item in &mut output.items {
             let page = item.rendered_page.as_mut().expect("page evidence");
@@ -7448,7 +7451,9 @@ done\n",
             "pid" => page.browser_pid = Some(9999),
             "viewport" => page.viewport.as_mut().expect("viewport").height = 99,
             "missing" => page.viewport = None,
-            _ => unreachable!("unexpected mismatch"),
+            _ => {
+                unreachable!("invariant: each case names a browser evidence field, got {mismatch}")
+            }
         }
         let broken = browser_record(arm, &spec, exec, &obs);
         assert!(!broken.oracle_ok);
@@ -7699,7 +7704,7 @@ done\n",
         let (mut spec, mut exec) = test_minimal_ok_spec_and_exec();
         spec.seed_url = "http://realistic.localhost:8080/sites/1/1".to_owned();
         let output = exec.output.as_mut().expect("trial output");
-        output.http_client = Some(HttpClientEvidence::fixture(1, 10_000));
+        output.http_client = Some(Box::new(HttpClientEvidence::fixture(1, 10_000)));
         output.browser_launched = browser_launched;
         output.items.push(
             serde_json::from_value(serde_json::json!({
@@ -7756,7 +7761,7 @@ done\n",
                 handled_mode: None,
                 rendered_lifetime: None,
                 container_pod: None,
-                http_client: Some(http_article_client()),
+                http_client: Some(Box::new(http_article_client())),
             }),
             diagnostic: None,
         }
@@ -8501,60 +8506,38 @@ done\n",
     }
 
     #[cfg(unix)]
-    #[test]
-    fn compare_fails_closed_when_shipped_bin_targets_both_foxhound_and_collie() {
+    #[rstest::rstest]
+    #[case::base_extraction(&["extraction"], CompileAxis::Base)]
+    #[case::peak_extraction(&["extraction"], CompileAxis::Peak)]
+    #[case::base_mixed(&["raw", "browser"], CompileAxis::Base)]
+    fn compare_fails_closed_when_shipped_bin_targets_both_foxhound_and_collie(
+        #[case] scenarios: &[&str],
+        #[case] axis: CompileAxis,
+    ) {
         let dir = tempfile::tempdir().expect("tempdir");
         let registry = dir.path().join("registry");
         write_core_foxhound_collie_registry(&registry);
-
         let backend = MockCompareBackend::new(vec![MockCompareBackend::quiet_probe()]);
-        // Non-existent path proves the multi-product guard fails fast BEFORE probing `--base-bin`/`--peak-bin`.
-        let missing_bin = dir.path().join("does-not-exist");
-
-        for (label, scenarios, base_bin, peak_bin) in [
-            (
-                "extraction with --base-bin",
-                vec!["extraction".to_owned()],
-                Some(missing_bin.clone()),
-                None,
-            ),
-            (
-                "extraction with --peak-bin",
-                vec!["extraction".to_owned()],
-                None,
-                Some(missing_bin.clone()),
-            ),
-            (
-                "raw+browser with --base-bin",
-                vec!["raw".to_owned(), "browser".to_owned()],
-                Some(missing_bin),
-                None,
-            ),
-        ] {
-            let mut req =
-                test_compare_request(default_workspace_root(), "foxhound", "raw", 1, 4739);
-            req.tier = CampaignTier::Core;
-            req.competitors = Vec::new();
-            req.scenarios = scenarios;
-            req.allow_dev_slot = true;
-            req.allow_invalidated_artifact = false;
-            req.registry_dir = Some(registry.clone());
-            req.lock_path = Some(dir.path().join("compare-multi-product.lock"));
-            req.base_bin = base_bin;
-            req.peak_bin = peak_bin;
-
-            let err = run_competitive_campaign_with_backend(&req, &backend)
-                .expect_err(&format!("{label} must fail closed before probing"));
-            assert!(
-                matches!(err, MicroError::InvalidArgument(_)),
-                "expected MicroError::InvalidArgument for {label}, got {err:?}"
-            );
-            let msg = err.to_string();
-            assert!(
-                msg.contains("foxhound") && msg.contains("collie"),
-                "error for {label} must explain multi-product ambiguity: {msg}"
-            );
+        let bin = dir.path().join("candidate");
+        write_stub_script(&bin, "#!/bin/sh\n: > \"$0.invoked\"\nexit 1\n");
+        let mut req = test_compare_request(default_workspace_root(), "foxhound", "raw", 1, 4739);
+        req.tier = CampaignTier::Core;
+        req.competitors.clear();
+        req.scenarios = scenarios.iter().map(|name| (*name).to_owned()).collect();
+        req.allow_dev_slot = true;
+        req.allow_invalidated_artifact = false;
+        req.registry_dir = Some(registry);
+        req.lock_path = Some(dir.path().join("compare-multi-product.lock"));
+        match axis {
+            CompileAxis::Base => req.base_bin = Some(bin),
+            CompileAxis::Peak => req.peak_bin = Some(bin),
         }
+
+        let error = run_competitive_campaign_with_backend(&req, &backend).unwrap_err();
+
+        assert!(matches!(error, MicroError::InvalidArgument(_)), "{error:?}");
+        assert!(!dir.path().join("candidate.invoked").try_exists().unwrap());
+        assert_eq!(backend.probe_count(), 0);
     }
 
     #[cfg(unix)]
@@ -8878,7 +8861,7 @@ done\n",
                     handled_mode: None,
                     rendered_lifetime: None,
                     container_pod: None,
-                    http_client: Some(HttpClientEvidence::fixture(4, 10_000)),
+                    http_client: Some(Box::new(HttpClientEvidence::fixture(4, 10_000))),
                 }),
                 diagnostic: None,
             };
@@ -9158,7 +9141,7 @@ done\n",
         let plan = fixture_campaign(&req, &selected, CompileAxis::Peak);
         let unsupported = &plan.unsupported_rivals;
         assert_eq!(plan.selection.profiles.len(), 2);
-        assert!(plan.manifest.claims.is_empty());
+        assert_eq!(plan.manifest.claims, []);
         assert_eq!(unsupported.len(), 1);
         assert!(plan.selection.profiles.contains(&unsupported[0].profile));
         assert_eq!(unsupported[0].profile.rival, "crawlee-js");
@@ -9548,7 +9531,7 @@ done\n",
     })]
     #[case::client_disclosure(|row: &mut Layer3TrialRecord| {
         let work = row.provenance.as_mut().unwrap().workload.as_mut().unwrap();
-        work.http_client = Some(http_article_client());
+        work.http_client = Some(Box::new(http_article_client()));
     })]
     #[case::cache_disclosure(|row: &mut Layer3TrialRecord| {
         row.provenance.as_mut().unwrap().document_cache_state = Some(crate::types::DocumentCacheState::Bypassed);
@@ -9695,7 +9678,7 @@ done\n",
             .collect::<Vec<_>>();
         let audit = crate::views::audit_trials_provenance(&rows, ExecutionClass::StrictExclusive);
         assert!(audit.claim_eligible, "{:?}", audit.violations);
-        assert!(audit.violations.is_empty());
+        assert_eq!(audit.violations, []);
     }
 
     #[test]

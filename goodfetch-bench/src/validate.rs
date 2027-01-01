@@ -2283,7 +2283,7 @@ mod tests {
             "{report:#?}"
         );
         assert!(!report.guarantees_ok && !report.violations.is_empty());
-        assert!(report.comparison_ineligible.is_empty());
+        assert_eq!(report.comparison_ineligible, Vec::<String>::new());
         assert_eq!((report.adapter_pages, report.observed_pages), (1, 1));
         assert_eq!(report.jobs[0].adapter_reported_success, Some(true));
         assert_eq!(report.jobs[0].adapter_items, Some(items));
@@ -2438,8 +2438,9 @@ mod tests {
 
     fn dummy_http_exec(count: u64, items: Vec<AdapterItem>) -> AdapterTrialExecution {
         let mut exec = dummy_exec(count, false, items);
-        exec.output.as_mut().unwrap().http_client =
-            Some(crate::types::HttpClientEvidence::fixture(4, 30_000));
+        exec.output.as_mut().unwrap().http_client = Some(Box::new(
+            crate::types::HttpClientEvidence::fixture(4, 30_000),
+        ));
         exec
     }
 
@@ -2679,7 +2680,7 @@ mod tests {
         assert_eq!((result.adapter_pages, result.observed_pages), (1, 0));
         assert!(!result.passed && !result.oracle_ok && !result.same_work_ok);
         assert!(!result.functional_smoke_ok && !result.guarantees_ok);
-        assert!(!result.violations.is_empty());
+        assert_ne!(result.violations, Vec::<String>::new());
     }
 
     fn raw_observations_with_robots(extra: &[Value]) -> Value {

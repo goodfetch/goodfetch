@@ -2277,7 +2277,7 @@ where
         let diagnostic = |error| append_attached_stderr(error, label, stderr_text.trim());
         // A failed exchange can itself trigger the kill above. Only an
         // independently observed late failure is a teardown error.
-        let value = outcome.map_err(&diagnostic)?;
+        let value = outcome.map_err(diagnostic)?;
         Ok(shutdown::Reply {
             value: AttachedEngineOutcome {
                 value,

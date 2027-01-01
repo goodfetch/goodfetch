@@ -131,12 +131,11 @@ impl Budget {
     }
 
     pub(super) async fn wait(self, child: &mut Child, label: &str) -> Result<(), MicroError> {
-        match timeout(self.grace(), child.wait()).await {
-            Ok(status) => check_exit(status, label),
-            Err(_) => {
-                self.terminate(child).await;
-                Err(timed_out(label))
-            }
+        if let Ok(status) = timeout(self.grace(), child.wait()).await {
+            check_exit(status, label)
+        } else {
+            self.terminate(child).await;
+            Err(timed_out(label))
         }
     }
 

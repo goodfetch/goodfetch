@@ -264,6 +264,15 @@ pub enum EngineTransportMode {
     Attached,
 }
 
+impl EngineTransportMode {
+    fn from_spec(spec: &AdapterTrialSpec) -> Self {
+        match spec.extra.get("transport").and_then(Value::as_str) {
+            Some("attached") => Self::Attached,
+            _ => Self::Linked,
+        }
+    }
+}
+
 /// Resolved Foxhound scenario settings proving fixes `A1`-`A5`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FoxhoundScenarioSettings {
@@ -1368,10 +1377,7 @@ impl FoxhoundWarmRunner {
         let label = "compare/foxhound/w8-antibot";
         let browsers_path = Some(resolve_verified_first_party_browsers_path(spec, label)?);
         let shipped_bin = spec_shipped_bin(spec, label)?;
-        let transport = match spec.extra.get("transport").and_then(Value::as_str) {
-            Some("attached") => EngineTransportMode::Attached,
-            _ => EngineTransportMode::Linked,
-        };
+        let transport = EngineTransportMode::from_spec(spec);
         let ablation_row = match spec.guarantee_axis {
             GuaranteeAxis::Matched => CollieRow::Row0,
             GuaranteeAxis::Default => CollieRow::Default,

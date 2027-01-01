@@ -375,10 +375,7 @@ pub(super) fn execute_foxhound_w8_cold(
         source,
     })?;
     let run_id = format!("{W8_RUN_ID_PREFIX}-foxhound-cold");
-    let transport = match spec.extra.get("transport").and_then(Value::as_str) {
-        Some("attached") => super::EngineTransportMode::Attached,
-        _ => super::EngineTransportMode::Linked,
-    };
+    let transport = super::EngineTransportMode::from_spec(spec);
     let shipped_bin = super::spec_shipped_bin(spec, label)?;
 
     let (items, first_ms, last_ms, browser_launched) = match (shipped_bin.as_deref(), transport) {

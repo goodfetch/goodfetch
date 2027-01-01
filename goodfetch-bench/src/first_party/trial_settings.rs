@@ -40,10 +40,7 @@ impl TrialSettings {
         site_ip: &str,
         hosts: &[String],
     ) -> Result<Self, MicroError> {
-        let transport = match spec.extra.get("transport").and_then(Value::as_str) {
-            Some("attached") => EngineTransportMode::Attached,
-            _ => EngineTransportMode::Linked,
-        };
+        let transport = EngineTransportMode::from_spec(spec);
         let mut crawl = foxhound_settings_for_scenario(
             &spec.scenario,
             spec.guarantee_axis,

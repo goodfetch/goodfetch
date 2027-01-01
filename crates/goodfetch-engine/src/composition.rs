@@ -28,10 +28,12 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 
+use goodfetch_protocol::audit::Actor;
 use goodfetch_protocol::catalog::{Operation, Product, Reach, Setting, SharedTypeValue};
 use goodfetch_protocol::connection::{Form, PERSON_REQUIRED, PersonRequiredDetails, Surface};
 use goodfetch_protocol::daemon::{DaemonHealth, DaemonSetupResult, DaemonState, DaemonStopping};
 use goodfetch_protocol::jsonrpc::{ProtocolFailure, RequestId};
+use jiff::Timestamp;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
@@ -40,6 +42,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::accounts::{NamedTokenGrant, Principal, TokenScope};
 use crate::admission::Gates;
+use crate::audit::Origin;
 use crate::call_error::{CallError, cancelled_by_client};
 use crate::client::Client;
 use crate::control_state::ControlStateRegistry;
@@ -678,6 +681,36 @@ impl CallContext {
     /// user, its own name on a single-user install (#826).
     pub fn person(&self) -> String {
         self.engine().person().to_owned()
+    }
+
+    /// Record a person's answer after the decision has taken effect.
+    /// A failed Audit write cannot undo that decision.
+    pub(crate) async fn record_answer(
+        &self,
+        kind: &'static SharedTypeValue,
+        run_id: Option<&RunId>,
+        details: Value,
+        now: Timestamp,
+    ) -> Result<(), CallError> {
+        let origin = Origin {
+            actor: Actor::Person {
+                name: self.person(),
+            },
+            surface: Some(self.surface()),
+            layer: None,
+            run_id: run_id.cloned(),
+        };
+        self.engine()
+            .audit()
+            .record(&origin, kind, details, now)
+            .await
+            .map_err(|error| {
+                CallError::protocol(
+                    ProtocolFailure::InternalError,
+                    format!("the answer was made, but the Audit log cannot record it: {error}"),
+                )
+            })?;
+        Ok(())
     }
 
     /// Resolves when the call is cancelled: a handler that waits watches it at

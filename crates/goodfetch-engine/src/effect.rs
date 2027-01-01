@@ -35,7 +35,6 @@ use std::pin::Pin;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
 
-use goodfetch_protocol::audit::Actor;
 use goodfetch_protocol::effect::{
     EFFECT_KEY_INVALID, EFFECT_KEY_REUSED, EFFECT_OUTPUT_INVALID, EFFECT_OUTPUT_MAX_SIZE,
     EFFECT_RECONCILED, EFFECT_UNCERTAIN, EffectAttempt, EffectCloseParams, EffectClosed,
@@ -53,7 +52,6 @@ use self::journal::{
     idempotency_key, interrupted, mark_sent, row, turn_uncertain,
 };
 use self::lifecycle::{EffectEvent, EffectState, InvalidEffectTransition, Next, apply};
-use crate::audit::{AuditError, Origin};
 use crate::call_error::{CallError, cancelled_by_client};
 use crate::client::Client;
 use crate::composition::{CallContext, Handler};
@@ -1173,31 +1171,20 @@ impl Effects {
         };
         let by = context.person();
         let at = run.point_in_time();
-        let answered = {
-            let by = by.clone();
-            state
-                .write(move |connection| answer_about(connection, number, answer, &by, at))
-                .await
-                .map_err(|error| unwritten(run, &error, context))?
-        };
+        let answered = state
+            .write(move |connection| answer_about(connection, number, answer, &by, at))
+            .await
+            .map_err(|error| unwritten(run, &error, context))?;
         drop(guard);
         let effect = match answered {
             Answering::Answered(effect) => effect,
             Answering::NotUncertain => return Ok(Reconciled::NotUncertain),
             Answering::Refused(refused) => return Err(refusal(refused)),
         };
-        let engine = context.engine();
-        let origin = Origin {
-            actor: Actor::Person { name: by },
-            surface: Some(context.surface()),
-            layer: None,
-            run_id: Some(run.id().clone()),
-        };
-        engine
-            .audit()
-            .record(
-                &origin,
+        context
+            .record_answer(
                 &EFFECT_RECONCILED,
+                Some(run.id()),
                 json!({
                     "run_id": run.id(),
                     "entry": effect.entry,
@@ -1205,10 +1192,9 @@ impl Effects {
                     "crawl_request": effect.request.as_ref().map(|request| &request.id),
                     "answer": answer.as_str(),
                 }),
-                engine.now(),
+                context.engine().now(),
             )
-            .await
-            .map_err(|error| unrecorded(&error))?;
+            .await?;
         Ok(Reconciled::Answered(Box::new(effect)))
     }
 }
@@ -2284,13 +2270,5 @@ fn refusal(refused: InvalidEffectTransition) -> CallError {
     CallError::protocol(
         ProtocolFailure::InternalError,
         format!("the Effect journal refused a transition: {message}"),
-    )
-}
-
-/// The failure of an answer the Audit log could not record.
-fn unrecorded(error: &AuditError) -> CallError {
-    CallError::protocol(
-        ProtocolFailure::InternalError,
-        format!("the answer was made, but the Audit log cannot record it: {error}"),
     )
 }

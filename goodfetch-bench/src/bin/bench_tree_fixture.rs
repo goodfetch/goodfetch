@@ -20,6 +20,9 @@ enum FixtureMode {
     Parent,
     Child,
     Warm,
+    WarmWorker,
+    #[cfg(unix)]
+    SessionGroup,
 }
 
 #[derive(Debug)]
@@ -47,7 +50,12 @@ impl Args {
         while let Some(flag) = iter.next() {
             match flag.as_str() {
                 "--child" => mode = FixtureMode::Child,
+                #[cfg(unix)]
+                "--session-pgroup" => mode = FixtureMode::SessionGroup,
+                #[cfg(unix)]
+                "--warm" if mode == FixtureMode::SessionGroup => {}
                 "--warm" => mode = FixtureMode::Warm,
+                "--warm-worker" => mode = FixtureMode::WarmWorker,
                 "--new-pgroup" => new_pgroup = true,
                 "--leak-child" => leak_child = true,
                 "--pid-file" => {
@@ -157,6 +165,7 @@ fn handle_warm_run(
     args: &Args,
     msg: &serde_json::Value,
     leaked_children: &mut Vec<std::process::Child>,
+    resident: &mut Vec<u8>,
 ) -> Result<serde_json::Value, ExitCode> {
     let id = msg
         .get("id")
@@ -194,18 +203,28 @@ fn handle_warm_run(
         .or_else(|| args.pid_file.clone());
 
     let started = Instant::now();
-    let Ok(mut child) = spawn_fixture_child(exe, alloc_mib, cpu_ms, hold_ms, new_pgroup) else {
-        return Err(ExitCode::from(4));
-    };
-    if let Some(path) = pid_file {
-        let _ = std::fs::write(path, format!("{}\n", child.id()));
-    }
-    if leak_child {
-        // Let child touch memory and settle, then return done while child stays alive.
-        std::thread::sleep(Duration::from_millis(120));
-        leaked_children.push(child);
+    if args.mode == FixtureMode::WarmWorker {
+        if let Some(path) = pid_file {
+            std::fs::write(path, format!("{}\n", std::process::id()))
+                .map_err(|_| ExitCode::from(5))?;
+        }
+        *resident = allocate_and_touch(alloc_mib);
+        std::hint::black_box(burn_cpu(cpu_ms));
+        std::thread::sleep(Duration::from_millis(hold_ms));
     } else {
-        let _ = child.wait();
+        let Ok(mut child) = spawn_fixture_child(exe, alloc_mib, cpu_ms, hold_ms, new_pgroup) else {
+            return Err(ExitCode::from(4));
+        };
+        if let Some(path) = pid_file {
+            let _ = std::fs::write(path, format!("{}\n", child.id()));
+        }
+        if leak_child {
+            // Let child touch memory and settle, then return done while child stays alive.
+            std::thread::sleep(Duration::from_millis(120));
+            leaked_children.push(child);
+        } else {
+            let _ = child.wait();
+        }
     }
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     Ok(serde_json::json!({
@@ -237,6 +256,7 @@ fn run_warm_loop(args: &Args) -> ExitCode {
     }
 
     let mut leaked_children: Vec<std::process::Child> = Vec::new();
+    let mut resident = Vec::new();
     for line_res in stdin.lock().lines() {
         let Ok(line) = line_res else {
             break;
@@ -255,14 +275,16 @@ fn run_warm_loop(args: &Args) -> ExitCode {
                 std::mem::forget(leaked_children);
                 return ExitCode::SUCCESS;
             }
-            Some("run") => match handle_warm_run(&exe, args, &msg, &mut leaked_children) {
-                Ok(done) => {
-                    if writeln!(stdout, "{done}").is_err() || stdout.flush().is_err() {
-                        return ExitCode::from(8);
+            Some("run") => {
+                match handle_warm_run(&exe, args, &msg, &mut leaked_children, &mut resident) {
+                    Ok(done) => {
+                        if writeln!(stdout, "{done}").is_err() || stdout.flush().is_err() {
+                            return ExitCode::from(8);
+                        }
                     }
+                    Err(code) => return code,
                 }
-                Err(code) => return code,
-            },
+            }
             _ => {}
         }
     }
@@ -275,7 +297,25 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
 
-    if args.mode == FixtureMode::Warm {
+    #[cfg(unix)]
+    if args.mode == FixtureMode::SessionGroup {
+        use std::os::unix::process::CommandExt as _;
+        // The worker owns the protocol pipes from ready through quit. Its parent
+        // stays in the original group and reaps it before the session closes.
+        let Ok(exe) = std::env::current_exe() else {
+            return ExitCode::from(3);
+        };
+        return match Command::new(exe)
+            .arg("--warm-worker")
+            .process_group(0)
+            .status()
+        {
+            Ok(status) if status.success() => ExitCode::SUCCESS,
+            _ => ExitCode::from(4),
+        };
+    }
+
+    if matches!(args.mode, FixtureMode::Warm | FixtureMode::WarmWorker) {
         return run_warm_loop(&args);
     }
 

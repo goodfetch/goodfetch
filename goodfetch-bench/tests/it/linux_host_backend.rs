@@ -412,7 +412,10 @@ fn linux_warm_cgroup_v2_captures_process_group_child_memory_and_count() {
     let backend = LinuxHostBackend::new();
     let dir = tempfile::tempdir().expect("tempdir");
     let pid_file = dir.path().join("warm-pgroup-child.pid");
-    let (comp, profile) = load_warm_fixture_competitor(dir.path());
+    let (comp, mut profile) = load_warm_fixture_competitor(dir.path());
+    // Keep the worker alive for every smaps_rollup read, including the last
+    // snapshot between the done reply and the end of trial accounting.
+    profile.run_args.push("--session-pgroup".to_owned());
 
     let session_res = WarmAdapterSession::start_with_class(
         &backend,
@@ -433,7 +436,6 @@ fn linux_warm_cgroup_v2_captures_process_group_child_memory_and_count() {
     extra.insert("child_alloc_mib".to_owned(), serde_json::json!(24));
     extra.insert("child_cpu_ms".to_owned(), serde_json::json!(80));
     extra.insert("child_hold_ms".to_owned(), serde_json::json!(250));
-    extra.insert("child_new_pgroup".to_owned(), serde_json::json!(true));
     extra.insert(
         "pid_file".to_owned(),
         serde_json::json!(pid_file.to_string_lossy().into_owned()),
@@ -480,13 +482,19 @@ fn linux_warm_cgroup_v2_captures_process_group_child_memory_and_count() {
         exec.usage.ram_gb_seconds
     );
 
-    let survivors = session.close().expect("close warm session");
-    assert_eq!(survivors, 0, "clean warm shutdown must report 0 survivors");
     let child_pid: i32 = std::fs::read_to_string(&pid_file)
         .expect("child pid written")
         .trim()
         .parse()
         .expect("valid child pid");
+    assert!(is_pid_alive(child_pid), "worker must stay alive until quit");
+    let stat = std::fs::read_to_string(format!("/proc/{child_pid}/stat")).expect("worker stat");
+    let (_, fields) = stat.rsplit_once(')').expect("comm field");
+    let group = fields.split_whitespace().nth(2).expect("process group");
+    assert_eq!(group, child_pid.to_string(), "worker must lead its group");
+
+    let survivors = session.close().expect("close warm session");
+    assert_eq!(survivors, 0, "clean warm shutdown must report 0 survivors");
     assert!(!is_pid_alive(child_pid));
 }
 

@@ -8437,7 +8437,6 @@ done\n",
         assert_eq!(verified.path, canonical_expected);
     }
 
-    #[cfg(unix)]
     fn write_core_foxhound_collie_registry(registry: &Path) {
         let exe = std::env::current_exe()
             .expect("current exe")

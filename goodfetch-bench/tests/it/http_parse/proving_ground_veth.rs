@@ -14,7 +14,7 @@ use goodfetch_bench::backend::{HostBackend, IdentityContext};
 use goodfetch_bench::compare::{
     CampaignTier, CompareRequest, run_competitive_campaign_with_backend,
 };
-use goodfetch_bench::competitor::{LifecycleKind, default_workspace_root};
+use goodfetch_bench::competitor::{LifecycleKind, default_registry_dir};
 use goodfetch_bench::identity::{HostIdentity, HostSystemMetadata};
 use goodfetch_bench::network::{
     NetAdminPrivilege, NetworkShapingCapabilities, VethIfbShaper, WanProfileSpec,
@@ -379,7 +379,13 @@ impl HostBackend for VethCompareBackend {
             handler_calls: None,
             handled_mode: None,
             rendered_lifetime: None,
+            teardown_error: None,
             container_pod: None,
+            http_client: crate::common::fixture_client(
+                &trial_spec.scenario,
+                trial_spec.concurrency,
+                trial_spec.timeout_ms,
+            ),
         };
         std::fs::write(
             out_path,
@@ -388,6 +394,7 @@ impl HostBackend for VethCompareBackend {
         .expect("write out.json");
 
         Ok(WorkloadRun {
+            launch_unix_micros: None,
             termination: RunTermination::Exited { code: Some(0) },
             usage: ProcessTreeUsage {
                 wall_seconds: 0.025,
@@ -461,12 +468,13 @@ fn compare_rtt20_netem_resets_observations_over_veth_peer() {
         return;
     };
     let dir = TempDir::new().expect("tempdir");
-    let registry = dir.path().join("registry");
+    let registry = default_registry_dir(dir.path());
     let exe = std::env::current_exe()
         .expect("current exe")
         .to_string_lossy()
         .into_owned();
     write_mock_competitor(&registry, "mock-veth-cold", &exe);
+    crate::common::pin_fixture_registry(dir.path());
 
     let ndjson_path = dir.path().join("compare-veth-reset.ndjson");
     let backend = VethCompareBackend::new(caps);
@@ -489,7 +497,7 @@ fn compare_rtt20_netem_resets_observations_over_veth_peer() {
         netem: true,
         seed: 4741,
         trial_timeout: Duration::from_secs(15),
-        workspace_root: Some(default_workspace_root()),
+        workspace_root: Some(dir.path().to_path_buf()),
         base_bin: None,
         peak_bin: None,
         registry_dir: Some(registry),

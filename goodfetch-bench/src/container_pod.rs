@@ -32,6 +32,9 @@ use crate::competitor::{
 pub use crate::platform::linux::proc_metrics::parse_proc_stat_cpu_and_starttime;
 use crate::types::{CpuUsage, MemorySample, Metric, ProcessTreeUsage};
 
+mod discovery;
+use discovery::Discovery;
+
 /// Label key stamped on every benchmark container pod so the harness can
 /// independently verify zero surviving containers after teardown.
 pub const BENCH_POD_RUN_LABEL: &str = "goodfetch.bench.run";
@@ -246,6 +249,15 @@ pub enum ContainerPodError {
     /// No supported container runtime (`podman` or `docker`) is installed.
     #[error("no container runtime (`podman` or `docker`) found on PATH")]
     RuntimeUnavailable,
+    /// Run-label inspection or cleanup failed. Cleanup attempts removal only
+    /// for verified, eligible resources.
+    #[error("incomplete inspection with {survivors} known survivor(s): {detail}")]
+    InspectionFailed {
+        /// Lower bound observed before cleanup.
+        survivors: u32,
+        /// Failed runtime operations in order.
+        detail: String,
+    },
     /// Container runtime CLI invocation failed.
     #[error("container runtime `{runtime}` failed ({action}): {detail}")]
     CommandFailed {
@@ -273,6 +285,12 @@ pub enum ContainerPodError {
     OmittedChildPids {
         /// Host PIDs omitted from accounting.
         omitted: Vec<u32>,
+    },
+    /// A pod sample would have double-counted one process or cgroup.
+    #[error("overlapping service accounting for `{service}`")]
+    OverlappingServices {
+        /// Service whose process set overlaps existing accounting.
+        service: String,
     },
 }
 
@@ -607,22 +625,26 @@ pub fn count_surviving_containers_by_label(
     label_key: &str,
     label_value: &str,
 ) -> Result<u32, ContainerPodError> {
-    let filter = format!("label={label_key}={label_value}");
-    let cids =
-        list_container_ids_checked(runtime, std::ffi::OsStr::new(runtime.binary()), &filter)?;
-    Ok(u32::try_from(cids.len()).unwrap_or(u32::MAX))
+    let discovery = Discovery::new(
+        runtime,
+        std::ffi::OsStr::new(runtime.binary()),
+        label_key,
+        label_value,
+    );
+    discovery.count_containers()
 }
 
-/// Counts containers (and on Podman, pods) matching `label_key=label_value`,
-/// then force-removes every matched container (with `--volumes`) and pod/network
-/// so leaked benchmark containers never linger on the host.
+/// Counts survivors for `label_key=label_value` before cleanup. On Podman the
+/// count is the larger of the container and pod counts, including protected pods.
 ///
-/// Returns the pre-cleanup leaked count so callers still fail the trial or
-/// validation check whenever `leaked > 0`.
+/// Attempts to remove eligible containers (with `--volumes`) and pods or
+/// networks. A conflicting run label protects the container and every known
+/// pod implicated by membership listings or inspection.
 ///
 /// # Errors
 ///
-/// Returns [`ContainerPodError`] if inspecting containers or pods fails.
+/// Returns [`ContainerPodError::InspectionFailed`] with the pre-cleanup count
+/// on a conflict or a failed query or removal.
 pub fn count_and_cleanup_surviving_containers_by_label(
     runtime: ContainerRuntime,
     label_key: &str,
@@ -636,148 +658,21 @@ pub fn count_and_cleanup_surviving_containers_by_label(
     )
 }
 
-fn list_container_ids_checked(
-    runtime: ContainerRuntime,
-    binary: &std::ffi::OsStr,
-    filter: &str,
-) -> Result<Vec<String>, ContainerPodError> {
-    let out = Command::new(binary)
-        .args(["ps", "-a", "--filter", filter, "--format", "{{.ID}}"])
-        .output()
-        .map_err(|err| ContainerPodError::CommandFailed {
-            runtime: runtime.binary().to_owned(),
-            action: format!("ps --filter {filter}"),
-            detail: err.to_string(),
-        })?;
-    if !out.status.success() {
-        return Err(ContainerPodError::CommandFailed {
-            runtime: runtime.binary().to_owned(),
-            action: format!("ps --filter {filter}"),
-            detail: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
-        });
-    }
-    let mut seen = BTreeSet::new();
-    let mut ids = Vec::new();
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        let cid = line.trim();
-        if !cid.is_empty() && seen.insert(cid.to_owned()) {
-            ids.push(cid.to_owned());
-        }
-    }
-    Ok(ids)
-}
-
-fn list_podman_pod_ids_checked(
-    runtime: ContainerRuntime,
-    binary: &std::ffi::OsStr,
-    filter: &str,
-) -> Result<Vec<String>, ContainerPodError> {
-    let out = Command::new(binary)
-        .args(["pod", "ps", "--filter", filter, "--format", "{{.ID}}"])
-        .output()
-        .map_err(|err| ContainerPodError::CommandFailed {
-            runtime: runtime.binary().to_owned(),
-            action: format!("pod ps --filter {filter}"),
-            detail: err.to_string(),
-        })?;
-    if !out.status.success() {
-        return Err(ContainerPodError::CommandFailed {
-            runtime: runtime.binary().to_owned(),
-            action: format!("pod ps --filter {filter}"),
-            detail: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
-        });
-    }
-    let mut seen = BTreeSet::new();
-    let mut ids = Vec::new();
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        let pid = line.trim();
-        if !pid.is_empty() && seen.insert(pid.to_owned()) {
-            ids.push(pid.to_owned());
-        }
-    }
-    Ok(ids)
-}
-
 fn count_and_cleanup_surviving_containers_by_label_with_binary(
     runtime: ContainerRuntime,
     binary: &std::ffi::OsStr,
     label_key: &str,
     label_value: &str,
 ) -> Result<u32, ContainerPodError> {
-    let filter = format!("label={label_key}={label_value}");
-    let mut all_cids = list_container_ids_checked(runtime, binary, &filter)?;
-    let mut seen_cids: BTreeSet<String> = all_cids.iter().cloned().collect();
-
-    match runtime {
-        ContainerRuntime::Podman => {
-            let pod_ids = list_podman_pod_ids_checked(runtime, binary, &filter)?;
-            if !pod_ids.is_empty() {
-                let pod_filters: Vec<String> =
-                    pod_ids.iter().map(|pid| format!("pod={pid}")).collect();
-                for cid in list_container_ids_by_filters(runtime, binary, &pod_filters)? {
-                    if seen_cids.insert(cid.clone()) {
-                        all_cids.push(cid);
-                    }
-                }
-            }
-            let leaked = u32::try_from(all_cids.len().max(pod_ids.len())).unwrap_or(u32::MAX);
-            if leaked == 0 {
-                return Ok(0);
-            }
-            if !all_cids.is_empty() {
-                let _ = Command::new(binary)
-                    .args(["rm", "-f", "--volumes", "-t", "0"])
-                    .args(&all_cids)
-                    .output();
-            }
-            if !pod_ids.is_empty() {
-                let _ = Command::new(binary)
-                    .args(["pod", "rm", "-f", "-t", "0"])
-                    .args(&pod_ids)
-                    .output();
-            }
-            Ok(leaked)
-        }
-        ContainerRuntime::Docker => {
-            let leaked = u32::try_from(all_cids.len()).unwrap_or(u32::MAX);
-            if leaked == 0 {
-                return Ok(0);
-            }
-            let _ = Command::new(binary)
-                .args(["rm", "-f", "--volumes"])
-                .args(&all_cids)
-                .output();
-            if let Ok(net_out) = Command::new(binary)
-                .args(["network", "ls", "--filter", &filter, "--format", "{{.ID}}"])
-                .output()
-                && net_out.status.success()
-            {
-                let net_ids: Vec<String> = String::from_utf8_lossy(&net_out.stdout)
-                    .lines()
-                    .map(str::trim)
-                    .filter(|line| !line.is_empty())
-                    .map(str::to_owned)
-                    .collect();
-                if !net_ids.is_empty() {
-                    let _ = Command::new(binary)
-                        .args(["network", "rm"])
-                        .args(&net_ids)
-                        .output();
-                }
-            }
-            Ok(leaked)
-        }
-    }
+    Discovery::new(runtime, binary, label_key, label_value).cleanup()
 }
 
 /// RAII teardown guard for containers/pods stamped with
 /// `goodfetch.bench.run=<run_label>`.
 ///
-/// Guarantees that leaked containers, pods, and anonymous volumes are
-/// force-removed even when the enclosing validation or comparison scope exits
-/// early via `?`, timeout, or panic. Call [`Self::verify_and_cleanup`] on the
-/// normal path to both remove survivors and observe the leaked count so the
-/// caller still fails closed when `leaked > 0`.
+/// Attempts cleanup of verified, eligible resources even on early return,
+/// timeout, or panic. Call [`Self::verify_and_cleanup`] on the normal path
+/// to observe the pre-cleanup count and any failures.
 #[derive(Debug)]
 pub struct ContainerRunLabelGuard {
     runtime: Option<ContainerRuntime>,
@@ -802,18 +697,16 @@ impl ContainerRunLabelGuard {
         &self.run_label
     }
 
-    /// Counts surviving containers/pods for this run label, force-removes any
-    /// survivors (including anonymous volumes), and disarms the [`Drop`] hook
-    /// so teardown runs exactly once.
+    /// Counts survivors before attempting removal of eligible resources and
+    /// disarms the [`Drop`] hook so teardown runs exactly once.
     ///
     /// # Errors
     ///
-    /// Returns [`ContainerPodError`] if inspecting the container runtime fails.
+    /// Returns [`ContainerPodError`] if the runtime is missing, a run label
+    /// conflicts, or inspection or removal fails.
     pub fn verify_and_cleanup(mut self) -> Result<u32, ContainerPodError> {
         self.cleaned = true;
-        let Some(runtime) = self.runtime else {
-            return Ok(0);
-        };
+        let runtime = self.runtime.ok_or(ContainerPodError::RuntimeUnavailable)?;
         count_and_cleanup_surviving_containers_by_label(
             runtime,
             BENCH_POD_RUN_LABEL,
@@ -950,8 +843,10 @@ fn collect_container_pids_linux(
     // harness's ambient session cgroup (for example rootless podman with systemd delegation).
     if let Some(cg_rel) = &info.cgroup_path {
         let trimmed = cg_rel.trim();
-        let is_shared = self_cg.as_deref().is_some_and(|mine| mine == trimmed);
-        if !trimmed.is_empty() && !is_shared {
+        let dedicated = self_cg.as_deref().is_some_and(|mine| {
+            !Path::new(mine).starts_with(trimmed) && !Path::new(trimmed).starts_with(mine)
+        });
+        if !trimmed.is_empty() && dedicated {
             let cg_dir = Path::new("/sys/fs/cgroup").join(trimmed.trim_start_matches('/'));
             let procs_path = cg_dir.join("cgroup.procs");
             if let Ok(raw) = std::fs::read_to_string(&procs_path) {
@@ -960,9 +855,10 @@ fn collect_container_pids_linux(
                         pids.insert(pid);
                     }
                 }
-                if !pids.is_empty() || info.pid == 0 {
+                if pids.contains(&info.pid) && !pids.contains(&std::process::id()) {
                     return (pids, Some(cg_dir));
                 }
+                pids.clear();
             }
         }
     }
@@ -1239,6 +1135,8 @@ impl PodTelemetryTracker {
         let _ = verify_pod_completeness(&self.declared_services, &observed, &accounted_names)?;
 
         let mut simultaneous_pss_bytes: u64 = 0;
+        let mut charged_pids = BTreeSet::from([std::process::id()]);
+        let mut charged_services = BTreeSet::new();
         for info in workload {
             let matched_spec = self
                 .declared_services
@@ -1249,6 +1147,13 @@ impl PodTelemetryTracker {
             let executable = matched_spec.map(|s| s.executable.clone());
 
             let (sample, proc_cpu) = sample_container_linux(info, role);
+            if !charged_services.insert(service_name.clone())
+                || sample.pids.iter().any(|pid| !charged_pids.insert(*pid))
+            {
+                return Err(ContainerPodError::OverlappingServices {
+                    service: service_name,
+                });
+            }
             simultaneous_pss_bytes = simultaneous_pss_bytes.saturating_add(sample.sum_pss_bytes);
 
             let acc = self
@@ -1258,10 +1163,7 @@ impl PodTelemetryTracker {
                     service_name,
                     role,
                     executable,
-                    image_digest: sample
-                        .image_digest
-                        .clone()
-                        .or_else(|| matched_spec.map(|s| s.image_digest.clone())),
+                    image_digest: sample.image_digest.clone(),
                     peak_sum_pss_bytes: 0,
                     peak_sum_uss_bytes: 0,
                     seen_pids: BTreeSet::new(),
@@ -1298,14 +1200,8 @@ impl PodTelemetryTracker {
 
         self.total_peak_sum_pss_bytes = self.total_peak_sum_pss_bytes.max(simultaneous_pss_bytes);
         self.memory_samples = self.memory_samples.saturating_add(1);
-        if dt_seconds > 0.0 {
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "PSS byte counts convert cleanly to GiB for ram_gb_seconds integration"
-            )]
-            let gib = simultaneous_pss_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-            self.total_ram_gb_seconds += gib * dt_seconds;
-        }
+        self.total_ram_gb_seconds +=
+            crate::platform::accumulate_ram_gb_seconds(simultaneous_pss_bytes, dt_seconds);
         Ok(simultaneous_pss_bytes)
     }
 
@@ -1373,89 +1269,192 @@ impl PodTelemetryTracker {
     }
 }
 
-/// Merges out-of-process container pod resource accounting into the harness's
-/// local client [`ProcessTreeUsage`] so `compare` and `publish` charge the full
-/// client + container pod (primary + every sidecar).
-#[must_use]
-pub fn merge_pod_evidence_into_usage(
-    mut client_usage: ProcessTreeUsage,
-    evidence: &ContainerPodEvidence,
-) -> ProcessTreeUsage {
-    let pod_user = evidence.total_cpu_user_seconds.max(0.0);
-    let pod_sys = evidence.total_cpu_system_seconds.max(0.0);
-    client_usage.cpu = match client_usage.cpu {
-        Metric::Measured(c) => Metric::Measured(CpuUsage {
-            user_seconds: c.user_seconds + pod_user,
-            system_seconds: c.system_seconds + pod_sys,
-        }),
-        Metric::Partial { value: c, reason } => Metric::Partial {
-            value: CpuUsage {
-                user_seconds: c.user_seconds + pod_user,
-                system_seconds: c.system_seconds + pod_sys,
-            },
-            reason,
-        },
-        _ => Metric::Measured(CpuUsage {
-            user_seconds: pod_user,
-            system_seconds: pod_sys,
-        }),
-    };
-
-    let pod_pss = evidence.total_peak_sum_pss_bytes;
-    let pod_unique_bytes: u64 = evidence
-        .per_container
-        .values()
-        .fold(0u64, |acc, c| acc.saturating_add(c.peak_sum_uss_bytes));
-    client_usage.peak_memory_bytes = match client_usage.peak_memory_bytes {
-        Metric::Measured(v) => Metric::Measured(v.saturating_add(pod_pss)),
-        Metric::Partial { value, reason } => Metric::Partial {
-            value: value.saturating_add(pod_pss),
-            reason,
-        },
-        _ => Metric::Measured(pod_pss),
-    };
-    client_usage.memory_sample = MemorySample {
-        sum_pss_bytes: match client_usage.memory_sample.sum_pss_bytes {
-            Metric::Measured(v) => Metric::Measured(v.saturating_add(pod_pss)),
-            Metric::Partial { value, reason } => Metric::Partial {
-                value: value.saturating_add(pod_pss),
-                reason,
-            },
-            _ => Metric::Measured(pod_pss),
-        },
-        sum_uss_bytes: match client_usage.memory_sample.sum_uss_bytes {
-            Metric::Measured(v) => Metric::Measured(v.saturating_add(pod_unique_bytes)),
-            Metric::Partial { value, reason } => Metric::Partial {
-                value: value.saturating_add(pod_unique_bytes),
-                reason,
-            },
-            _ => Metric::Measured(pod_unique_bytes),
-        },
-        ..client_usage.memory_sample
-    };
-    client_usage.ram_gb_seconds = match client_usage.ram_gb_seconds {
-        Metric::Measured(v) => Metric::Measured(v + evidence.total_ram_gb_seconds.max(0.0)),
-        Metric::Partial { value, reason } => Metric::Partial {
-            value: value + evidence.total_ram_gb_seconds.max(0.0),
-            reason,
-        },
-        _ => Metric::Measured(evidence.total_ram_gb_seconds.max(0.0)),
-    };
-    client_usage.processes_observed = client_usage
-        .processes_observed
-        .saturating_add(evidence.total_processes_observed);
-    client_usage.memory_samples = client_usage
-        .memory_samples
-        .saturating_add(evidence.memory_samples);
-    client_usage
+fn partial<T>(metric: Metric<T>, detail: &str) -> Metric<T> {
+    match metric {
+        Metric::Measured(value) => Metric::partial(value, detail),
+        Metric::Partial { value, reason } => Metric::partial(value, format!("{reason}. {detail}")),
+        unavailable => unavailable,
+    }
 }
 
-/// Validates container pod telemetry evidence emitted by an adapter against its
-/// declared `[container]` scaffold manifest. Returns a list of violations (empty when valid).
+fn partial_usage(mut client: ProcessTreeUsage, window: &str, peak: &str) -> ProcessTreeUsage {
+    client.cpu = partial(client.cpu, window);
+    client.ram_gb_seconds = partial(client.ram_gb_seconds, window);
+    client.peak_memory_bytes = partial(client.peak_memory_bytes, peak);
+    let sample = client.memory_sample;
+    let local = "client only, excludes external pod";
+    client.memory_sample = MemorySample {
+        sum_pss_bytes: partial(sample.sum_pss_bytes, peak),
+        sum_uss_bytes: partial(sample.sum_uss_bytes, peak),
+        rss_anon_bytes: partial(sample.rss_anon_bytes, local),
+        cgroup_working_set_bytes: partial(sample.cgroup_working_set_bytes, local),
+        cgroup_peak_bytes: partial(sample.cgroup_peak_bytes, local),
+        phys_footprint_bytes: partial(sample.phys_footprint_bytes, local),
+        private_working_set_bytes: partial(sample.private_working_set_bytes, local),
+        max_rss_bytes: partial(sample.max_rss_bytes, local),
+        idle_memory_bytes: partial(sample.idle_memory_bytes, local),
+    };
+    client
+}
+
+/// A failed or malformed pod reply cannot turn client-only counters into total costs.
+pub(crate) fn mark_unobserved_pod_usage(client: ProcessTreeUsage) -> ProcessTreeUsage {
+    let detail = "client only, missing external pod telemetry";
+    partial_usage(client, detail, detail)
+}
+
+/// Combine additive diagnostics while preserving missing and denied tags. The
+/// pod collector observes service work after readiness and before teardown.
+/// Neither collector proves a shared interval or disjoint process trees, so
+/// these estimates must not enter full-cost rankings. A sum of independent
+/// maxima is an upper bound on the observed peaks, never a simultaneous peak.
+#[must_use]
+pub fn merge_pod_evidence_into_usage(
+    mut client: ProcessTreeUsage,
+    evidence: &ContainerPodEvidence,
+) -> ProcessTreeUsage {
+    if !valid_counter(evidence.total_cpu_user_seconds)
+        || !valid_counter(evidence.total_cpu_system_seconds)
+        || !valid_counter(evidence.total_ram_gb_seconds)
+    {
+        return mark_unobserved_pod_usage(client);
+    }
+    client.cpu = client.cpu.map(|cpu| CpuUsage {
+        user_seconds: cpu.user_seconds + evidence.total_cpu_user_seconds,
+        system_seconds: cpu.system_seconds + evidence.total_cpu_system_seconds,
+    });
+    client.ram_gb_seconds = client
+        .ram_gb_seconds
+        .map(|gb_seconds| gb_seconds + evidence.total_ram_gb_seconds);
+    let add_pss = |bytes: u64| bytes.saturating_add(evidence.total_peak_sum_pss_bytes);
+    client.peak_memory_bytes = client.peak_memory_bytes.map(add_pss);
+    client.memory_sample.sum_pss_bytes = client.memory_sample.sum_pss_bytes.map(add_pss);
+    client.memory_sample.sum_uss_bytes = client.memory_sample.sum_uss_bytes.map(|bytes| {
+        evidence
+            .per_container
+            .values()
+            .fold(bytes, |sum, svc| sum.saturating_add(svc.peak_sum_uss_bytes))
+    });
+    client.processes_observed = client
+        .processes_observed
+        .saturating_add(evidence.total_processes_observed);
+    // Each sampler retains its own count. There are no additional joint samples.
+    partial_usage(
+        client,
+        "pod window excludes setup and teardown, process-tree disjointness unverified",
+        "upper bound from independently sampled client and service peaks",
+    )
+}
+
+fn valid_counter(value: f64) -> bool {
+    value.is_finite() && value >= 0.0
+}
+
+fn valid_digest(digest: &str) -> bool {
+    digest.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64
+            && hex.bytes().all(|b| b.is_ascii_hexdigit())
+            && hex.bytes().any(|b| b != b'0')
+    })
+}
+
+fn same_cpu(left: f64, right: f64) -> bool {
+    valid_counter(left) && valid_counter(right) && (left - right).abs() <= 1e-9 * left.max(1.0)
+}
+
+fn validate_services(
+    manifest: &ContainerScaffoldManifest,
+    evidence: &ContainerPodEvidence,
+    scenario: &str,
+    violations: &mut Vec<String>,
+) {
+    let names = evidence
+        .accounted_containers
+        .iter()
+        .collect::<BTreeSet<_>>();
+    if names.len() != evidence.accounted_containers.len()
+        || !names.into_iter().eq(evidence.per_container.keys())
+    {
+        violations.push("duplicate or inconsistent container accounting".to_owned());
+    }
+    for svc in &manifest.services {
+        let renderer = svc.name == "playwright-service" && !svc.required;
+        let present = evidence.per_container.contains_key(&svc.name);
+        if !present && (svc.required || renderer && scenario == "rendered") {
+            violations.push(format!("missing required pod service `{}`", svc.name));
+        }
+        if renderer && scenario != "rendered" && present {
+            violations.push("browser service active during HTTP-only work".to_owned());
+        }
+    }
+
+    let mut total_user = 0.0;
+    let mut total_system = 0.0;
+    let mut n_processes = 0_u32;
+    let mut sum_peaks = 0_u64;
+    for (name, summary) in &evidence.per_container {
+        let Some(svc) = manifest.services.iter().find(|s| s.name == *name) else {
+            violations.push(format!("undeclared pod service `{name}`"));
+            continue;
+        };
+        if summary.name != *name
+            || summary.role != svc.role
+            || summary.executable.as_deref() != Some(&svc.executable)
+            || summary.image_digest.as_deref() != Some(&svc.image_digest)
+            || !valid_digest(&svc.image_digest)
+        {
+            violations.push(format!(
+                "pod service `{name}` has inconsistent identity or image"
+            ));
+        }
+        if summary.peak_sum_pss_bytes == 0
+            || summary.peak_sum_pss_bytes > evidence.total_peak_sum_pss_bytes
+            || summary.processes_observed == 0
+        {
+            violations.push(format!(
+                "pod service `{name}` has incomplete process accounting"
+            ));
+        }
+        if !valid_counter(summary.cpu_user_seconds)
+            || !valid_counter(summary.cpu_system_seconds)
+            || !same_cpu(
+                summary.cpu_total_seconds,
+                summary.cpu_user_seconds + summary.cpu_system_seconds,
+            )
+        {
+            violations.push(format!("pod service `{name}` has invalid CPU accounting"));
+        }
+        total_user += summary.cpu_user_seconds;
+        total_system += summary.cpu_system_seconds;
+        n_processes = n_processes.saturating_add(summary.processes_observed);
+        sum_peaks = sum_peaks.saturating_add(summary.peak_sum_pss_bytes);
+    }
+    if n_processes == 0 || n_processes != evidence.total_processes_observed {
+        violations.push("pod process totals disagree or overlap".to_owned());
+    }
+    if !same_cpu(total_user, evidence.total_cpu_user_seconds)
+        || !same_cpu(total_system, evidence.total_cpu_system_seconds)
+        || !same_cpu(total_user + total_system, evidence.total_cpu_total_seconds)
+    {
+        violations.push("pod CPU totals disagree with service accounting".to_owned());
+    }
+    if evidence.memory_samples < 2
+        || evidence.total_peak_sum_pss_bytes == 0
+        || evidence.total_peak_sum_pss_bytes > sum_peaks
+    {
+        violations.push("incomplete or inconsistent pod PSS samples".to_owned());
+    }
+    if !valid_counter(evidence.total_ram_gb_seconds) || evidence.total_ram_gb_seconds == 0.0 {
+        violations.push("pod RAM integral is missing or invalid".to_owned());
+    }
+}
+
+/// Validates pod identity, membership and counter consistency for the requested scenario.
 #[must_use]
 pub fn validate_container_pod_evidence(
     manifest: &ContainerScaffoldManifest,
     evidence: &ContainerPodEvidence,
+    scenario: &str,
 ) -> Vec<String> {
     let mut violations = Vec::new();
     if evidence.deployment_shape != manifest.deployment_shape {
@@ -1470,12 +1469,7 @@ pub fn validate_container_pod_evidence(
             manifest.executable, evidence.executable
         ));
     }
-    if evidence.image_digest.trim().is_empty() || !evidence.image_digest.starts_with("sha256:") {
-        violations.push(format!(
-            "container pod image_digest `{}` must be a sha256 digest",
-            evidence.image_digest
-        ));
-    } else if manifest.containerfile.is_none() && evidence.image_digest != manifest.image_digest {
+    if !valid_digest(&evidence.image_digest) || evidence.image_digest != manifest.image_digest {
         violations.push(format!(
             "container pod image_digest mismatch: manifest pins `{}`, adapter ran `{}`",
             manifest.image_digest, evidence.image_digest
@@ -1493,37 +1487,7 @@ pub fn validate_container_pod_evidence(
             evidence.omitted_children.join(", ")
         ));
     }
-    for svc in manifest.services.iter().filter(|s| s.required) {
-        match evidence.per_container.get(&svc.name) {
-            None => violations.push(format!(
-                "container pod evidence missing required service `{}` in per_container accounting",
-                svc.name
-            )),
-            Some(summary) => {
-                if summary.peak_sum_pss_bytes == 0 {
-                    violations.push(format!(
-                        "container pod service `{}` reported zero sum(PSS) bytes",
-                        svc.name
-                    ));
-                }
-                if summary.cpu_total_seconds < 0.0 || !summary.cpu_total_seconds.is_finite() {
-                    violations.push(format!(
-                        "container pod service `{}` reported invalid monotonic CPU time: {}",
-                        svc.name, summary.cpu_total_seconds
-                    ));
-                }
-            }
-        }
-    }
-    if evidence.total_peak_sum_pss_bytes == 0 {
-        violations.push("container pod reported zero total_peak_sum_pss_bytes".to_owned());
-    }
-    if evidence.total_cpu_total_seconds < 0.0 || !evidence.total_cpu_total_seconds.is_finite() {
-        violations.push(format!(
-            "container pod reported invalid total_cpu_total_seconds: {}",
-            evidence.total_cpu_total_seconds
-        ));
-    }
+    validate_services(manifest, evidence, scenario, &mut violations);
     if evidence.surviving_containers > 0 {
         violations.push(format!(
             "container pod reported {} surviving container(s) after teardown",
@@ -1568,7 +1532,7 @@ pub(crate) mod tests {
             parse_proc_stat_cpu_and_starttime(stat, 250.0).expect("CPU sample");
 
         assert!((user - 0.5).abs() < f64::EPSILON);
-        assert!((system - 1.5).abs() < f64::EPSILON);
+        assert!((system - 1.0).abs() < f64::EPSILON);
         assert_eq!(started, 789);
     }
 
@@ -1609,8 +1573,8 @@ Private_Dirty:      1024 kB
         let proc_line = "1234 (firecrawl (local)) S 1 1 1 0 -1 4194304 0 0 0 0 150 50 25 10 20 0 1 0 987654 0 0";
         let (pu, ps, boot_ticks) =
             parse_proc_stat_cpu_and_starttime(proc_line, 100.0).expect("parse proc stat");
-        assert!((pu - 1.75).abs() < 1e-9);
-        assert!((ps - 0.60).abs() < 1e-9);
+        assert!((pu - 1.50).abs() < 1e-9);
+        assert!((ps - 0.50).abs() < 1e-9);
         assert_eq!(boot_ticks, 987_654);
     }
 
@@ -1686,29 +1650,12 @@ Private_Dirty:      1024 kB
         assert!(verify_no_omitted_pid_children(&observed, &observed).is_ok());
     }
 
-    #[test]
-    fn merge_pod_evidence_adds_pod_pss_and_cpu_to_client_usage() {
-        let client = ProcessTreeUsage {
-            cpu: Metric::Measured(CpuUsage {
-                user_seconds: 0.1,
-                system_seconds: 0.05,
-            }),
-            peak_memory_bytes: Metric::Measured(10_000_000),
-            ram_gb_seconds: Metric::Measured(0.01),
-            memory_samples: 2,
-            memory_sample: MemorySample {
-                sum_pss_bytes: Metric::Measured(10_000_000),
-                sum_uss_bytes: Metric::Measured(8_000_000),
-                ..MemorySample::not_applicable()
-            },
-            processes_observed: 1,
-            wall_seconds: 1.0,
-        };
-        let evidence = ContainerPodEvidence {
+    fn sample_evidence() -> ContainerPodEvidence {
+        ContainerPodEvidence {
             deployment_shape: "self-hosted-multi-service-pod".to_owned(),
             pod_name: "pod-1".to_owned(),
             executable: "node".to_owned(),
-            image_digest: format!("sha256:{}", "a".repeat(64)),
+            image_digest: format!("sha256:{}", "1".repeat(64)),
             effective_options: BTreeMap::new(),
             unavailable_hosted_features: Vec::new(),
             accounted_containers: vec!["api".to_owned(), "redis".to_owned()],
@@ -1721,7 +1668,7 @@ Private_Dirty:      1024 kB
                         name: "api".to_owned(),
                         role: ContainerServiceRole::Primary,
                         executable: Some("node".to_owned()),
-                        image_digest: None,
+                        image_digest: Some(format!("sha256:{}", "1".repeat(64))),
                         peak_sum_pss_bytes: 50_000_000,
                         peak_sum_uss_bytes: 40_000_000,
                         cpu_user_seconds: 0.5,
@@ -1737,7 +1684,7 @@ Private_Dirty:      1024 kB
                         name: "redis".to_owned(),
                         role: ContainerServiceRole::Sidecar,
                         executable: Some("redis-server".to_owned()),
-                        image_digest: None,
+                        image_digest: Some(format!("sha256:{}", "1".repeat(64))),
                         peak_sum_pss_bytes: 20_000_000,
                         peak_sum_uss_bytes: 18_000_000,
                         cpu_user_seconds: 0.2,
@@ -1756,8 +1703,169 @@ Private_Dirty:      1024 kB
             total_processes_observed: 3,
             memory_samples: 4,
             surviving_containers: 0,
+        }
+    }
+
+    fn sample_manifest() -> ContainerScaffoldManifest {
+        ContainerScaffoldManifest {
+            deployment_shape: "self-hosted-multi-service-pod".to_owned(),
+            distinct_from: Vec::new(),
+            executable: "node".to_owned(),
+            image: "ghcr.io/firecrawl/firecrawl:latest".to_owned(),
+            image_digest: format!("sha256:{}", "1".repeat(64)),
+            containerfile: Some("Containerfile".to_owned()),
+            services: sample_services(),
+            effective_options: BTreeMap::new(),
+            unavailable_hosted_features: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn pod_image_and_accounting_require_observed_matching_services() {
+        assert_eq!(
+            validate_container_pod_evidence(&sample_manifest(), &sample_evidence(), "raw"),
+            Vec::<String>::new()
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::truncated("sha256:abc".to_owned())]
+    #[case::zero(format!("sha256:{}", "0".repeat(64)))]
+    #[case::different_image(format!("sha256:{}", "b".repeat(64)))]
+    fn pod_rejects_mismatched_images(#[case] digest: String) {
+        let mut evidence = sample_evidence();
+        evidence.image_digest = digest;
+        let issues = validate_container_pod_evidence(&sample_manifest(), &evidence, "raw");
+        assert_eq!(issues.len(), 1, "{issues:?}");
+    }
+
+    #[rstest::rstest]
+    #[case::missing_sidecar_digest(|e: &mut ContainerPodEvidence| e.per_container.get_mut("redis").expect("service").image_digest = None)]
+    #[case::duplicate_accounting(|e: &mut ContainerPodEvidence| e.accounted_containers.push("redis".to_owned()))]
+    #[case::negative_cpu(|e: &mut ContainerPodEvidence| e.total_cpu_user_seconds = -1.0)]
+    #[case::nonfinite_ram(|e: &mut ContainerPodEvidence| e.total_ram_gb_seconds = f64::NAN)]
+    #[case::no_memory_samples(|e: &mut ContainerPodEvidence| e.memory_samples = 0)]
+    fn pod_rejects_incomplete_accounting(#[case] change: fn(&mut ContainerPodEvidence)) {
+        let mut evidence = sample_evidence();
+        change(&mut evidence);
+        let issues = validate_container_pod_evidence(&sample_manifest(), &evidence, "raw");
+        assert_eq!(issues.len(), 1, "{issues:?}");
+    }
+
+    #[test]
+    fn pod_reports_all_invalid_resource_counters_together() {
+        let mut invalid = sample_evidence();
+        invalid.total_cpu_user_seconds = -1.0;
+        invalid.total_ram_gb_seconds = f64::NAN;
+        invalid.memory_samples = 0;
+        let issues = validate_container_pod_evidence(&sample_manifest(), &invalid, "raw");
+        assert_eq!(issues.len(), 3, "{issues:?}");
+    }
+
+    fn pod_with_browser() -> (ContainerScaffoldManifest, ContainerPodEvidence) {
+        let mut manifest = sample_manifest();
+        manifest.containerfile = None;
+        let browser = "playwright-service";
+        manifest.services[1].name = browser.to_owned();
+        manifest.services[1].required = false;
+        let mut evidence = sample_evidence();
+        let mut renderer = evidence.per_container.remove("redis").expect("service");
+        renderer.name = browser.to_owned();
+        evidence.per_container.insert(browser.to_owned(), renderer);
+        evidence.accounted_containers[1] = browser.to_owned();
+        (manifest, evidence)
+    }
+
+    #[test]
+    fn browser_sidecar_is_accepted_for_rendering() {
+        let (manifest, evidence) = pod_with_browser();
+        assert_eq!(
+            validate_container_pod_evidence(&manifest, &evidence, "rendered"),
+            Vec::<String>::new()
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::raw("raw")]
+    #[case::polite("polite")]
+    #[case::extraction("extraction")]
+    fn browser_sidecar_is_forbidden_for_http(#[case] scenario: &str) {
+        let (manifest, evidence) = pod_with_browser();
+        let issues = validate_container_pod_evidence(&manifest, &evidence, scenario);
+        assert_eq!(issues.len(), 1, "{issues:?}");
+    }
+
+    #[rstest::rstest]
+    #[case::raw("raw", 0)]
+    #[case::rendered("rendered", 1)]
+    fn browser_sidecar_is_required_only_for_rendering(
+        #[case] scenario: &str,
+        #[case] expected: usize,
+    ) {
+        let (manifest, mut evidence) = pod_with_browser();
+        evidence.per_container.remove("playwright-service");
+        evidence.accounted_containers.pop();
+        evidence.total_processes_observed = 2;
+        evidence.total_peak_sum_pss_bytes = 50_000_000;
+        evidence.total_cpu_user_seconds = 0.5;
+        evidence.total_cpu_system_seconds = 0.1;
+        evidence.total_cpu_total_seconds = 0.6;
+        let issues = validate_container_pod_evidence(&manifest, &evidence, scenario);
+        assert_eq!(issues.len(), expected, "{issues:?}");
+    }
+
+    #[test]
+    fn merge_pod_evidence_adds_pod_pss_and_cpu_to_client_usage() {
+        let client = ProcessTreeUsage {
+            cpu: Metric::Measured(CpuUsage {
+                user_seconds: 0.1,
+                system_seconds: 0.05,
+            }),
+            peak_memory_bytes: Metric::Measured(10_000_000),
+            ram_gb_seconds: Metric::Measured(0.01),
+            memory_samples: 2,
+            memory_sample: MemorySample {
+                sum_pss_bytes: Metric::Measured(10_000_000),
+                sum_uss_bytes: Metric::Measured(8_000_000),
+                ..MemorySample::not_applicable()
+            },
+            processes_observed: 1,
+            wall_seconds: 1.0,
         };
+        let evidence = sample_evidence();
+        let unavailable = merge_pod_evidence_into_usage(
+            ProcessTreeUsage {
+                cpu: Metric::Denied,
+                ram_gb_seconds: Metric::Unsupported,
+                peak_memory_bytes: Metric::Denied,
+                memory_sample: MemorySample::not_applicable(),
+                ..client.clone()
+            },
+            &evidence,
+        );
+        assert_eq!(unavailable.cpu, Metric::Denied);
+        assert_eq!(unavailable.ram_gb_seconds, Metric::Unsupported);
+        assert_eq!(unavailable.peak_memory_bytes, Metric::Denied);
+        assert_eq!(
+            unavailable.memory_sample.sum_pss_bytes,
+            Metric::NotApplicable
+        );
+        let incomplete = mark_unobserved_pod_usage(client.clone());
+        assert!(matches!(incomplete.cpu, Metric::Partial { .. }));
+        assert!(matches!(incomplete.ram_gb_seconds, Metric::Partial { .. }));
+        assert!(matches!(
+            incomplete.peak_memory_bytes,
+            Metric::Partial { .. }
+        ));
+        assert!((incomplete.wall_seconds - client.wall_seconds).abs() < f64::EPSILON);
         let merged = merge_pod_evidence_into_usage(client, &evidence);
+        // Sampling starts at service readiness. Independent peaks are only upper bounds.
+        assert!(!merged.cpu.is_measured());
+        assert!(!merged.ram_gb_seconds.is_measured());
+        assert!(!merged.peak_memory_bytes.is_measured());
+        assert!(!merged.memory_sample.sum_pss_bytes.is_measured());
+        assert!(!merged.memory_sample.sum_uss_bytes.is_measured());
+        assert_eq!(merged.memory_samples, 2);
         assert_eq!(merged.peak_memory_bytes.copied_value(), Some(80_000_000));
         assert_eq!(
             merged.memory_sample.sum_pss_bytes.copied_value(),
@@ -1898,14 +2006,14 @@ Private_Dirty:      1024 kB
                 "p_removed = any(line.startswith('pod rm -f -t 0 ') for line in lines)\n",
                 "if args[:2] == ['ps', '-a']:\n",
                 "    if not c_removed:\n",
-                "        if any('pod=pod-leaked' in a for a in args):\n",
-                "            print('cid-1\\ncid-sidecar')\n",
+                "        if any('pod=111111111111' in a for a in args):\n",
+                "            print('aaaaaaaaaaaa\\nbbbbbbbbbbbb')\n",
                 "        else:\n",
-                "            print('cid-1')\n",
+                "            print('aaaaaaaaaaaa')\n",
                 "    sys.exit(0)\n",
                 "if args[:2] == ['pod', 'ps']:\n",
                 "    if not p_removed:\n",
-                "        print('pod-leaked')\n",
+                "        print('111111111111')\n",
                 "    sys.exit(0)\n",
                 "sys.exit(0)\n",
             ),
@@ -1934,11 +2042,11 @@ Private_Dirty:      1024 kB
             .collect();
         let rm_idx = calls
             .iter()
-            .position(|line| line == "rm -f --volumes -t 0 cid-1 cid-sidecar")
+            .position(|line| line == "rm -f --volumes -t 0 aaaaaaaaaaaa bbbbbbbbbbbb")
             .unwrap_or_else(|| panic!("expected container rm with --volumes; calls={calls:?}"));
         let pod_rm_idx = calls
             .iter()
-            .position(|line| line == "pod rm -f -t 0 pod-leaked")
+            .position(|line| line == "pod rm -f -t 0 111111111111")
             .unwrap_or_else(|| panic!("expected pod rm; calls={calls:?}"));
         assert!(rm_idx < pod_rm_idx, "calls={calls:?}");
 
@@ -1973,11 +2081,11 @@ Private_Dirty:      1024 kB
                 "removed = any(line.startswith('rm -f --volumes ') for line in lines)\n",
                 "if args[:2] == ['ps', '-a']:\n",
                 "    if not removed:\n",
-                "        print('cid-a\\ncid-b')\n",
+                "        print('aaaaaaaaaaaa\\nbbbbbbbbbbbb')\n",
                 "    sys.exit(0)\n",
                 "if args[:2] == ['network', 'ls']:\n",
                 "    if not any(line.startswith('network rm ') for line in lines):\n",
-                "        print('net-leaked')\n",
+                "        print('dddddddddddd')\n",
                 "    sys.exit(0)\n",
                 "sys.exit(0)\n",
             ),
@@ -2004,11 +2112,11 @@ Private_Dirty:      1024 kB
         assert!(
             calls
                 .iter()
-                .any(|line| line == "rm -f --volumes cid-a cid-b"),
+                .any(|line| line == "rm -f --volumes aaaaaaaaaaaa bbbbbbbbbbbb"),
             "docker cleanup must remove containers with --volumes (no -t 0); calls={calls:?}"
         );
         assert!(
-            calls.iter().any(|line| line == "network rm net-leaked"),
+            calls.iter().any(|line| line == "network rm dddddddddddd"),
             "docker cleanup must remove labeled networks; calls={calls:?}"
         );
 
@@ -2120,19 +2228,19 @@ Private_Dirty:      1024 kB
         let drop_calls = run_test_with_fake_podman_on_path(
             test_name,
             (CHILD_MODE_ENV, "early"),
-            &["cid-early"],
-            "pod-early",
+            &["aaaaaaaaaaaa"],
+            "111111111111",
         );
         assert!(
             drop_calls
                 .iter()
-                .any(|line| line == "rm -f --volumes -t 0 cid-early"),
+                .any(|line| line == "rm -f --volumes -t 0 aaaaaaaaaaaa"),
             "Drop must force-remove leaked containers; calls={drop_calls:?}"
         );
         assert!(
             drop_calls
                 .iter()
-                .any(|line| line == "pod rm -f -t 0 pod-early"),
+                .any(|line| line == "pod rm -f -t 0 111111111111"),
             "Drop must force-remove leaked pods; calls={drop_calls:?}"
         );
 
@@ -2140,8 +2248,8 @@ Private_Dirty:      1024 kB
         let explicit_calls = run_test_with_fake_podman_on_path(
             test_name,
             (CHILD_MODE_ENV, "explicit"),
-            &["cid-early"],
-            "pod-early",
+            &["aaaaaaaaaaaa"],
+            "111111111111",
         );
         let rm_count = explicit_calls
             .iter()

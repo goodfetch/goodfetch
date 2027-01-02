@@ -1,11 +1,10 @@
 //! The Performance targets report (ADR 0134): `xtask targets report` reads
 //! what `just targets` measured on the owner's machine, each Product's
 //! startup to `hello` as hyperfine exports it and each resident-memory
-//! scenario's peaks as `xtask rss measure` writes them, and the latest `just
-//! compare` report's pages per second and Spider's peaks at each size, and
-//! gives each target its figure and verdict: met at or under its target,
-//! missed over it with the gap and the optimization pass's write-up, or not
-//! measured. It never fails on a miss. Measurements are fixtures here.
+//! scenario's peaks as `xtask rss measure` writes them. The `just bench
+//! compare` report supplies steady rates, first requests and Spider's
+//! median tree PSS peaks at each size. Each target shows a figure,
+//! verdict and any gap. A miss never fails a change.
 
 use rstest::rstest;
 use serde_json::{Value, json};
@@ -73,7 +72,8 @@ fn peaks(workspace: &Workspace, peaks: &[(&str, &str, u64)]) {
         .map(|(product, scenario, bytes)| {
             json!({
                 "product": product,
-                "platform": "macos-arm64",
+                "platform": "linux-x64",
+                "metric": "sum_pss",
                 "scenario": scenario,
                 "bytes": bytes,
             })
@@ -99,25 +99,52 @@ fn spider_report(
                 "site_pages": *pages,
                 "concurrency": 16,
                 "spider_peak_memory_bytes": { "status": "measured", "data": *peak },
+                "spider_median_peak_sum_pss_bytes": { "status": "measured", "data": *peak },
             })
         })
         .collect();
+    let median_peak = sizes
+        .iter()
+        .find(|(size, _)| *size == 1_000)
+        .map_or(spider.1, |(_, peak)| *peak);
     let report = json!({
         "schema_version": "goodfetch-bench.layer3.report.v1",
         "commit": "0123456789abcdef0123456789abcdef01234567",
+        "execution_class": "strict-exclusive",
+        "publishable": true,
         "targets_summary": {
             "cell": {
+                "family": "raw",
+                "compile_axis": "peak",
+                "guarantee_axis": "matched",
+                "lifecycle": "cold",
+                "network_profile": "none",
+                "spider_allocator": "jemalloc",
                 "site_pages": 1000,
                 "concurrency": 16,
             },
             "foxhound_pages_per_sec": { "status": "measured", "data": foxhound.0 },
             "spider_pages_per_sec": { "status": "measured", "data": spider.0 },
+            "steady_pages_per_sec": {
+                "status": "measured",
+                "data": {
+                    "foxhound": foxhound.0, "rival": "spider", "rival_allocator": "jemalloc", "rival_value": spider.0
+                }
+            },
+            "first_request_ms": { "status": "missing", "data": {"reason": "no_samples_collected"} },
             "spider_peak_memory_bytes": { "status": "measured", "data": spider.1 },
+            "spider_median_peak_sum_pss_bytes": { "status": "measured", "data": median_peak },
             "foxhound_peak_memory_bytes": { "status": "measured", "data": foxhound.1 },
             "spider_size_points": size_points,
         },
     });
     workspace.write(SPIDER, report.to_string().as_bytes());
+}
+
+fn change_summary(workspace: &Workspace, update: impl FnOnce(&mut Value)) {
+    let mut input: Value = serde_json::from_slice(&workspace.read(SPIDER).unwrap()).unwrap();
+    update(&mut input["targets_summary"]);
+    workspace.write(SPIDER, input.to_string().as_bytes());
 }
 
 fn report(workspace: &Workspace) -> (Outcome, Value) {
@@ -207,6 +234,60 @@ fn a_figure_over_its_target_is_missed_with_its_gap_and_one_at_or_under_is_met() 
             ("missed".to_owned(), json!("10.0 pages per second")),
         ]
     );
+}
+
+#[rstest]
+#[case::short_crawl("site_pages", json!(10))]
+#[case::worker_limit("concurrency", json!(4))]
+#[case::shaped("network_profile", json!("rtt0"))]
+#[case::different_allocator("spider_allocator", json!("mimalloc"))]
+#[case::persistent_worker("lifecycle", json!("warm"))]
+fn throughput_never_borrows_a_rate_from_a_different_job(
+    #[case] coordinate: &str,
+    #[case] setting: Value,
+) {
+    let workspace = Workspace::from_fixture("empty");
+    spider_report(&workspace, (120.0, 40 * MIB), (100.0, 25 * MIB), &[]);
+    change_summary(&workspace, |summary| summary["cell"][coordinate] = setting);
+
+    let (outcome, report) = report(&workspace);
+
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert_eq!(
+        row(&report, "crawl-pages-per-second", "foxhound"),
+        ("not-measured".to_owned(), Value::Null)
+    );
+}
+
+#[test]
+fn the_fastest_eligible_rival_can_differ_between_startup_and_steady_delivery() {
+    let workspace = Workspace::from_fixture("empty");
+    spider_report(&workspace, (120.0, 40 * MIB), (100.0, 25 * MIB), &[]);
+    change_summary(&workspace, |summary| {
+        summary["steady_pages_per_sec"] = json!({
+            "status": "measured",
+            "data": {"foxhound": 105.0, "rival": "colly", "rival_allocator": "go-runtime", "rival_value": 125.0}
+        });
+        summary["first_request_ms"] = json!({
+            "status": "measured",
+            "data": {"foxhound": 21.5, "rival": "spider", "rival_allocator": "jemalloc", "rival_value": 20.0}
+        });
+    });
+
+    let (outcome, report) = report(&workspace);
+
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert_eq!(
+        row(&report, "crawl-pages-per-second", "foxhound"),
+        ("missed".to_owned(), json!("20.0 pages per second"))
+    );
+    assert_eq!(
+        row(&report, "crawl-first-request", "foxhound"),
+        ("missed".to_owned(), json!("1.5 ms"))
+    );
+    let markdown = workspace.read_text("target/targets/report.md");
+    assert!(markdown.contains("colly (go-runtime)"), "{markdown}");
+    assert!(markdown.contains("spider (jemalloc)"), "{markdown}");
 }
 
 #[test]
@@ -336,6 +417,7 @@ fn a_target_with_no_measurement_is_reported_as_not_measured_and_nothing_fails() 
             not_measured("crawl-peak-1000", "foxhound"),
             not_measured("crawl-peak-10000", "foxhound"),
             not_measured("crawl-pages-per-second", "foxhound"),
+            not_measured("crawl-first-request", "foxhound"),
         ]
     );
 }
@@ -425,9 +507,97 @@ fn each_memory_row_shows_its_executables_pages_beside_its_figure() {
     );
 }
 
+#[rstest]
+#[case::unlabelled(None)]
+#[case::kernel_peak(Some("cgroup_memory_peak"))]
+#[case::physical_footprint(Some("phys_footprint"))]
+fn a_different_memory_metric_keeps_only_the_absolute_bar(#[case] metric: Option<&str>) {
+    let workspace = Workspace::from_fixture("empty");
+    let mut peak = json!({
+        "product": "foxhound", "platform": "linux-x64",
+        "scenario": "crawl-1000", "bytes": 28 * MIB
+    });
+    if let Some(label) = metric {
+        peak["metric"] = json!(label);
+    }
+    workspace.write(
+        &format!("{MEASURED}/peaks.jsonl"),
+        peak.to_string().as_bytes(),
+    );
+    spider_report(
+        &workspace,
+        (120.0, 40 * MIB),
+        (100.0, 20 * MIB),
+        &[(1_000, 20 * MIB)],
+    );
+
+    let (outcome, report) = report(&workspace);
+
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert_eq!(
+        row(&report, "crawl-peak-1000", "foxhound"),
+        ("met".to_owned(), Value::Null)
+    );
+}
+
+#[test]
+fn a_mixture_of_memory_metrics_cannot_supply_a_median() {
+    let workspace = Workspace::from_fixture("empty");
+    let samples = concat!(
+        r#"{"product":"foxhound","platform":"linux-x64","scenario":"crawl-1000","bytes":30408704,"metric":"cgroup_memory_peak"}"#,
+        "\n",
+        r#"{"product":"foxhound","platform":"linux-x64","scenario":"crawl-1000","bytes":27262976,"metric":"getrusage_max_rss"}"#
+    );
+    workspace.write(&format!("{MEASURED}/peaks.jsonl"), samples.as_bytes());
+    let (outcome, report) = report(&workspace);
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert_eq!(
+        row(&report, "crawl-peak-1000", "foxhound"),
+        ("not-measured".to_owned(), Value::Null)
+    );
+}
+
+#[test]
+fn memory_compares_median_tree_pss_at_the_reported_size_without_promoting_its_rate() {
+    let workspace = Workspace::from_fixture("empty");
+    peaks(
+        &workspace,
+        &[
+            ("foxhound", "crawl-100", 21 * MIB),
+            ("foxhound", "crawl-100", 110 * MIB),
+            ("foxhound", "crawl-100", 22 * MIB),
+        ],
+    );
+    spider_report(
+        &workspace,
+        (120.0, 60 * MIB),
+        (100.0, 70 * MIB),
+        &[(100, 18 * MIB)],
+    );
+    change_summary(&workspace, |summary| {
+        summary["cell"]["site_pages"] = json!(100);
+        summary["spider_median_peak_sum_pss_bytes"]["data"] = json!(18 * MIB);
+        summary["spider_size_points"][0]["spider_peak_memory_bytes"]["data"] = json!(70 * MIB);
+    });
+
+    let (outcome, report) = report(&workspace);
+
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert_eq!(
+        row(&report, "crawl-peak-100", "foxhound"),
+        ("missed".to_owned(), json!("4.0 MiB"))
+    );
+    let markdown = workspace.read_text("target/targets/report.md");
+    assert!(markdown.contains("| sum_pss | 22.0 MiB |"), "{markdown}");
+    assert_eq!(
+        row(&report, "crawl-pages-per-second", "foxhound"),
+        ("not-measured".to_owned(), Value::Null)
+    );
+}
+
 /// The bar (spec #2165): each crawl peak is held to the tighter of its
 /// scenario's target, 32 MiB, and Spider's peak at its own size and 16 in
-/// flight in the latest `just compare` report; a size with no Spider figure
+/// flight in the latest `just bench compare` report. A size with no Spider figure
 /// there is held to its target alone.
 #[test]
 fn each_crawl_peak_is_held_to_the_tighter_of_its_target_and_spiders_peak() {

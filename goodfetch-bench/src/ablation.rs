@@ -1440,6 +1440,27 @@ pub(crate) fn diff_settings(
     diffs
 }
 
+tokio::task_local! {
+    static RPC_BUDGET: (tokio::time::Instant, Duration);
+}
+
+/// The competitive driver runs all client calls inline under `block_on`.
+/// Scope the clock to this job, including the first handshake on a warm
+/// connection. Neither the engine's tasks nor the next job inherit it.
+pub(crate) fn with_rpc_budget<T>(
+    started: std::time::Instant,
+    limit: Duration,
+    job: impl FnOnce() -> T,
+) -> T {
+    RPC_BUDGET.sync_scope((started.into(), limit), job)
+}
+
+fn reply_timeout() -> Duration {
+    RPC_BUDGET
+        .try_with(|(started, limit)| limit.saturating_sub(started.elapsed()))
+        .unwrap_or(Duration::from_secs(60))
+}
+
 pub(crate) async fn rpc_call<R, W>(
     lines: &mut tokio::io::Lines<BufReader<R>>,
     writer: &mut W,
@@ -1471,19 +1492,19 @@ where
     })?;
 
     loop {
-        let next = tokio::time::timeout(Duration::from_secs(60), lines.next_line())
+        let next = tokio::time::timeout(reply_timeout(), lines.next_line())
             .await
-            .map_err(|_| MicroError::WorkerFailed {
-                brick: label.to_owned(),
-                detail: format!("timed out waiting for `{method}` reply"),
+            .map_err(|_| MicroError::Io {
+                context: format!("{label}: waiting for `{method}` reply"),
+                source: std::io::ErrorKind::TimedOut.into(),
             })?
             .map_err(|source| MicroError::Io {
                 context: format!("{label}: reading `{method}` reply"),
                 source,
             })?
-            .ok_or_else(|| MicroError::WorkerFailed {
-                brick: label.to_owned(),
-                detail: format!("engine closed before `{method}` reply"),
+            .ok_or_else(|| MicroError::Io {
+                context: format!("{label}: engine closed before `{method}` reply"),
+                source: std::io::ErrorKind::UnexpectedEof.into(),
             })?;
         let parsed: Value = serde_json::from_str(&next).map_err(|source| MicroError::Json {
             context: format!("{label}: parsing `{method}` JSON-RPC line"),
@@ -2135,6 +2156,7 @@ mod tests {
             )
             .expect("write worker output");
             Ok(WorkloadRun {
+                launch_unix_micros: None,
                 termination: RunTermination::Exited { code: Some(0) },
                 usage: ProcessTreeUsage {
                     cpu: Metric::Measured(CpuUsage {

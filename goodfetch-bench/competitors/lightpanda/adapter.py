@@ -25,8 +25,11 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scaffolds" / "python"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scaffolds" / "http"))
 
+import container_pod
 import runtime as rt
+from service_browser import ServiceBrowser
 
 LIGHTPANDA_IMAGE = (
     "docker.io/lightpanda/browser"
@@ -35,19 +38,23 @@ LIGHTPANDA_IMAGE = (
 LIGHTPANDA_DIGEST = (
     "sha256:e248b793d605a6e4e155b9dbb178574f285e413f87f277b9c44c6a5227582b5b"
 )
-container_pod = rt.load_container_pod(__file__)
 
 
 class _CdpClient:
     """Minimal RFC 6455 WebSocket client for loopback Lightpanda CDP."""
 
     def __init__(self, host: str, port: int, timeout_s: float = 15.0) -> None:
+        self._deadline = time.monotonic() + timeout_s
         self._sock = socket.create_connection((host, port), timeout=timeout_s)
         self._sock.settimeout(timeout_s)
         self._buf = bytearray()
         self._msg_id = 0
         self._events: deque[dict[str, Any]] = deque()
-        self._handshake(host, port)
+        try:
+            self._handshake(host, port)
+        except Exception:
+            self._sock.close()
+            raise
 
     def _handshake(self, host: str, port: int) -> None:
         key = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
@@ -124,7 +131,10 @@ class _CdpClient:
                 continue
             fragments.extend(payload)
             if fin:
-                return json.loads(fragments.decode("utf-8"))
+                message = json.loads(fragments.decode("utf-8"))
+                if not isinstance(message, dict):
+                    raise ValueError("invalid Lightpanda CDP message")
+                return message
 
     def send(
         self,
@@ -142,7 +152,7 @@ class _CdpClient:
         if session_id:
             body["sessionId"] = session_id
         self._send_frame(0x1, json.dumps(body).encode("utf-8"))
-        deadline = time.monotonic() + timeout_s
+        deadline = min(self._deadline, time.monotonic() + timeout_s)
         while time.monotonic() < deadline:
             remaining = max(0.1, deadline - time.monotonic())
             self._sock.settimeout(remaining)
@@ -168,7 +178,7 @@ class _CdpClient:
                 session_id is None or ev.get("sessionId") == session_id
             ):
                 return ev
-        deadline = time.monotonic() + timeout_s
+        deadline = min(self._deadline, time.monotonic() + timeout_s)
         while time.monotonic() < deadline:
             remaining = max(0.05, deadline - time.monotonic())
             self._sock.settimeout(remaining)
@@ -221,13 +231,12 @@ class _LightpandaPodSession:
                 "effective_options": dict(self.effective_options),
             }
         ]
-        self.open_elapsed_ms: float = 0.0
+        self.browser = ServiceBrowser("lightpanda")
         self.tracker: Any = None
         self._closed = False
         self._start()
 
     def _start(self) -> None:
-        t0 = time.perf_counter()
         container_pod.create_pod(self.runtime, self.pod_name, network="host")
         try:
             container_pod.start_container(
@@ -255,7 +264,6 @@ class _LightpandaPodSession:
                 timeout_s=20.0,
                 accepted_statuses=(200,),
             )
-            self.open_elapsed_ms = (time.perf_counter() - t0) * 1000.0
             self.tracker = container_pod.PodTelemetryTracker(
                 self.runtime,
                 self.pod_name,
@@ -278,6 +286,8 @@ class _LightpandaPodSession:
         if self._closed:
             return 0
         self._closed = True
+        if self.tracker is not None:
+            self.tracker.stop_sampling()
         survivors = container_pod.teardown_pod(self.runtime, self.pod_name)
         self.proxy.close()
         return survivors
@@ -289,6 +299,8 @@ def _eval_page_js(cdp: _CdpClient, session_id: str, expression: str) -> object:
         {"expression": expression, "returnByValue": True, "awaitPromise": True},
         session_id=session_id,
     )
+    if "exceptionDetails" in res:
+        raise RuntimeError(f"CDP page inspection failed: {res['exceptionDetails']}")
     return (res.get("result") or {}).get("value")
 
 
@@ -296,26 +308,20 @@ def _execute_trial(
     pod: _LightpandaPodSession,
     spec: dict[str, Any],
     *,
-    warm_engine_instance_id: str | None,
     teardown_on_finish: bool,
 ) -> dict[str, Any]:
+    scenario = str(spec["scenario"])
+    if scenario not in ("browser", "rendered") or int(spec["concurrency"]) != 1:
+        raise ValueError("Lightpanda requires a serial rendered or browser trial")
     started = time.perf_counter()
-    target_pages = max(1, int(spec.get("expected_pages") or 1))
-    timeout_s = max(5.0, float(spec.get("timeout_ms") or 30_000) / 1000.0)
+    target_pages = int(spec["expected_pages"])
+    timeout_s = int(spec["timeout_ms"]) / 1000
     seed_url = str(spec["seed_url"])
     seed_parsed = urllib.parse.urlparse(seed_url)
     seed_origin = f"{seed_parsed.scheme}://{seed_parsed.netloc}"
-    pg_host, pg_port = rt.parse_host_port(str(spec.get("proving_ground_addr") or ""))
-    pod.proxy.set_target(pg_host, pg_port)
-
+    pod.proxy.set_target(*rt.parse_host_port(str(spec["proving_ground_addr"])))
     viewport = rt.requested_viewport(spec)
-    extra = spec.get("extra") or {}
-    account = str(extra.get("account") or "public")
-    sandbox = rt.sandbox_from_require(extra.get("require_sandbox") is not False)
-    browser_instance_id = rt.next_instance_id("lightpanda-browser")
-    engine_instance_id = warm_engine_instance_id or rt.next_instance_id(
-        "lightpanda-cold"
-    )
+    lifetime = pod.browser.lifetime(pod.tracker, spec)
 
     items: list[dict[str, Any]] = []
     first_result_ms: float | None = None
@@ -323,16 +329,24 @@ def _execute_trial(
     visited: set[str] = {seed_url}
     queue: deque[str] = deque([seed_url])
 
-    cdp = _CdpClient("127.0.0.1", pod.cdp_port, timeout_s=min(15.0, timeout_s))
+    cdp: _CdpClient | None = None
+    error: str | None = None
+    pod.tracker.start_sampling(warm=not teardown_on_finish)
     context_id: str | None = None
     target_id: str | None = None
     try:
+        cdp = _CdpClient("127.0.0.1", pod.cdp_port, timeout_s=timeout_s)
         ctx_res = cdp.send("Target.createBrowserContext")
         context_id = ctx_res.get("browserContextId")
-        target_params: dict[str, Any] = {"url": "about:blank"}
-        if context_id:
-            target_params["browserContextId"] = context_id
-        tgt_res = cdp.send("Target.createTarget", target_params)
+        if not context_id:
+            raise RuntimeError("Lightpanda did not create an isolated browser context")
+        # A single CDP target serves the entire rendered graph for this job.
+        if scenario == "rendered":
+            lifetime["session_reuse"] = "shared_within_job"
+        tgt_res = cdp.send(
+            "Target.createTarget",
+            {"url": "about:blank", "browserContextId": context_id},
+        )
         target_id = str(tgt_res["targetId"])
         att_res = cdp.send(
             "Target.attachToTarget",
@@ -340,54 +354,48 @@ def _execute_trial(
         )
         session_id = str(att_res["sessionId"])
         cdp.send("Page.enable", session_id=session_id)
+        cdp.send(
+            "Emulation.setDeviceMetricsOverride",
+            {**viewport, "deviceScaleFactor": 1, "mobile": False},
+            session_id=session_id,
+        )
 
         while queue and len(items) < target_pages:
             current = queue.popleft()
             cdp._events.clear()
-            cdp.send("Page.navigate", {"url": current}, session_id=session_id)
-            cdp.wait_event("Page.loadEventFired", session_id=session_id, timeout_s=5.0)
-            pod.tracker.sample()
-
+            navigation = cdp.send(
+                "Page.navigate",
+                {"url": current},
+                session_id=session_id,
+                timeout_s=timeout_s,
+            )
+            if navigation.get("errorText"):
+                raise RuntimeError(
+                    f"Lightpanda navigation failed: {navigation['errorText']}"
+                )
+            loaded = cdp.wait_event(
+                "Page.loadEventFired", session_id=session_id, timeout_s=timeout_s
+            )
+            if loaded is None:
+                raise TimeoutError("Lightpanda did not report page load")
             page_data = _eval_page_js(
-                cdp,
-                session_id,
-                """(() => {
-                  const ul = document.querySelector("ul.pages");
-                  const marker = ul && ul.dataset ? ul.dataset.renderedMarker : null;
-                  const links = document.querySelectorAll("a[href]");
-                  const hrefs = Array.from(links).map((a) => a.href);
-                  const root = document.documentElement;
-                  return {
-                    title: document.title || "",
-                    htmlLen: root ? root.outerHTML.length : 0,
-                    scriptMarker: marker || null,
-                    hrefs: hrefs
-                  };
-                })()""",
+                cdp, session_id, f"({rt.RENDERED_PAGE_EVAL_FN})()"
             )
-            if not isinstance(page_data, dict):
-                continue
-            now_ms = (time.perf_counter() - started) * 1000.0
+            if not isinstance(page_data, dict) or page_data.get("url") != current:
+                raise RuntimeError(
+                    f"Lightpanda did not load the requested URL {current}"
+                )
+            item = rt.build_inspected_item(
+                page_data, scenario=scenario, sandbox=lifetime["sandbox"]
+            )
+            item["rendered_page"].update(
+                browser_pid=lifetime["browser_processes"][0]["pid"],
+                browser_context_id=context_id,
+            )
+            items.append(item)
+            last_consumed_ms = (time.perf_counter() - started) * 1000
             if first_result_ms is None:
-                first_result_ms = now_ms
-            last_consumed_ms = now_ms
-            items.append(
-                {
-                    "url": current,
-                    "status": 200,
-                    "title": str(page_data.get("title") or ""),
-                    "script_marker": page_data.get("scriptMarker"),
-                    "rendered_page": {
-                        "account": account,
-                        "viewport": {
-                            "width": viewport["width"],
-                            "height": viewport["height"],
-                        },
-                        "sandbox": sandbox,
-                    },
-                    "bytes": int(page_data.get("htmlLen") or 0),
-                }
-            )
+                first_result_ms = last_consumed_ms
             if len(items) < target_pages:
                 for raw_href in page_data.get("hrefs") or []:
                     if not isinstance(raw_href, str):
@@ -400,24 +408,23 @@ def _execute_trial(
                     if clean is not None and clean not in visited:
                         visited.add(clean)
                         queue.append(clean)
+    except (OSError, RuntimeError, ValueError, KeyError) as exc:
+        error = str(exc)
     finally:
-        try:
-            if target_id:
-                cdp.send("Target.closeTarget", {"targetId": target_id}, timeout_s=2.0)
-        except (OSError, RuntimeError, TimeoutError, ConnectionError) as exc:
-            sys.stderr.write(f"lightpanda closeTarget cleanup ignored: {exc}\n")
-        try:
-            if context_id:
-                cdp.send(
-                    "Target.disposeBrowserContext",
-                    {"browserContextId": context_id},
-                    timeout_s=2.0,
-                )
-        except (OSError, RuntimeError, TimeoutError, ConnectionError) as exc:
-            sys.stderr.write(
-                f"lightpanda disposeBrowserContext cleanup ignored: {exc}\n"
-            )
-        cdp.close()
+        if cdp is not None:
+            try:
+                if target_id:
+                    cdp.send("Target.closeTarget", {"targetId": target_id}, timeout_s=2)
+                if context_id:
+                    cdp.send(
+                        "Target.disposeBrowserContext",
+                        {"browserContextId": context_id},
+                        timeout_s=2,
+                    )
+            except (OSError, RuntimeError, ValueError) as exc:
+                error = error or f"Lightpanda context cleanup failed: {exc}"
+            finally:
+                cdp.close()
 
     pod_evidence = pod.tracker.snapshot_evidence(surviving_containers=0)
     if teardown_on_finish:
@@ -425,12 +432,12 @@ def _execute_trial(
         pod_evidence["surviving_containers"] = survivors
 
     close_completed_ms = (time.perf_counter() - started) * 1000.0
-    ok = len(items) >= target_pages
+    ok = error is None and len(items) == target_pages
     return {
         "ok": ok,
         "error": None
         if ok
-        else f"Lightpanda fetched {len(items)}/{target_pages} pages",
+        else error or f"Lightpanda fetched {len(items)}/{target_pages} pages",
         "pages_fetched": len(items),
         "items": items,
         "browser_launched": True,
@@ -438,16 +445,7 @@ def _execute_trial(
         "delivery_timing": rt.build_delivery_timing(
             len(items), first_result_ms, last_consumed_ms, close_completed_ms
         ),
-        "rendered_lifetime": rt.build_rendered_lifetime(
-            spec=spec,
-            engine_instance_id=engine_instance_id,
-            browser_instance_id=browser_instance_id,
-            sandbox=sandbox,
-            browser_lifetime=(
-                "reused_across_jobs" if warm_engine_instance_id else "fresh_per_job"
-            ),
-            open_elapsed_ms=pod.open_elapsed_ms,
-        ),
+        "rendered_lifetime": lifetime,
         "container_pod": pod_evidence,
     }
 
@@ -456,13 +454,9 @@ def main() -> int:
     """Run the container-only Lightpanda adapter (`--warm` or `--spec`/`--out`)."""
     return rt.run_pod_adapter_cli(
         _LightpandaPodSession,
-        lambda pod, spec, warm_id, teardown: _execute_trial(
-            pod,
-            spec,
-            warm_engine_instance_id=warm_id,
-            teardown_on_finish=teardown,
+        lambda pod, spec, _warm_id, teardown: _execute_trial(
+            pod, spec, teardown_on_finish=teardown
         ),
-        warm_prefix="lightpanda-warm",
     )
 
 

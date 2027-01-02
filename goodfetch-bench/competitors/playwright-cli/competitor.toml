@@ -44,6 +44,7 @@ notes = "Playwright CLI (@playwright/cli 0.1.26) headless Chromium CLI tuned for
 
 [scenarios.rendered]
 supported = true
+max_concurrency = 1
 guarantees = ["executes-java-script"]
 
 [scenarios.browser]

@@ -12,6 +12,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use goodfetch_protocol::catalog::Product;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -22,10 +23,10 @@ use crate::backend::HostBackend;
 use crate::bricks::all_bricks;
 use crate::calibrate::{
     AA_CALIBRATION_REPLICATES, CalibrationPlanError, IntraBinaryAaResult,
-    MIN_CONFIRMATORY_CALIBRATION_BLOCKS, verify_aa_zero_of_299,
+    MIN_CONFIRMATORY_CALIBRATION_BLOCKS, verify_aa_parameters, verify_aa_zero_of_299,
 };
 use crate::calibration::{
-    CalibrationConfig, DEFAULT_PLANNED_HYPOTHESES, confirmatory_block_floor,
+    CalibrationConfig, DEFAULT_PLANNED_HYPOTHESES, RopeMarginClass, confirmatory_block_floor,
     load_builtin_calibration, load_calibration_from_path, save_calibration_to_path,
 };
 use crate::compare::{
@@ -45,7 +46,7 @@ use crate::open_loop::{
 };
 use crate::release_gate::{
     ReleaseGateDecision, ReleaseGateDecisionKind, ReleaseGateInput, ReleaseGateMode,
-    evaluate_release_gate_input,
+    evaluate_release_gate_in_workspace,
 };
 use crate::runner::{MicroRunRequest, WorkerRebuildPolicy, run_micro_with_backend_locked};
 use crate::schema::{MeasurementMode, MicroError, TrialArtifact};
@@ -53,15 +54,15 @@ use crate::session::{
     HostSessionParams, acquire_host_lock, format_utc_now, native_backend, open_host_session,
     resolve_git_head_sha, write_pretty_json,
 };
-use crate::stats::ClaimsManifest;
+use crate::stats::{ClaimsManifest, check_inference_resolution};
 use crate::trial_schema::{
     InvalidationState, LAYER3_TRIAL_SCHEMA_VERSION, Layer3TrialRecord, PairingKey, parse_ndjson,
     serialize_ndjson,
 };
 use crate::types::{
-    ComparisonVersionTrack, CpuUsage, ExecutableCacheEvidence, ExecutionClass, MemorySample,
-    Metric, MissingReason, NetworkLatencyProfile, NetworkShaperMode, PageCacheMode,
-    ProcessTreeUsage, SHIPPED_LINUX_MUSL_TARGET, TrialProvenance,
+    ComparisonVersionTrack, CpuUsage, ExecutableCacheEvidence, ExecutionClass, JobInputs,
+    MemorySample, Metric, MissingReason, NetworkLatencyProfile, NetworkShaperMode, PageCacheMode,
+    ProcessTreeUsage, SHIPPED_LINUX_MUSL_TARGET, TrialProvenance, TrialWorkload,
 };
 use crate::valgrind::ValgrindPolicy;
 use crate::views::{CellThreePlusOneViews, ComputeRateCard, build_views};
@@ -76,6 +77,11 @@ pub const EDIVISIVE_CHECKPOINT_SCHEMA_VERSION: u32 = 1;
 /// [`crate::compare::DEFAULT_COMPARE_SCENARIOS`] and [`baseline_0_required_families`]
 /// (including Collie's required `"browser"` scenario).
 pub const BASELINE_0_LAYER3_SCENARIOS: [&str; 4] = crate::compare::DEFAULT_COMPARE_SCENARIOS;
+
+// Requested limits precede scenario-specific limits, such as a single browser navigation.
+const LAYER3_REQUESTED_PAGES: u64 = 10;
+const LAYER3_REQUESTED_CONCURRENCY: u32 = 4;
+const LAYER3_TIMEOUT_MS: u64 = 60_000;
 
 /// Default Layer 1 smoke reproduction command embedded in Baseline 0 reports,
 /// targeting a registered non-opt-in brick (`parse-extract/dom-query-tree`).
@@ -137,13 +143,15 @@ pub struct Baseline0CampaignPlan {
     pub layer2_open_loop_targets: Vec<String>,
     /// Layer 3 competitor tier (`core`).
     pub layer3_tier: CampaignTier,
+    /// Requested adapter lifecycle, including any unmatched descriptive cells.
+    pub layer3_lifecycle: LifecycleKind,
     /// Layer 3 scenarios scheduled for every network profile (aligned with required families).
     pub layer3_scenarios: Vec<String>,
     /// Layer 3 orthogonal 2-axis cells (`Base x Matched`, `Peak x Default`, `Peak x Matched`).
     pub layer3_axes: Vec<(CompileAxis, GuaranteeAxis)>,
     /// Layer 3 shaped RTT profiles (`0 / 20 / 100 / 300 ms`).
     pub layer3_network_profiles: Vec<NetworkLatencyProfile>,
-    /// Layer 3 paired block count `B` from calibration config.
+    /// Layer 3 paired blocks. The built-in dry run exercises the confirmatory floor.
     pub layer3_blocks: u32,
     /// Active network shaper mode (`tc-netem` or `proving-ground-userspace`).
     pub network_shaper: NetworkShaperMode,
@@ -194,9 +202,9 @@ pub struct Baseline0SelfCheck {
     pub passed: bool,
     /// Zero `invalidated_host` blocks in retained `strict-exclusive` data.
     pub zero_invalidated_host_blocks: bool,
-    /// `100%` `same_work_ok` across all active Layer 3 trials.
+    /// `100%` `same_work_ok` across all active comparative Layer 3 trials.
     pub all_same_work_ok: bool,
-    /// `100%` `oracle_ok` across all active Layer 3 trials.
+    /// `100%` `oracle_ok` across all active comparative Layer 3 trials.
     pub all_oracle_ok: bool,
     /// `just bench release-gate` passed (`decision == Pass`).
     pub release_gate_passed: bool,
@@ -261,9 +269,11 @@ pub struct InnovationBottleneckRow {
     pub product: String,
     /// ADR 0025 family / scenario name.
     pub family: String,
-    /// Mean process-tree CPU seconds (`cpu_user + cpu_sys`).
+    /// Exact cell coordinates shared with checkpoint metrics.
+    pub cell: String,
+    /// Mean per-block process-tree CPU seconds including separate client usage.
     pub cpu_seconds: f64,
-    /// Mean memory-time integral (`RAM·GB·s`).
+    /// Mean per-block memory-time integral (`RAM·GB·s`) including separate client usage.
     pub ram_gb_seconds: f64,
     /// Normalized compute-density cost (`$/1,000 verified results`).
     pub compute_density_usd_per_1k: f64,
@@ -289,6 +299,8 @@ pub struct PrivateArchiveBundle {
     pub archive_dir: PathBuf,
     /// Path to raw Layer 3 NDJSON trials (`trials.ndjson`).
     pub trials_ndjson: PathBuf,
+    /// Path to the combined pre-run plans (`trials.claims.json`).
+    pub claims_json: PathBuf,
     /// Path to persisted calibrated config (`calibration.toml`).
     pub calibration_toml: PathBuf,
     /// Path to structured `HostIdentity` JSON (`host-identity.json`).
@@ -332,13 +344,13 @@ pub struct Baseline0Request {
     pub brief_out: Option<PathBuf>,
     /// Optional full Baseline 0 JSON report output path.
     pub json_out: Option<PathBuf>,
-    /// Optional shipped Foxhound `Base` executable verified via `--build-info-json` (`#4179`, `#4790`).
+    /// Optional shipped Foxhound `Base` executable verified via `--version` and `--build-info-json`.
     pub foxhound_base_bin: Option<PathBuf>,
-    /// Optional shipped Foxhound `Peak` executable verified via `--build-info-json` (`#4179`, `#4790`).
+    /// Optional shipped Foxhound `Peak` executable verified via `--version` and `--build-info-json`.
     pub foxhound_peak_bin: Option<PathBuf>,
-    /// Optional shipped Collie `Base` executable verified via `--build-info-json` (`#4179`, `#4790`).
+    /// Optional shipped Collie `Base` executable verified via `--version` and `--build-info-json`.
     pub collie_base_bin: Option<PathBuf>,
-    /// Optional shipped Collie `Peak` executable verified via `--build-info-json` (`#4179`, `#4790`).
+    /// Optional shipped Collie `Peak` executable verified via `--version` and `--build-info-json`.
     pub collie_peak_bin: Option<PathBuf>,
     /// Optional competitor registry directory override for Layer 3 dispatch.
     pub registry_dir: Option<PathBuf>,
@@ -352,7 +364,7 @@ pub struct Baseline0Request {
     pub aa_evidence: Option<IntraBinaryAaResult>,
     /// Optional planned hypothesis count `m` for confirmatory block-floor verification (defaults to `DEFAULT_PLANNED_HYPOTHESES`).
     pub planned_claims: Option<usize>,
-    /// Optional variance-derived paired block floor override (defaults to `calibration.variance_blocks` or `calibration.blocks`).
+    /// Optional additional variance floor. The persisted minimum always applies.
     pub variance_blocks: Option<u32>,
     /// Exact reproduction command stamped into the report and `HostIdentity`.
     pub reproduction_command: String,
@@ -379,7 +391,8 @@ impl Default for Baseline0Request {
             registry_dir: None,
             workspace_root: None,
             proving_ground_bin: None,
-            lifecycle: LifecycleKind::Warm,
+            // Warm browsers have different engine reuse boundaries across Core adapters.
+            lifecycle: LifecycleKind::Cold,
             aa_evidence: None,
             planned_claims: None,
             variance_blocks: None,
@@ -405,6 +418,8 @@ pub struct Baseline0Report {
     pub calibration: CalibrationConfig,
     /// Executed Layers 1–3 campaign plan.
     pub plan: Baseline0CampaignPlan,
+    /// Frozen Layer 3 claims and block keys across all product and latency profiles.
+    pub claims_manifest: ClaimsManifest,
     /// Summary of captured Layer 1 and Layer 2 artifacts.
     pub captured_layers: CapturedLayerArtifacts,
     /// Complete host identity card.
@@ -457,13 +472,18 @@ pub fn plan_baseline_0_campaign(
             .map(|t| t.label().to_owned())
             .collect(),
         layer3_tier: CampaignTier::Core,
+        layer3_lifecycle: req.lifecycle,
         layer3_scenarios: BASELINE_0_LAYER3_SCENARIOS
             .iter()
             .map(|s| (*s).to_owned())
             .collect(),
         layer3_axes: selected_axis_pairs(false),
         layer3_network_profiles: NetworkLatencyProfile::BASELINE_0_PROFILES.to_vec(),
-        layer3_blocks: calibration.blocks,
+        layer3_blocks: if req.dry_run && req.calibration_config.is_none() {
+            calibration.blocks.max(MIN_CONFIRMATORY_CALIBRATION_BLOCKS)
+        } else {
+            calibration.blocks
+        },
         network_shaper,
     }
 }
@@ -500,7 +520,8 @@ pub enum Baseline0PlanError {
 /// Verifies strict `#4179` Baseline 0 campaign plan requirements against `#4178`
 /// calibration evidence (`#4791`):
 /// - `calibration` is valid and `calibrated == true`
-/// - optional `aa` result passes strict `0/299` verification
+/// - persisted and supplemental A/A evidence satisfy the same strict `0/299`
+///   and fixed-parameter checks
 /// - both `plan.layer3_blocks` and `calibration.blocks` are
 ///   `>= max(12, ceil(log2(2 * planned_claims / alpha)), variance_blocks)`
 ///
@@ -516,51 +537,14 @@ pub fn verify_baseline_0_campaign_plan(
     planned_claims: usize,
     variance_blocks: u32,
 ) -> Result<u32, Baseline0PlanError> {
-    calibration
-        .validate()
-        .map_err(|err| Baseline0PlanError::UncalibratedOrInvalidConfig {
-            detail: err.to_string(),
-        })?;
-    if !calibration.calibrated {
-        return Err(Baseline0PlanError::UncalibratedOrInvalidConfig {
-            detail: format!(
-                "calibration config `{}` is uncalibrated (`calibrated = false`)",
-                calibration.source
-            ),
-        });
-    }
-    if let Some(aa_result) = aa {
-        verify_aa_zero_of_299(aa_result)?;
-    } else {
-        let tested = calibration.aa_replicates_tested.unwrap_or(0);
-        if tested < AA_CALIBRATION_REPLICATES {
-            return Err(CalibrationPlanError::InsufficientReplicates {
-                tested,
-                required: AA_CALIBRATION_REPLICATES,
-            }
-            .into());
-        }
-        let fp = calibration.aa_false_positives.unwrap_or(usize::MAX);
-        if fp > 0 {
-            return Err(CalibrationPlanError::NonZeroFalsePositives {
-                false_positives: fp,
-                tested,
-            }
-            .into());
-        }
-        if calibration.aa_zero_false_positives_met != Some(true) {
-            return Err(Baseline0PlanError::UncalibratedOrInvalidConfig {
-                detail: "calibration config lacks strict 0/299 A/A pass flag (`aa_zero_false_positives_met = true`); re-run `just bench calibrate-aa --write-config`".to_owned(),
-            });
-        }
-    }
+    let variance_blocks = variance_blocks.max(calibration.variance_blocks.unwrap_or_default());
     let claims_floor = u32::try_from(confirmatory_block_floor(planned_claims, calibration.alpha))
         .unwrap_or(u32::MAX);
     let required = MIN_CONFIRMATORY_CALIBRATION_BLOCKS
         .max(claims_floor)
         .max(variance_blocks);
     let planned = plan.layer3_blocks.min(calibration.blocks);
-    if planned < required {
+    if calibration.calibrated && planned < required {
         return Err(Baseline0PlanError::InsufficientPlanBlocks {
             planned,
             required,
@@ -568,6 +552,25 @@ pub fn verify_baseline_0_campaign_plan(
             variance_blocks,
         });
     }
+    calibration.require_calibrated().map_err(|err| {
+        Baseline0PlanError::UncalibratedOrInvalidConfig {
+            detail: err.to_string(),
+        }
+    })?;
+    if let Some(aa_result) = aa {
+        verify_aa_zero_of_299(aa_result)?;
+        verify_aa_parameters(
+            aa_result,
+            calibration,
+            RopeMarginClass::ThroughputMemoryCost,
+        )?;
+    }
+    check_inference_resolution(
+        plan.layer3_blocks as usize,
+        planned_claims,
+        calibration.alpha,
+    )
+    .map_err(|detail| Baseline0PlanError::UncalibratedOrInvalidConfig { detail })?;
     Ok(required)
 }
 
@@ -602,6 +605,24 @@ pub fn run_baseline_0_with_backend(
         None => load_builtin_calibration(),
     };
     let plan = plan_baseline_0_campaign(&calibration, req);
+    let ledger = req
+        .archive_dir
+        .as_ref()
+        .map(|dir| dir.join("trials.ndjson"));
+    let plan_path = ledger
+        .as_ref()
+        .or(req.json_out.as_ref())
+        .map(|path| path.with_extension("claims.json"));
+    if let Some(path) = &plan_path
+        && [&req.json_out, &req.brief_out, &req.checkpoint_out]
+            .into_iter()
+            .flatten()
+            .any(|out| out == path || Some(out) == ledger.as_ref())
+    {
+        return Err(MicroError::InvalidArgument(
+            "Baseline 0 output conflicts with the Layer 3 ledger or frozen plan".to_owned(),
+        ));
+    }
     let execution_class = if req.allow_dev_slot {
         ExecutionClass::DevIsolated
     } else {
@@ -683,12 +704,6 @@ pub fn run_baseline_0_with_backend(
     }
 
     let outputs = if req.dry_run {
-        let mut dry_plan = plan.clone();
-        if req.calibration_config.is_none() {
-            dry_plan.layer3_blocks = dry_plan
-                .layer3_blocks
-                .max(MIN_CONFIRMATORY_CALIBRATION_BLOCKS);
-        }
         LiveLayerOutputs {
             layer1_micro: Vec::new(),
             layer2_ablation: Vec::new(),
@@ -697,8 +712,8 @@ pub fn run_baseline_0_with_backend(
             layer3_trials: synthesize_baseline_0_layer3_trials(
                 &commit,
                 &session.host_identity,
-                &dry_plan,
-            ),
+                &plan,
+            )?,
             layer3_claims_manifest: None,
         }
     } else {
@@ -712,10 +727,7 @@ pub fn run_baseline_0_with_backend(
     let gate_calibration = if req.dry_run && req.calibration_config.is_none() {
         let mut dry_cal = calibration.clone();
         dry_cal.calibrated = true;
-        dry_cal.blocks = dry_cal
-            .blocks
-            .max(MIN_CONFIRMATORY_CALIBRATION_BLOCKS)
-            .min(plan.layer3_blocks.max(MIN_CONFIRMATORY_CALIBRATION_BLOCKS));
+        dry_cal.blocks = plan.layer3_blocks;
         dry_cal.aa_replicates_tested = Some(AA_CALIBRATION_REPLICATES);
         dry_cal.aa_false_positives = Some(0);
         dry_cal.aa_zero_false_positives_met = Some(true);
@@ -732,10 +744,11 @@ pub fn run_baseline_0_with_backend(
         rate_card,
         gate_calibration,
     );
-    let release_gate = evaluate_release_gate_input(&gate_input, ReleaseGateMode::Release);
+    let release_gate =
+        evaluate_release_gate_in_workspace(&gate_input, ReleaseGateMode::Release, &workspace_root);
     let self_check =
         run_baseline_0_self_checks(&outputs.layer3_trials, &release_gate, execution_class);
-    let innovation_brief = render_innovation_brief(&outputs.layer3_trials, &views);
+    let innovation_brief = render_innovation_brief(&views);
 
     let smoke_reproduction_command = BASELINE_0_SMOKE_REPRODUCTION_COMMAND.to_owned();
     let report_markdown = render_baseline_0_markdown(
@@ -752,7 +765,10 @@ pub fn run_baseline_0_with_backend(
         write_text_file(brief_path, &innovation_brief.markdown, "innovation-brief")?;
     }
 
-    let publishable = !req.dry_run && execution_class.publishable() && self_check.passed;
+    let publishable = !req.dry_run
+        && execution_class.publishable()
+        && session.host_identity.is_publishable()
+        && self_check.passed;
     let checkpoint = if let Some(checkpoint_path) = req.checkpoint_out.as_deref() {
         if !publishable {
             return Err(MicroError::InvalidArgument(format!(
@@ -785,6 +801,7 @@ pub fn run_baseline_0_with_backend(
         publishable,
         calibration: calibration.clone(),
         plan,
+        claims_manifest: gate_input.claims_manifest.unwrap_or_default(),
         captured_layers,
         host: session.host_identity,
         self_check,
@@ -805,6 +822,12 @@ pub fn run_baseline_0_with_backend(
         )?;
         persist_layer_artifacts(archive_dir, &outputs)?;
         report.archive = Some(bundle);
+    } else if let Some(path) = plan_path.as_deref() {
+        write_pretty_json(
+            Some(path),
+            &report.claims_manifest,
+            "Baseline 0 campaign plan",
+        )?;
     }
 
     write_pretty_json(req.json_out.as_deref(), &report, "Baseline0Report")?;
@@ -813,7 +836,8 @@ pub fn run_baseline_0_with_backend(
 
 /// Evaluates automated Baseline 0 artifact self-checks:
 /// - Zero `invalidated_host` blocks in retained `strict-exclusive` data
-/// - `100%` `same_work_ok` and `oracle_ok` verification on every active Layer 3 trial
+/// - `100%` `same_work_ok` and `oracle_ok` on active comparative Layer 3 trials
+/// - No campaign-wide contamination, including during descriptive observations
 /// - `release-gate` passed with non-empty `baseline_established` output
 #[must_use]
 pub fn run_baseline_0_self_checks(
@@ -822,11 +846,11 @@ pub fn run_baseline_0_self_checks(
     execution_class: ExecutionClass,
 ) -> Baseline0SelfCheck {
     let mut failures = Vec::new();
-    let active: Vec<&Layer3TrialRecord> = trials.iter().filter(|r| r.is_active()).collect();
-
-    let invalidated_host_count = active
+    let invalidated_host_count = trials
         .iter()
-        .filter(|r| matches!(r.invalidation, InvalidationState::InvalidatedHost { .. }))
+        .filter(|r| {
+            r.is_active() && matches!(r.invalidation, InvalidationState::InvalidatedHost { .. })
+        })
         .count();
     let zero_invalidated_host_blocks =
         execution_class != ExecutionClass::StrictExclusive || invalidated_host_count == 0;
@@ -834,8 +858,21 @@ pub fn run_baseline_0_self_checks(
         failures.push(format!(
             "found {invalidated_host_count} invalidated_host block(s) in strict-exclusive data"
         ));
+    } else if let Some(trial) = trials.iter().find(|r| r.invalidates_campaign()) {
+        failures.push(format!(
+            "campaign invalidated during {}/{} block {} ({}, {} surviving children)",
+            trial.key.arm,
+            trial.family,
+            trial.key.block,
+            trial.delivery_invalidation().label(),
+            trial.surviving_children
+        ));
     }
 
+    let active: Vec<_> = trials
+        .iter()
+        .filter(|r| r.is_active() && !r.is_descriptive())
+        .collect();
     let same_work_failures = active.iter().filter(|r| !r.same_work_ok).count();
     let all_same_work_ok = !active.is_empty() && same_work_failures == 0;
     if !all_same_work_ok {
@@ -908,6 +945,12 @@ pub fn write_private_archive_bundle(
     })?;
 
     let trials_ndjson = archive_dir.join("trials.ndjson");
+    let claims_json = trials_ndjson.with_extension("claims.json");
+    write_pretty_json(
+        Some(&claims_json),
+        &report.claims_manifest,
+        "trials.claims.json",
+    )?;
     let ndjson = serialize_ndjson(trials).map_err(|source| MicroError::Json {
         context: "serializing Baseline 0 NDJSON trials".to_owned(),
         source,
@@ -946,6 +989,7 @@ pub fn write_private_archive_bundle(
     let bundle = PrivateArchiveBundle {
         archive_dir: archive_dir.to_path_buf(),
         trials_ndjson,
+        claims_json,
         calibration_toml,
         host_identity_json,
         host_identity_md,
@@ -1133,60 +1177,39 @@ pub fn parse_smoke_reproduction_command(command: &str) -> Result<Vec<String>, Mi
     clippy::cast_precision_loss,
     reason = "trial counts fit cleanly in f64"
 )]
-pub fn render_innovation_brief(
-    trials: &[Layer3TrialRecord],
-    views: &[CellThreePlusOneViews],
-) -> InnovationBrief {
+pub fn render_innovation_brief(views: &[CellThreePlusOneViews]) -> InnovationBrief {
     let mut rows = Vec::new();
     for view in views {
-        if view.product != "foxhound" && view.product != "collie" {
+        if view.is_descriptive()
+            || !view.invalidation.is_valid()
+            || !matches!(view.arm.as_str(), "foxhound" | "collie")
+            || view.product != view.arm
+            || view.blocks_total == 0
+            || view.view1_raw.verified_results == 0
+            || view.view1_raw.true_window_seconds <= 0.0
+        {
             continue;
         }
-        let matching: Vec<&Layer3TrialRecord> = trials
-            .iter()
-            .filter(|t| {
-                t.is_active()
-                    && t.product == view.product
-                    && t.family == view.family
-                    && t.key.arm == view.arm
-                    && t.key.concurrency == view.concurrency
-            })
-            .collect();
-        if matching.is_empty() {
+        // The views already bind each cost to the exact workload, build,
+        // lifecycle and network. Missing client or service samples stay unranked.
+        let (Some(cpu), Some(ram), Some(cost)) = (
+            view.view2_per_verified.cpu_seconds_per_verified,
+            view.view2_per_verified.ram_gb_seconds_per_verified,
+            view.view4_compute_density.usd_per_1k_verified.as_usd(),
+        ) else {
             continue;
-        }
-        let n = matching.len() as f64;
-        let mean_wall = matching.iter().map(|t| t.usage.wall_seconds).sum::<f64>() / n;
-        let mean_cpu = matching
-            .iter()
-            .map(|t| {
-                t.usage
-                    .cpu
-                    .copied_value()
-                    .map_or(0.0, |c| c.user_seconds + c.system_seconds)
-            })
-            .sum::<f64>()
-            / n;
-        let mean_ram_gb_s = matching
-            .iter()
-            .map(|t| t.usage.ram_gb_seconds.copied_value().unwrap_or(0.0))
-            .sum::<f64>()
-            / n;
-        let cost = view
-            .view4_compute_density
-            .usd_per_1k_verified
-            .as_usd()
-            .unwrap_or(0.0);
-        let on_cpu_share = if mean_wall > 1e-9 {
-            (mean_cpu / mean_wall).max(0.0_f64)
-        } else {
-            0.0_f64
         };
+        let verified = view.view1_raw.verified_results as f64;
+        let blocks = view.blocks_total as f64;
+        let mean_cpu = cpu * verified / blocks;
+        let mean_ram_gb_s = ram * verified / blocks;
+        let on_cpu_share = cpu * verified / view.view1_raw.true_window_seconds;
         let off_cpu_share = Metric::Missing(MissingReason::NotInstrumented {});
         rows.push(InnovationBottleneckRow {
             rank: 0,
             product: view.product.clone(),
             family: view.family.clone(),
+            cell: baseline_cell_key(view),
             cpu_seconds: mean_cpu,
             ram_gb_seconds: mean_ram_gb_s,
             compute_density_usd_per_1k: cost,
@@ -1202,16 +1225,18 @@ pub fn render_innovation_brief(
             .then_with(|| b.ram_gb_seconds.total_cmp(&a.ram_gb_seconds))
             .then_with(|| a.product.cmp(&b.product))
             .then_with(|| a.family.cmp(&b.family))
+            .then_with(|| a.cell.cmp(&b.cell))
     });
     for (idx, row) in rows.iter_mut().enumerate() {
         row.rank = idx + 1;
     }
 
     let mut md = String::from("# Baseline 0 Innovation Brief (Internal)\n\n");
+    md.push_str("Only comparable cells with fully measured resource costs are ranked. CPU and memory are means per block.\n\n");
     md.push_str(
-        "| Rank | Product | Family | CPU·s | RAM·GB·s | $/1,000 verified | On-CPU % | Off-CPU % |\n",
+        "| Rank | Product | Family | Cell | CPU·s | RAM·GB·s | $/1,000 verified | On-CPU % | Off-CPU % |\n",
     );
-    md.push_str("|---:|---|---|---:|---:|---:|---:|---:|\n");
+    md.push_str("|---:|---|---|---|---:|---:|---:|---:|---:|\n");
     for row in &rows {
         let off_cpu_display = row.off_cpu_share.copied_value().map_or_else(
             || row.off_cpu_share.status_label().to_owned(),
@@ -1219,10 +1244,11 @@ pub fn render_innovation_brief(
         );
         let _ = writeln!(
             md,
-            "| {} | {} | {} | {:.4} | {:.4} | ${:.6} | {:.1}% | {} |",
+            "| {} | {} | {} | `{}` | {:.4} | {:.4} | ${:.6} | {:.1}% | {} |",
             row.rank,
             row.product,
             row.family,
+            row.cell,
             row.cpu_seconds,
             row.ram_gb_seconds,
             row.compute_density_usd_per_1k,
@@ -1419,6 +1445,9 @@ impl Baseline0ShippedBinaries {
 /// Verifies the split Foxhound and Collie `--*-base-bin`/`--*-peak-bin`
 /// executables before a live Baseline 0 campaign executes (`#4179`).
 ///
+/// Every supplied executable must report its assigned Product and the
+/// workspace version, including in `dev-isolated` mode.
+///
 /// In `publishable` (`strict-exclusive`) mode, all four shipped Linux musl
 /// executables are mandatory, must pass [`verify_requested_shipped_binaries`],
 /// and Foxhound and Collie executables must not reuse the same path or
@@ -1427,7 +1456,7 @@ impl Baseline0ShippedBinaries {
 /// # Errors
 ///
 /// Returns [`MicroError::InvalidArgument`] if a required binary is missing,
-/// fails `--build-info-json` verification, or reuses an executable across
+/// fails `--version` or `--build-info-json` verification, or reuses an executable across
 /// axes or products.
 pub fn verify_baseline_0_shipped_binaries(
     req: &Baseline0Request,
@@ -1485,6 +1514,9 @@ pub fn verify_baseline_0_shipped_binaries(
             }
         }
     }
+    let version = env!("CARGO_PKG_VERSION");
+    collie.require_product(Product::Collie, version)?;
+    foxhound.require_product(Product::Foxhound, version)?;
     Ok(Baseline0ShippedBinaries { foxhound, collie })
 }
 
@@ -1552,9 +1584,9 @@ pub fn build_baseline_0_layer3_compare_requests(
             scenarios,
             blocks: plan.layer3_blocks,
             warmup_iterations: crate::compare::DEFAULT_COMPARE_WARMUP_ITERATIONS,
-            pages: 10,
-            concurrency: 4,
-            lifecycle: req.lifecycle,
+            pages: LAYER3_REQUESTED_PAGES,
+            concurrency: LAYER3_REQUESTED_CONCURRENCY,
+            lifecycle: plan.layer3_lifecycle,
             include_base_default: false,
             allow_dev_slot: req.allow_dev_slot,
             quiet_cores: Vec::new(),
@@ -1562,7 +1594,7 @@ pub fn build_baseline_0_layer3_compare_requests(
             network_profile: profile,
             netem: !req.allow_userspace_shaper,
             seed: DEFAULT_COMPARE_SEED,
-            trial_timeout: Duration::from_secs(60),
+            trial_timeout: Duration::from_millis(LAYER3_TIMEOUT_MS),
             redo_ledger: None,
             redo_reason: None,
             collie_ablation: None,
@@ -1579,7 +1611,9 @@ pub fn build_baseline_0_layer3_compare_requests(
             ))),
             json_out: None,
             reproduction_command: format!(
-                "just bench compare --tier core {scenario_flags} --network-profile {}{netem_flag}",
+                "just bench compare --tier core {scenario_flags} --lifecycle {} --blocks {} --network-profile {}{netem_flag}",
+                plan.layer3_lifecycle.label(),
+                plan.layer3_blocks,
                 profile.proving_ground_arg()
             ),
         }
@@ -1603,34 +1637,7 @@ pub fn build_baseline_0_layer3_compare_requests(
     }
 }
 
-/// Merges per-network-profile Layer 3 [`ClaimsManifest`]s produced by live
-/// `baseline-0` into one unified manifest preserving every predeclared claim
-/// and planned-block join key without duplicates (`#4749`).
-#[must_use]
-pub fn merge_baseline_0_claims_manifests(
-    manifests: impl IntoIterator<Item = ClaimsManifest>,
-) -> Option<ClaimsManifest> {
-    let mut claims = Vec::new();
-    let mut seen_claims = std::collections::BTreeSet::new();
-    let mut planned_blocks = Vec::new();
-    let mut seen_blocks = std::collections::BTreeSet::new();
-    for manifest in manifests {
-        for claim in manifest.claims {
-            if seen_claims.insert(claim.clone()) {
-                claims.push(claim);
-            }
-        }
-        for block in manifest.planned_blocks {
-            if seen_blocks.insert(block.clone()) {
-                planned_blocks.push(block);
-            }
-        }
-    }
-    (!claims.is_empty()).then_some(ClaimsManifest {
-        claims,
-        planned_blocks,
-    })
-}
+pub use frozen_layer3::merge_baseline_0_claims_manifests;
 
 /// Builds the [`ReleaseGateInput`] evaluated by `just bench baseline-0`,
 /// forwarding the merged Layer 3 [`ClaimsManifest`] when comparative rival arms
@@ -1694,6 +1701,66 @@ pub fn execute_baseline_0_layer3_profiles_with_backend(
     execute_live_layer3_profiles(req, backend, plan, true)
 }
 
+mod frozen_layer3 {
+    //! Read each predeclared Layer 3 plan and combine the verified splits.
+
+    use super::{ClaimsManifest, MicroError, Path};
+
+    /// The runner freezes each split before its first warm-up. Never recreate
+    /// missing keys from completed trials, even for an all-descriptive split.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "reads the pre-run Layer 3 sidecar alongside its temporary ledger"
+    )]
+    pub(super) fn read_split(
+        ledger: &Path,
+        reported: Option<&ClaimsManifest>,
+        comparative: bool,
+    ) -> Result<ClaimsManifest, MicroError> {
+        let path = ledger.with_extension("claims.json");
+        let bytes = std::fs::read(&path).map_err(|source| MicroError::Io {
+            context: format!("reading frozen Layer 3 plan `{}`", path.display()),
+            source,
+        })?;
+        let plan: ClaimsManifest =
+            serde_json::from_slice(&bytes).map_err(|source| MicroError::Json {
+                context: format!("parsing frozen Layer 3 plan `{}`", path.display()),
+                source,
+            })?;
+        if reported != comparative.then_some(&plan)
+            || comparative == plan.claims.is_empty()
+            || comparative == plan.planned_blocks.is_empty()
+            || !plan.claims.is_sorted_by(|a, b| a < b)
+            || !plan.planned_blocks.is_sorted_by(|a, b| a < b)
+        {
+            return Err(MicroError::InvalidArgument(format!(
+                "frozen Layer 3 plan `{}` is incomplete, noncanonical or differs from its report",
+                path.display()
+            )));
+        }
+        Ok(plan)
+    }
+
+    /// Merges per-network-profile Layer 3 [`ClaimsManifest`]s produced by live
+    /// `baseline-0` into one unified manifest preserving every predeclared claim
+    /// and planned-block join key without duplicates (`#4749`).
+    #[must_use]
+    pub fn merge_baseline_0_claims_manifests(
+        manifests: impl IntoIterator<Item = ClaimsManifest>,
+    ) -> Option<ClaimsManifest> {
+        let mut claims = std::collections::BTreeSet::new();
+        let mut planned_blocks = std::collections::BTreeSet::new();
+        for manifest in manifests {
+            claims.extend(manifest.claims);
+            planned_blocks.extend(manifest.planned_blocks);
+        }
+        (!claims.is_empty() || !planned_blocks.is_empty()).then(|| ClaimsManifest {
+            claims: claims.into_iter().collect(),
+            planned_blocks: planned_blocks.into_iter().collect(),
+        })
+    }
+}
+
 #[expect(
     clippy::disallowed_methods,
     reason = "reads per-profile Layer 3 NDJSON ledgers from a dedicated TempDir synchronously"
@@ -1710,7 +1777,13 @@ fn execute_live_layer3_profiles(
     })?;
     let mut all_trials = Vec::new();
     let mut profile_manifests = Vec::new();
-    for &profile in &plan.layer3_network_profiles {
+    for (index, &profile) in plan.layer3_network_profiles.iter().enumerate() {
+        if plan.layer3_network_profiles[..index].contains(&profile) {
+            return Err(MicroError::InvalidArgument(format!(
+                "duplicate Baseline 0 network profile `{}`",
+                profile.proving_ground_arg()
+            )));
+        }
         let split = build_baseline_0_layer3_compare_requests(req, plan, profile, temp_dir.path());
         for cmp_req in [split.foxhound, split.collie] {
             if cmp_req.scenarios.is_empty() {
@@ -1723,9 +1796,6 @@ fn execute_live_layer3_profiles(
             })?;
             let report =
                 run_competitive_campaign_with_backend_locked(&cmp_req, backend, lock_already_held)?;
-            if let Some(manifest) = report.claims_manifest {
-                profile_manifests.push(manifest);
-            }
             let raw = std::fs::read_to_string(&tmp_ndjson).map_err(|source| MicroError::Io {
                 context: format!(
                     "reading Layer 3 NDJSON ledger `{}` for profile `{}`",
@@ -1740,6 +1810,12 @@ fn execute_live_layer3_profiles(
                     tmp_ndjson.display()
                 ))
             })?;
+            let comparative = parsed.iter().any(|r| r.is_active() && !r.is_descriptive());
+            profile_manifests.push(frozen_layer3::read_split(
+                &tmp_ndjson,
+                report.claims_manifest.as_ref(),
+                comparative,
+            )?);
             all_trials.append(&mut parsed);
         }
     }
@@ -1762,7 +1838,7 @@ fn synthesize_baseline_0_layer3_trials(
     commit: &str,
     host: &HostIdentity,
     plan: &Baseline0CampaignPlan,
-) -> Vec<Layer3TrialRecord> {
+) -> Result<Vec<Layer3TrialRecord>, MicroError> {
     let mut records = Vec::new();
     let specs = [
         (
@@ -1782,8 +1858,48 @@ fn synthesize_baseline_0_layer3_trials(
             220_000_000_u64,
         ),
     ];
+    let warmup_iterations = match plan.layer3_lifecycle {
+        LifecycleKind::Cold => 0,
+        LifecycleKind::Warm => crate::compare::DEFAULT_COMPARE_WARMUP_ITERATIONS,
+    };
     for &(product, family, base_wall, base_cpu, base_sys, peak_mem) in &specs {
+        let (url, pages, respect_robots, render_js, extract_main_content) =
+            crate::validate::smoke_spec_defaults(family, 80, LAYER3_REQUESTED_PAGES, 0);
+        let concurrency =
+            crate::validate::scenario_concurrency(family, LAYER3_REQUESTED_CONCURRENCY, None);
+        // Simulate completed preparation without claiming any adapter or host observations.
+        let workload = TrialWorkload {
+            inputs: JobInputs {
+                requested_pages: LAYER3_REQUESTED_PAGES,
+                requested_concurrency: LAYER3_REQUESTED_CONCURRENCY,
+                seed: DEFAULT_COMPARE_SEED,
+                warmup_iterations,
+                target: crate::witness::raw_visit::NormalizedIdentity::parse_url(&url)
+                    .map_err(MicroError::InvalidArgument)?
+                    .display_key(),
+                timeout_ms: LAYER3_TIMEOUT_MS,
+                respect_robots,
+                render_js,
+                extract_main_content,
+                controls: BTreeMap::new(),
+            },
+            verified_warmups: warmup_iterations,
+            launch_unix_micros: None,
+            service_options: BTreeMap::new(),
+            http_client: None,
+            traffic: None,
+            adapter_reported_success: None,
+            adapter_reported_browser_launch: None,
+        };
         for &profile in &plan.layer3_network_profiles {
+            let workload_digest = workload.inputs.comparison_digest(
+                family,
+                pages,
+                concurrency,
+                profile,
+                plan.layer3_lifecycle,
+                GuaranteeAxis::Matched,
+            );
             let rtt_extra = f64::from(profile.rtt_ms()) / 1000.0;
             for block in 0..plan.layer3_blocks {
                 let jitter = (f64::from(block) - 2.0) * 0.002;
@@ -1797,18 +1913,15 @@ fn synthesize_baseline_0_layer3_trials(
                         commit: commit.to_owned(),
                         run_id: "baseline-0-dry-run".to_owned(),
                         host_id: host.host_hard_hash.clone(),
-                        workload_digest: format!(
-                            "baseline-0-{family}-{}",
-                            profile.proving_ground_arg()
-                        ),
-                        workload_size: Some(10),
+                        workload_digest: workload_digest.clone(),
+                        workload_size: Some(pages),
                         allocator: Some("mimalloc".to_owned()),
                         settings_profile: Some(GuaranteeAxis::Matched.label().to_owned()),
                         compile_axis: CompileAxis::Base,
                         guarantee_axis: GuaranteeAxis::Matched,
-                        concurrency: 4,
+                        concurrency,
                         block,
-                        task: family.to_owned(),
+                        task: "primary".to_owned(),
                         arm: product.to_owned(),
                         attempt_id: format!(
                             "{product}-{family}-{}-b{block}",
@@ -1817,11 +1930,11 @@ fn synthesize_baseline_0_layer3_trials(
                     },
                     family: family.to_owned(),
                     product: product.to_owned(),
-                    lifecycle: LifecycleKind::Warm,
+                    lifecycle: plan.layer3_lifecycle,
                     network_profile: profile,
                     window_ms: wall_ms,
                     wall_ms,
-                    verified_results: 10,
+                    verified_results: pages,
                     false_success_count: 0,
                     same_work_ok: true,
                     oracle_ok: true,
@@ -1865,6 +1978,8 @@ fn synthesize_baseline_0_layer3_trials(
                     rendered_lifetime: None,
                     action_witness: None,
                     provenance: Some(TrialProvenance {
+                        execution_class: Some(host.execution_class),
+                        workload: Some(workload.clone()),
                         binary_target_triple: Some(SHIPPED_LINUX_MUSL_TARGET.to_owned()),
                         binary_path: Some(format!("/opt/goodfetch/dry-run/{product}-base")),
                         binary_sha256: Some(format!("sha256:dry-run-{product}-base")),
@@ -1878,62 +1993,67 @@ fn synthesize_baseline_0_layer3_trials(
             }
         }
     }
-    records
+    Ok(records)
+}
+
+fn baseline_cell_key(view: &CellThreePlusOneViews) -> String {
+    let allocator = view
+        .allocator
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default");
+    let settings_profile = view
+        .settings_profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default");
+    let workload_size = view
+        .workload_size
+        .map_or_else(|| "n-any".to_owned(), |n| format!("n{n}"));
+    format!(
+        "baseline0.{}.{}.{}.{}.{}.c{}.{}.{}.{}.{}.{}.{}.{}.{}",
+        view.campaign,
+        view.host_hard_hash,
+        view.compile_axis.label(),
+        view.guarantee_axis.label(),
+        view.lifecycle.label(),
+        view.concurrency,
+        view.network_profile.proving_ground_arg(),
+        view.product,
+        view.family,
+        view.arm,
+        allocator,
+        settings_profile,
+        workload_size,
+        view.workload_digest,
+    )
 }
 
 /// Extracts E-Divisive checkpoint metrics keyed by every experimental coordinate
 /// `(campaign, host_hard_hash, compile_axis, guarantee_axis, lifecycle,
 /// concurrency, network_profile, product, family, arm, allocator,
-/// settings_profile, workload_size)` so RTT profiles, hosts, axes, lifecycles,
+/// settings_profile, workload_size, workload_digest)` so RTT profiles, hosts, axes, lifecycles,
 /// allocators, and concurrencies never overwrite one another (`#4448`, `#4749`).
 ///
 /// # Errors
 ///
-/// Returns [`MicroError::InvalidArgument`] if a view has an empty `host_hard_hash`
-/// or if two views map to the same checkpoint metric key (invariant error instead
+/// Returns [`MicroError::InvalidArgument`] if a view has an empty `host_hard_hash`,
+/// lacks a verified rate, or maps to a duplicate checkpoint metric key (invariant error instead
 /// of silent overwrite).
 pub fn extract_checkpoint_metrics(
     views: &[CellThreePlusOneViews],
 ) -> Result<BTreeMap<String, f64>, MicroError> {
     let mut metrics = BTreeMap::new();
-    for view in views {
+    for view in views.iter().filter(|v| !v.is_descriptive()) {
         if view.host_hard_hash.trim().is_empty() {
             return Err(MicroError::InvalidArgument(format!(
                 "cannot extract checkpoint metric for `{}/{}/{}` with empty host_hard_hash",
                 view.campaign, view.family, view.arm
             )));
         }
-        let allocator = view
-            .allocator
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("default");
-        let settings_profile = view
-            .settings_profile
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("default");
-        let workload_size = view
-            .workload_size
-            .map_or_else(|| "n-any".to_owned(), |n| format!("n{n}"));
-        let key = format!(
-            "baseline0.{}.{}.{}.{}.{}.c{}.{}.{}.{}.{}.{}.{}.{}.verified_per_sec",
-            view.campaign,
-            view.host_hard_hash,
-            view.compile_axis.label(),
-            view.guarantee_axis.label(),
-            view.lifecycle.label(),
-            view.concurrency,
-            view.network_profile.proving_ground_arg(),
-            view.product,
-            view.family,
-            view.arm,
-            allocator,
-            settings_profile,
-            workload_size,
-        );
+        let key = format!("{}.verified_per_sec", baseline_cell_key(view));
         match metrics.entry(key) {
             Entry::Occupied(existing) => {
                 return Err(MicroError::InvalidArgument(format!(
@@ -1943,7 +2063,13 @@ pub fn extract_checkpoint_metrics(
                 )));
             }
             Entry::Vacant(slot) => {
-                slot.insert(view.view1_raw.throughput_verified_per_sec);
+                let rate = view.view1_raw.throughput_verified_per_sec.ok_or_else(|| {
+                    MicroError::InvalidArgument(format!(
+                        "cannot extract checkpoint without a measured rate for `{}`",
+                        slot.key()
+                    ))
+                })?;
+                slot.insert(rate);
             }
         }
     }
@@ -1986,7 +2112,9 @@ fn render_baseline_0_markdown(
     );
     let _ = writeln!(
         out,
-        "- **Layer 3:** `--tier core`, scenarios: {}, {} axis cells, RTT profiles: {} (shaper: `{}`)",
+        "- **Layer 3** `--tier core --lifecycle {} --blocks {}` with {}, {} axis cells and RTT profiles {} (shaper `{}`)",
+        plan.layer3_lifecycle.label(),
+        plan.layer3_blocks,
         plan.layer3_scenarios.join(", "),
         plan.layer3_axes.len(),
         plan.layer3_network_profiles
@@ -2010,6 +2138,18 @@ fn render_baseline_0_markdown(
         release_gate.decision,
         release_gate.baseline_established.is_some()
     );
+    let mut descriptive = release_gate
+        .views
+        .iter()
+        .filter(|v| v.is_descriptive())
+        .peekable();
+    if descriptive.peek().is_some() {
+        out.push_str("## Descriptive cells outside the comparison\n\n");
+        for view in descriptive {
+            let _ = writeln!(out, "- `{}`", baseline_cell_key(view));
+        }
+        out.push('\n');
+    }
     let _ = writeln!(out, "## Host Identity\n");
     out.push_str(&host.render_markdown());
     let _ = writeln!(out, "\n## Reproduction Command\n");
@@ -2211,29 +2351,191 @@ mod tests {
     #[cfg(unix)]
     use crate::compare::ShippedBinaryBuildInfo;
 
-    #[cfg(unix)]
-    fn write_musl_stub(dir: &Path, name: &str, tag: &str, head: &str, peak: bool) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt as _;
+    fn profile_plan(profile: &str) -> ClaimsManifest {
+        serde_json::from_value(serde_json::json!({
+            "claims": [{
+                "candidate_arm": "foxhound", "rival_arm": "spider", "family": "raw",
+                "compile_axis": CompileAxis::Peak, "guarantee_axis": GuaranteeAxis::Matched,
+                "concurrency": 4, "primary_metric": "throughput_verified_per_sec",
+                "workload_digest": profile, "rival_allocator": "jemalloc",
+            }],
+            "planned_blocks": [{
+                "experiment": profile, "family": "raw", "host_hard_hash": "host",
+                "lifecycle": LifecycleKind::Cold, "workload_digest": profile,
+                "compile_axis": CompileAxis::Peak, "guarantee_axis": GuaranteeAxis::Matched,
+                "concurrency": 4, "block": 7, "task_id": "reserved",
+            }],
+        }))
+        .expect("predeclared Layer 3 plan")
+    }
 
+    #[test]
+    fn baseline_0_merge_preserves_all_predeclared_keys_in_canonical_order() {
+        let a = profile_plan("rtt-0");
+        let b = profile_plan("rtt-20");
+        let merged =
+            merge_baseline_0_claims_manifests([b.clone(), a.clone()]).expect("merged campaign");
+        assert_eq!(merged.claims, [a.claims[0].clone(), b.claims[0].clone()]);
+        assert_eq!(
+            merged.planned_blocks,
+            [a.planned_blocks[0].clone(), b.planned_blocks[0].clone()]
+        );
+        assert!(merge_baseline_0_claims_manifests([ClaimsManifest::default()]).is_none());
+    }
+
+    fn read_split_plan(
+        frozen: &ClaimsManifest,
+        reported: Option<&ClaimsManifest>,
+        comparative: bool,
+    ) -> Result<ClaimsManifest, MicroError> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ledger = dir.path().join("layer3-foxhound-rtt-20.ndjson");
+        let sidecar = dir.path().join("layer3-foxhound-rtt-20.claims.json");
+        write_pretty_json(Some(&sidecar), frozen, "pre-run plan").expect("write sidecar");
+        frozen_layer3::read_split(&ledger, reported, comparative)
+    }
+
+    #[test]
+    fn baseline_0_rejects_a_missing_frozen_sidecar() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ledger = dir.path().join("layer3-foxhound-rtt-20.ndjson");
+        let plan = profile_plan("rtt-20");
+        assert!(matches!(
+            frozen_layer3::read_split(&ledger, Some(&plan), true),
+            Err(MicroError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound
+        ));
+    }
+
+    #[rstest::rstest]
+    #[case::comparative(profile_plan("rtt-20"), Some(profile_plan("rtt-20")), true)]
+    #[case::descriptive(ClaimsManifest::default(), None, false)]
+    fn baseline_0_requires_an_identical_frozen_sidecar_for_each_split(
+        #[case] frozen: ClaimsManifest,
+        #[case] reported: Option<ClaimsManifest>,
+        #[case] comparative: bool,
+    ) {
+        assert_eq!(
+            read_split_plan(&frozen, reported.as_ref(), comparative).expect("matching split"),
+            frozen
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::missing_report(profile_plan("rtt-20"), None, true)]
+    #[case::unexpected_report(profile_plan("rtt-20"), Some(profile_plan("rtt-20")), false)]
+    #[case::empty_comparative_split(ClaimsManifest::default(), None, true)]
+    fn baseline_0_rejects_the_wrong_kind_of_frozen_plan(
+        #[case] frozen: ClaimsManifest,
+        #[case] reported: Option<ClaimsManifest>,
+        #[case] comparative: bool,
+    ) {
+        assert!(matches!(
+            read_split_plan(&frozen, reported.as_ref(), comparative),
+            Err(MicroError::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn baseline_0_rejects_a_changed_planned_block() {
+        let frozen = profile_plan("rtt-20");
+        let mut reported = frozen.clone();
+        reported.planned_blocks[0].block = 8;
+        assert!(matches!(
+            read_split_plan(&frozen, Some(&reported), true),
+            Err(MicroError::InvalidArgument(_))
+        ));
+    }
+
+    #[rstest::rstest]
+    #[case::duplicate_block(|p: &mut ClaimsManifest| p.planned_blocks.push(p.planned_blocks[0].clone()))]
+    #[case::omitted_blocks(|p: &mut ClaimsManifest| p.planned_blocks.clear())]
+    #[case::orphan_block(|p: &mut ClaimsManifest| p.claims.clear())]
+    fn baseline_0_rejects_a_malformed_plan_even_when_its_report_matches(
+        #[case] change: fn(&mut ClaimsManifest),
+    ) {
+        let mut plan = profile_plan("rtt-20");
+        change(&mut plan);
+        assert!(matches!(
+            read_split_plan(&plan, Some(&plan), true),
+            Err(MicroError::InvalidArgument(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    const STUB_HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    #[cfg(unix)]
+    fn write_musl_stub(dir: &Path, product: Product, axis: CompileAxis) -> PathBuf {
+        let peak = axis == CompileAxis::Peak;
         let info = ShippedBinaryBuildInfo {
-            allocator: if peak { "mimalloc" } else { "system" }.to_owned(),
+            allocator: "mimalloc".to_owned(),
             profile: "release".to_owned(),
-            pgo_corpus_sha256: peak.then(|| "a".repeat(64)),
+            pgo_corpus_sha256: peak.then(|| {
+                crate::pgo::load_and_verify_pgo_manifest(&crate::pgo::default_committed_pgo_dir())
+                    .expect("committed held-out profile")
+                    .profdata_sha256
+            }),
             symbol_ordering: peak,
             target_triple: SHIPPED_LINUX_MUSL_TARGET.to_owned(),
-            commit_sha: head.to_owned(),
+            commit_sha: STUB_HEAD.to_owned(),
             tree_dirty: false,
         };
         let payload = serde_json::to_string(&info).expect("serialize ShippedBinaryBuildInfo");
-        let path = dir.join(name);
+        let name = product.executable_name();
+        let path = dir.join(format!("{name}-{}", axis.label()));
         let script = format!(
-            "#!/bin/sh\n# {tag}\nif [ \"$1\" = \"--build-info-json\" ]; then\n  printf '%s\\n' '{}'\n  exit 0\nfi\nexit 1\n",
+            "#!/bin/sh\n: > \"$0.probed\"\ncase \"$1\" in\n  --version) echo '{name} {}' ;;\n  --build-info-json) printf '%s\\n' '{}' ;;\n  *) exit 1 ;;\nesac\n",
+            env!("CARGO_PKG_VERSION"),
             payload.replace('\'', "'\\''")
         );
-        std::fs::write(&path, script).expect("write musl stub");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod musl stub");
+        write_executable(&path, &script);
         path
+    }
+
+    #[cfg(unix)]
+    fn write_executable(path: &Path, script: &str) {
+        // Avoid inheriting a writable fd to the executable across parallel test forks.
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", r#"printf '%s' "$2" > "$1" && chmod 0755 "$1""#, "--"])
+            .arg(path)
+            .arg(script)
+            .status()
+            .expect("write musl stub");
+        assert!(status.success());
+    }
+
+    #[test]
+    fn baseline_0_defaults_to_comparable_cold_browsers() {
+        assert_eq!(Baseline0Request::default().lifecycle, LifecycleKind::Cold);
+    }
+
+    #[rstest::rstest]
+    #[case::collie_cold(Product::Collie, LifecycleKind::Cold, "--lifecycle cold ")]
+    #[case::collie_warm(Product::Collie, LifecycleKind::Warm, "--lifecycle warm ")]
+    #[case::foxhound_cold(Product::Foxhound, LifecycleKind::Cold, "--lifecycle cold ")]
+    #[case::foxhound_warm(Product::Foxhound, LifecycleKind::Warm, "--lifecycle warm ")]
+    fn baseline_0_preserves_browser_lifecycle(
+        #[case] product: Product,
+        #[case] lifecycle: LifecycleKind,
+        #[case] flag: &str,
+    ) {
+        let request = Baseline0Request {
+            lifecycle,
+            ..Baseline0Request::default()
+        };
+        let plan = plan_baseline_0_campaign(&load_builtin_calibration(), &request);
+        let split = build_baseline_0_layer3_compare_requests(
+            &request,
+            &plan,
+            NetworkLatencyProfile::Rtt0,
+            Path::new("."),
+        );
+        let comparison = match product {
+            Product::Collie => split.collie,
+            Product::Foxhound => split.foxhound,
+        };
+        assert_eq!(comparison.lifecycle, lifecycle);
+        assert!(comparison.reproduction_command.contains(flag));
     }
 
     #[test]
@@ -2290,91 +2592,147 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn split_binaries(dir: &Path) -> Baseline0Request {
+        Baseline0Request {
+            foxhound_base_bin: Some(write_musl_stub(dir, Product::Foxhound, CompileAxis::Base)),
+            foxhound_peak_bin: Some(write_musl_stub(dir, Product::Foxhound, CompileAxis::Peak)),
+            collie_base_bin: Some(write_musl_stub(dir, Product::Collie, CompileAxis::Base)),
+            collie_peak_bin: Some(write_musl_stub(dir, Product::Collie, CompileAxis::Peak)),
+            ..Baseline0Request::default()
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn verify_baseline_0_shipped_binaries_requires_four_distinct_musl_binaries_when_publishable() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let head = "0123456789abcdef0123456789abcdef01234567";
-        let fh_base = write_musl_stub(dir.path(), "foxhound-base", "fh-base", head, false);
-        let fh_peak = write_musl_stub(dir.path(), "foxhound-peak", "fh-peak", head, true);
-        let co_base = write_musl_stub(dir.path(), "collie-base", "co-base", head, false);
-        let co_peak = write_musl_stub(dir.path(), "collie-peak", "co-peak", head, true);
+        let req = split_binaries(dir.path());
+        let verified = verify_baseline_0_shipped_binaries(&req, STUB_HEAD, true)
+            .expect("four distinct valid musl binaries must pass publishable check");
+        assert_eq!(
+            verified.foxhound.base.expect("base").product,
+            Product::Foxhound
+        );
+        assert_eq!(
+            verified.foxhound.peak.expect("peak").product,
+            Product::Foxhound
+        );
+        assert_eq!(verified.collie.base.expect("base").product, Product::Collie);
+        assert_eq!(verified.collie.peak.expect("peak").product, Product::Collie);
+    }
 
-        let valid = Baseline0Request {
-            foxhound_base_bin: Some(fh_base.clone()),
-            foxhound_peak_bin: Some(fh_peak.clone()),
-            collie_base_bin: Some(co_base.clone()),
-            collie_peak_bin: Some(co_peak.clone()),
+    #[cfg(unix)]
+    #[test]
+    fn baseline_0_rejects_swapped_product_pairs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut req = split_binaries(dir.path());
+        std::mem::swap(&mut req.foxhound_base_bin, &mut req.collie_base_bin);
+        std::mem::swap(&mut req.foxhound_peak_bin, &mut req.collie_peak_bin);
+
+        assert!(matches!(
+            verify_baseline_0_shipped_binaries(&req, STUB_HEAD, true),
+            Err(MicroError::InvalidArgument(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn baseline_0_rejects_one_pair_shared_across_products() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut req = split_binaries(dir.path());
+        req.collie_base_bin.clone_from(&req.foxhound_base_bin);
+        req.collie_peak_bin.clone_from(&req.foxhound_peak_bin);
+
+        assert!(matches!(
+            verify_baseline_0_shipped_binaries(&req, STUB_HEAD, true),
+            Err(MicroError::InvalidArgument(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn baseline_0_rejects_identical_binary_contents_across_products() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut req = split_binaries(dir.path());
+        // Each launcher delegates to its own valid Base. Only the bytes coincide.
+        let launcher = "#!/bin/sh\nexec \"$0-base\" \"$@\"\n";
+        let foxhound = dir.path().join(Product::Foxhound.executable_name());
+        let collie = dir.path().join(Product::Collie.executable_name());
+        write_executable(&foxhound, launcher);
+        write_executable(&collie, launcher);
+        req.foxhound_base_bin = Some(foxhound);
+        req.collie_base_bin = Some(collie);
+        let verified = verify_baseline_0_shipped_binaries(&req, STUB_HEAD, false)
+            .expect("both launchers identify the right Product");
+        let foxhound = verified.foxhound.base.expect("Foxhound Base");
+        let collie = verified.collie.base.expect("Collie Base");
+        assert_ne!(foxhound.path, collie.path);
+        assert_eq!(foxhound.sha256, collie.sha256);
+
+        assert!(matches!(
+            verify_baseline_0_shipped_binaries(&req, STUB_HEAD, true),
+            Err(MicroError::InvalidArgument(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn baseline_0_dev_allows_linked_fallback() {
+        let req = Baseline0Request {
+            allow_dev_slot: true,
             ..Baseline0Request::default()
         };
-        let verified = verify_baseline_0_shipped_binaries(&valid, head, true)
-            .expect("four distinct valid musl binaries must pass publishable check");
-        assert!(verified.foxhound.base.is_some());
-        assert!(verified.foxhound.peak.is_some());
-        assert!(verified.collie.base.is_some());
-        assert!(verified.collie.peak.is_some());
+        let linked =
+            verify_baseline_0_shipped_binaries(&req, STUB_HEAD, false).expect("linked dev");
+        assert!(linked.collie.is_empty() && linked.foxhound.is_empty());
+    }
 
-        // Cross-product binary reuse (passing Foxhound Base as Collie Base) fails closed.
-        let mut reused_product = valid;
-        reused_product.collie_base_bin = Some(fh_base);
-        let reuse_err = verify_baseline_0_shipped_binaries(&reused_product, head, true)
-            .expect_err("cross-product binary reuse must fail closed")
-            .to_string();
-        assert!(
-            reuse_err.contains("cross-product binary reuse"),
-            "expected cross-product binary reuse diagnostic, got: {reuse_err}"
-        );
+    #[cfg(unix)]
+    #[test]
+    fn baseline_0_dev_checks_each_supplied_binary_but_allows_linked_fallback() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut req = Baseline0Request {
+            allow_dev_slot: true,
+            collie_base_bin: Some(write_musl_stub(
+                dir.path(),
+                Product::Collie,
+                CompileAxis::Base,
+            )),
+            ..Baseline0Request::default()
+        };
+        let verified = verify_baseline_0_shipped_binaries(&req, STUB_HEAD, false)
+            .expect("single matching dev binary");
+        assert_eq!(verified.collie.base.expect("base").product, Product::Collie);
+        assert!(verified.foxhound.is_empty());
+        req.foxhound_base_bin = req.collie_base_bin.take();
+        assert!(matches!(
+            verify_baseline_0_shipped_binaries(&req, STUB_HEAD, false),
+            Err(MicroError::InvalidArgument(_))
+        ));
     }
 
     #[cfg(unix)]
     #[rstest::rstest]
-    #[case::foxhound_base("--foxhound-base-bin", |r: &mut Baseline0Request| r.foxhound_base_bin = None)]
-    #[case::foxhound_peak("--foxhound-peak-bin", |r: &mut Baseline0Request| r.foxhound_peak_bin = None)]
-    #[case::collie_base("--collie-base-bin", |r: &mut Baseline0Request| r.collie_base_bin = None)]
-    #[case::collie_peak("--collie-peak-bin", |r: &mut Baseline0Request| r.collie_peak_bin = None)]
+    #[case::foxhound_base(|r: &mut Baseline0Request| r.foxhound_base_bin = None)]
+    #[case::foxhound_peak(|r: &mut Baseline0Request| r.foxhound_peak_bin = None)]
+    #[case::collie_base(|r: &mut Baseline0Request| r.collie_base_bin = None)]
+    #[case::collie_peak(|r: &mut Baseline0Request| r.collie_peak_bin = None)]
     fn verify_baseline_0_shipped_binaries_fails_closed_when_split_flag_missing(
-        #[case] missing_flag: &str,
         #[case] clear_flag: fn(&mut Baseline0Request),
     ) {
         let dir = tempfile::tempdir().expect("tempdir");
-        let head = "0123456789abcdef0123456789abcdef01234567";
-        let mut req = Baseline0Request {
-            foxhound_base_bin: Some(write_musl_stub(
-                dir.path(),
-                "foxhound-base",
-                "fh-base",
-                head,
-                false,
-            )),
-            foxhound_peak_bin: Some(write_musl_stub(
-                dir.path(),
-                "foxhound-peak",
-                "fh-peak",
-                head,
-                true,
-            )),
-            collie_base_bin: Some(write_musl_stub(
-                dir.path(),
-                "collie-base",
-                "co-base",
-                head,
-                false,
-            )),
-            collie_peak_bin: Some(write_musl_stub(
-                dir.path(),
-                "collie-peak",
-                "co-peak",
-                head,
-                true,
-            )),
-            ..Baseline0Request::default()
-        };
+        let mut req = split_binaries(dir.path());
         clear_flag(&mut req);
-        let err = verify_baseline_0_shipped_binaries(&req, head, true)
-            .expect_err("missing shipped binary must fail closed in publishable mode")
-            .to_string();
+
+        assert!(matches!(
+            verify_baseline_0_shipped_binaries(&req, STUB_HEAD, true),
+            Err(MicroError::InvalidArgument(_))
+        ));
         assert!(
-            err.contains(missing_flag),
-            "expected `{missing_flag}` in diagnostic, got: {err}"
+            std::fs::read_dir(dir.path())
+                .expect("stub directory")
+                .all(|entry| entry.expect("stub").path().extension().is_none()),
+            "missing flags must fail before any executable is probed"
         );
     }
 }

@@ -2,6 +2,8 @@
 //! invalidation state, and non-destructive interleaved `--redo` ledger
 //! (spec #4144, ticket #4173).
 
+mod eligibility;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
@@ -15,7 +17,7 @@ use crate::competitor::{CompileAxis, GuaranteeAxis, LifecycleKind};
 use crate::open_loop::histogram::HdrHistogramSnapshot;
 use crate::types::{
     DeliveryTiming, NetworkLatencyProfile, ProcessTreeUsage, RenderedLifetimeEvidence,
-    TrialProvenance, WitnessEligibility,
+    TrialProvenance, TrialWorkload, WitnessEligibility,
 };
 
 /// Schema version stamped on every Layer 3 NDJSON trial record.
@@ -191,6 +193,16 @@ impl InvalidationState {
         }
     }
 
+    /// Record the assigned job's warmups without replacing an earlier breach.
+    pub(crate) fn with_preparation(&self, job: Option<&TrialWorkload>) -> Self {
+        if self.is_valid()
+            && let Err(reason) = checked_warmups(job)
+        {
+            return Self::InvalidatedOracle { reason };
+        }
+        self.clone()
+    }
+
     /// Stable machine-readable label.
     #[must_use]
     pub const fn label(&self) -> &'static str {
@@ -212,6 +224,24 @@ impl InvalidationState {
             | Self::InvalidatedOracle { reason } => Some(reason.as_str()),
         }
     }
+}
+
+/// Starting a worker does not prime the product. A first dispatch can still
+/// initialize a browser, a runtime, an engine or the connection pools.
+pub(crate) fn warmup_exclusion(lifecycle: LifecycleKind, count: u32) -> Option<String> {
+    (lifecycle == LifecycleKind::Warm && count == 0)
+        .then(|| "warm jobs require a prior warmup dispatch".to_owned())
+}
+
+fn checked_warmups(job: Option<&TrialWorkload>) -> Result<&TrialWorkload, String> {
+    let job = job.ok_or_else(|| "lacks workload evidence".to_owned())?;
+    if job.verified_warmups != job.inputs.warmup_iterations {
+        return Err(format!(
+            "verified {} of {} warmup jobs",
+            job.verified_warmups, job.inputs.warmup_iterations
+        ));
+    }
+    Ok(job)
 }
 
 /// Optional coordinated-omission-free open-loop timestamps attached to a trial.
@@ -372,59 +402,10 @@ impl Layer3TrialRecord {
         !self.archived
     }
 
-    /// Returns `true` when the record belongs to a descriptive Proving ground
-    /// site-ledger observation pass (`#2439`, `#4883`) that confers no
-    /// comparative Standing, measured target, or reference timing.
-    #[must_use]
-    pub fn is_descriptive_site_ledger(&self) -> bool {
-        crate::types::is_descriptive_site_ledger_family(&self.family)
-    }
-
-    /// Returns `true` when an attached `action_witness` recorded an invalid
-    /// observation, plan-count mismatch, forced-dispatch contract violation,
-    /// site-contradicted success, or tool failure (`#4791`).
-    #[must_use]
-    pub fn has_action_witness_failure(&self) -> bool {
-        self.action_witness.as_ref().is_some_and(|v| {
-            !v.forced_dispatch_contract_ok
-                || v.totals.invalid_observation > 0
-                || !v.totals.reconciles_to_plan()
-                || v.totals.reported_success_contradicted_by_site > 0
-                || v.totals.tool_failed > 0
-        })
-    }
-
-    /// Returns `true` when this trial passed correctness, witness, and teardown
-    /// checks without failing or timing out, so its `verified_results` may enter
-    /// the verified delivery divisor (`#4789`).
-    #[must_use]
-    pub fn is_verified_delivery(&self) -> bool {
-        !self.timed_out
-            && self.same_work_ok
-            && self.oracle_ok
-            && self.witness_eligibility.is_eligible()
-            && !self.has_action_witness_failure()
-            && self.failed_reason.is_none()
-            && self.surviving_children == 0
-            && self.verified_results > 0
-    }
-
-    /// Returns `true` when the trial failed, timed out, violated `same_work`,
-    /// failed the independent oracle, failed action witness verification, or
-    /// leaked surviving child processes.
-    ///
-    /// Such blocks are never retried (`watch::retried` is deleted) and enter
-    /// paired-block inference with worst rank alongside completion rate.
-    #[must_use]
-    pub fn is_failed_or_disqualified(&self) -> bool {
-        self.timed_out
-            || !self.same_work_ok
-            || !self.oracle_ok
-            || !self.witness_eligibility.is_eligible()
-            || self.has_action_witness_failure()
-            || self.failed_reason.is_some()
-            || self.surviving_children > 0
-            || self.verified_results == 0
+    /// A previous release can be active in its own history even when it
+    /// shares a run ID with the current release.
+    pub(crate) fn is_previous_release(&self) -> bool {
+        self.key.arm.ends_with("@previous")
     }
 
     /// Returns the explicit planned-block join key for this trial record.
@@ -484,6 +465,12 @@ pub enum TrialLedgerError {
         #[source]
         source: serde_json::Error,
     },
+    /// A block combines independent runs or has an incomplete replacement history.
+    #[error("invalid trial history: {detail}")]
+    InvalidHistory {
+        /// Broken relationship between the rows in a block.
+        detail: String,
+    },
     /// Invalid or non-interleaved `--redo` request (fail closed).
     #[error("interleaved --redo rejected: {detail}")]
     InvalidRedo { detail: String },
@@ -493,7 +480,7 @@ pub enum TrialLedgerError {
 ///
 /// # Errors
 ///
-/// Returns [`TrialLedgerError::JsonLine`] on the first malformed line.
+/// Rejects malformed lines and incomplete or mixed trial histories.
 pub fn parse_ndjson(raw: &str) -> Result<Vec<Layer3TrialRecord>, TrialLedgerError> {
     let mut records = Vec::new();
     for (idx, line) in raw.lines().enumerate() {
@@ -517,7 +504,186 @@ pub fn parse_ndjson(raw: &str) -> Result<Vec<Layer3TrialRecord>, TrialLedgerErro
         }
         records.push(rec);
     }
+    validate_history(&records)?;
     Ok(records)
+}
+
+/// In-memory consumers can receive a selection of active trials after the
+/// source histories have been checked. Keep each block in one invocation,
+/// with a separate source allowed for the previous release.
+pub(crate) fn validate_active_identities(
+    trials: &[Layer3TrialRecord],
+) -> Result<(), TrialLedgerError> {
+    let mut invocations = BTreeMap::new();
+    for row in trials.iter().filter(|row| row.is_active()) {
+        validate_product(row)?;
+        let invocation = row.key.run_id.as_str();
+        let first = invocations.entry(history_key(row)).or_insert(invocation);
+        if invocation.trim().is_empty() || invocation != *first {
+            return Err(TrialLedgerError::InvalidHistory {
+                detail: format!(
+                    "{} block {} lacks a single invocation",
+                    row.family, row.key.block
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_product(row: &Layer3TrialRecord) -> Result<(), TrialLedgerError> {
+    use crate::types::ArmProductKind;
+    let base = row
+        .key
+        .arm
+        .strip_suffix("@previous")
+        .unwrap_or(&row.key.arm);
+    let control = row.is_descriptive()
+        && base == row.key.arm
+        && match row.family.as_str() {
+            crate::collie_actions::COLLIE_SCENARIO_NAME => {
+                crate::collie_actions::collie_scenario_rows()
+                    .iter()
+                    .any(|entry| entry.arm == base && entry.competitor == row.product)
+            }
+            family if crate::antibot_w8::is_w8_scenario(family) => {
+                crate::antibot_w8::w8_arm_base_competitor(base) == Some(row.product.as_str())
+            }
+            _ => false,
+        };
+    let valid = !base.trim().is_empty()
+        && !base.ends_with("@previous")
+        && (base == row.product
+            || control
+            || matches!(
+                (ArmProductKind::from_arm(base), row.product.as_str()),
+                (ArmProductKind::Collie, "collie") | (ArmProductKind::Foxhound, "foxhound")
+            ));
+    if !valid {
+        return Err(TrialLedgerError::InvalidHistory {
+            detail: format!(
+                "arm `{}` cannot supply results for product `{}`",
+                row.key.arm, row.product
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Validate each invocation before filtering archived rows or joining the
+/// current release to a historical source. Historical sources can carry a
+/// different run ID even when their campaign names coincide.
+pub(crate) fn validate_history(trials: &[Layer3TrialRecord]) -> Result<(), TrialLedgerError> {
+    validated_origins(trials.iter()).map(drop)
+}
+
+/// Dispatch timestamps describe one invocation. A redo may change the
+/// active run ID, so recover its original source before charging any work.
+/// Archives outside the contributing blocks do not belong to this window.
+pub(crate) fn validate_fixed_rate_source<'a>(
+    trials: &'a [Layer3TrialRecord],
+    contributing: impl Iterator<Item = &'a Layer3TrialRecord>,
+) -> Result<(), TrialLedgerError> {
+    let active = contributing.map(history_key).collect::<BTreeSet<_>>();
+    let histories = trials
+        .iter()
+        .filter(|row| active.contains(&history_key(row)));
+    if validated_origins(histories)?.len() > 1 {
+        return Err(TrialLedgerError::InvalidHistory {
+            detail: "fixed-rate window mixes original invocations".into(),
+        });
+    }
+    Ok(())
+}
+
+fn history_key(row: &Layer3TrialRecord) -> (RedoBlockKey<'_>, bool) {
+    (redo_block_key(row), row.is_previous_release())
+}
+
+fn validated_origins<'a>(
+    trials: impl Iterator<Item = &'a Layer3TrialRecord>,
+) -> Result<BTreeSet<&'a str>, TrialLedgerError> {
+    let mut groups = BTreeMap::<_, BTreeMap<u32, Vec<&Layer3TrialRecord>>>::new();
+    for row in trials {
+        validate_product(row)?;
+        groups
+            .entry(history_key(row))
+            .or_default()
+            .entry(row.redo_generation)
+            .or_default()
+            .push(row);
+    }
+    let mut origins = BTreeSet::new();
+    for ((key, _), generations) in groups {
+        let origin =
+            check_generations(&generations).map_err(|detail| TrialLedgerError::InvalidHistory {
+                detail: format!("{} block {}: {detail}", key.family, key.block),
+            })?;
+        origins.insert(origin);
+    }
+    Ok(origins)
+}
+
+fn check_generations<'a>(
+    generations: &BTreeMap<u32, Vec<&'a Layer3TrialRecord>>,
+) -> Result<&'a str, &'static str> {
+    let origin = generations
+        .get(&0)
+        .and_then(|rows| rows.first())
+        .ok_or("missing original invocation")?;
+    let mut seen = BTreeSet::new();
+    let mut original = None;
+    let mut prior_reason = None;
+    for (index, (&generation, rows)) in generations.iter().enumerate() {
+        let first = rows[0];
+        let archived = index + 1 != generations.len();
+        if generation as usize != index || first.archived != archived {
+            return Err("only a contiguous history ending in one active generation is valid");
+        }
+        let invocation = first.key.run_id.as_str();
+        if invocation.trim().is_empty() || !seen.insert(invocation) {
+            return Err("each generation requires a distinct invocation");
+        }
+        if (generation > 0) != first.redo_seed.is_some()
+            || (archived || generation > 0) != first.redo_reason.is_some()
+            || archived != first.archived_at_utc.is_some()
+            || first
+                .archived_at_utc
+                .as_deref()
+                .is_some_and(|s| s.trim().is_empty())
+        {
+            return Err("incomplete or unexpected archive, seed or reason");
+        }
+        // An archived row records why it was superseded. Only the final
+        // replacement still carries the reason for the preceding transition.
+        if !archived && first.redo_reason != prior_reason {
+            return Err("the replacement and superseded generation disagree on the reason");
+        }
+        prior_reason = first.redo_reason;
+        let mut tasks = BTreeSet::new();
+        for row in rows {
+            if row.key.run_id != invocation
+                || row.archived != archived
+                || row.archived_at_utc != first.archived_at_utc
+                || row.redo_reason != first.redo_reason
+                || row.redo_seed != first.redo_seed
+            {
+                return Err("arms mix invocations or replacement histories");
+            }
+            if generations.len() > 1 && !tasks.insert((TrialArm::from(*row), row.key.task.as_str()))
+            {
+                return Err("duplicate arm and task in replacement history");
+            }
+        }
+        if let Some(expected) = &original {
+            if *expected != tasks {
+                return Err("replacement changed the set of arms, builds or tasks");
+            }
+        } else {
+            original = Some(tasks);
+        }
+    }
+    Ok(&origin.key.run_id)
 }
 
 /// Serializes [`Layer3TrialRecord`] rows as deterministic NDJSON (one record per line).
@@ -534,9 +700,38 @@ pub fn serialize_ndjson(records: &[Layer3TrialRecord]) -> Result<String, serde_j
     Ok(out)
 }
 
+/// Arm identity independent of invocation, attempt, task and block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct TrialArm<'a> {
+    pub(crate) name: &'a str,
+    allocator: Option<&'a str>,
+    product: &'a str,
+    version: &'a str,
+    commit: &'a str,
+    target: Option<&'a str>,
+    binary_sha256: Option<&'a str>,
+}
+
+impl<'a> From<&'a Layer3TrialRecord> for TrialArm<'a> {
+    fn from(record: &'a Layer3TrialRecord) -> Self {
+        let provenance = record.provenance.as_ref();
+        Self {
+            name: &record.key.arm,
+            allocator: record.key.allocator.as_deref(),
+            product: &record.product,
+            version: &record.key.product_version,
+            commit: &record.key.commit,
+            target: provenance.and_then(|p| p.binary_target_triple.as_deref()),
+            binary_sha256: provenance.and_then(|p| p.binary_sha256.as_deref()),
+        }
+    }
+}
+
 /// Cell-block scope key targeted by a non-destructive interleaved `--redo`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct RedoBlockKey<'a> {
+    network_profile: NetworkLatencyProfile,
+    descriptive: bool,
     campaign: &'a str,
     family: &'a str,
     host_id: &'a str,
@@ -548,6 +743,32 @@ struct RedoBlockKey<'a> {
     settings_profile: Option<&'a str>,
     concurrency: u32,
     block: u32,
+}
+
+#[derive(Default)]
+struct RedoBlock<'a> {
+    tasks: BTreeSet<(TrialArm<'a>, &'a str)>,
+    generation: u32,
+}
+
+fn index_redo_blocks<'a>(
+    records: impl Iterator<Item = &'a Layer3TrialRecord>,
+) -> Result<BTreeMap<RedoBlockKey<'a>, RedoBlock<'a>>, TrialLedgerError> {
+    let mut blocks = BTreeMap::new();
+    for record in records {
+        let key = redo_block_key(record);
+        let block = blocks.entry(key).or_insert_with(RedoBlock::default);
+        if !record.is_active() || !block.tasks.insert((record.into(), &record.key.task)) {
+            return Err(TrialLedgerError::InvalidRedo {
+                detail: format!(
+                    "inactive or duplicate task `{}` for arm `{}` in block {} of family `{}`",
+                    record.key.task, record.key.arm, key.block, key.family
+                ),
+            });
+        }
+        block.generation = block.generation.max(record.redo_generation);
+    }
+    Ok(blocks)
 }
 
 /// Applies a non-destructive, interleaved `--redo` batch to an existing trial ledger.
@@ -566,8 +787,8 @@ struct RedoBlockKey<'a> {
 /// # Errors
 ///
 /// Returns [`TrialLedgerError::InvalidRedo`] if `redo_records` is empty, lacks
-/// a typed invalidation reason, lacks multiple interleaved arms for any redone
-/// block, or omits any original arm.
+/// a typed invalidation reason, lacks multiple distinct arms for a comparative
+/// block, or changes the exact set of active tasks, builds or allocators.
 pub fn apply_interleaved_redo(
     existing: &[Layer3TrialRecord],
     redo_records: &[Layer3TrialRecord],
@@ -589,52 +810,51 @@ pub fn apply_interleaved_redo(
         });
     }
 
-    let mut redo_arms_by_block: BTreeMap<RedoBlockKey<'_>, BTreeSet<&str>> = BTreeMap::new();
-    for rec in redo_records {
-        redo_arms_by_block
-            .entry(redo_block_key(rec))
-            .or_default()
-            .insert(rec.key.arm.as_str());
-    }
-
-    let mut existing_arms_by_block: BTreeMap<RedoBlockKey<'_>, BTreeSet<&str>> = BTreeMap::new();
-    let mut max_gen_by_block: BTreeMap<RedoBlockKey<'_>, u32> = BTreeMap::new();
-    for rec in existing.iter().filter(|r| r.is_active()) {
-        let bk = redo_block_key(rec);
-        existing_arms_by_block
-            .entry(bk)
-            .or_default()
-            .insert(rec.key.arm.as_str());
-        let entry = max_gen_by_block.entry(bk).or_insert(0);
-        *entry = (*entry).max(rec.redo_generation);
-    }
-
-    for (bk, new_arms) in &redo_arms_by_block {
-        if new_arms.len() < 2 {
+    validate_history(existing)?;
+    let mut replacements = index_redo_blocks(redo_records.iter())?;
+    let originals = index_redo_blocks(existing.iter().filter(|record| record.is_active()))?;
+    for (key, replacement) in &mut replacements {
+        let Some(original) = originals.get(key) else {
             return Err(TrialLedgerError::InvalidRedo {
                 detail: format!(
-                    "block {} in family `{}` only re-ran arm(s) {:?}; --redo must re-run both arms interleaved",
-                    bk.block, bk.family, new_arms
+                    "no active block {} in family `{}` matches the requested work",
+                    key.block, key.family
+                ),
+            });
+        };
+        let mut arms = replacement.tasks.iter().map(|(arm, _)| arm.name);
+        if !key.descriptive
+            && let Some(first) = arms.next()
+            && arms.all(|name| first == name)
+        {
+            return Err(TrialLedgerError::InvalidRedo {
+                detail: format!(
+                    "block {} in family `{}` must re-run both arms interleaved",
+                    key.block, key.family
                 ),
             });
         }
-        if let Some(prev_arms) = existing_arms_by_block.get(bk) {
-            let missing: Vec<&str> = prev_arms.difference(new_arms).copied().collect();
-            if !missing.is_empty() {
-                return Err(TrialLedgerError::InvalidRedo {
-                    detail: format!(
-                        "block {} in family `{}` omitted existing arm(s) {:?}; --redo must re-interleave every arm",
-                        bk.block, bk.family, missing
-                    ),
-                });
-            }
+        if replacement.tasks != original.tasks {
+            return Err(TrialLedgerError::InvalidRedo {
+                detail: format!(
+                    "block {} in family `{}` must preserve the exact arms, builds, allocators and tasks",
+                    key.block, key.family
+                ),
+            });
         }
+        replacement.generation =
+            original
+                .generation
+                .checked_add(1)
+                .ok_or_else(|| TrialLedgerError::InvalidRedo {
+                    detail: format!("redo generation overflow for block {}", key.block),
+                })?;
     }
 
     let mut merged = Vec::with_capacity(existing.len() + redo_records.len());
     for rec in existing {
         let mut cloned = rec.clone();
-        if cloned.is_active() && redo_arms_by_block.contains_key(&redo_block_key(rec)) {
+        if cloned.is_active() && replacements.contains_key(&redo_block_key(rec)) {
             cloned.archived = true;
             cloned.archived_at_utc = Some(archived_at_utc.to_owned());
             cloned.redo_reason = Some(reason);
@@ -645,20 +865,21 @@ pub fn apply_interleaved_redo(
     for rec in redo_records {
         let mut cloned = rec.clone();
         let bk = redo_block_key(rec);
-        let prev_gen = max_gen_by_block.get(&bk).copied().unwrap_or(0);
-        cloned.archived = false;
         cloned.archived_at_utc = None;
-        cloned.redo_generation = prev_gen.saturating_add(1);
+        cloned.redo_generation = replacements[&bk].generation;
         cloned.redo_seed = Some(redo_seed);
         cloned.redo_reason = Some(reason);
         merged.push(cloned);
     }
 
+    validate_history(&merged)?;
     Ok(merged)
 }
 
 fn redo_block_key(rec: &Layer3TrialRecord) -> RedoBlockKey<'_> {
     RedoBlockKey {
+        network_profile: rec.network_profile,
+        descriptive: rec.is_descriptive(),
         campaign: rec.key.campaign.as_str(),
         family: rec.family.as_str(),
         host_id: rec.key.host_id.as_str(),

@@ -14,8 +14,9 @@
 //! Computes intra-block log-ratios with exact paired-block sign-flip
 //! permutation (`2^n` exhaustive enumeration for `n <= 20`, Phipson-Smyth
 //! `(1 + b) / (1 + R)` Monte Carlo for `n > 20`), Hodges-Lehmann point
-//! estimates, exact sign-flip test-inversion intervals (`90%` TOST, `95%`
-//! superiority), confirmatory paired-block floors `ceil(log2(2m / alpha))`
+//! estimates, exact sign-flip test-inversion intervals (marginal `90%` TOST
+//! and `95%` superiority, campaign-adjusted bounds for practical decisions),
+//! confirmatory paired-block floors `ceil(log2(2m / alpha))`
 //! (allowing `dev-isolated` runs with `n >= 5` tagged exploratory and
 //! non-publishable, clamped to `Inconclusive` below the confirmatory floor),
 //! explicit manifest-joined pairing on
@@ -51,12 +52,13 @@ use thiserror::Error;
 pub use crate::calibration::{LiteralMarginBounds, MarginConvention, RopeMarginClass};
 use crate::calibration::{
     confirmatory_block_floor as calibration_confirmatory_block_floor, load_builtin_calibration,
+    per_comparison_alpha,
 };
 use crate::competitor::{CompileAxis, GuaranteeAxis, LifecycleKind};
-use crate::trial_schema::{InvalidationState, Layer3TrialRecord, PlannedBlockJoinKey};
+use crate::trial_schema::{InvalidationState, Layer3TrialRecord, PlannedBlockJoinKey, TrialArm};
 use crate::types::ExecutionClass;
 pub use crate::views::{COMPLETION_FEASIBILITY_FLOOR, FeasibilityStatus};
-use crate::views::{ComputeRateCard, TrialResourceAccumulator, geometric_mean};
+use crate::views::{ComputeRateCard, TrialResourceAccumulator, geometric_mean, observed_delivery};
 
 /// Minimum number of paired blocks `B` permitted for exploratory `dev-isolated` runs.
 pub const MIN_EXPLORATORY_BLOCKS: usize = 5;
@@ -70,7 +72,11 @@ pub const EXACT_SIGN_FLIP_MAX_BLOCKS: usize = 20;
 /// Minimum Phipson-Smyth Monte Carlo sign-flip resamples for `n > 20`.
 pub const MIN_MONTE_CARLO_RESAMPLES: usize = 9_999;
 
-/// Maximum candidate block failure fraction (`20%`) before marking `Unreliable`.
+/// Bound the sample to the largest exhaustive sign space (8 MiB of means).
+/// Never truncate a campaign's required sample to this limit.
+const MAX_MONTE_CARLO_RESAMPLES: usize = 1 << EXACT_SIGN_FLIP_MAX_BLOCKS;
+
+/// Maximum block failure fraction (`20%`) for either arm before marking `Unreliable`.
 pub const MAX_FAILURE_RATE_RELIABLE: f64 = 0.20;
 
 /// Two-sided 95% standard normal quantile (`z_{0.975}`) for Wilson score intervals.
@@ -78,31 +84,47 @@ const WILSON_Z95: f64 = 1.959_963_984_540_054;
 
 /// Computes the confirmatory paired-block floor `ceil(log2(2m / alpha))`.
 ///
-/// Yields `6` for `m = 1, alpha = 0.05` (`2 / 2^6 = 0.03125 < 0.05`) and `12`
-/// for `m <= 100, alpha = 0.05`.
+/// At `alpha = 0.05` the resolution floor is `6` for one claim and `12` for
+/// 100 claims. A strict calibration plan also requires at least 12 blocks.
 #[must_use]
 pub fn confirmatory_block_floor(hypotheses: usize, alpha: f64) -> usize {
     calibration_confirmatory_block_floor(hypotheses, alpha)
 }
 
 /// Computes the minimum Phipson-Smyth Monte Carlo sign-flip resample count
-/// `R >= max(9_999, ceil(m / alpha) - 1)` such that `1 / (1 + R) < alpha / m`.
+/// `R >= max(9_999, ceil(2m / alpha))` so both tails of the campaign-adjusted
+/// superiority interval resolve at least one order statistic.
 #[must_use]
 #[expect(
-    clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
-    reason = "hypothesis counts and resample counts stay well within f64 exact integer range"
+    reason = "required counts saturate and are checked before sampling"
 )]
 pub fn monte_carlo_resamples_for(hypotheses: usize, alpha: f64) -> usize {
-    let m = hypotheses.max(1) as f64;
-    let a = if alpha.is_finite() && alpha > 0.0 && alpha < 1.0 {
-        alpha
-    } else {
-        0.05
-    };
-    let min_for_fwer = (m / a).ceil() as usize;
+    let min_for_fwer = (2.0 / per_comparison_alpha(hypotheses, alpha)).ceil() as usize;
     MIN_MONTE_CARLO_RESAMPLES.max(min_for_fwer)
+}
+
+fn feasible_resamples(hypotheses: usize, alpha: f64) -> Option<usize> {
+    let required = monte_carlo_resamples_for(hypotheses, alpha);
+    (required <= MAX_MONTE_CARLO_RESAMPLES).then_some(required)
+}
+
+/// Apply identical resolution limits before calibration and on ledger replay.
+pub(crate) fn check_inference_resolution(
+    blocks: usize,
+    hypotheses: usize,
+    alpha: f64,
+) -> Result<(), String> {
+    if !(0.0 < alpha && alpha < 1.0) {
+        return Err("campaign alpha must be between zero and one".to_owned());
+    }
+    if blocks > EXACT_SIGN_FLIP_MAX_BLOCKS && feasible_resamples(hypotheses, alpha).is_none() {
+        return Err(format!(
+            "Monte Carlo resolution requires more than {MAX_MONTE_CARLO_RESAMPLES} draws for m={hypotheses}, alpha={alpha:.4e}"
+        ));
+    }
+    Ok(())
 }
 
 /// Wilson 95% score confidence interval for an unconditional completion rate.
@@ -469,7 +491,7 @@ pub enum PrimaryMetric {
     ComputeDensityUsdPer1k,
     /// Lower-is-better dedicated host cost (`$/1,000 verified`).
     DedicatedUsdPer1k,
-    /// Lower-is-better process-tree peak resident memory (`memory.peak`).
+    /// Lower-is-better simultaneous process-tree and client peak `sum(PSS)`.
     PeakMemoryBytes,
 }
 
@@ -512,11 +534,11 @@ pub enum StandingVerdict {
     Ahead,
     /// Rival demonstrably beats candidate beyond ROPE.
     Behind,
-    /// 90% TOST CI lies entirely inside `[-rope_delta, +rope_delta]`.
+    /// The TOST interval lies entirely within the literal relative margins.
     Equivalent,
     /// Insufficient blocks (`B < 5`), CI crosses ROPE, or not significant after FWER.
     Inconclusive,
-    /// Candidate failed `> 20%` of blocks (worst-rank reliability gate).
+    /// Either arm failed more than 20% of blocks, stopping inference.
     Unreliable,
     /// Host, network, or oracle invalidation propagated from raw trials.
     Invalidated,
@@ -530,9 +552,9 @@ pub struct PairedStatsConfig {
     pub candidate_arm: String,
     /// One declared primary metric per family (default: `ThroughputVerifiedPerSec`).
     pub primary_metrics: BTreeMap<String, PrimaryMetric>,
-    /// Region of Practical Equivalence half-width `Δ` on the log-ratio scale (default: `0.05` ≈ ±5%).
+    /// Literal margin relative to the reference value (default `0.05`, or ±5%).
     pub rope_delta: f64,
-    /// Significance level `alpha` for Holm-Bonferroni / 95% CI (default: `0.05`).
+    /// Significance level for the campaign's zero-effect and practical tests.
     pub alpha: f64,
     /// Multiple-testing correction mode (default: `HolmBonferroni`).
     pub correction: CorrectionMode,
@@ -655,38 +677,22 @@ impl PairedStatsConfig {
 
         let mut any_metric_unavailable = false;
         for block_id in &paired_block_ids {
-            let (c_metric, r_metric) = match (cand_blocks.get(block_id), rival_blocks.get(block_id))
-            {
-                (Some(c_recs), Some(r_recs)) => {
-                    if let Err(detail) = verify_block_task_pairing(*block_id, c_recs, r_recs) {
-                        invalidation = invalidation
-                            .combine(&InvalidationState::InvalidatedOracle { reason: detail });
-                    }
-                    (
-                        summarize_block_arm(c_recs, metric, &self.rate_card),
-                        summarize_block_arm(r_recs, metric, &self.rate_card),
-                    )
-                }
-                (Some(c_recs), None) => (
-                    summarize_block_arm(c_recs, metric, &self.rate_card),
-                    BlockArmMetric {
-                        block_value: None,
-                        failed: true,
-                        metric_unavailable: false,
-                        invalidation: InvalidationState::Valid,
-                    },
-                ),
-                (None, Some(r_recs)) => (
-                    BlockArmMetric {
-                        block_value: None,
-                        failed: true,
-                        metric_unavailable: false,
-                        invalidation: InvalidationState::Valid,
-                    },
-                    summarize_block_arm(r_recs, metric, &self.rate_card),
-                ),
-                (None, None) => continue,
-            };
+            let c_recs = cand_blocks.get(block_id).map_or(&[][..], Vec::as_slice);
+            let r_recs = rival_blocks.get(block_id).map_or(&[][..], Vec::as_slice);
+            if let Err(detail) = verify_block_task_pairing(*block_id, c_recs, r_recs) {
+                invalidation =
+                    invalidation.combine(&InvalidationState::InvalidatedOracle { reason: detail });
+                // Preserve both unconditional completion counts even when a peer is absent.
+                cand_ok += usize::from(
+                    !c_recs.is_empty() && c_recs.iter().all(|r| r.is_verified_delivery()),
+                );
+                rival_ok += usize::from(
+                    !r_recs.is_empty() && r_recs.iter().all(|r| r.is_verified_delivery()),
+                );
+                continue;
+            }
+            let c_metric = summarize_block_arm(c_recs, metric, &self.rate_card);
+            let r_metric = summarize_block_arm(r_recs, metric, &self.rate_card);
             invalidation = invalidation
                 .combine(&c_metric.invalidation)
                 .combine(&r_metric.invalidation);
@@ -708,27 +714,25 @@ impl PairedStatsConfig {
             block_pairs.push((c_metric, r_metric));
         }
 
-        let cand_rate = if blocks_total > 0 {
-            cand_ok as f64 / blocks_total as f64
-        } else {
-            0.0
+        // The planned union and observed counts survive invalidation. An
+        // invalid pair has no denominator for either completion estimate.
+        let total = (invalidation.is_valid() && blocks_total > 0).then_some(blocks_total);
+        let rate = |ok: usize| total.map(|n| ok as f64 / n as f64);
+        let interval = |ok| total.and_then(|n| wilson_ci95(ok, n));
+        let feasibility = |ok| {
+            total.map_or(FeasibilityStatus::Unavailable, |n| {
+                FeasibilityStatus::from_counts(ok, n)
+            })
         };
-        let rival_rate = if blocks_total > 0 {
-            rival_ok as f64 / blocks_total as f64
-        } else {
-            0.0
-        };
-        let candidate_absolute = mean_opt(&cand_abs_vals);
-        let rival_absolute = mean_opt(&rival_abs_vals);
+        let candidate_absolute = (!any_metric_unavailable)
+            .then(|| mean_opt(&cand_abs_vals))
+            .flatten();
+        let rival_absolute = (!any_metric_unavailable)
+            .then(|| mean_opt(&rival_abs_vals))
+            .flatten();
 
-        let first_cand = paired_block_ids
-            .first()
-            .and_then(|b| cand_blocks.get(b))
-            .and_then(|v| v.first().copied());
-        let first_rival = paired_block_ids
-            .first()
-            .and_then(|b| rival_blocks.get(b))
-            .and_then(|v| v.first().copied());
+        let first_cand = cand_blocks.values().find_map(|v| v.first().copied());
+        let first_rival = rival_blocks.values().find_map(|v| v.first().copied());
 
         let bounds =
             LiteralMarginBounds::from_relative_margin(self.rope_delta, metric.higher_is_better());
@@ -758,15 +762,16 @@ impl PairedStatsConfig {
             publishable: !is_exploratory
                 && self.execution_class == ExecutionClass::StrictExclusive
                 && invalidation.is_valid()
+                && !any_metric_unavailable
                 && blocks_total >= floor,
             candidate_blocks_ok: cand_ok,
             rival_blocks_ok: rival_ok,
-            candidate_completion_rate: cand_rate,
-            rival_completion_rate: rival_rate,
-            candidate_completion_ci95: wilson_ci95(cand_ok, blocks_total),
-            rival_completion_ci95: wilson_ci95(rival_ok, blocks_total),
-            candidate_feasibility: FeasibilityStatus::from_counts(cand_ok, blocks_total),
-            rival_feasibility: FeasibilityStatus::from_counts(rival_ok, blocks_total),
+            candidate_completion_rate: rate(cand_ok),
+            rival_completion_rate: rate(rival_ok),
+            candidate_completion_ci95: interval(cand_ok),
+            rival_completion_ci95: interval(rival_ok),
+            candidate_feasibility: feasibility(cand_ok),
+            rival_feasibility: feasibility(rival_ok),
             effect_ratio_geomean: None,
             effect_ratio_hodges_lehmann: None,
             candidate_absolute,
@@ -791,6 +796,8 @@ impl PairedStatsConfig {
         if !invalidation.is_valid() {
             base.verdict = StandingVerdict::Invalidated;
             base.publishable = false;
+            base.candidate_absolute = None;
+            base.rival_absolute = None;
             base.reason = format!(
                 "propagated {}: {}",
                 invalidation.label(),
@@ -808,12 +815,15 @@ impl PairedStatsConfig {
             return base;
         }
 
-        let failure_rate = 1.0 - cand_rate;
-        if failure_rate > MAX_FAILURE_RATE_RELIABLE {
+        let failure_rate = |ok| (blocks_total - ok) as f64 / blocks_total as f64;
+        if failure_rate(cand_ok) > MAX_FAILURE_RATE_RELIABLE
+            || failure_rate(rival_ok) > MAX_FAILURE_RATE_RELIABLE
+        {
             base.verdict = StandingVerdict::Unreliable;
             base.reason = format!(
-                "candidate failure rate {:.1}% exceeds {:.0}% reliability threshold ({cand_ok}/{blocks_total} blocks ok)",
-                failure_rate * 100.0,
+                "failure rates: {candidate_arm} {:.1}% ({cand_ok}/{blocks_total} blocks ok), {rival_arm} {:.1}% ({rival_ok}/{blocks_total} blocks ok). Reliability threshold {:.0}%",
+                failure_rate(cand_ok) * 100.0,
+                failure_rate(rival_ok) * 100.0,
                 MAX_FAILURE_RATE_RELIABLE * 100.0
             );
             return base;
@@ -822,12 +832,19 @@ impl PairedStatsConfig {
         if any_metric_unavailable {
             base.verdict = StandingVerdict::Inconclusive;
             base.publishable = false;
-            base.candidate_absolute = None;
-            base.rival_absolute = None;
             base.reason = format!(
                 "unavailable_rank: required input, sample, or rate-card price missing for `{}`",
                 metric.label()
             );
+            return base;
+        }
+
+        // The ordinal test can include more blocks than the completed-pair
+        // intervals, so reserve resolution for the whole experiment.
+        if let Err(reason) = check_inference_resolution(blocks_total, family_hypotheses, self.alpha)
+        {
+            base.publishable = false;
+            base.reason = reason;
             return base;
         }
 
@@ -848,15 +865,13 @@ impl PairedStatsConfig {
         let seed = derive_cell_seed(scope, candidate_arm, rival_arm);
         let any_failed = block_pairs.iter().any(|(c, r)| c.failed || r.failed);
 
-        // Exact sign-flip test-inversion intervals on completed pairs (95% superiority & 90% TOST).
-        if !completed_log_ratios.is_empty() {
-            let intervals =
-                sign_flip_intervals(&completed_log_ratios, family_hypotheses, self.alpha, seed);
-            base.ci95_log_low = intervals.ci95.map(|(lo, _)| lo);
-            base.ci95_log_high = intervals.ci95.map(|(_, hi)| hi);
-            base.tost90_log_low = intervals.tost90.map(|(lo, _)| lo);
-            base.tost90_log_high = intervals.tost90.map(|(_, hi)| hi);
-        }
+        let decision_alpha = match self.correction {
+            CorrectionMode::HolmBonferroni => per_comparison_alpha(family_hypotheses, self.alpha),
+            CorrectionMode::BenjaminiHochbergExploratory => self.alpha,
+        };
+        let intervals =
+            SignFlipInversion::new(&completed_log_ratios, family_hypotheses, self.alpha, seed)
+                .record_intervals(&mut base, decision_alpha);
 
         if any_failed {
             // Lachin (1999) worst-rank strictly for ordinal ranking — never alters
@@ -872,6 +887,9 @@ impl PairedStatsConfig {
                 exact_sign_flip_p(&completed_log_ratios, family_hypotheses, self.alpha, seed);
         }
 
+        // The zero-effect correction still has to confirm each direction
+        // once all pairs have been evaluated.
+        assign_practical_verdict(&mut base, &intervals, bounds, self.execution_class);
         base
     }
 }
@@ -926,7 +944,7 @@ pub struct StandingComparison {
     pub blocks_total: usize,
     /// Required confirmatory paired-block floor `ceil(log2(2m / alpha))` for this campaign.
     pub confirmatory_block_floor: usize,
-    /// Whether this comparison ran in exploratory mode (`dev-isolated` or BH).
+    /// Whether this result is exploratory (dev isolation, BH or an unmet calibration).
     pub exploratory: bool,
     /// Whether this Standing is eligible for publication (`false` for `dev-isolated`,
     /// exploratory runs, invalidated runs, or `B < confirmatory_block_floor`).
@@ -935,10 +953,12 @@ pub struct StandingComparison {
     pub candidate_blocks_ok: usize,
     /// Rival completed blocks `k_ok`.
     pub rival_blocks_ok: usize,
-    /// Candidate unconditional completion rate `k_ok / B`.
-    pub candidate_completion_rate: f64,
-    /// Rival unconditional completion rate `k_ok / B`.
-    pub rival_completion_rate: f64,
+    /// Candidate unconditional completion rate `k_ok / B` for a valid pair.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_completion_rate: Option<f64>,
+    /// Rival unconditional completion rate `k_ok / B` for a valid pair.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rival_completion_rate: Option<f64>,
     /// Wilson 95% score confidence interval for candidate unconditional completion rate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate_completion_ci95: Option<WilsonInterval>,
@@ -964,16 +984,16 @@ pub struct StandingComparison {
     /// Rival absolute metric value beside the dimensionless ratio.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rival_absolute: Option<f64>,
-    /// 95% exact sign-flip test-inversion CI lower bound on favorable log-ratio.
+    /// Marginal 95% sign-flip test-inversion CI lower bound on favorable log-ratio.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ci95_log_low: Option<f64>,
-    /// 95% exact sign-flip test-inversion CI upper bound on favorable log-ratio.
+    /// Marginal 95% sign-flip test-inversion CI upper bound on favorable log-ratio.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ci95_log_high: Option<f64>,
-    /// 90% exact sign-flip TOST CI lower bound on favorable log-ratio.
+    /// Marginal 90% sign-flip TOST CI lower bound on favorable log-ratio.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tost90_log_low: Option<f64>,
-    /// 90% exact sign-flip TOST CI upper bound on favorable log-ratio.
+    /// Marginal 90% sign-flip TOST CI upper bound on favorable log-ratio.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tost90_log_high: Option<f64>,
     /// Paired Hodges-Lehmann median of Walsh averages on completed favorable log-ratios.
@@ -1010,6 +1030,42 @@ pub struct StandingComparison {
     pub invalidation: InvalidationState,
 }
 
+/// Check the calibration used for the immediate campaign report. Calibration
+/// experiments and offline replays pass their own configuration separately.
+pub(crate) fn apply_campaign_calibration(
+    standings: &mut [StandingComparison],
+    blocks: u32,
+    calibration: &crate::calibration::CalibrationConfig,
+) -> bool {
+    let floor = calibration_confirmatory_block_floor(standings.len(), calibration.alpha);
+    let reason = match calibration.require_calibrated() {
+        Err(error) => format!("campaign calibration unavailable: {error}"),
+        Ok(()) if blocks < calibration.blocks || (blocks as usize) < floor => format!(
+            "campaign calibration requires {} blocks and the planned family requires {floor}, observed {blocks}",
+            calibration.blocks
+        ),
+        Ok(()) => return true,
+    };
+    for standing in standings {
+        standing.exploratory = true;
+        standing.publishable = false;
+        standing.adjusted_p_value = None;
+        match standing.verdict {
+            StandingVerdict::Ahead | StandingVerdict::Behind | StandingVerdict::Equivalent => {
+                standing.verdict = StandingVerdict::Inconclusive;
+                standing.reason.clone_from(&reason);
+            }
+            StandingVerdict::Unreliable
+            | StandingVerdict::Invalidated
+            | StandingVerdict::Inconclusive => {
+                standing.reason.push_str(" · ");
+                standing.reason.push_str(&reason);
+            }
+        }
+    }
+    false
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct CellScopeKey {
     experiment: String,
@@ -1024,7 +1080,7 @@ struct CellScopeKey {
     concurrency: u32,
 }
 
-fn record_build_label(rec: &Layer3TrialRecord) -> String {
+pub(crate) fn record_build_label(rec: &Layer3TrialRecord) -> String {
     if crate::types::is_first_party_arm_name(&rec.key.arm) {
         let commit = rec.key.commit.trim();
         if !commit.is_empty() {
@@ -1051,7 +1107,8 @@ struct BlockArmMetric {
 /// arm sharing `(experiment, family, host_hard_hash, lifecycle, workload_digest,
 /// compile_axis, guarantee_axis, concurrency)`.
 ///
-/// Strictly row-permutation invariant: inputs are canonically sorted before pairing.
+/// Inputs are canonically sorted before pairing. Contradictory product
+/// labels or mixed invocations within a block yield no standings.
 #[must_use]
 pub fn compare_paired_blocks(
     records: &[Layer3TrialRecord],
@@ -1060,7 +1117,40 @@ pub fn compare_paired_blocks(
     compare_campaign_arms(records, &[config.candidate_arm.as_str()], config)
 }
 
-type ArmBlocks<'a> = BTreeMap<&'a str, BTreeMap<u32, Vec<&'a Layer3TrialRecord>>>;
+type ArmBlocks<'a> = BTreeMap<TrialArm<'a>, BTreeMap<u32, Vec<&'a Layer3TrialRecord>>>;
+
+fn comparable_arms(candidate: &str, rival: &str) -> bool {
+    if let Some(previous) = rival.strip_suffix("@previous") {
+        return previous == candidate;
+    }
+    candidate != rival
+        && !(crate::types::is_first_party_arm_name(candidate)
+            && crate::types::is_first_party_arm_name(rival))
+}
+
+/// The declared Level 2a scope used by both planning and publication.
+pub(crate) fn is_self_ablation_scope(family: &str, profile: Option<&str>) -> bool {
+    let family = family.trim().to_ascii_lowercase();
+    let profile = profile.unwrap_or_default().trim().to_ascii_lowercase();
+    family.starts_with("ablation:")
+        || family.starts_with("self-ablation:")
+        || family.starts_with("l2-ablation:")
+        || family == "ablation"
+        || family == "self-ablation"
+        || profile.starts_with("ablation")
+        || profile.starts_with("self-ablation")
+        || profile.starts_with("toggle:")
+}
+
+fn declared_self_ablation(claim: &PreRegisteredClaim) -> bool {
+    let candidate = claim.candidate_arm.trim_start_matches("goodfetch-");
+    let rival = claim.rival_arm.trim_start_matches("goodfetch-");
+    candidate != rival
+        && crate::types::is_first_party_arm_name(&claim.candidate_arm)
+        && crate::types::is_first_party_arm_name(&claim.rival_arm)
+        && candidate.split('-').next() == rival.split('-').next()
+        && is_self_ablation_scope(&claim.family, claim.settings_profile.as_deref())
+}
 
 /// Computes paired-block Standings across ALL `candidate_arms` in a campaign and
 /// applies Holm-Bonferroni (or exploratory BH) correction in ONE unified pass.
@@ -1073,13 +1163,16 @@ pub fn compare_campaign_arms(
     candidate_arms: &[&str],
     config: &PairedStatsConfig,
 ) -> Vec<StandingComparison> {
+    if crate::trial_schema::validate_active_identities(records).is_err() {
+        return Vec::new();
+    }
     let mut active: Vec<&Layer3TrialRecord> = records
         .iter()
-        .filter(|r| r.is_active() && !r.is_descriptive_site_ledger())
+        .filter(|r| r.is_active() && !r.is_descriptive())
         .collect();
     active.sort_by(|a, b| a.canonical_sort_key().cmp(&b.canonical_sort_key()));
 
-    let mut cells: BTreeMap<CellScopeKey, Vec<&Layer3TrialRecord>> = BTreeMap::new();
+    let mut cells: BTreeMap<_, ArmBlocks<'_>> = BTreeMap::new();
     for rec in active {
         let scope = CellScopeKey {
             experiment: rec.key.campaign.clone(),
@@ -1093,46 +1186,35 @@ pub fn compare_campaign_arms(
             settings_profile: rec.key.settings_profile.clone(),
             concurrency: rec.key.concurrency,
         };
-        cells.entry(scope).or_default().push(rec);
+        cells
+            .entry((scope, rec.network_profile))
+            .or_default()
+            .entry(rec.into())
+            .or_default()
+            .entry(rec.key.block)
+            .or_default()
+            .push(rec);
     }
 
-    // First pass: discover all planned (scope, candidate_arm, rival_arm) pairs
-    // so family size `m` is known upfront for confirmatory floors and MC sizing.
-    let mut cell_arms: Vec<(CellScopeKey, ArmBlocks<'_>)> = Vec::with_capacity(cells.len());
-    let mut planned_pairs: Vec<(usize, String, String)> = Vec::new();
-    let mut seen_pairs: BTreeSet<(usize, String, String)> = BTreeSet::new();
-
-    for (scope, cell_recs) in cells {
-        let mut arms: ArmBlocks<'_> = BTreeMap::new();
-        for &rec in &cell_recs {
-            arms.entry(rec.key.arm.as_str())
-                .or_default()
-                .entry(rec.key.block)
-                .or_default()
-                .push(rec);
-        }
-        let cell_idx = cell_arms.len();
-        for &cand in candidate_arms {
-            if !arms.contains_key(cand) {
+    // Fix the entire family before evaluating a pair. One arm may have multiple builds.
+    let mut planned_pairs = Vec::new();
+    for ((scope, _), arms) in &cells {
+        for (candidate, cand_blocks) in arms {
+            if !candidate_arms.contains(&candidate.name) {
                 continue;
             }
-            for &rival in arms.keys() {
-                if rival == cand {
-                    continue;
-                }
-                if rival
-                    .strip_suffix("@previous")
-                    .is_some_and(|base| base != cand)
-                {
-                    continue;
-                }
-                let pair_key = (cell_idx, cand.to_owned(), rival.to_owned());
-                if seen_pairs.insert(pair_key.clone()) {
-                    planned_pairs.push(pair_key);
+            for (rival, rival_blocks) in arms {
+                if comparable_arms(candidate.name, rival.name) {
+                    planned_pairs.push((
+                        scope,
+                        candidate.name,
+                        rival.name,
+                        cand_blocks,
+                        rival_blocks,
+                    ));
                 }
             }
         }
-        cell_arms.push((scope, arms));
     }
 
     let family_hypotheses = config
@@ -1142,15 +1224,12 @@ pub fn compare_campaign_arms(
         .max(1);
 
     let mut results = Vec::with_capacity(planned_pairs.len());
-    for (cell_idx, cand_arm, rival_arm) in planned_pairs {
-        let (scope, arms) = &cell_arms[cell_idx];
+    for (scope, cand_arm, rival_arm, cand_blocks, rival_blocks) in planned_pairs {
         let metric = config.primary_metric_for(&scope.family);
-        let cand_blocks = &arms[cand_arm.as_str()];
-        let rival_blocks = &arms[rival_arm.as_str()];
         let mut comp = config.evaluate_pair(
             scope,
-            &cand_arm,
-            &rival_arm,
+            cand_arm,
+            rival_arm,
             metric,
             cand_blocks,
             rival_blocks,
@@ -1211,13 +1290,29 @@ fn validate_claims_manifest<'m>(
     }
 
     let mut family_metrics: BTreeMap<&str, PrimaryMetric> = BTreeMap::new();
-    let mut seen_claims: BTreeSet<&PreRegisteredClaim> = BTreeSet::new();
+    let mut seen_claim_ids = BTreeSet::new();
     for claim in &manifest.claims {
-        if crate::types::is_descriptive_site_ledger_family(&claim.family) {
+        if crate::types::is_descriptive_site_ledger_family(&claim.family)
+            || claim
+                .settings_profile
+                .as_deref()
+                .and_then(crate::types::descriptive_controls)
+                .is_some()
+        {
             return Err(PairingError::InvalidManifest {
                 detail: format!(
                     "descriptive site-ledger family `{}` confers no comparative Standing (#4883)",
                     claim.family
+                ),
+            });
+        }
+        if !comparable_arms(&claim.candidate_arm, &claim.rival_arm)
+            && !declared_self_ablation(claim)
+        {
+            return Err(PairingError::InvalidManifest {
+                detail: format!(
+                    "claim `{}` does not identify a distinct rival or the candidate's previous build",
+                    claim.resolved_id()
                 ),
             });
         }
@@ -1241,7 +1336,7 @@ fn validate_claims_manifest<'m>(
         } else {
             family_metrics.insert(claim.family.as_str(), claim.primary_metric);
         }
-        if !seen_claims.insert(claim) {
+        if !seen_claim_ids.insert(claim.resolved_id()) {
             return Err(PairingError::InvalidManifest {
                 detail: format!(
                     "duplicate pre-registered claim `{}` in manifest",
@@ -1319,12 +1414,17 @@ pub fn compare_campaign_claims(
     config: &PairedStatsConfig,
 ) -> Result<Vec<StandingComparison>, PairingError> {
     let allowed_planned_set = validate_claims_manifest(manifest)?;
+    crate::trial_schema::validate_active_identities(records).map_err(|error| {
+        PairingError::MismatchedJoinKey {
+            detail: error.to_string(),
+        }
+    })?;
     let allowed_planned: Option<&BTreeSet<&PlannedBlockJoinKey>> =
         (!allowed_planned_set.is_empty()).then_some(&allowed_planned_set);
 
     let mut active: Vec<&Layer3TrialRecord> = records
         .iter()
-        .filter(|r| r.is_active() && !r.is_descriptive_site_ledger())
+        .filter(|r| r.is_active() && !r.is_descriptive())
         .collect();
     active.sort_by(|a, b| a.canonical_sort_key().cmp(&b.canonical_sort_key()));
 
@@ -1340,6 +1440,7 @@ pub fn compare_campaign_claims(
 
     let mut matched_record_indices: BTreeSet<usize> = BTreeSet::new();
     let mut covered_planned_blocks: BTreeSet<&PlannedBlockJoinKey> = BTreeSet::new();
+    let mut matched_pairs = BTreeSet::new();
     let mut results = Vec::with_capacity(ordered_claims.len());
 
     for claim in &ordered_claims {
@@ -1351,6 +1452,28 @@ pub fn compare_campaign_claims(
             &mut matched_record_indices,
             &mut covered_planned_blocks,
         )?;
+        // Optional scope fields and custom IDs cannot create a second hypothesis
+        // from the same two arms and the same underlying evidence.
+        let pair = (
+            scope.clone(),
+            cand_blocks
+                .values()
+                .flatten()
+                .next()
+                .copied()
+                .map(TrialArm::from),
+            rival_blocks
+                .values()
+                .flatten()
+                .next()
+                .copied()
+                .map(TrialArm::from),
+        );
+        if !matched_pairs.insert(pair) {
+            return Err(PairingError::InvalidManifest {
+                detail: format!("claim `{}` repeats a registered pair", claim.resolved_id()),
+            });
+        }
         let mut comp = config.evaluate_pair(
             &scope,
             &claim.candidate_arm,
@@ -1661,6 +1784,19 @@ fn collect_claim_paired_blocks<'a, 'm>(
 
     let scope = resolve_uniform_claim_scope(claim, &cand_by_key)?;
 
+    let profile = cand_recs[0].network_profile;
+    if cand_recs
+        .iter()
+        .chain(&rival_recs)
+        .any(|rec| rec.network_profile != profile)
+    {
+        return Err(PairingError::MismatchedJoinKey {
+            detail: format!(
+                "claim `{}` spans mixed network profiles",
+                claim.resolved_id()
+            ),
+        });
+    }
     // Verify uniform allocator and build within each arm of the claim.
     verify_uniform_arm_identity(&cand_recs, "candidate", &claim.candidate_arm)?;
     verify_uniform_arm_identity(&rival_recs, "rival", &claim.rival_arm)?;
@@ -1696,7 +1832,7 @@ fn verify_uniform_arm_identity(
             });
         }
         let build = record_build_label(rec);
-        if build != expected_build {
+        if TrialArm::from(rec) != TrialArm::from(*first) {
             return Err(PairingError::MismatchedJoinKey {
                 detail: format!(
                     "{role} `{arm}` spans mixed builds (`{expected_build}` vs `{build}`)"
@@ -1763,28 +1899,28 @@ fn summarize_block_arm(
     let mut missing_sum_pss = false;
 
     for &rec in records {
-        invalidation = invalidation.combine(&rec.invalidation);
-        if !rec.same_work_ok
-            || !rec.oracle_ok
+        let verified = observed_delivery(rec, &mut invalidation).unwrap_or(0);
+        if rec.has_work_mismatch()
+            || rec.has_oracle_failure()
             || !rec.witness_eligibility.is_eligible()
             || rec.surviving_children > 0
         {
             correctness_failed = true;
         }
-        if rec.is_failed_or_disqualified() {
-            any_trial_failed = true;
-        }
+        any_trial_failed |= verified == 0;
         if rec.window_ms.is_finite() && rec.window_ms > block_window_ms {
             block_window_ms = rec.window_ms;
         }
-        if rec.is_verified_delivery() {
-            total_verified = total_verified.saturating_add(rec.verified_results);
-        }
+        total_verified = total_verified.saturating_add(verified);
         resources.record_trial(rec);
         // Only simultaneous tree + client `sum(PSS)` feeds `PeakMemoryBytes` ranking (#4789);
         // never fall back to `cgroup_peak_bytes`, `max_rss_bytes`, `idle_memory_bytes`,
         // generic `peak_memory_bytes`, or zero (including when `client_usage` lacks `sum_pss_bytes`).
-        if let Some(combined) = crate::views::combined_trial_sum_pss_bytes(rec).copied_value() {
+        if let Some(combined) = crate::views::combined_trial_sum_pss_bytes(rec)
+            .measured_value()
+            .copied()
+            .filter(|v| *v > 0)
+        {
             peak_sum_pss = Some(peak_sum_pss.map_or(combined, |p| p.max(combined)));
         } else {
             missing_sum_pss = true;
@@ -1798,11 +1934,10 @@ fn summarize_block_arm(
     // For cost metrics, a block that produced verified deliveries alongside failed/timed-out
     // attempts (with zero correctness violation) charges ALL attempts in the numerator and
     // divides strictly by verified deliveries (#4789).
-    let arm_failed = if is_cost_metric {
-        correctness_failed || total_verified == 0
-    } else {
-        any_trial_failed || total_verified == 0
-    };
+    let arm_failed = !invalidation.is_valid()
+        || total_verified == 0
+        || correctness_failed
+        || (!is_cost_metric && any_trial_failed);
 
     let pss_arg = (!missing_sum_pss).then_some(peak_sum_pss).flatten();
 
@@ -1820,7 +1955,18 @@ fn summarize_block_arm(
         )
     };
 
-    let metric_unavailable = !arm_failed && block_value.is_none();
+    // Failed attempts are still charged. A missing counter on a failed block
+    // cannot disappear from the cost comparison when success ratios are formed.
+    let metric_unavailable = records.iter().any(|rec| !rec.has_measured_window())
+        || (!arm_failed && block_value.is_none())
+        || match metric {
+            PrimaryMetric::ComputeDensityUsdPer1k => {
+                resources.total_cpu_seconds().is_none()
+                    || resources.total_ram_gb_seconds().is_none()
+            }
+            PrimaryMetric::PeakMemoryBytes => missing_sum_pss,
+            _ => false,
+        };
 
     BlockArmMetric {
         failed: arm_failed,
@@ -1872,7 +2018,7 @@ fn aggregate_block_metric(
             let ram_r = rate_card.usd_per_ram_gb_second?;
             let cpu = cpu_seconds?;
             let ram = ram_gb_seconds?;
-            if verified > 0 {
+            if verified > 0 && cpu_r >= 0.0 && ram_r >= 0.0 {
                 let cost = ((cpu * cpu_r + ram * ram_r) / verified as f64) * 1000.0;
                 (cost > 0.0).then_some(cost)
             } else {
@@ -1958,9 +2104,11 @@ fn favorable_log_ratio(candidate: f64, rival: f64, metric: PrimaryMetric) -> f64
 /// Exact paired-block sign-flip two-sided p-value:
 /// - Exhaustive `2^n` enumeration via meet-in-the-middle for `n <= 20` (`p >= 2 / 2^n`),
 /// - Phipson-Smyth plus-one Monte Carlo `(1 + b) / (1 + R)` with
-///   `R >= max(9_999, ceil(m / alpha))` for `n > 20` (`p >= 1 / (1 + R)`).
+///   [enough resamples for both tails](monte_carlo_resamples_for) for
+///   `n > 20` (`p >= 1 / (1 + R)`).
 ///
-/// Strictly positive for every non-empty slice — can never collapse to `0.0`.
+/// The returned probability is strictly positive. Returns `None` if there
+/// are no finite observations or the required sample exceeds the budget.
 #[must_use]
 #[expect(
     clippy::cast_precision_loss,
@@ -1973,49 +2121,27 @@ pub fn exact_sign_flip_p(diffs: &[f64], hypotheses: usize, alpha: f64, seed: u64
         return None;
     }
     let t_obs = finite.iter().copied().sum::<f64>().abs();
-    let abs_scale = finite.iter().map(|d| d.abs()).sum::<f64>();
-    let eps = 64.0 * f64::EPSILON * abs_scale.max(1.0);
+    let eps = sign_flip_tolerance(&finite, 0.0);
     if t_obs <= eps {
         return Some(1.0);
     }
     let threshold = (t_obs - eps).max(0.0);
 
     if n <= EXACT_SIGN_FLIP_MAX_BLOCKS {
-        let mid = n / 2;
-        let left = all_signed_sums(&finite[..mid]);
-        let right = all_signed_sums(&finite[mid..]);
-        let mut count_ge = 0u64;
-        let mut j = right.len();
-        for &a in &left {
-            while j > 0 && a + right[j - 1] >= threshold {
-                j -= 1;
-            }
-            count_ge += (right.len() - j) as u64;
-        }
+        // Every pattern has an opposite, so either tail gives the same count.
+        let lower_tail = HalfSums::default().count_le(&finite, -threshold, |d| (-d, d));
         let total = 1u64 << n;
-        let extreme = (count_ge.saturating_mul(2)).clamp(2, total);
+        let extreme = lower_tail.saturating_mul(2).clamp(2, total);
         return Some(extreme as f64 / total as f64);
     }
 
-    let resamples = monte_carlo_resamples_for(hypotheses, alpha);
+    let resamples = feasible_resamples(hypotheses, alpha)?;
     let mut rng = rng_from_u64(seed);
     let mut extreme = 0usize;
     for _ in 0..resamples {
         let mut sum = 0.0_f64;
-        let mut idx = 0;
-        while idx < n {
-            let mut bits = rng.next_u64();
-            let chunk = (n - idx).min(64);
-            for _ in 0..chunk {
-                let d = finite[idx];
-                if (bits & 1) != 0 {
-                    sum += d;
-                } else {
-                    sum -= d;
-                }
-                bits >>= 1;
-                idx += 1;
-            }
+        for (d, positive) in sampled_signs(&finite, &mut rng) {
+            sum += if positive { d } else { -d };
         }
         if sum.abs() >= threshold {
             extreme += 1;
@@ -2024,9 +2150,27 @@ pub fn exact_sign_flip_p(diffs: &[f64], hypotheses: usize, alpha: f64, seed: u64
     Some((1 + extreme) as f64 / (1 + resamples) as f64)
 }
 
-struct SignFlipIntervals {
-    ci95: Option<(f64, f64)>,
-    tost90: Option<(f64, f64)>,
+fn sign_flip_tolerance(diffs: &[f64], shift: f64) -> f64 {
+    let scale = diffs.iter().map(|d| (d - shift).abs()).sum::<f64>();
+    64.0 * f64::EPSILON * scale.max(1.0)
+}
+
+/// One sign per block, least significant bit first. Each draw starts on a
+/// fresh word even if the previous draw used only part of its last word.
+fn sampled_signs(diffs: &[f64], rng: &mut ChaCha20Rng) -> impl Iterator<Item = (f64, bool)> {
+    diffs.chunks(64).flat_map(move |chunk| {
+        let signs = rng.next_u64();
+        chunk
+            .iter()
+            .enumerate()
+            .map(move |(bit, &d)| (d, signs & (1 << bit) != 0))
+    })
+}
+
+struct DecisionIntervals {
+    alpha: f64,
+    superiority: Option<(f64, f64)>,
+    tost: Option<(f64, f64)>,
 }
 
 /// Computes exact paired-block sign-flip test-inversion confidence intervals
@@ -2039,40 +2183,64 @@ pub fn sign_flip_inversion_ci(
     alpha: f64,
     seed: u64,
 ) -> Option<(f64, f64)> {
-    let finite: Vec<f64> = diffs.iter().copied().filter(|d| d.is_finite()).collect();
-    if finite.is_empty() || !tail_alpha.is_finite() || tail_alpha <= 0.0 || tail_alpha >= 0.5 {
-        return None;
-    }
-    if finite.len() <= EXACT_SIGN_FLIP_MAX_BLOCKS {
-        return exact_sign_flip_ci_exhaustive(&finite, tail_alpha);
-    }
-    let means = mc_sign_flip_subset_means(&finite, hypotheses, alpha, seed);
-    select_mc_inversion_ci(&means, tail_alpha)
+    SignFlipInversion::new(diffs, hypotheses, alpha, seed).interval(tail_alpha)
 }
 
-fn sign_flip_intervals(
-    diffs: &[f64],
-    hypotheses: usize,
-    alpha: f64,
-    seed: u64,
-) -> SignFlipIntervals {
-    let finite: Vec<f64> = diffs.iter().copied().filter(|d| d.is_finite()).collect();
-    if finite.is_empty() {
-        return SignFlipIntervals {
-            ci95: None,
-            tost90: None,
-        };
+/// Share one sample across all interval levels for a given pair.
+enum SignFlipInversion {
+    ExactDiffs(Vec<f64>),
+    SampledMeans { means: Vec<f64>, draws: usize },
+    Unavailable,
+}
+
+impl SignFlipInversion {
+    fn new(diffs: &[f64], hypotheses: usize, alpha: f64, seed: u64) -> Self {
+        let finite: Vec<_> = diffs.iter().copied().filter(|d| d.is_finite()).collect();
+        if finite.len() <= EXACT_SIGN_FLIP_MAX_BLOCKS {
+            Self::ExactDiffs(finite)
+        } else if let Some(draws) = feasible_resamples(hypotheses, alpha) {
+            Self::SampledMeans {
+                means: mc_sign_flip_subset_means(&finite, draws, seed),
+                draws,
+            }
+        } else {
+            Self::Unavailable
+        }
     }
-    if finite.len() <= EXACT_SIGN_FLIP_MAX_BLOCKS {
-        return SignFlipIntervals {
-            ci95: exact_sign_flip_ci_exhaustive(&finite, 0.025),
-            tost90: exact_sign_flip_ci_exhaustive(&finite, 0.05),
-        };
+
+    fn interval(&self, tail: f64) -> Option<(f64, f64)> {
+        if !(0.0 < tail && tail < 0.5) {
+            return None;
+        }
+        match self {
+            Self::ExactDiffs(diffs) if diffs.is_empty() => None,
+            Self::ExactDiffs(diffs) => exact_sign_flip_ci_exhaustive(diffs, tail),
+            Self::SampledMeans { means, draws } => select_mc_inversion_ci(means, *draws, tail),
+            Self::Unavailable => None,
+        }
     }
-    let means = mc_sign_flip_subset_means(&finite, hypotheses, alpha, seed);
-    SignFlipIntervals {
-        ci95: select_mc_inversion_ci(&means, 0.025),
-        tost90: select_mc_inversion_ci(&means, 0.05),
+
+    /// Retain the marginal intervals for readers, including the 95% release
+    /// diagnostic. A test of zero effect cannot protect a claim at either
+    /// practical margin. Invert those tests at the Bonferroni level for the
+    /// entire planned family, including unavailable pairs and withheld rows.
+    fn record_intervals(&self, comp: &mut StandingComparison, alpha: f64) -> DecisionIntervals {
+        let ci95 = self.interval(0.025);
+        let tost90 = self.interval(0.05);
+        comp.ci95_log_low = ci95.map(|(lo, _)| lo);
+        comp.ci95_log_high = ci95.map(|(_, hi)| hi);
+        comp.tost90_log_low = tost90.map(|(lo, _)| lo);
+        comp.tost90_log_high = tost90.map(|(_, hi)| hi);
+
+        let (superiority, tost) = match alpha {
+            0.05 => (ci95, tost90),
+            _ => (self.interval(alpha / 2.0), self.interval(alpha)),
+        };
+        DecisionIntervals {
+            alpha,
+            superiority,
+            tost,
+        }
     }
 }
 
@@ -2082,123 +2250,104 @@ fn sign_flip_intervals(
     clippy::cast_sign_loss,
     reason = "exact permutation counts (<= 2^20) fit cleanly in f64 and u64"
 )]
-fn exact_sign_flip_ci_exhaustive(diffs: &[f64], tail_alpha: f64) -> Option<(f64, f64)> {
-    let n = diffs.len();
-    let total = 1u64 << n;
-    let reject_max = (tail_alpha * total as f64 + 1e-12).floor() as u64;
-    if reject_max < 1 {
-        // 1 / 2^n > tail_alpha: no location shift can be rejected at this level.
+pub(crate) fn exact_inversion_target(n: usize, tail_alpha: f64) -> Option<u64> {
+    if n > EXACT_SIGN_FLIP_MAX_BLOCKS || !(0.0 < tail_alpha && tail_alpha < 0.5) {
         return None;
     }
-    let target = reject_max + 1;
-    let low = exact_sign_flip_lower_bound(diffs, target);
-    let neg: Vec<f64> = diffs.iter().map(|&d| -d).collect();
-    let high = -exact_sign_flip_lower_bound(&neg, target);
+    let total = 1u64 << n;
+    let reject_max = (tail_alpha * total as f64 + 1e-12).floor() as u64;
+    (reject_max >= 1).then_some(reject_max + 1)
+}
+
+fn exact_sign_flip_ci_exhaustive(diffs: &[f64], tail_alpha: f64) -> Option<(f64, f64)> {
+    let target = exact_inversion_target(diffs.len(), tail_alpha)?;
+    let min = diffs.iter().copied().fold(f64::INFINITY, f64::min);
+    let max = diffs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let span = max - min;
+    if span <= 1e-15 {
+        return Some((min, max));
+    }
+
+    // A nonempty subset has mean <= theta iff its sum after shifting by
+    // theta is <= 0. The target already includes the empty subset's tie.
+    let mut sums = HalfSums::default();
+    let mut lower_bound = |values: &[f64], start: f64, end: f64| {
+        let mut lo = start - span * 1e-12 - 1e-12;
+        let mut hi = end;
+        for _ in 0..56 {
+            let theta = f64::midpoint(lo, hi);
+            let tolerance = sign_flip_tolerance(values, theta);
+            if sums.count_le(values, tolerance, |d| (0.0, d - theta)) >= target {
+                hi = theta;
+            } else {
+                lo = theta;
+            }
+        }
+        hi.clamp(start, end)
+    };
+    let low = lower_bound(diffs, min, max);
+    let negated: Vec<_> = diffs.iter().map(|&d| -d).collect();
+    let high = -lower_bound(&negated, -max, -min);
     Some((low.min(high), low.max(high)))
 }
 
-fn exact_sign_flip_lower_bound(diffs: &[f64], target: u64) -> f64 {
-    let min_d = diffs.iter().copied().fold(f64::INFINITY, f64::min);
-    let max_d = diffs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    if (max_d - min_d).abs() <= 1e-15 {
-        return min_d;
-    }
-    let mid_idx = diffs.len() / 2;
-    let mut left_buf = Vec::with_capacity(1usize << mid_idx);
-    let mut right_buf = Vec::with_capacity(1usize << (diffs.len() - mid_idx));
-    let span = max_d - min_d;
-    let mut lo = min_d - span * 1e-12 - 1e-12;
-    let mut hi = max_d;
-    for _ in 0..56 {
-        let mid = f64::midpoint(lo, hi);
-        if count_shifted_subset_sums_le(diffs, mid, &mut left_buf, &mut right_buf) >= target {
-            hi = mid;
-        } else {
-            lo = mid;
-        }
-    }
-    hi.clamp(min_d, max_d)
+/// Meet-in-the-middle storage reused across both tails of an interval.
+#[derive(Default)]
+struct HalfSums {
+    left: Vec<f64>,
+    right: Vec<f64>,
 }
 
-fn count_shifted_subset_sums_le(
-    diffs: &[f64],
-    theta: f64,
-    left: &mut Vec<f64>,
-    right: &mut Vec<f64>,
-) -> u64 {
-    let mid = diffs.len() / 2;
-    fill_subset_sums_shifted(&diffs[..mid], theta, left);
-    fill_subset_sums_shifted(&diffs[mid..], theta, right);
-    let scale = diffs.iter().map(|d| (d - theta).abs()).sum::<f64>();
-    let eps = 64.0 * f64::EPSILON * scale.max(1.0);
-    let mut count = 0u64;
-    let mut j = right.len();
-    for &a in left.iter() {
-        while j > 0 && a + right[j - 1] > eps {
-            j -= 1;
+impl HalfSums {
+    /// Each value contributes one of two terms (either sign, or omit/include).
+    /// Enumerate each half separately to keep at most `2^10` sums per side.
+    fn count_le(&mut self, values: &[f64], limit: f64, terms: impl Fn(f64) -> (f64, f64)) -> u64 {
+        let (left, right) = values.split_at(values.len() / 2);
+        for (half, sums) in [(left, &mut self.left), (right, &mut self.right)] {
+            sums.clear();
+            sums.reserve(1 << half.len());
+            sums.push(0.0);
+            for &value in half {
+                let (a, b) = terms(value);
+                for i in 0..sums.len() {
+                    let base = sums[i];
+                    sums[i] = base + a;
+                    sums.push(base + b);
+                }
+            }
+            sums.sort_unstable_by(f64::total_cmp);
         }
-        count += j as u64;
-    }
-    count
-}
 
-fn all_signed_sums(slice: &[f64]) -> Vec<f64> {
-    let mut sums = Vec::with_capacity(1usize << slice.len());
-    sums.push(0.0);
-    for &d in slice {
-        let len = sums.len();
-        for i in 0..len {
-            let v = sums[i];
-            sums[i] = v - d;
-            sums.push(v + d);
+        // The eligible right prefix only shrinks as the left sum increases.
+        let mut count = 0u64;
+        let mut end = self.right.len();
+        for &a in &self.left {
+            while end > 0 && a + self.right[end - 1] > limit {
+                end -= 1;
+            }
+            if end == 0 {
+                break;
+            }
+            count += end as u64;
         }
+        count
     }
-    sums.sort_unstable_by(f64::total_cmp);
-    sums
-}
-
-fn fill_subset_sums_shifted(slice: &[f64], theta: f64, sums: &mut Vec<f64>) {
-    sums.clear();
-    sums.push(0.0);
-    for &d in slice {
-        let shifted = d - theta;
-        let len = sums.len();
-        for i in 0..len {
-            sums.push(sums[i] + shifted);
-        }
-    }
-    sums.sort_unstable_by(f64::total_cmp);
-}
-
-fn all_subset_sums_shifted(slice: &[f64], theta: f64) -> Vec<f64> {
-    let mut sums = Vec::with_capacity(1usize << slice.len());
-    fill_subset_sums_shifted(slice, theta, &mut sums);
-    sums
 }
 
 #[expect(
     clippy::cast_precision_loss,
     reason = "subset sizes stay small and convert cleanly to f64"
 )]
-fn mc_sign_flip_subset_means(diffs: &[f64], hypotheses: usize, alpha: f64, seed: u64) -> Vec<f64> {
-    let n = diffs.len();
-    let resamples = monte_carlo_resamples_for(hypotheses, alpha);
+fn mc_sign_flip_subset_means(diffs: &[f64], resamples: usize, seed: u64) -> Vec<f64> {
     let mut rng = rng_from_u64(seed ^ 0x9E37_79B9_7F4A_7C15);
     let mut means = Vec::with_capacity(resamples);
-    while means.len() < resamples {
+    for _ in 0..resamples {
         let mut sum = 0.0_f64;
         let mut count = 0usize;
-        let mut idx = 0;
-        while idx < n {
-            let mut bits = rng.next_u64();
-            let chunk = (n - idx).min(64);
-            for _ in 0..chunk {
-                if (bits & 1) != 0 {
-                    sum += diffs[idx];
-                    count += 1;
-                }
-                bits >>= 1;
-                idx += 1;
+        for (d, selected) in sampled_signs(diffs, &mut rng) {
+            if selected {
+                sum += d;
+                count += 1;
             }
         }
         if count > 0 {
@@ -2215,17 +2364,21 @@ fn mc_sign_flip_subset_means(diffs: &[f64], hypotheses: usize, alpha: f64, seed:
     clippy::cast_sign_loss,
     reason = "Monte Carlo order-statistic indices are small positive integers"
 )]
-fn select_mc_inversion_ci(sorted_means: &[f64], tail_alpha: f64) -> Option<(f64, f64)> {
-    let r = sorted_means.len();
-    if r == 0 {
-        return None;
-    }
-    let k = (tail_alpha * (1 + r) as f64 + 1e-12).floor() as usize;
-    if k == 0 || k > r / 2 {
+fn select_mc_inversion_ci(
+    sorted_means: &[f64],
+    draws: usize,
+    tail_alpha: f64,
+) -> Option<(f64, f64)> {
+    // The empty subset has no mean. It leaves every sign unchanged and
+    // ties the observed statistic for every shift in both one-sided tests.
+    let identities = draws - sorted_means.len();
+    let reject_max = (tail_alpha * (1 + draws) as f64 + 1e-12).floor() as usize;
+    let k = reject_max.checked_sub(identities)?;
+    if k == 0 || k > sorted_means.len() / 2 {
         return None;
     }
     let low = sorted_means[k - 1];
-    let high = sorted_means[r - k];
+    let high = sorted_means[sorted_means.len() - k];
     Some((low.min(high), low.max(high)))
 }
 
@@ -2298,19 +2451,8 @@ pub fn exact_wilcoxon_signed_rank_p(diffs: &[f64]) -> Option<f64> {
     let total_rank = (n * (n + 1)) as f64 / 2.0;
     let w_obs = w_pos.min(total_rank - w_pos);
 
-    if n <= 20 {
-        let mid = n / 2;
-        let left = all_subset_sums_shifted(&ranks[..mid], 0.0);
-        let right = all_subset_sums_shifted(&ranks[mid..], 0.0);
-        let threshold = w_obs + 1e-9;
-        let mut extreme = 0u64;
-        let mut j = right.len();
-        for &a in &left {
-            while j > 0 && a + right[j - 1] > threshold {
-                j -= 1;
-            }
-            extreme += j as u64;
-        }
+    if n <= EXACT_SIGN_FLIP_MAX_BLOCKS {
+        let extreme = HalfSums::default().count_le(&ranks, w_obs + 1e-9, |rank| (0.0, rank));
         let total = 1u64 << n;
         let p = (2.0 * extreme as f64 / total as f64).min(1.0);
         return Some(p);
@@ -2388,21 +2530,26 @@ fn apply_multiple_testing_correction(
         }
     }
 
-    for comp in results.iter_mut() {
-        if matches!(
+    for comp in results {
+        if !matches!(
             comp.verdict,
-            StandingVerdict::Invalidated | StandingVerdict::Unreliable
-        ) || comp.blocks_total < MIN_EXPLORATORY_BLOCKS
-        {
+            StandingVerdict::Ahead | StandingVerdict::Behind
+        ) {
             continue;
         }
-        assign_final_verdict(comp, config.alpha, config.execution_class);
+        let adj_p = comp.adjusted_p_value.unwrap_or(1.0);
+        let _ = write!(comp.reason, ", p_adj={adj_p:.4}");
+        if adj_p >= config.alpha {
+            comp.verdict = StandingVerdict::Inconclusive;
+            let _ = write!(comp.reason, " >= {}", config.alpha);
+        }
     }
 }
 
-fn assign_final_verdict(
+fn assign_practical_verdict(
     comp: &mut StandingComparison,
-    alpha: f64,
+    intervals: &DecisionIntervals,
+    bounds: LiteralMarginBounds,
     execution_class: ExecutionClass,
 ) {
     if comp.blocks_total < comp.confirmatory_block_floor {
@@ -2423,34 +2570,26 @@ fn assign_final_verdict(
         return;
     }
 
-    let bounds = LiteralMarginBounds::from_relative_margin(
-        comp.rope_delta,
-        comp.primary_metric.higher_is_better(),
-    );
-    comp.margin_convention = MarginConvention::current();
-    comp.rope_log_low = Some(bounds.favorable_log_low);
-    comp.rope_log_high = Some(bounds.favorable_log_high);
-
-    let (Some(ci_lo), Some(ci_hi), Some(tost_lo), Some(tost_hi)) = (
-        comp.ci95_log_low,
-        comp.ci95_log_high,
-        comp.tost90_log_low,
-        comp.tost90_log_high,
-    ) else {
+    let DecisionIntervals {
+        alpha,
+        superiority: Some((ci_lo, ci_hi)),
+        tost: Some((tost_lo, tost_hi)),
+    } = *intervals
+    else {
         comp.verdict = StandingVerdict::Inconclusive;
-        if comp.reason.is_empty() {
-            "missing sign-flip inversion confidence intervals".clone_into(&mut comp.reason);
-        }
+        comp.publishable = false;
+        comp.reason = format!(
+            "insufficient sign-flip tail resolution on completed pairs for alpha={:.4e}",
+            intervals.alpha
+        );
         return;
     };
-    let adj_p = comp.adjusted_p_value.unwrap_or(1.0);
 
-    // TOST equivalence: 90% CI lies completely inside literal reference-relative ROPE
-    // `[favorable_log_low, favorable_log_high]` AND both arms have matching completion counts.
+    // Both one-sided tests must pass and completion counts must match.
     if bounds.is_within_rope(tost_lo, tost_hi) && comp.candidate_blocks_ok == comp.rival_blocks_ok {
         comp.verdict = StandingVerdict::Equivalent;
         comp.reason = format!(
-            "90% TOST CI [{tost_lo:.4}, {tost_hi:.4}] lies within literal {:.1}% ROPE [{:.4}, {:.4}]",
+            "TOST CI (one-sided alpha={alpha:.4e}) [{tost_lo:.4}, {tost_hi:.4}] lies within literal {:.1}% ROPE [{:.4}, {:.4}]",
             bounds.margin * 100.0,
             bounds.favorable_log_low,
             bounds.favorable_log_high,
@@ -2458,50 +2597,46 @@ fn assign_final_verdict(
         return;
     }
 
-    // Ahead: 95% CI strictly > literal favorable boundary AND significant after FWER
-    // AND candidate completion rate is not strictly below rival completion rate (#4788).
-    if bounds.exceeds_ahead_margin(ci_lo) && adj_p < alpha {
+    // Completion parity also binds the faster arm in either direction (#4788).
+    let completion = |ok, rate: Option<f64>| {
+        let mut label = format!("{ok}/{}", comp.blocks_total);
+        if let Some(rate) = rate {
+            let _ = write!(label, " ({:.1}%)", rate * 100.0);
+        }
+        label
+    };
+    if bounds.exceeds_ahead_margin(ci_lo) {
         if comp.candidate_blocks_ok < comp.rival_blocks_ok {
             comp.verdict = StandingVerdict::Inconclusive;
             comp.reason = format!(
-                "blocked ahead verdict: candidate completion {}/{} ({:.1}%) < rival completion {}/{} ({:.1}%)",
-                comp.candidate_blocks_ok,
-                comp.blocks_total,
-                comp.candidate_completion_rate * 100.0,
-                comp.rival_blocks_ok,
-                comp.blocks_total,
-                comp.rival_completion_rate * 100.0,
+                "blocked ahead verdict: candidate completion {} < rival completion {}",
+                completion(comp.candidate_blocks_ok, comp.candidate_completion_rate),
+                completion(comp.rival_blocks_ok, comp.rival_completion_rate),
             );
             return;
         }
         comp.verdict = StandingVerdict::Ahead;
         comp.reason = format!(
-            "95% CI [{ci_lo:.4}, {ci_hi:.4}] > literal +{:.1}% ROPE ({:.4}), p_adj={adj_p:.4}",
+            "CI (alpha={alpha:.4e}) [{ci_lo:.4}, {ci_hi:.4}] > literal +{:.1}% ROPE ({:.4})",
             bounds.margin * 100.0,
             bounds.favorable_log_high,
         );
         return;
     }
 
-    // Behind: 95% CI strictly < literal adverse boundary AND significant after FWER
-    // AND rival completion rate is not strictly below candidate completion rate (#4788).
-    if bounds.exceeds_behind_margin(ci_hi) && adj_p < alpha {
+    if bounds.exceeds_behind_margin(ci_hi) {
         if comp.rival_blocks_ok < comp.candidate_blocks_ok {
             comp.verdict = StandingVerdict::Inconclusive;
             comp.reason = format!(
-                "blocked behind verdict: rival completion {}/{} ({:.1}%) < candidate completion {}/{} ({:.1}%)",
-                comp.rival_blocks_ok,
-                comp.blocks_total,
-                comp.rival_completion_rate * 100.0,
-                comp.candidate_blocks_ok,
-                comp.blocks_total,
-                comp.candidate_completion_rate * 100.0,
+                "blocked behind verdict: rival completion {} < candidate completion {}",
+                completion(comp.rival_blocks_ok, comp.rival_completion_rate),
+                completion(comp.candidate_blocks_ok, comp.candidate_completion_rate),
             );
             return;
         }
         comp.verdict = StandingVerdict::Behind;
         comp.reason = format!(
-            "95% CI [{ci_lo:.4}, {ci_hi:.4}] < literal -{:.1}% ROPE ({:.4}), p_adj={adj_p:.4}",
+            "CI (alpha={alpha:.4e}) [{ci_lo:.4}, {ci_hi:.4}] < literal -{:.1}% ROPE ({:.4})",
             bounds.margin * 100.0,
             bounds.favorable_log_low,
         );
@@ -2510,7 +2645,7 @@ fn assign_final_verdict(
 
     comp.verdict = StandingVerdict::Inconclusive;
     comp.reason = format!(
-        "95% CI [{ci_lo:.4}, {ci_hi:.4}] overlaps literal {:.1}% ROPE [{:.4}, {:.4}] or p_adj={adj_p:.4} >= {alpha}",
+        "CI (alpha={alpha:.4e}) [{ci_lo:.4}, {ci_hi:.4}] overlaps literal {:.1}% ROPE [{:.4}, {:.4}] and TOST with completion parity did not establish equivalence",
         bounds.margin * 100.0,
         bounds.favorable_log_low,
         bounds.favorable_log_high,
@@ -2570,10 +2705,12 @@ mod tests {
     use proptest::prelude::*;
     use rstest::rstest;
 
+    use super::StandingVerdict::{Ahead, Behind, Equivalent, Inconclusive, Unreliable};
     use super::*;
     use crate::competitor::LifecycleKind;
     use crate::trial_schema::{LAYER3_TRIAL_SCHEMA_VERSION, PairingKey};
-    use crate::types::{CpuUsage, MemorySample, Metric, ProcessTreeUsage};
+    use crate::types::{CpuUsage, MemorySample, Metric, NetworkLatencyProfile, ProcessTreeUsage};
+    use crate::views::{CostValue, evaluate_fixed_rate_work};
 
     /// Paired differences few enough to count every sign pattern and subset.
     /// `xtask/src/chromium/perf_delta.rs` tests its own sign-flip code on the
@@ -2612,6 +2749,55 @@ mod tests {
         let interval = sign_flip_inversion_ci(&[2.0; 21], 0.025, 1, 0.05, 0);
 
         assert_eq!(interval, Some((2.0, 2.0)));
+    }
+
+    // Place the nonzero differences on both sides of the 64-bit draw boundary.
+    const LONG_DIFFS: [f64; 65] = {
+        let mut diffs = [0.0; 65];
+        diffs[0] = 1.0;
+        diffs[63] = -2.0;
+        diffs[64] = 4.0;
+        diffs
+    };
+
+    #[test]
+    fn sampled_sign_flip_p_preserves_the_seeded_draws_across_words() {
+        // Of 9,999 draws with seed 42, only 2,472 give |sum| = 1.
+        // The other 7,527 reach the observed |sum| of 3.
+        let p = exact_sign_flip_p(&LONG_DIFFS, 1, 0.05, 42);
+        assert_eq!(p, Some(0.7528));
+    }
+
+    #[test]
+    fn sampled_interval_counts_selected_zero_differences_across_words() {
+        // In the independently seeded interval stream the 250th subset
+        // from each end includes 29 blocks, including the selected zeros.
+        let interval = sign_flip_inversion_ci(&LONG_DIFFS, 0.025, 1, 0.05, 42);
+        assert_eq!(interval, Some((-2.0 / 29.0, 5.0 / 29.0)));
+    }
+
+    #[rstest]
+    #[case::one_event(0.000_005, None)]
+    #[case::two_events(0.000_010, Some((2.0, 2.0)))]
+    fn identity_permutations_count_as_ties_in_both_interval_tails(
+        #[case] tail: f64,
+        #[case] expected: Option<(f64, f64)>,
+    ) {
+        // Draw 160,481 is the identity in this 200,000-draw stream. All
+        // shifts therefore have at least two extreme events including
+        // the observed statistic, so a one-event tail cannot be inverted.
+        let diffs = [2.0; 21];
+        assert_eq!(
+            sign_flip_inversion_ci(&diffs, tail, 5_000, 0.05, 1),
+            expected
+        );
+    }
+
+    #[test]
+    fn stand_alone_sign_flip_tests_decline_an_infeasible_sample() {
+        let diffs = [1.0; 21];
+        assert_eq!(exact_sign_flip_p(&diffs, 26_215, 0.05, 1), None);
+        assert_eq!(sign_flip_inversion_ci(&diffs, 0.025, 26_215, 0.05, 1), None);
     }
 
     fn make_single_task_block(
@@ -2776,6 +2962,137 @@ mod tests {
             .iter()
             .find(|c| c.family == fam)
             .unwrap_or_else(|| panic!("missing family {fam}"))
+    }
+
+    fn near_margin(family: &str, boundary: f64, direction: f64) -> Vec<Layer3TrialRecord> {
+        // Of the 4096 sign patterns, 56 reach the observed one-sided shift
+        // at the boundary. All 16 subsets of the four opposing blocks count,
+        // plus one of eight favorable blocks and at least three opposing (8 × 5).
+        (0..12)
+            .flat_map(|block| {
+                let offset = direction * if block < 8 { 0.026 } else { -0.010 };
+                [
+                    make_single_task_block(family, "foxhound", block, boundary * offset.exp()),
+                    make_single_task_block(family, "spider", block, 100.0),
+                ]
+            })
+            .collect()
+    }
+
+    #[rstest]
+    #[case::upper_tost(105.0, -1.0, StandingVerdict::Equivalent)]
+    #[case::lower_tost(95.0, 1.0, StandingVerdict::Equivalent)]
+    #[case::ahead(105.0, 1.0, StandingVerdict::Ahead)]
+    #[case::behind(95.0, -1.0, StandingVerdict::Behind)]
+    fn practical_decisions_account_for_the_campaign_size(
+        #[case] boundary: f64,
+        #[case] direction: f64,
+        #[case] isolated: StandingVerdict,
+    ) {
+        let config = PairedStatsConfig::confirmatory("foxhound");
+        let mut records = near_margin("a", boundary, direction);
+        let single = compare_paired_blocks(&records, &config);
+        assert_eq!(single[0].verdict, isolated);
+
+        // 56/4096 is above 0.05/4. The adjusted zero-effect test still
+        // passes, so using only that test cannot protect a practical claim.
+        for family in ["b", "c", "d"] {
+            records.extend(near_margin(family, boundary, direction));
+        }
+        let campaign = compare_paired_blocks(&records, &config);
+        assert_eq!(campaign.len(), 4);
+        assert!(campaign.iter().all(|c| c.adjusted_p_value.unwrap() < 0.05));
+        assert_eq!(campaign[0].ci95_log_low, single[0].ci95_log_low);
+        assert_eq!(campaign[0].tost90_log_high, single[0].tost90_log_high);
+        assert_eq!(
+            campaign.iter().map(|c| c.verdict).collect::<Vec<_>>(),
+            [StandingVerdict::Inconclusive; 4]
+        );
+    }
+
+    #[rstest]
+    #[case::tost_at_half_alpha(0.025, 1, -1.0, StandingVerdict::Equivalent)]
+    #[case::tost_at_strict_alpha(0.01, 1, -1.0, StandingVerdict::Inconclusive)]
+    #[case::prespecified_tost(0.05, 2, -1.0, StandingVerdict::Equivalent)]
+    #[case::prespecified_direction(0.05, 2, 1.0, StandingVerdict::Inconclusive)]
+    #[case::prespecified_tost_exceeds_alpha(0.05, 4, -1.0, StandingVerdict::Inconclusive)]
+    fn claim_decisions_use_the_declared_alpha_and_prespecified_family(
+        #[case] alpha: f64,
+        #[case] hypotheses: usize,
+        #[case] direction: f64,
+        #[case] expected: StandingVerdict,
+    ) {
+        let rows = near_margin("raw", 105.0, direction);
+        let manifest = ClaimsManifest {
+            claims: vec![raw_claim()],
+            planned_blocks: Vec::new(),
+        };
+        let mut config =
+            PairedStatsConfig::confirmatory("foxhound").with_expected_hypotheses(hypotheses);
+        config.alpha = alpha;
+        let result = compare_campaign_claims(&rows, &manifest, &config).unwrap();
+        assert_eq!(result[0].verdict, expected);
+    }
+
+    fn monte_carlo_rows() -> Vec<Layer3TrialRecord> {
+        (0..21)
+            .flat_map(|b| {
+                [
+                    make_single_task_block("raw", "foxhound", b, 150.0),
+                    make_single_task_block("raw", "spider", b, 100.0),
+                ]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn monte_carlo_resolves_both_tails_for_large_campaigns() {
+        let config = PairedStatsConfig::confirmatory("foxhound").with_expected_hypotheses(1000);
+        let result = compare_paired_blocks(&monte_carlo_rows(), &config);
+        assert_eq!(
+            result[0].verdict,
+            StandingVerdict::Ahead,
+            "{}",
+            result[0].reason
+        );
+    }
+
+    #[rstest]
+    #[case::over_budget(26_215, 0.05)]
+    #[case::tiny_alpha(1, f64::MIN_POSITIVE)]
+    #[case::hypothesis_overflow(usize::MAX, 0.05)]
+    fn infeasible_monte_carlo_resolution_cannot_produce_a_claim(
+        #[case] hypotheses: usize,
+        #[case] alpha: f64,
+    ) {
+        let mut config =
+            PairedStatsConfig::confirmatory("foxhound").with_expected_hypotheses(hypotheses);
+        config.alpha = alpha;
+        let results = compare_paired_blocks(&monte_carlo_rows(), &config);
+        let cell = &results[0];
+        assert_eq!(cell.verdict, StandingVerdict::Inconclusive);
+        assert!(!cell.publishable);
+        assert_eq!(cell.raw_p_value, None);
+        assert_eq!(cell.adjusted_p_value, None);
+        assert_eq!(cell.ci95_log_low, None);
+        assert_eq!(cell.ci95_log_high, None);
+        assert_eq!(cell.effect_ratio_geomean, None);
+    }
+
+    #[rstest]
+    #[case::zero(0.0)]
+    #[case::nonfinite(f64::NAN)]
+    #[case::one(1.0)]
+    fn invalid_campaign_alpha_cannot_become_a_valid_per_claim_threshold(#[case] alpha: f64) {
+        let mut config = PairedStatsConfig::confirmatory("foxhound").with_expected_hypotheses(4);
+        config.alpha = alpha;
+        let result = compare_paired_blocks(&raw_pairs(), &config);
+        assert_eq!(result[0].verdict, StandingVerdict::Inconclusive);
+        assert!(!result[0].publishable);
+        assert_eq!(result[0].raw_p_value, None);
+        assert_eq!(result[0].adjusted_p_value, None);
+        assert_eq!(result[0].ci95_log_low, None);
+        assert_eq!(result[0].ci95_log_high, None);
     }
 
     fn build_multi_hypothesis_records() -> Vec<Layer3TrialRecord> {
@@ -3170,7 +3487,7 @@ mod tests {
             );
         }
 
-        // n = 25 (> 20): Phipson-Smyth (1 + b) / (1 + R) with R >= max(9_999, ceil(m/alpha) - 1).
+        // n = 25 (> 20) uses Phipson-Smyth (1 + b) / (1 + R).
         let diffs_25 = vec![0.35_f64; 25];
         let p_25_m1 = exact_sign_flip_p(&diffs_25, 1, 0.05, 7).expect("p_25_m1");
         let expected_min_r1 = monte_carlo_resamples_for(1, 0.05);
@@ -3181,11 +3498,11 @@ mod tests {
             "Phipson-Smyth p must be strictly positive, got {p_25_m1}"
         );
 
-        // Large hypothesis family m = 1000 at alpha = 0.05 requires R >= ceil(1000 / 0.05) - 1 = 19_999.
+        // Both tails need 2m / alpha = 40,000 draws for m = 1000.
         let r_m1000 = monte_carlo_resamples_for(1_000, 0.05);
         assert!(
-            r_m1000 >= 19_999,
-            "expected R >= 19_999 for m=1000, alpha=0.05, got {r_m1000}"
+            r_m1000 >= 40_000,
+            "expected R >= 40,000 for m=1000, alpha=0.05, got {r_m1000}"
         );
     }
 
@@ -3242,6 +3559,51 @@ mod tests {
         );
     }
 
+    #[rstest::rstest]
+    #[case::ahead(200.0, false, 12, Ahead, Inconclusive, false)]
+    #[case::behind(50.0, false, 12, Behind, Inconclusive, false)]
+    #[case::equivalent(100.0, false, 12, Equivalent, Inconclusive, false)]
+    #[case::higher_variance(200.0, true, 18, Ahead, Inconclusive, false)]
+    #[case::ready(200.0, true, 12, Ahead, Ahead, true)]
+    fn immediate_verdict_requires_calibration_and_its_block_count(
+        #[case] rate: f64,
+        #[case] calibrated: bool,
+        #[case] required: u32,
+        #[case] original: StandingVerdict,
+        #[case] expected: StandingVerdict,
+        #[case] ready: bool,
+    ) {
+        let config = crate::calibration::CalibrationConfig {
+            calibrated,
+            blocks: required,
+            aa_replicates_tested: Some(299),
+            aa_false_positives: Some(0),
+            aa_zero_false_positives_met: Some(true),
+            variance_blocks: Some(required),
+            ..load_builtin_calibration()
+        };
+        let trials = (0..12)
+            .flat_map(|block| {
+                [
+                    make_single_task_block("raw", "foxhound", block, rate),
+                    make_single_task_block("raw", "spider", block, 100.0),
+                ]
+            })
+            .collect::<Vec<_>>();
+        let mut results =
+            compare_paired_blocks(&trials, &PairedStatsConfig::confirmatory("foxhound"));
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].verdict, original);
+        assert_eq!(apply_campaign_calibration(&mut results, 12, &config), ready);
+        let standing = &results[0];
+        assert_eq!(standing.publishable, ready);
+        assert_eq!(standing.candidate_blocks_ok, 12);
+        assert_eq!(standing.rival_blocks_ok, 12);
+        assert_eq!(standing.exploratory, !ready);
+        assert_eq!(standing.verdict, expected);
+        assert_eq!(standing.adjusted_p_value.is_some(), ready);
+    }
+
     #[test]
     fn confirmatory_floor_and_dev_isolated_exploratory_clamping() {
         assert_eq!(confirmatory_block_floor(1, 0.05), 6);
@@ -3271,9 +3633,8 @@ mod tests {
         assert_eq!(conf_res[0].verdict, StandingVerdict::Inconclusive);
     }
 
-    #[test]
-    fn manifest_pairing_fails_closed_on_mismatched_host_lifecycle_workload_or_task_id() {
-        let base_claim = PreRegisteredClaim {
+    fn raw_claim() -> PreRegisteredClaim {
+        PreRegisteredClaim {
             id: None,
             candidate_arm: "foxhound".to_owned(),
             rival_arm: "spider".to_owned(),
@@ -3291,9 +3652,474 @@ mod tests {
             rival_allocator: None,
             candidate_build: None,
             rival_build: None,
-        };
+        }
+    }
+
+    fn raw_pairs() -> Vec<Layer3TrialRecord> {
+        (0..10)
+            .flat_map(|b| {
+                [
+                    make_single_task_block("raw", "foxhound", b, 200.0),
+                    make_single_task_block("raw", "spider", b, 100.0),
+                ]
+            })
+            .collect()
+    }
+
+    #[rstest]
+    #[case::rival_at_limit("foxhound", "spider", 2, 10, 8, Ahead, true)]
+    #[case::candidate_at_limit("spider", "foxhound", 2, 8, 10, Behind, true)]
+    #[case::rival_over_limit("foxhound", "spider", 3, 10, 7, Unreliable, false)]
+    #[case::candidate_over_limit("spider", "foxhound", 3, 7, 10, Unreliable, false)]
+    fn reliability_threshold_is_symmetric_and_strictly_over_one_fifth(
+        #[case] candidate: &str,
+        #[case] rival: &str,
+        #[case] failures: usize,
+        #[case] candidate_ok: usize,
+        #[case] rival_ok: usize,
+        #[case] verdict: StandingVerdict,
+        #[case] tested: bool,
+    ) {
+        let mut rows = raw_pairs();
+        for record in rows
+            .iter_mut()
+            .filter(|r| r.key.arm == "spider")
+            .take(failures)
+        {
+            record.timed_out = true;
+        }
+        let result = compare_paired_blocks(&rows, &PairedStatsConfig::confirmatory(candidate));
+        assert_eq!(result.len(), 1);
+        let comparison = &result[0];
+        assert_eq!(comparison.candidate_arm, candidate);
+        assert_eq!(comparison.rival_arm, rival);
+        assert_eq!(comparison.candidate_blocks_ok, candidate_ok);
+        assert_eq!(comparison.rival_blocks_ok, rival_ok);
+        assert_eq!(comparison.verdict, verdict);
+        assert_eq!(comparison.adjusted_p_value.is_some(), tested);
+    }
+
+    #[test]
+    fn allocator_variants_compare_separately_and_never_inflate_rates() {
+        let config = PairedStatsConfig::confirmatory("foxhound");
+        let mut rows = raw_pairs();
+        let mut controls = Vec::new();
+        for record in rows.iter_mut().filter(|r| r.key.arm == "spider") {
+            record.key.allocator = Some("jemalloc".to_owned());
+            let mut control = record.clone();
+            control.key.allocator = Some("mimalloc".to_owned());
+            control.window_ms *= 2.0;
+            controls.push(control);
+        }
+        rows.extend(controls);
+        let direct = compare_paired_blocks(&rows, &config);
+        assert_eq!(direct.len(), 2);
+        for (pair, expected) in direct.iter().zip([100.0, 50.0]) {
+            assert!((pair.rival_absolute.expect("observed variant") - expected).abs() < 1e-9);
+            assert_eq!(pair.blocks_total, 10);
+        }
         let manifest = ClaimsManifest {
-            claims: vec![base_claim],
+            claims: ["jemalloc", "mimalloc"]
+                .into_iter()
+                .map(|name| PreRegisteredClaim {
+                    rival_allocator: Some(name.to_owned()),
+                    ..raw_claim()
+                })
+                .collect(),
+            planned_blocks: rows
+                .iter()
+                .filter(|record| record.key.arm == "foxhound")
+                .map(Layer3TrialRecord::planned_block_join_key)
+                .collect(),
+        };
+        let claimed = compare_campaign_claims(&rows, &manifest, &config).expect("all variants");
+        for (observed, registered) in direct.iter().zip(&claimed) {
+            assert_eq!(observed.rival_allocator, registered.rival_allocator);
+            assert_eq!(observed.adjusted_p_value, registered.adjusted_p_value);
+            assert_eq!(observed.rival_absolute, registered.rival_absolute);
+        }
+    }
+
+    #[test]
+    fn duplicate_tasks_never_contribute_to_views_or_absolute_rates() {
+        let config = PairedStatsConfig::confirmatory("foxhound");
+        let mut rows = raw_pairs();
+        rows.push(rows[1].clone());
+        let comparisons = compare_paired_blocks(&rows, &config);
+        assert_eq!(comparisons[0].verdict, StandingVerdict::Invalidated);
+        assert_eq!(comparisons[0].rival_absolute, None);
+        assert_eq!(comparisons[0].candidate_absolute, None);
+        assert!(matches!(
+            crate::views::build_views(&rows, &config.rate_card),
+            Err(crate::schema::MicroError::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn descriptive_rows_are_visible_only_in_their_own_views() {
+        let config = PairedStatsConfig::confirmatory("foxhound");
+        let mut rows = raw_pairs();
+        let expected = compare_paired_blocks(&rows, &config);
+        let audit = crate::views::audit_trials_provenance(&rows, ExecutionClass::StrictExclusive);
+        let mut diagnostic = rows[0].clone();
+        diagnostic.provenance = Some(crate::types::TrialProvenance {
+            descriptive_reason: Some("no compatible rival".to_owned()),
+            ..Default::default()
+        });
+        rows.push(diagnostic);
+        let mut peer = rows[1].clone();
+        peer.key.settings_profile = Some("descriptive/matched".to_owned());
+        rows.push(peer);
+        assert_eq!(compare_paired_blocks(&rows, &config), expected);
+        let manifest = ClaimsManifest {
+            claims: vec![raw_claim()],
+            planned_blocks: Vec::new(),
+        };
+        assert!(compare_campaign_claims(&rows, &manifest, &config).is_ok());
+        assert_eq!(
+            crate::views::audit_trials_provenance(&rows, ExecutionClass::StrictExclusive),
+            audit
+        );
+        let views = crate::views::build_views(&rows, &config.rate_card).expect("views");
+        assert_eq!(views.len(), 4);
+        assert_eq!(views.iter().filter(|view| view.is_descriptive()).count(), 2);
+        assert_eq!(
+            views
+                .iter()
+                .filter(|view| view.settings_profile.as_deref() == Some("descriptive/matched"))
+                .count(),
+            2
+        );
+    }
+
+    fn compare_collie_claim(
+        family: &str,
+        rival: &str,
+    ) -> Result<Vec<StandingComparison>, PairingError> {
+        let manifest = ClaimsManifest {
+            claims: vec![PreRegisteredClaim {
+                family: family.to_owned(),
+                candidate_arm: "collie".to_owned(),
+                rival_arm: rival.to_owned(),
+                ..raw_claim()
+            }],
+            planned_blocks: Vec::new(),
+        };
+        let rows = [
+            make_single_task_block(family, "collie", 0, 100.0),
+            make_single_task_block(family, rival, 0, 100.0),
+        ];
+        compare_campaign_claims(&rows, &manifest, &PairedStatsConfig::confirmatory("collie"))
+    }
+
+    #[test]
+    fn declared_ablation_pairs_two_collie_variants() {
+        let standings = compare_collie_claim("ablation:adblock", "collie-guard-off").unwrap();
+        assert_eq!(standings.len(), 1);
+        assert_eq!(standings[0].candidate_arm, "collie");
+        assert_eq!(standings[0].rival_arm, "collie-guard-off");
+        assert_eq!(standings[0].blocks_total, 1);
+    }
+
+    #[rstest]
+    #[case::undeclared("raw", "collie-guard-off")]
+    #[case::different_product("ablation:adblock", "foxhound")]
+    #[case::same_arm("ablation:adblock", "collie")]
+    fn invalid_first_party_pair_is_rejected(#[case] family: &str, #[case] rival: &str) {
+        assert!(matches!(
+            compare_collie_claim(family, rival),
+            Err(PairingError::InvalidManifest { .. })
+        ));
+    }
+
+    #[rstest]
+    #[case::complete("stats-unit", "0.0.0", NetworkLatencyProfile::None, false)]
+    #[case::different_campaign("stats-unit-previous", "0.0.0", NetworkLatencyProfile::None, true)]
+    #[case::different_release("stats-unit", "0.0.0-previous", NetworkLatencyProfile::None, true)]
+    #[case::different_network("stats-unit", "0.0.0", NetworkLatencyProfile::Rtt100, true)]
+    fn spider_controls_must_share_a_campaign_release_and_network(
+        #[case] campaign: &str,
+        #[case] version: &str,
+        #[case] network: NetworkLatencyProfile,
+        #[case] incomplete: bool,
+    ) {
+        use crate::types::ProvenanceViolationKind;
+
+        let mut rows = ["system", "jemalloc", "mimalloc"].map(|allocator| {
+            let mut row = make_single_task_block("raw", "spider", 0, 100.0);
+            row.key.allocator = Some(allocator.to_owned());
+            row
+        });
+        rows[0].key.compile_axis = CompileAxis::Base;
+        campaign.clone_into(&mut rows[0].key.campaign);
+        version.clone_into(&mut rows[0].key.product_version);
+        rows[0].network_profile = network;
+        let audit = crate::views::audit_trials_provenance(&rows, ExecutionClass::DevIsolated);
+        assert_eq!(
+            audit
+                .violations
+                .iter()
+                .any(|v| v.kind == ProvenanceViolationKind::IncompleteSpiderAllocatorSet),
+            incomplete
+        );
+    }
+
+    #[test]
+    fn failed_zero_delivery_blocks_stay_in_the_raw_rate() {
+        let mut rows = raw_pairs();
+        rows[0].timed_out = true;
+        let views =
+            crate::views::build_views(&rows, &ComputeRateCard::default_public()).expect("views");
+        let raw = &views
+            .iter()
+            .find(|r| r.arm == "foxhound")
+            .expect("candidate")
+            .view1_raw;
+        assert!((raw.throughput_verified_per_sec.expect("valid cell") - 180.0).abs() < 1e-9);
+        assert_eq!(raw.harmonic_mean_rate_per_sec, None);
+    }
+
+    #[test]
+    fn explicit_client_without_pss_cannot_supply_a_complete_peak() {
+        let mut rows = raw_pairs();
+        let mut config = PairedStatsConfig::confirmatory("foxhound");
+        config
+            .primary_metrics
+            .insert("raw".to_owned(), PrimaryMetric::PeakMemoryBytes);
+        rows[0].client_usage = Some(rows[0].usage.clone());
+        for row in &mut rows {
+            row.usage.memory_sample.sum_pss_bytes = Metric::Measured(100);
+        }
+        let comparisons = compare_paired_blocks(&rows, &config);
+        assert_eq!(comparisons[0].candidate_absolute, None);
+        assert_eq!(comparisons[0].verdict, StandingVerdict::Inconclusive);
+        let views = crate::views::build_views(&rows, &config.rate_card).expect("views");
+        let metric = &views
+            .iter()
+            .find(|r| r.arm == "foxhound")
+            .expect("candidate")
+            .view2_per_verified
+            .peak_sum_pss_bytes;
+        assert!(!metric.is_measured());
+    }
+
+    #[test]
+    fn fixed_rate_counts_both_allocator_windows() {
+        let rate_card = ComputeRateCard::default_public();
+        let mut first = make_single_task_block("raw", "spider", 0, 100.0);
+        first.key.allocator = Some("jemalloc".to_owned());
+        let mut second = first.clone();
+        second.key.allocator = Some("mimalloc".to_owned());
+        let work = evaluate_fixed_rate_work(&[], &[], &[first, second], &rate_card);
+        assert_eq!(work.verified_results, 2_000);
+        assert!((work.achieved_verified_rate_per_sec.expect("two runs") - 100.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn duplicate_tasks_withhold_fixed_rate_and_resource_totals() {
+        let rate_card = ComputeRateCard::default_public();
+        let mut first = make_single_task_block("raw", "spider", 0, 100.0);
+        first.key.allocator = Some("jemalloc".to_owned());
+        let duplicate = evaluate_fixed_rate_work(&[], &[], &[first.clone(), first], &rate_card);
+        assert_eq!(duplicate.achieved_verified_rate_per_sec, None);
+        assert_eq!(duplicate.compute_usd_per_1k_verified, CostValue::unknown());
+        assert!(!duplicate.total_cpu_seconds.is_measured());
+    }
+
+    #[rstest]
+    #[case::zero(0.0)]
+    #[case::negative(-0.5)]
+    #[case::not_a_number(f64::NAN)]
+    #[case::infinite(f64::INFINITY)]
+    fn a_bad_window_on_a_failed_attempt_cannot_reduce_the_cost(#[case] duration: f64) {
+        let mut config = PairedStatsConfig::confirmatory("foxhound");
+        config
+            .primary_metrics
+            .insert("raw".to_owned(), PrimaryMetric::DedicatedUsdPer1k);
+        let mut rows = raw_pairs();
+        rows[0].window_ms = duration;
+        rows[0].timed_out = true;
+        let result = compare_paired_blocks(&rows, &config);
+        assert!(!result[0].publishable);
+        assert_eq!(result[0].candidate_absolute, None);
+        assert!(matches!(
+            crate::views::build_views(&rows, &config.rate_card),
+            Err(crate::schema::MicroError::InvalidArgument(_))
+        ));
+    }
+
+    fn pairs_with_partial_measurements() -> Vec<Layer3TrialRecord> {
+        let mut rows = raw_pairs();
+        for row in &mut rows {
+            row.usage.memory_sample.sum_pss_bytes = Metric::Measured(100);
+        }
+        rows[0].usage.cpu = Metric::partial(
+            CpuUsage {
+                user_seconds: 0.1,
+                system_seconds: 0.0,
+            },
+            "late",
+        );
+        rows[0].usage.ram_gb_seconds = Metric::partial(0.5, "late");
+        rows[0].usage.memory_sample.sum_pss_bytes = Metric::partial(120, "unsynchronized");
+        rows[0].external_service_charge_usd = Some(Metric::partial(0.5, "unpriced retry"));
+        rows
+    }
+
+    #[test]
+    fn partial_measurements_withhold_absolute_costs() {
+        let rows = pairs_with_partial_measurements();
+        let views =
+            crate::views::build_views(&rows, &ComputeRateCard::default_public()).expect("views");
+        let view = views
+            .iter()
+            .find(|r| r.arm == "foxhound")
+            .expect("candidate");
+        assert_eq!(
+            view.view4_compute_density.usd_per_1k_verified,
+            CostValue::unknown()
+        );
+        assert_eq!(
+            view.external_service_charges.total_usd,
+            CostValue::unknown()
+        );
+        assert_eq!(view.view2_per_verified.cpu_seconds_per_verified, None);
+        assert_eq!(view.view2_per_verified.ram_gb_seconds_per_verified, None);
+    }
+
+    #[test]
+    fn partial_measurements_withhold_fixed_rate_compute_cost() {
+        let rows = pairs_with_partial_measurements();
+        let work =
+            evaluate_fixed_rate_work(&[], &[], &rows[..1], &ComputeRateCard::default_public());
+        assert_eq!(work.compute_usd_per_1k_verified, CostValue::unknown());
+    }
+
+    #[rstest]
+    #[case::compute_completed(PrimaryMetric::ComputeDensityUsdPer1k, false)]
+    #[case::compute_timeout(PrimaryMetric::ComputeDensityUsdPer1k, true)]
+    #[case::memory_completed(PrimaryMetric::PeakMemoryBytes, false)]
+    #[case::memory_timeout(PrimaryMetric::PeakMemoryBytes, true)]
+    fn partial_measurements_cannot_establish_a_standing(
+        #[case] metric: PrimaryMetric,
+        #[case] timed_out: bool,
+    ) {
+        let mut rows = pairs_with_partial_measurements();
+        rows[0].timed_out = timed_out;
+        let mut config = PairedStatsConfig::confirmatory("foxhound");
+        config.primary_metrics.insert("raw".to_owned(), metric);
+        let result = compare_paired_blocks(&rows, &config);
+        assert_eq!(result[0].verdict, StandingVerdict::Inconclusive);
+        assert_eq!(result[0].candidate_absolute, None);
+        assert!(!result[0].publishable);
+    }
+
+    #[rstest]
+    #[case::negative(-1.0)]
+    #[case::not_a_number(f64::NAN)]
+    #[case::infinite(f64::INFINITY)]
+    fn malformed_client_counters_withhold_resource_totals(#[case] amount: f64) {
+        let mut row = make_single_task_block("raw", "foxhound", 0, 100.0);
+        let mut client = row.usage.clone();
+        client.cpu = Metric::Measured(CpuUsage {
+            user_seconds: amount,
+            system_seconds: 10.0,
+        });
+        client.ram_gb_seconds = Metric::Measured(amount);
+        row.client_usage = Some(client);
+        let work = evaluate_fixed_rate_work(&[], &[], &[row], &ComputeRateCard::default_public());
+        assert!(matches!(work.total_cpu_seconds, Metric::Missing(_)));
+        assert!(matches!(work.total_ram_gb_seconds, Metric::Missing(_)));
+        assert_eq!(work.cpu_seconds_per_1k_verified, None);
+        assert_eq!(work.ram_gb_seconds_per_1k_verified, None);
+    }
+
+    #[test]
+    fn partial_client_memory_withholds_only_the_memory_total() {
+        let mut row = make_single_task_block("raw", "foxhound", 0, 100.0);
+        let mut client = row.usage.clone();
+        client.ram_gb_seconds = Metric::partial(0.5, "late");
+        row.client_usage = Some(client);
+        let work = evaluate_fixed_rate_work(&[], &[], &[row], &ComputeRateCard::default_public());
+        assert!(matches!(work.total_ram_gb_seconds, Metric::Missing(_)));
+        assert!(work.total_cpu_seconds.is_measured());
+    }
+
+    #[rstest::rstest]
+    #[case::different_product("product")]
+    #[case::different_rival("external")]
+    #[case::different_invocation("run_id")]
+    fn in_memory_standings_reject_misattributed_pairs(#[case] mismatch: &str) {
+        let mut rows = raw_pairs();
+        let config = PairedStatsConfig::confirmatory("foxhound");
+        let manifest = ClaimsManifest {
+            claims: vec![raw_claim()],
+            planned_blocks: Vec::new(),
+        };
+        match mismatch {
+            "product" => rows[0].product = "collie".to_owned(),
+            "external" => rows[1].product = "scrapy".to_owned(),
+            "run_id" => rows[1].key.run_id = "different-run".to_owned(),
+            _ => unreachable!(),
+        }
+        assert!(matches!(
+            compare_campaign_claims(&rows, &manifest, &config),
+            Err(PairingError::MismatchedJoinKey { .. })
+        ));
+        assert_eq!(compare_paired_blocks(&rows, &config), []);
+    }
+
+    #[rstest]
+    #[case::repeated_hypothesis(None, None)]
+    #[case::repeated_id(Some("new name"), Some("workload-raw"))]
+    fn duplicate_hypotheses_or_claim_ids_cannot_inflate_the_family(
+        #[case] first_id: Option<&str>,
+        #[case] repeated_digest: Option<&str>,
+    ) {
+        let rows = raw_pairs();
+        let config = PairedStatsConfig::confirmatory("foxhound");
+        let manifest = ClaimsManifest {
+            claims: vec![
+                PreRegisteredClaim {
+                    id: first_id.map(str::to_owned),
+                    ..raw_claim()
+                },
+                PreRegisteredClaim {
+                    id: Some("new name".to_owned()),
+                    workload_digest: repeated_digest.map(str::to_owned),
+                    ..raw_claim()
+                },
+            ],
+            planned_blocks: Vec::new(),
+        };
+        assert!(matches!(
+            compare_campaign_claims(&rows, &manifest, &config),
+            Err(PairingError::InvalidManifest { .. })
+        ));
+    }
+
+    #[test]
+    fn network_profiles_do_not_pair_even_if_a_workload_digest_is_reused() {
+        let mut rows = raw_pairs();
+        for row in rows.iter_mut().filter(|r| r.key.arm == "spider") {
+            row.network_profile = crate::types::NetworkLatencyProfile::Rtt100;
+        }
+        let config = PairedStatsConfig::confirmatory("foxhound");
+        assert_eq!(compare_paired_blocks(&rows, &config), Vec::new());
+        let manifest = ClaimsManifest {
+            claims: vec![raw_claim()],
+            planned_blocks: Vec::new(),
+        };
+        assert!(matches!(
+            compare_campaign_claims(&rows, &manifest, &config),
+            Err(PairingError::MismatchedJoinKey { .. })
+        ));
+    }
+
+    #[test]
+    fn manifest_pairing_fails_closed_on_mismatched_host_lifecycle_workload_or_task_id() {
+        let manifest = ClaimsManifest {
+            claims: vec![raw_claim()],
             planned_blocks: Vec::new(),
         };
         let cfg = PairedStatsConfig::confirmatory("foxhound");
@@ -3367,6 +4193,20 @@ mod tests {
     }
 
     #[test]
+    fn a_complete_plan_without_enough_delivered_pairs_cannot_certify_a_standing() {
+        let mut rows = raw_pairs();
+        rows.retain(|r| r.key.block < 6);
+        rows[0].timed_out = true;
+        let result = compare_paired_blocks(&rows, &PairedStatsConfig::confirmatory("foxhound"));
+        let cell = &result[0];
+        assert_eq!(cell.blocks_total, cell.confirmatory_block_floor);
+        assert_eq!(cell.candidate_blocks_ok, 5);
+        assert_eq!(cell.ci95_log_low, None);
+        assert_eq!(cell.verdict, StandingVerdict::Inconclusive);
+        assert!(!cell.publishable);
+    }
+
+    #[test]
     fn ordinal_only_lachin_worst_rank_preserves_completed_pair_ratio_and_reports_wilson_ci() {
         // 6 blocks: 5 completed blocks where candidate is exactly 2.0x faster, and 1 candidate failure.
         let mut rows = Vec::new();
@@ -3397,13 +4237,14 @@ mod tests {
         );
 
         // Unconditional completion rate + Wilson 95% CI reported beside effect ratio.
-        assert!((st.candidate_completion_rate - 5.0 / 6.0).abs() < 1e-12);
+        let rate = st.candidate_completion_rate.expect("measured completion");
+        assert!((rate - 5.0 / 6.0).abs() < 1e-12);
         let cand_ci = st
             .candidate_completion_ci95
             .expect("candidate Wilson 95% CI");
         let rival_ci = st.rival_completion_ci95.expect("rival Wilson 95% CI");
-        assert!(cand_ci.low > 0.35 && cand_ci.low < st.candidate_completion_rate);
-        assert!(cand_ci.high > st.candidate_completion_rate && cand_ci.high < 1.0);
+        assert!(cand_ci.low > 0.35 && cand_ci.low < rate);
+        assert!(cand_ci.high > rate && cand_ci.high < 1.0);
         assert!(rival_ci.low > 0.55 && (rival_ci.high - 1.0).abs() < 1e-12);
 
         // Ordinal worst-rank p-value is strictly positive and reflects the failed block (not 2/64 = 0.03125).
@@ -3497,6 +4338,69 @@ mod tests {
         }
     }
 
+    type RedoBatch = Vec<Layer3TrialRecord>;
+
+    fn variant_tasks() -> RedoBatch {
+        let candidate = make_single_task_block("raw", "foxhound", 0, 100.0);
+        let mut primary = make_single_task_block("raw", "spider", 0, 50.0);
+        primary.key.allocator = Some("jemalloc".to_owned());
+        let mut control = primary.clone();
+        control.key.allocator = Some("mimalloc".to_owned());
+        vec![candidate, primary, control]
+    }
+
+    fn redo_variant_tasks(
+        batch: &[Layer3TrialRecord],
+    ) -> Result<Vec<Layer3TrialRecord>, crate::trial_schema::TrialLedgerError> {
+        use crate::trial_schema::{RedoInvalidationReason, apply_interleaved_redo};
+        apply_interleaved_redo(
+            &variant_tasks(),
+            batch,
+            "2026-12-10T00:00:00Z",
+            1,
+            Some(RedoInvalidationReason::InfrastructureFault),
+        )
+    }
+
+    #[rstest]
+    #[case::omitted_allocator(|rows: &mut RedoBatch| rows.truncate(2))]
+    #[case::duplicate_task(|rows: &mut RedoBatch| rows.push(rows[0].clone()))]
+    #[case::undeclared_arm(|rows: &mut RedoBatch| {
+        let mut extra = rows[0].clone();
+        extra.key.arm = "unknown".to_owned();
+        rows.push(extra);
+    })]
+    #[case::different_task(|rows: &mut RedoBatch| rows[1].key.task.push('x'))]
+    #[case::missing_allocator(|rows: &mut RedoBatch| rows[1].key.allocator = None)]
+    #[case::different_commit(|rows: &mut RedoBatch| rows[1].key.commit.push('x'))]
+    #[case::different_version(|rows: &mut RedoBatch| rows[1].key.product_version.push('x'))]
+    #[case::archived_task(|rows: &mut RedoBatch| rows[1].archived = true)]
+    #[case::different_block(|rows: &mut RedoBatch| {
+        for row in rows {
+            row.key.block += 1;
+        }
+    })]
+    fn redo_rejects_changes_to_active_variant_tasks(#[case] change: fn(&mut RedoBatch)) {
+        let mut batch = variant_tasks();
+        change(&mut batch);
+        assert!(matches!(
+            redo_variant_tasks(&batch),
+            Err(crate::trial_schema::TrialLedgerError::InvalidRedo { .. })
+        ));
+    }
+
+    #[test]
+    fn redo_replaces_exact_active_variant_task_sets() {
+        let mut replacement = variant_tasks();
+        replacement.reverse();
+        for row in &mut replacement {
+            row.key.run_id.push_str("-redo");
+            row.key.attempt_id.push_str("-redo");
+        }
+        let merged = redo_variant_tasks(&replacement).expect("all variants re-interleaved");
+        assert_eq!(merged.iter().filter(|r| r.is_active()).count(), 3);
+    }
+
     #[test]
     fn typed_redo_reason_validation_and_persistence() {
         use crate::trial_schema::{
@@ -3523,10 +4427,13 @@ mod tests {
             make_single_task_block("raw", "foxhound", 0, 100.0),
             make_single_task_block("raw", "spider", 0, 100.0),
         ];
-        let redo = vec![
+        let mut redo = vec![
             make_single_task_block("raw", "foxhound", 0, 120.0),
             make_single_task_block("raw", "spider", 0, 100.0),
         ];
+        for row in &mut redo {
+            row.key.run_id.push_str("-rerun");
+        }
         assert!(apply_interleaved_redo(&orig, &redo, "2026-12-10T00:00:00Z", 1, None).is_err());
 
         let merged = apply_interleaved_redo(

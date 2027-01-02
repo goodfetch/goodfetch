@@ -14,9 +14,10 @@
 )]
 
 mod assets;
+mod builds;
 mod conclusions;
+mod evidence;
 mod four_level;
-mod git;
 mod lockfile;
 mod nutrition;
 mod pareto;
@@ -24,16 +25,19 @@ mod price_table;
 mod render;
 mod review;
 mod schema;
+mod selection;
 mod types;
 mod validation;
 
+pub use crate::publication_inputs::{
+    GitInspector, SystemGitInspector, compute_competitor_config_digest,
+    compute_config_digest_from_parts, normalize_git_rel_path,
+};
 pub use assets::redact_trace_content;
 pub use four_level::{
     AxisSymmetry, BenchmarkMappingLevel, FOUR_LEVEL_SCHEMA_VERSION, FourLevelBenchmarkView,
     Level2CapabilityView, Level3EndToEndView, Level3JobAxisSummary, classify_cell_level,
 };
-pub use git::{GitInspector, SystemGitInspector, normalize_git_rel_path};
-pub use lockfile::{compute_competitor_config_digest, compute_config_digest_from_parts};
 pub use nutrition::{
     ACM_REPRODUCIBILITY_BUNDLE_SCHEMA_VERSION, AcmBuildInfo, AcmCalibrationProof, AcmExactCommands,
     AcmRawTrialData, AcmReproducibilityBundle, AcmReproducibilitySummary, AcmReviewWindowRecord,
@@ -53,7 +57,7 @@ pub use price_table::{
 pub use render::regenerate_benchmarks_page;
 pub use review::{HoldStatus, ReviewWindowEntry, ReviewWindowsRegistry};
 pub use schema::{
-    ArmProductKind, BestRivalConclusion, ClaimDirection, DependentConclusionStatus,
+    ArmProductKind, BestRivalConclusion, ClaimDirection, ClaimInference, DependentConclusionStatus,
     HarnessCorrection, ParetoFrontierConclusion, PublishOutcome, PublishRequest,
     PublishedArmConfiguration, PublishedCellRow, PublishedClaim, PublishedCompareReport,
     PublishedConfigurations, PublishedStandingRow, PublishedSummary, PublishedTrialSummary,
@@ -70,17 +74,20 @@ use std::path::Path;
 use serde::Serialize;
 
 use assets::stage_release_assets;
+pub(crate) use builds::{validate_previous_builds, validate_previous_campaigns};
+pub use conclusions::CellEligibilityKey;
 use conclusions::{
-    CellEligibilityKey, ConclusionScopeKey, arm_variant_label, build_best_rival_conclusions,
-    build_published_cells, build_published_claims, build_published_standings,
-    build_published_trial_summary, collect_ineligible_rival_cells, collect_products_reached,
-    is_recovery_excluded,
+    ConclusionScopeKey, arm_variant_label, build_best_rival_conclusions, build_published_cells,
+    build_published_claims, build_published_standings, build_published_trial_summary,
+    collect_ineligible_rival_cells, collect_products_reached, is_recovery_excluded,
 };
+pub(crate) use conclusions::{rival_cell_comparable, rival_correctness_failed};
 use lockfile::verify_competitor_locks_and_digests;
 use render::{
     format_completion_with_ci, format_feasibility_label, format_memory_metric_mib,
     format_size_label, render_compare_report_markdown,
 };
+pub(crate) use validation::validate_release_plan;
 use validation::{
     load_run_artifacts, require_publish_calibration, resolve_claims_manifest,
     resolve_publish_price_table, summarize_redo_disclosure, validate_report_and_trials,
@@ -135,7 +142,7 @@ pub fn publish_run(req: &PublishRequest) -> Result<PublishOutcome, PublishError>
 /// # Errors
 ///
 /// Returns [`PublishError`] on any version, commit, diff, completeness,
-/// machine-identity, same-work, or lockfile-pin failure.
+/// machine-identity, same-work, lockfile-pin or review-window failure.
 #[expect(
     clippy::too_many_lines,
     reason = "fail-closed publication pipeline validates all invariants before atomically writing result files, release assets, and docs page"
@@ -155,7 +162,8 @@ pub fn publish_run_with_git(
         });
     }
     let target = PublishTarget::from_options(req.version.as_deref(), req.commit.as_deref())?;
-    let publish_date = req.publish_date.unwrap_or_else(IsoDate::today_utc);
+    let today = IsoDate::today_utc();
+    let publish_date = req.publish_date.unwrap_or(today);
 
     // 1b. Fail closed on a dirty git working tree before loading or writing anything.
     let dirty_files = git.dirty_files(&req.repo_root)?;
@@ -171,10 +179,18 @@ pub fn publish_run_with_git(
     //    directly from raw trials.ndjson (ignoring pre-baked report.views/report.standings),
     //    and validate publishability + block floor.
     let calibration = require_publish_calibration(req)?;
+    let (ref claims_manifest, sources) = resolve_claims_manifest(req, &report, &trials, git)?;
+    let shipped = builds::verified_disclosures(&report, &trials)?;
+    let paired = builds::pairing_trials(&report, &trials)?;
+    let holm_family_size = claims_manifest.claims.len();
     let price_table = resolve_publish_price_table(req, &report)?;
     let effective_rate_card = price_table.to_rate_card();
     let effective_min_blocks = req
         .min_blocks
+        .max(crate::stats::confirmatory_block_floor(
+            holm_family_size,
+            calibration.alpha,
+        ))
         .max(usize::try_from(calibration.blocks).unwrap_or(MIN_EXPLORATORY_BLOCKS));
     let recomputed_views =
         build_views(&trials, &effective_rate_card).map_err(|err| PublishError::InvalidRunData {
@@ -182,25 +198,23 @@ pub fn publish_run_with_git(
         })?;
     let redo_disclosure = summarize_redo_disclosure(&trials)?;
     let provenance_audit =
-        validate_report_and_trials(&report, &trials, &recomputed_views, effective_min_blocks)?;
+        validate_report_and_trials(&report, &paired, &recomputed_views, effective_min_blocks)?;
+    let proving_ground_seed =
+        validation::verified_site_seed(req.proving_ground_seed, &report, &paired)?;
 
-    // 4. Validate commit, active trial commit consistency, and harness-only diff rule.
-    let run_commit_sha = CommitSha::parse(&report.commit)?;
-    for trial in trials.iter().filter(|t| t.is_active()) {
-        if !run_commit_sha.matches(&trial.key.commit) {
-            return Err(PublishError::InvalidCommit {
-                commit: trial.key.commit.clone(),
-                reason: format!(
-                    "trial `{}` recorded commit `{}`, which does not match report commit `{}`",
-                    trial.key.attempt_id, trial.key.commit, report.commit
-                ),
-            });
-        }
-    }
+    // 4. Check the measured sources against the requested release and harness-only diff rule.
     let (version_str, folder_name, release_tag, harness_correction) = match &target {
         PublishTarget::Version(version) => {
             let version_commit = git.version_commit(&req.repo_root, version)?;
-            let run_commit = run_commit_sha;
+            if let Some(prior) = &sources.previous
+                && prior.commit.matches(&version_commit)
+            {
+                return Err(PublishError::InvalidCommit {
+                    commit: prior.commit.as_str().to_owned(),
+                    reason: format!("previous baseline is the candidate release v{version}"),
+                });
+            }
+            let run_commit = &sources.current;
             let prior_summary_path = req
                 .repo_root
                 .join("bench")
@@ -325,8 +339,7 @@ pub fn publish_run_with_git(
     // 4b. Require the predeclared ClaimsManifest (never infer the plan from
     //     whichever tools returned) and recompute every Standing exclusively
     //     from raw trials.ndjson in one unified Holm-Bonferroni pass (#4787).
-    let claims_manifest = resolve_claims_manifest(req, &report)?;
-    let spider_primary_violations = audit_spider_http_claims_primary(&claims_manifest);
+    let spider_primary_violations = audit_spider_http_claims_primary(claims_manifest);
     if !spider_primary_violations.is_empty() {
         let reasons: Vec<String> = spider_primary_violations
             .iter()
@@ -341,16 +354,21 @@ pub fn publish_run_with_git(
         .with_rate_card(effective_rate_card)
         .with_rope_delta(calibration.rope_delta);
     stats_cfg.alpha = calibration.alpha;
-    let recomputed_standings = compare_campaign_claims(&trials, &claims_manifest, &stats_cfg)
-        .map_err(|err| PublishError::InvalidClaimsEvidence {
-            reason: err.to_string(),
-        })?;
+    let recomputed_standings = if claims_manifest.claims.is_empty() {
+        Vec::new()
+    } else {
+        compare_campaign_claims(&paired, claims_manifest, &stats_cfg).map_err(|err| {
+            PublishError::InvalidClaimsEvidence {
+                reason: err.to_string(),
+            }
+        })?
+    };
 
-    // 5. Verify competitor versions match committed manifests and lockfiles at the run's commit,
+    // 5. Verify versions against the manifests and lockfiles at each build's commit,
     //    and compute each arm's canonical config digest (excluding version bumps).
     let arm_configs = verify_competitor_locks_and_digests(
         &req.repo_root,
-        &report.commit,
+        &sources,
         &report.host,
         &recomputed_views,
         &recomputed_standings,
@@ -358,8 +376,12 @@ pub fn publish_run_with_git(
         git,
     )?;
 
-    // 6. Load 14-day maintainer review hold-back registry and evaluate every arm.
+    let unsupported_rivals =
+        selection::verified_unsupported_profiles(req, &report, &trials, &arm_configs, git)?;
+
+    // 6. The first 14 days cover the entire report. Later holds apply per arm.
     let review_registry = ReviewWindowsRegistry::load(&req.repo_root)?;
+    review_registry.require_initial_review(publish_date, today)?;
     let mut arm_holds: BTreeMap<String, HoldStatus> = BTreeMap::new();
     let mut published_arm_configs: Vec<PublishedArmConfiguration> = Vec::new();
     for (arm, info) in &arm_configs {
@@ -367,7 +389,7 @@ pub fn publish_run_with_git(
         arm_holds.insert(arm.clone(), hold_status);
         published_arm_configs.push(PublishedArmConfiguration {
             arm: arm.clone(),
-            product: ArmProductKind::from_arm(arm),
+            product: ArmProductKind::from_arm(types::measured_product_arm(arm)),
             version: info.version.clone(),
             config_digest: info.config_digest.clone(),
             manifest_path: info.manifest_path.clone(),
@@ -382,7 +404,6 @@ pub fn publish_run_with_git(
 
     // 8. Build whole-run cells, standings, claims, and dependent multi-arm conclusions
     //    (applying hold-back to held competitors while preserving full Holm family `m`).
-    let holm_family_size = claims_manifest.claims.len();
     let excluded_recovery_tools = provenance_audit.excluded_tools;
     let publishable_standings: Vec<StandingComparison> = recomputed_standings
         .iter()
@@ -469,12 +490,13 @@ pub fn publish_run_with_git(
             version: version_str.as_deref(),
             commit: &report.commit,
             folder_name: &folder_name,
-            proving_ground_seed: req.proving_ground_seed,
+            proving_ground_seed,
             host: &report.host,
+            shipped: &shipped,
             calibration: &calibration,
             price_table: &price_table,
             redo_disclosure: &redo_disclosure,
-            claims_manifest: &claims_manifest,
+            claims_manifest,
             arm_configs: &published_arm_configs,
             trial_summary: &trial_summary,
             trials_asset,
@@ -505,8 +527,9 @@ pub fn publish_run_with_git(
         host: report.host.clone(),
         harness_correction: harness_correction.clone(),
         redo_disclosure: redo_disclosure.clone(),
-        proving_ground_seed: req.proving_ground_seed,
+        proving_ground_seed,
         cells: cells.clone(),
+        unsupported_rivals: unsupported_rivals.clone(),
         standings: standings.clone(),
         claims: claims.clone(),
         holm_family_size,
@@ -539,7 +562,7 @@ pub fn publish_run_with_git(
         schema_version: PUBLISHED_CONFIGS_SCHEMA_VERSION.to_owned(),
         published_date: publish_date,
         target_label: folder_name.clone(),
-        proving_ground_seed: req.proving_ground_seed,
+        proving_ground_seed,
         arms: published_arm_configs,
     };
 
@@ -554,6 +577,7 @@ pub fn publish_run_with_git(
         harness_correction,
         redo_disclosure,
         cells,
+        unsupported_rivals,
         standings,
         holm_family_size,
         best_rival_conclusions,
@@ -672,6 +696,19 @@ mod tests {
                 "expected `{bad}` to fail closed"
             );
         }
+    }
+
+    #[rstest::rstest]
+    #[case::collie("collie@previous", Some("Goodfetch Collie"))]
+    #[case::foxhound("foxhound@previous", Some("Goodfetch Foxhound"))]
+    #[case::foreign("spider@previous", None)]
+    #[case::repeated("foxhound@previous@previous", None)]
+    fn previous_baselines_retain_their_product_without_becoming_candidates(
+        #[case] arm: &str,
+        #[case] expected: Option<&str>,
+    ) {
+        assert_eq!(product_display_name(arm), expected);
+        assert!(!is_first_party_arm(arm));
     }
 
     #[test]

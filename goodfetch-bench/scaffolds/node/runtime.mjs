@@ -23,40 +23,80 @@ export const WARM_PROTOCOL_VERSION = 1;
 export const COLLIE_DONE_WAIT_TIMEOUT_MS = 2000;
 export const COLLIE_CLICKS_DONE_WAIT_TIMEOUT_MS = 5000;
 
-export const INSPECT_PAGE_FN = `() => ({
-  title: document.title || "",
-  htmlLength: document.documentElement ? document.documentElement.outerHTML.length : 0,
-  scriptMarker: document.querySelector("ul.pages")?.dataset?.renderedMarker ?? null,
-  width: window.innerWidth,
-  height: window.innerHeight,
-  hrefs: Array.from(document.querySelectorAll("a[href]")).map((a) => a.href)
-})`;
-
-export const INSPECT_PAGE_EXPR = `(${INSPECT_PAGE_FN})()`;
-
-export function readRenderedPageEvidence() {
+// One DOM read for the library, CLI and MCP drivers. Some transports return
+// from navigation before load, so wait in the page before reading its proof.
+const inspectPage = async () => {
+  if (document.readyState !== "complete") {
+    // The driver can register before page scripts. Read after all load listeners.
+    await new Promise((resolve) =>
+      window.addEventListener("load", () => setTimeout(resolve, 0), { once: true }),
+    );
+  }
+  const navigation = performance.getEntriesByType("navigation")[0];
+  const proof = document.querySelector("main#content #load-proof");
+  const rendered = proof ? null : document.querySelector("ul.pages")?.dataset;
   return {
-    scriptMarker: document.querySelector("ul.pages")?.dataset?.renderedMarker ?? null,
+    url: document.URL,
+    readyState: document.readyState,
+    status: navigation?.responseStatus ?? 0,
+    bytes: navigation?.decodedBodySize ?? 0,
+    scriptMarker: proof?.textContent ?? rendered?.renderedMarker ?? null,
+    publicContextMarker: rendered?.renderedContext ?? null,
+    mainText: proof ? document.querySelector("main#content").innerText : null,
     width: window.innerWidth,
     height: window.innerHeight,
+    hrefs: proof ? [] : Array.from(document.querySelectorAll("a[href]"), (a) => a.href),
+  };
+};
+
+export const INSPECT_PAGE_FN = inspectPage.toString();
+export const INSPECT_PAGE_EXPR = `(${INSPECT_PAGE_FN})()`;
+
+export function buildInspectedVisit(data, { scenario, sandbox, status = data?.status }) {
+  const browser = scenario === "browser";
+  const bytes = data?.bytes ?? 0;
+  if (
+    data?.readyState !== "complete" ||
+    typeof data.url !== "string" ||
+    !["http:", "https:"].includes(URL.parse(data.url)?.protocol) ||
+    !Number.isSafeInteger(bytes) ||
+    bytes < 0 ||
+    (status !== 200 && !(browser && status === 0)) ||
+    (data.status && data.status !== status) ||
+    !Number.isSafeInteger(data.width) ||
+    data.width <= 0 ||
+    !Number.isSafeInteger(data.height) ||
+    data.height <= 0 ||
+    typeof data.scriptMarker !== "string" ||
+    !data.scriptMarker.trim() ||
+    (browser && (typeof data.mainText !== "string" || !data.mainText.trim())) ||
+    !Array.isArray(data.hrefs)
+  ) {
+    throw new Error(`Invalid ${scenario} page evidence for ${data?.url} (status ${status})`);
+  }
+  return {
+    item: {
+      url: data.url,
+      status,
+      ...(browser ? { main_text: data.mainText, format: "text" } : {}),
+      script_marker: data.scriptMarker,
+      rendered_page: {
+        account: "public",
+        ...(browser ? {} : { public_context_marker: data.publicContextMarker }),
+        viewport: { width: data.width, height: data.height },
+        sandbox,
+      },
+      bytes,
+    },
+    hrefs: data.hrefs,
   };
 }
 
-export function buildInspectedVisit(data, { account, viewport, sandbox }) {
-  return {
-    status: 200,
-    title: typeof data?.title === "string" ? data.title : "",
-    scriptMarker: typeof data?.scriptMarker === "string" ? data.scriptMarker : null,
-    renderedPage: {
-      account,
-      viewport: {
-        width: Number(data?.width) || viewport.width,
-        height: Number(data?.height) || viewport.height,
-      },
-      sandbox,
-    },
-    bytes: Number(data?.htmlLength) || 0,
-    hrefs: Array.isArray(data?.hrefs) ? data.hrefs : [],
+export function libraryVisitor({ scenario, sandbox, timeout }) {
+  return async (page, url) => {
+    const response = await page.goto(url, { waitUntil: "load", timeout });
+    const status = typeof response?.status === "function" ? response.status() : response?.status;
+    return buildInspectedVisit(await page.evaluate(inspectPage), { scenario, sandbox, status });
   };
 }
 
@@ -365,21 +405,35 @@ function readPeFileVersion(executablePath) {
   }
 }
 
+function chromeFileIdentity(executablePath) {
+  const { dev, ino, size, ctimeNs, mtimeNs } = fs.statSync(executablePath, { bigint: true });
+  return [dev, ino, size, ctimeNs, mtimeNs].join(":");
+}
+
 export function probeChromeVersion(executablePath) {
-  if (CHROME_VERSION_CACHE.has(executablePath)) {
-    return CHROME_VERSION_CACHE.get(executablePath);
+  // Match the native workers. Windows reads PE metadata without a subprocess.
+  if (process.platform === "win32") return readChromeVersion(executablePath);
+  const identity = chromeFileIdentity(executablePath);
+  const cached = CHROME_VERSION_CACHE.get(executablePath);
+  if (cached?.identity === identity) return cached.info;
+  const info = readChromeVersion(executablePath);
+  if (chromeFileIdentity(executablePath) !== identity) {
+    throw new Error(`Chrome executable changed during version probe: ${executablePath}`);
   }
+  CHROME_VERSION_CACHE.set(executablePath, { identity, info });
+  return info;
+}
+
+function readChromeVersion(executablePath) {
   // Read PE VS_VERSIONINFO without spawning on Windows PE binaries so Chromium
   // never creates `<exe_dir>\debug.log` inside a read-only Browser cache.
   const peVersion = readPeFileVersion(executablePath);
   if (peVersion !== null) {
-    const info = {
+    return {
       executablePath,
       versionString: peVersion,
       numericVersion: peVersion,
     };
-    CHROME_VERSION_CACHE.set(executablePath, info);
-    return info;
   }
   let stdout;
   let winLogDir = null;
@@ -411,13 +465,15 @@ export function probeChromeVersion(executablePath) {
   if (!versionString) {
     throw new Error(`\`${executablePath} --version\` returned an empty version string`);
   }
-  const info = {
+  return {
     executablePath,
     versionString,
     numericVersion: extractChromeNumericVersion(versionString),
   };
-  CHROME_VERSION_CACHE.set(executablePath, info);
-  return info;
+}
+
+function chromeError(code, message) {
+  return Object.assign(new Error(message), { code });
 }
 
 export function assertChromeVersionMatches(actualInfo, expectedRaw) {
@@ -433,7 +489,8 @@ export function assertChromeVersionMatches(actualInfo, expectedRaw) {
     (expected === expectedNumeric || actualInfo.versionString === actualInfo.numericVersion) &&
     actualInfo.numericVersion === expectedNumeric;
   if (!matchesFull && !matchesNumeric) {
-    throw new Error(
+    throw chromeError(
+      "ERR_CHROME_VERSION_MISMATCH",
       `CHROME_BIN version mismatch for \`${actualInfo.executablePath}\`: expected \`${expected}\`, got \`${actualInfo.versionString}\``,
     );
   }
@@ -445,20 +502,22 @@ export function resolveCanonicalChrome(spec, options = {}) {
   let executablePath;
   if (envBin) {
     if (!fs.existsSync(envBin)) {
-      throw new Error(`injected CHROME_BIN does not exist: ${envBin}`);
+      throw chromeError("ERR_CHROME_BIN_MISSING", `injected CHROME_BIN does not exist: ${envBin}`);
     }
     executablePath = envBin;
   } else if (typeof options.fallbackExecutable === "function") {
     const fallback = options.fallbackExecutable();
     if (!fallback || !fs.existsSync(fallback)) {
-      throw new Error(
+      throw chromeError(
+        "ERR_CHROME_FALLBACK_MISSING",
         options.missingMessage ||
           `no canonical Chromium binary available (expected ${fallback || "<unset>"})`,
       );
     }
     executablePath = fallback;
   } else {
-    throw new Error(
+    throw chromeError(
+      "ERR_CHROME_BIN_UNSET",
       options.missingMessage || "CHROME_BIN must be set for canonical Chromium parity",
     );
   }
@@ -480,7 +539,8 @@ export function assertLaunchedBrowserParity(launchedVersionRaw, chromeInfo, armL
     launchedNumeric &&
     launchedNumeric !== chromeInfo.numericVersion
   ) {
-    throw new Error(
+    throw chromeError(
+      "ERR_CHROME_LAUNCH_MISMATCH",
       `launched ${armLabel} browser version \`${launchedVersion}\` does not match CHROME_BIN \`${chromeInfo.versionString}\``,
     );
   }
@@ -503,13 +563,53 @@ export function parsePageCacheMode(raw) {
   return "unchanged";
 }
 
-export function sandboxFromRequire(requireSandbox) {
-  return { state: requireSandbox ? "full" : "disabled" };
+export function sandboxFromLaunchArgs(args) {
+  if (!Array.isArray(args)) return { state: "unknown" };
+  if (args.includes("--no-sandbox")) return { state: "disabled" };
+  if (args.some((arg) => /^--disable-(?:seccomp-filter|setuid|namespace)-sandbox$/.test(arg))) {
+    return { state: "reduced" };
+  }
+  return { state: "full" };
 }
 
-export function sandboxFromLaunchArgs(args) {
-  const hasNoSandbox = Array.isArray(args) && args.includes("--no-sandbox");
-  return { state: hasNoSandbox ? "disabled" : "full" };
+// Inspect only this driver's descendants. Chrome adds flags of its own and
+// some clients inject --no-sandbox regardless of their requested settings.
+export function observeChrome(chromeInfo, rootPid = process.pid) {
+  const pending = rootPid ? [rootPid] : [];
+  while (process.platform === "linux" && pending.length) {
+    const pid = pending.pop();
+    try {
+      const proc = `/proc/${pid}`;
+      if (fs.realpathSync(`${proc}/exe`) === fs.realpathSync(chromeInfo.executablePath)) {
+        // Chrome may rewrite argv into a single, space-separated process title.
+        const args = fs
+          .readFileSync(`${proc}/cmdline`, "utf8")
+          .trim()
+          .split(/[\0\s]+/);
+        if (args.some((arg) => arg.startsWith("--type="))) continue;
+        return {
+          browserProcess: readProcessIdentity(pid),
+          chromeVersion: chromeInfo.versionString,
+          sandbox: sandboxFromLaunchArgs(args),
+        };
+      }
+      for (const task of fs.readdirSync(`${proc}/task`)) {
+        const children = fs.readFileSync(`${proc}/task/${task}/children`, "utf8").trim();
+        if (children) pending.push(...children.split(" ").map(Number));
+      }
+    } catch {
+      // The child exited or this host does not expose its processes.
+    }
+  }
+  return { browserProcess: null, chromeVersion: null, sandbox: { state: "unknown" } };
+}
+
+export function observeToolBrowser(chromeInfo, enginePid) {
+  const engineProcess = readProcessIdentity(enginePid);
+  return {
+    engineProcess,
+    ...observeChrome(chromeInfo, engineProcess?.pid ?? null),
+  };
 }
 
 export function extractHostIp(provingGroundAddr, defaultHost = "127.0.0.1") {
@@ -596,24 +696,25 @@ export function buildDeliveryTiming({
 export function buildRenderedLifetime({
   spec,
   engineInstanceId,
+  engineProcess,
   browserPid = null,
+  browserProcess = browserPid ? readProcessIdentity(browserPid) : null,
   browserInstanceId = null,
   browserLifetime = "fresh_per_job",
-  sessionReuse = "fresh_per_job",
+  sessionReuse = spec?.scenario === "rendered" ? "shared_within_job" : "fresh_per_job",
   sandbox = null,
   launchArgs = null,
   chromeVersion = null,
   openElapsedMs = null,
 }) {
   const driverProcess = readProcessIdentity(process.pid) ?? { pid: process.pid };
-  const browserProc = browserPid ? readProcessIdentity(browserPid) : null;
   const missingMetric = { status: "missing", data: { reason: "no_samples_collected" } };
   const resolvedSandbox = sandbox ?? sandboxFromLaunchArgs(launchArgs);
   return {
     driver_process: driverProcess,
-    engine_process: driverProcess,
+    ...(engineProcess !== null ? { engine_process: engineProcess ?? driverProcess } : {}),
     engine_instance_id: engineInstanceId,
-    browser_processes: browserProc ? [browserProc] : [],
+    browser_processes: browserProcess ? [browserProcess] : [],
     browser_instance_ids: browserInstanceId ? [browserInstanceId] : [],
     browser_lifetime: browserLifetime,
     session_reuse: sessionReuse,
@@ -650,6 +751,8 @@ export function buildRenderedTrialOutput({
   closeCompletedMs,
   openElapsedMs,
   engineInstanceId,
+  engineProcess,
+  browserProcess,
   browserInstanceId,
   browserPid = null,
   browserLifetime = "fresh_per_job",
@@ -677,6 +780,8 @@ export function buildRenderedTrialOutput({
     rendered_lifetime: buildRenderedLifetime({
       spec,
       engineInstanceId,
+      engineProcess,
+      browserProcess,
       browserPid,
       browserInstanceId,
       browserLifetime,
@@ -835,7 +940,11 @@ export class StdioMcpClient {
               clearTimeout(timer);
               this.pending.delete(msg.id);
               if (msg.error) {
-                reject(new Error(`MCP error ${msg.error.code}: ${msg.error.message}`));
+                reject(
+                  new Error(`MCP error ${msg.error.code}: ${msg.error.message}`, {
+                    cause: msg.error,
+                  }),
+                );
               } else {
                 resolve(msg.result);
               }
@@ -1115,15 +1224,22 @@ export async function runColliePlan({
     if (!url) {
       throw new Error(`Proving ground /tasks missing ${entry.task}`);
     }
-    await page.goto(url, { waitUntil: "load", timeout: timeoutMs });
+    const response = await page.goto(url, { waitUntil: "load", timeout: timeoutMs });
+    const status = response?.status() ?? 0;
+    if (status !== 200 || response.url() !== new URL(url).href) {
+      throw new Error(`Invalid actionability navigation for ${url} (status ${status})`);
+    }
     await page.evaluate(installEffectsTracker);
-    items.push({ url, status: 200, bytes: 0 });
+    items.push({ url: response.url(), status, bytes: 0 });
 
     let attempted = 0;
     let succeeded = 0;
     let toolSucceeded = true;
     let toolErrorCode = null;
     for (const step of entry.steps || []) {
+      if (!["click", "fill", "press"].includes(step.action)) {
+        throw new Error(`Unknown actionability action ${step.action}`);
+      }
       attempted += 1;
       totalAttempted += 1;
       try {
@@ -1354,7 +1470,7 @@ export async function runW8Plan({ spec, started, fallbackMajor, control, visitTa
 
 export async function runBoundedCrawl({
   seedUrl,
-  seedOrigin = null,
+  seedOrigin = new URL(seedUrl).origin,
   target,
   concurrency,
   started,
@@ -1394,22 +1510,18 @@ export async function runBoundedCrawl({
         }
         inFlight += 1;
         try {
-          const visit = await visitPage(page, current);
-          if (visit && visit.status === 200 && items.length < target) {
+          const { item, hrefs } = await visitPage(page, current);
+          if (item.url !== new URL(current).href) {
+            throw new Error(`Unexpected document URL ${item.url} for ${current}`);
+          }
+          if (items.length < target) {
+            items.push(item);
             const nowMs = performance.now() - started;
             if (firstResultMs === null) firstResultMs = nowMs;
             lastConsumedMs = nowMs;
-            items.push({
-              url: current,
-              status: visit.status,
-              ...(visit.title !== undefined ? { title: visit.title } : {}),
-              ...(visit.scriptMarker !== undefined ? { script_marker: visit.scriptMarker } : {}),
-              ...(visit.renderedPage !== undefined ? { rendered_page: visit.renderedPage } : {}),
-              bytes: visit.bytes,
-            });
           }
-          if (visit && items.length < target) {
-            if (enqueueSameOriginLinks(visit.hrefs, current, seedOrigin, visited, queue)) {
+          if (items.length < target) {
+            if (enqueueSameOriginLinks(hrefs, item.url, seedOrigin, visited, queue)) {
               wakeAll();
             }
           }

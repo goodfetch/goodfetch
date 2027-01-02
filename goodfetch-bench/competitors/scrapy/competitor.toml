@@ -10,9 +10,11 @@ lifecycles = ["cold", "warm"]
 
 [build_cmd]
 default = ["uv", "sync", "--locked", "--project", "{dir}"]
+env = { UV_PROJECT_ENVIRONMENT = "{dir}/.venv" }
 
 [run_cmd]
 default = ["uv", "run", "--project", "{dir}", "--no-sync", "python", "{dir}/adapter.py"]
+env = { UV_PROJECT_ENVIRONMENT = "{dir}/.venv" }
 
 [profiles.base_matched]
 allocator = "system"
@@ -26,7 +28,7 @@ allocator = "system"
 row_class = "main"
 pgo = "none"
 symbol_ordering = false
-notes = "Scrapy 2.19.0 CrawlerRunner on persistent AsyncioSelectorReactor with native defaults."
+notes = "Scrapy 2.19.0 CrawlerRunner on a persistent AsyncioSelectorReactor with crawler retries and cookies disabled. Twisted can retry once per HTTP request when a reused connection fails. Each redirect starts a new request, so the pool sets no page-wide retry limit."
 
 [profiles.peak_matched]
 allocator = "system"
@@ -36,10 +38,14 @@ symbol_ordering = false
 notes = "Scrapy 2.19.0 CrawlerRunner on persistent AsyncioSelectorReactor tuned with matched guarantees."
 
 [scenarios.raw]
+# Twisted resolves HTTP sites to the supplied peer per trial. Matched
+# disables replay on dropped keep-alive sockets in the HTTP connection pool.
 supported = true
 guarantees = ["no-browser-on-http"]
 
 [scenarios.polite]
+# A trial-scoped downloader middleware fetches robots.txt through Scrapy
+# once per origin and propagates transport errors.
 supported = true
 guarantees = ["respects-robots-txt", "no-browser-on-http"]
 
@@ -52,6 +58,8 @@ supported = true
 guarantees = ["no-browser-on-http"]
 
 [scenarios.rendered]
+# One scrapy-playwright handler, public context and Chromium per job.
+# Scrapy receives the plugin's serialized DOM once and reads it via CSS.
 supported = true
 guarantees = ["executes-java-script"]
 

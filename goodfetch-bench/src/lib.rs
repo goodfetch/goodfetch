@@ -31,6 +31,7 @@ pub mod pgo;
 pub mod platform;
 pub mod profiler;
 pub mod proving_ground;
+mod publication_inputs;
 pub mod publish;
 pub mod release_gate;
 pub mod runner;

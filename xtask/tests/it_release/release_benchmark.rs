@@ -111,17 +111,6 @@ fn sample_gate_input(collie_false_success: u64, collie_p50_ms: u64) -> String {
             benchmark_row("extraction", "collie", "goodfetch-collie", 0, 100),
             benchmark_row("http-crawl", "foxhound", "goodfetch-foxhound", 0, 200)
         ],
-        "behind_competitors": [
-            {
-                "product": "foxhound",
-                "family": "http-crawl",
-                "competitor": "spider",
-                "metric": "verified_tasks_per_second",
-                "gap": "-8%",
-                "measured_cause": "extra header clone",
-                "next_cut": "v0.2.0"
-            }
-        ],
         "host": {
             "host_class": "local-controlled",
             "host_label": "owner-workstation",
@@ -147,7 +136,7 @@ fn sample_gate_input(collie_false_success: u64, collie_p50_ms: u64) -> String {
 
 #[cfg(unix)]
 #[test]
-fn rc_benchmark_writes_local_controlled_summary_digests_and_competitor_gaps_from_real_cli() {
+fn rc_benchmark_writes_local_controlled_summary_and_digests_from_real_cli() {
     let workspace = Workspace::from_fixture("empty");
     let script = repo_root().join("ci/release/rc-benchmark.sh");
     let results_root = workspace.path().join("bench/results");
@@ -171,7 +160,7 @@ fn rc_benchmark_writes_local_controlled_summary_digests_and_competitor_gaps_from
 
     assert!(
         out.status.success(),
-        "competitor gap alone must not block release:\nstdout: {}\nstderr: {}",
+        "valid first-party summary should pass:\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
@@ -191,14 +180,7 @@ fn rc_benchmark_writes_local_controlled_summary_digests_and_competitor_gaps_from
     let summary_md =
         std::fs::read_to_string(version_dir.join("summary.md")).expect("read summary.md");
     assert!(summary_md.contains("`pass`"), "{summary_md}");
-    assert!(summary_md.contains("foxhound"), "{summary_md}");
-    assert!(summary_md.contains("spider"), "{summary_md}");
-    assert!(
-        summary_md.contains("verified_tasks_per_second"),
-        "{summary_md}"
-    );
-    assert!(summary_md.contains("extra header clone"), "{summary_md}");
-    assert!(summary_md.contains("v0.2.0"), "{summary_md}");
+    assert!(!summary_md.contains("spider"), "{summary_md}");
 
     let raw_digests =
         std::fs::read_to_string(version_dir.join("raw-digests.json")).expect("read raw-digests");
@@ -206,6 +188,86 @@ fn rc_benchmark_writes_local_controlled_summary_digests_and_competitor_gaps_from
         raw_digests.contains("collie-trials.ndjson"),
         "{raw_digests}"
     );
+}
+
+#[cfg(unix)]
+fn competitor_gap() -> serde_json::Value {
+    serde_json::json!({
+        "product": "foxhound",
+        "family": "http-crawl",
+        "competitor": "spider",
+        "metric": "verified_tasks_per_second",
+        "gap": "-8%",
+        "measured_cause": "extra header clone",
+        "next_cut": "v0.2.0"
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn rc_benchmark_rejects_an_unverified_gap_in_the_input_summary() {
+    let workspace = Workspace::from_fixture("empty");
+    let results_root = workspace.path().join("bench/results");
+    let input = workspace.path().join("gate-input.json");
+    let mut summary: serde_json::Value = serde_json::from_str(&sample_gate_input(0, 100)).unwrap();
+    summary["behind_competitors"] = serde_json::json!([competitor_gap()]);
+    std::fs::write(&input, summary.to_string()).unwrap();
+
+    let out = bash_in(&workspace, &repo_root().join("ci/release/rc-benchmark.sh"))
+        .env("CANDIDATE_VERSION", "v0.1.0-rc.2")
+        .env("BENCH_MODE", "release")
+        .env("BENCH_GATE_INPUT", &input)
+        .env("BENCH_CLI_BIN", real_bench_cli_bin())
+        .env("RESULTS_ROOT", &results_root)
+        .output()
+        .unwrap();
+
+    assert_eq!(out.status.code(), Some(75));
+    let version = results_root.join("v0.1.0-rc.2");
+    let report: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(version.join("summary.json")).unwrap()).unwrap();
+    let gate = &report["gate"];
+    assert_eq!(gate["decision"], "insufficient_data");
+    assert_eq!(
+        gate["blocking_reasons"][0]["kind"],
+        "unverified_competitor_claims"
+    );
+    assert_eq!(gate["behind_competitors"], serde_json::json!([]));
+    let markdown = std::fs::read_to_string(version.join("summary.md")).unwrap();
+    assert!(!markdown.contains("spider"), "{markdown}");
+}
+
+#[cfg(unix)]
+#[test]
+fn rc_benchmark_renders_a_gap_returned_by_the_gate_without_blocking() {
+    // The report gets rival rows from the gate's decision. A summary input
+    // cannot establish one. The benchmark suite checks the raw trial verdict.
+    let workspace = Workspace::from_fixture("empty");
+    let results_root = workspace.path().join("bench/results");
+    let input = workspace.path().join("gate-input.json");
+    std::fs::write(&input, sample_gate_input(0, 100)).unwrap();
+    let stub = workspace.path().join("gate.sh");
+    let decision = serde_json::json!({
+        "decision": "pass",
+        "blocking_reasons": [],
+        "behind_competitors": [competitor_gap()]
+    });
+    write_executable_stub(&stub, &format!("#!/usr/bin/env bash\necho '{decision}'\n"));
+
+    let out = bash_in(&workspace, &repo_root().join("ci/release/rc-benchmark.sh"))
+        .env("CANDIDATE_VERSION", "v0.1.0-rc.4")
+        .env("BENCH_MODE", "release")
+        .env("BENCH_GATE_INPUT", &input)
+        .env("BENCH_CLI_BIN", &stub)
+        .env("RESULTS_ROOT", &results_root)
+        .output()
+        .unwrap();
+
+    assert!(out.status.success(), "{out:?}");
+    let markdown = std::fs::read_to_string(results_root.join("v0.1.0-rc.4/summary.md")).unwrap();
+    assert!(markdown.contains(
+        "| foxhound | http-crawl | spider | verified_tasks_per_second | -8% | extra header clone | v0.2.0 |"
+    ), "{markdown}");
 }
 
 #[cfg(unix)]

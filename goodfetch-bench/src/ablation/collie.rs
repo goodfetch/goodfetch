@@ -532,11 +532,50 @@ fn read_page_load_bytes(pg: &ProvingGroundHandle) -> Result<u64, MicroError> {
     Ok(total)
 }
 
+pub(crate) struct ColliePageDelivery {
+    pub(crate) url: String,
+    pub(crate) status: u16,
+    pub(crate) text: String,
+    pub(crate) marker: Option<String>,
+    pub(crate) viewport: Option<crate::types::ViewportSize>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ColliePageRead {
+    Formats,
+    BrowserDom,
+}
+
+impl ColliePageRead {
+    fn request(self, page_id: &str) -> (&'static str, Value) {
+        match self {
+            Self::Formats => (
+                "page.formats",
+                json!({
+                    "page_id": page_id, "formats": { "text": true },
+                }),
+            ),
+            Self::BrowserDom => (
+                "page.evaluate",
+                json!({
+                    "page_id": page_id,
+                    "function": r"() => ({
+                        url: document.URL,
+                        text: document.querySelector('main')?.innerText,
+                        marker: document.querySelector('main #load-proof')?.textContent,
+                        viewport: { width: window.innerWidth, height: window.innerHeight }
+                    })",
+                }),
+            ),
+        }
+    }
+}
+
 #[expect(
     clippy::disallowed_methods,
     reason = "uses deterministic seeded Entropy for repeatable Collie ablation benchmark runs (ADR 0059)"
 )]
-fn run_collie_page_load(
+pub(crate) fn run_collie_page_load(
     home_dir: &Path,
     browsers_root: &Path,
     vfs: &CountingVfs,
@@ -544,7 +583,7 @@ fn run_collie_page_load(
     target_url: &str,
     settings: &Value,
     label: &str,
-) -> Result<(), MicroError> {
+) -> Result<ColliePageDelivery, MicroError> {
     let work = metrics.counted_work().clone();
     let identity = Identity {
         product: Product::Collie,
@@ -589,7 +628,17 @@ fn run_collie_page_load(
         deps,
         label,
         "dialing linked Collie engine failed",
-        |reader, writer| drive_collie_jsonrpc(reader, writer, target_url, settings, label),
+        |reader, writer| {
+            drive_collie_jsonrpc(
+                reader,
+                writer,
+                target_url,
+                settings,
+                label,
+                ColliePageRead::Formats,
+                async |delivery| delivery,
+            )
+        },
     )
 }
 
@@ -627,13 +676,15 @@ where
     })
 }
 
-pub(crate) async fn drive_collie_jsonrpc<R, W>(
+pub(crate) async fn drive_collie_jsonrpc<R, W, T>(
     reader: R,
     mut writer: W,
     target_url: &str,
     settings: &Value,
     label: &str,
-) -> Result<(), MicroError>
+    read: ColliePageRead,
+    consume: impl AsyncFnOnce(ColliePageDelivery) -> T,
+) -> Result<T, MicroError>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -706,19 +757,15 @@ where
     .await?;
     check_rpc_ok(&navigated, "page.goto", label)?;
 
-    let formats_reply = rpc_call(
-        &mut lines,
-        &mut writer,
-        5,
-        "page.formats",
-        &json!({
-            "page_id": page_id,
-            "formats": { "text": true },
-        }),
-        label,
-    )
-    .await?;
-    check_rpc_ok(&formats_reply, "page.formats", label)?;
+    let (method, params) = read.request(&page_id);
+    let response = rpc_call(&mut lines, &mut writer, 5, method, &params, label).await?;
+    check_rpc_ok(&response, method, label)?;
+    let document = match read {
+        ColliePageRead::Formats => &response["result"],
+        ColliePageRead::BrowserDom => &response["result"]["value"],
+    };
+    // The consumer may still need the live browser to identify its process.
+    let delivery = consume(collie_delivery(&navigated, document, label)?).await;
 
     let finished = rpc_call(
         &mut lines,
@@ -732,7 +779,59 @@ where
     check_rpc_ok(&finished, "run.finish", label)?;
 
     let _ = writer.shutdown().await;
-    Ok(())
+    Ok(delivery)
+}
+
+fn collie_delivery(
+    navigated: &Value,
+    document: &Value,
+    label: &str,
+) -> Result<ColliePageDelivery, MicroError> {
+    let (url, status) = collie_navigation(navigated, label)?;
+    if let Some(document_url) = document["url"].as_str()
+        && document_url != url
+    {
+        return Err(MicroError::WorkerFailed {
+            brick: label.to_owned(),
+            detail: format!("Collie read {document_url} after navigating to {url}"),
+        });
+    }
+    let text = document["text"]
+        .as_str()
+        .ok_or_else(|| MicroError::WorkerFailed {
+            brick: label.to_owned(),
+            detail: "Collie did not return page text for the page load".to_owned(),
+        })?;
+    Ok(ColliePageDelivery {
+        url,
+        status,
+        text: text.to_owned(),
+        marker: document["marker"].as_str().map(str::to_owned),
+        viewport: serde_json::from_value(document["viewport"].clone()).ok(),
+    })
+}
+
+pub(crate) fn collie_navigation(
+    navigated: &Value,
+    label: &str,
+) -> Result<(String, u16), MicroError> {
+    let response = &navigated["result"]["response"];
+    let missing = |field: &str| MicroError::WorkerFailed {
+        brick: label.to_owned(),
+        detail: format!("Collie did not return {field} for the page load"),
+    };
+    Ok((
+        response["url"]
+            .as_str()
+            .filter(|url| !url.is_empty())
+            .ok_or_else(|| missing("the final URL"))?
+            .to_owned(),
+        response["status"]
+            .as_u64()
+            .and_then(|code| u16::try_from(code).ok())
+            .filter(|code| (100..=599).contains(code))
+            .ok_or_else(|| missing("the navigation status"))?,
+    ))
 }
 
 #[cfg(test)]
@@ -797,6 +896,63 @@ mod tests {
     }
 
     #[test]
+    fn collie_finishes_only_after_browser_evidence_is_collected() {
+        let results = [
+            json!({"protocol_version": PROTOCOL_VERSION.to_string(), "product": "collie", "product_version": "0.0.0", "engine_instance": "observer"}),
+            json!({"run_id":"collie-ablation","started_as":"new","lifecycle":"running","needs":"collie"}),
+            json!({"page_id":"page-1"}),
+            json!({"response":{"url":"http://page-load.test:8080/plain","status":200}}),
+            json!({"value":{"url":"http://page-load.test:8080/plain","text":"loaded"}}),
+            json!({"run_id":"collie-ablation","lifecycle":"finished"}),
+        ];
+        let mut replies = Vec::new();
+        for (index, result) in results.into_iter().enumerate() {
+            let reply = json!({"jsonrpc":"2.0", "id":index + 1, "result":result});
+            serde_json::to_writer(&mut replies, &reply).expect("encode reply");
+            replies.push(b'\n');
+        }
+        let (writer, requests) = tokio::io::duplex(16 * 1024);
+        let mut requests = BufReader::new(requests).lines();
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let settings = CollieRow::Row0.run_settings_json("127.0.0.1");
+        let drive = drive_collie_jsonrpc(
+            replies.as_slice(),
+            writer,
+            "http://page-load.test:8080/plain",
+            &settings,
+            "test/observation",
+            ColliePageRead::BrowserDom,
+            |delivery| async move {
+                wait.await.unwrap();
+                delivery
+            },
+        );
+        goodfetch_test_support::runtime().block_on(async {
+            tokio::pin!(drive);
+
+            assert!(futures_util::poll!(&mut drive).is_pending());
+            for expected in [
+                "hello",
+                "run.start",
+                "run.new_page",
+                "page.goto",
+                "page.evaluate",
+            ] {
+                let request: Value =
+                    serde_json::from_str(&requests.next_line().await.unwrap().unwrap()).unwrap();
+                assert_eq!(request["method"], expected);
+            }
+            assert!(futures_util::FutureExt::now_or_never(requests.next_line()).is_none());
+            release.send(()).unwrap();
+            assert_eq!(drive.await.unwrap().text, "loaded");
+            let finish: Value =
+                serde_json::from_str(&requests.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(finish["method"], "run.finish");
+            assert_eq!(requests.next_line().await.unwrap(), None);
+        });
+    }
+
+    #[test]
     fn drive_collie_jsonrpc_uses_valid_page_formats_contract() {
         let runtime = build_runtime("collie-rpc-test", 2, 1).expect("runtime");
         runtime.block_on(async {
@@ -818,6 +974,9 @@ mod tests {
                     }
                     let result = match method.as_str() {
                         "run.new_page" => json!({ "page_id": "page-1" }),
+                        "page.goto" => json!({
+                            "response": { "url": "http://page-load.test:8080/other", "status": 404 }
+                        }),
                         "page.formats" => json!({ "text": "hello" }),
                         "run.finish" => json!({ "lifecycle": "finished" }),
                         _ => json!({}),
@@ -834,15 +993,20 @@ mod tests {
             });
 
             let (cli_r, cli_w) = tokio::io::split(client_io);
-            drive_collie_jsonrpc(
+            let delivery = drive_collie_jsonrpc(
                 cli_r,
                 cli_w,
                 "http://page-load.test:8080/plain",
                 &CollieRow::Row0.run_settings_json("127.0.0.1"),
                 "test/collie-rpc",
+                ColliePageRead::Formats,
+                async |delivery| delivery,
             )
             .await
             .expect("drive_collie_jsonrpc succeeds");
+            assert_eq!(delivery.status, 404);
+            assert_eq!(delivery.url, "http://page-load.test:8080/other");
+            assert_eq!(delivery.text, "hello");
 
             let seen = srv_set
                 .join_next()

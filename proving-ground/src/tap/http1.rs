@@ -5,7 +5,9 @@ use std::collections::VecDeque;
 
 use super::chunked::{Chunked, Consumed};
 use super::{split, text};
-use crate::observation::{ByteCount, Connection, Part, Protocol, RequestHead, RequestId};
+use crate::observation::{
+    ByteCount, Connection, Part, Protocol, RequestHead, RequestId, WriteTime,
+};
 
 /// The longest head read; a longer one stops the parser.
 const HEAD_LIMIT: usize = 64 * 1024;
@@ -119,7 +121,7 @@ impl Exchange {
         };
     }
 
-    pub(super) fn sent(&mut self, connection: &Connection, mut bytes: &[u8]) {
+    pub(super) fn sent(&mut self, connection: &Connection, mut bytes: &[u8], at: WriteTime) {
         while !bytes.is_empty() {
             match &mut self.outgoing {
                 Direction::Head(head) => {
@@ -129,7 +131,7 @@ impl Exchange {
                     };
                     bytes = &bytes[used..];
                     if let Some(complete) = complete {
-                        self.answer(connection, &complete);
+                        self.answer(connection, &complete, at);
                     }
                 }
                 Direction::Body(request, body) => {
@@ -156,7 +158,7 @@ impl Exchange {
     /// Matches an answer whose head is complete to the oldest request
     /// waiting, and reads its body next. An interim answer (1xx) keeps the
     /// request waiting for its final one.
-    fn answer(&mut self, connection: &Connection, head: &[u8]) {
+    fn answer(&mut self, connection: &Connection, head: &[u8], at: WriteTime) {
         let mut lines = head.split(|byte| *byte == b'\n').map(trim_cr);
         let start = text(lines.next().unwrap_or_default());
         let status = start
@@ -178,7 +180,7 @@ impl Exchange {
         }
         let waiting = self.waiting.pop_front();
         if let Some(request) = request {
-            connection.answered(request, status);
+            connection.answered(request, status, at);
         }
         let headers = fields(lines);
         let bodiless =

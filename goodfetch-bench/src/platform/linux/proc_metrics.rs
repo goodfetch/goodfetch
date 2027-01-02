@@ -111,7 +111,7 @@ pub fn parse_proc_pid_stat_cpu_ticks(raw: &str) -> Option<ProcPidCpuTicks> {
 }
 
 /// Parses Linux `/proc/<pid>/stat` into `(user_seconds, system_seconds, start_time_ticks)`,
-/// including reaped children (`cutime` / `cstime`) for monotonic accounting.
+/// excluding reaped children, whose own PID and start time are tracked separately.
 #[must_use]
 #[expect(
     clippy::cast_precision_loss,
@@ -126,13 +126,9 @@ pub fn parse_proc_stat_cpu_and_starttime(
     }
     let (_, mut fields) = split_stat(text)?;
     let (utime, stime) = own_ticks(&mut fields)?;
-    // Pod accounting clamps signed child counters, unlike the tree's
-    // four-counter snapshot, which requires all four to be unsigned.
-    let child_user_ticks = fields.next()?.parse::<i64>().ok()?.max(0).cast_unsigned();
-    let child_sys_ticks = fields.next()?.parse::<i64>().ok()?.max(0).cast_unsigned();
-    let starttime = fields.nth(STARTTIME - 18)?.parse().ok()?;
-    let user_s = utime.saturating_add(child_user_ticks) as f64 / ticks_per_sec;
-    let sys_s = stime.saturating_add(child_sys_ticks) as f64 / ticks_per_sec;
+    let starttime = fields.nth(STARTTIME - 16)?.parse().ok()?;
+    let user_s = utime as f64 / ticks_per_sec;
+    let sys_s = stime as f64 / ticks_per_sec;
     Some((user_s, sys_s, starttime))
 }
 

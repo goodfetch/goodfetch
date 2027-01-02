@@ -51,8 +51,8 @@ pub struct ProvingGroundLaunchOptions {
     pub shaper_mode: NetworkShaperMode,
     /// Bounded Tokio worker thread count (`--workers <N>`).
     pub workers: Option<NonZeroUsize>,
-    /// Opt-in lock-free `--benchmark-observations` mode for timed high-RPS
-    /// benchmarks and headroom certification (never enabled on `validate`).
+    /// Lock-free server counters for large comparison and validation jobs
+    /// whose independent witnesses can use compact observations.
     pub benchmark_observations: bool,
     /// Physical core indices to pin the spawned Proving ground process onto.
     pub pinned_cores: Vec<u32>,

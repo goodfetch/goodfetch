@@ -20,11 +20,11 @@ import {
   extractJsonObjectFromText,
   extractMcpText,
   nextInstanceId,
+  observeToolBrowser,
   requestedViewportForSpec,
   resolveCanonicalChrome,
   runAdapterCli,
   runBoundedCrawl,
-  sandboxFromRequire,
 } from "../../scaffolds/node/runtime.mjs";
 
 const ADAPTER_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -41,6 +41,7 @@ function writePlaywrightConfig({ executablePath, hostIp, viewport, requireSandbo
       isolated: true,
       launchOptions: {
         headless: true,
+        chromiumSandbox: requireSandbox,
         executablePath,
         args: launchArgs,
       },
@@ -65,13 +66,11 @@ async function runMcpTrial({
   hostIp,
   viewport,
   requireSandbox,
-  account,
-  sandbox,
   started,
   engineInstanceId,
 }) {
   const targetPages = Math.max(1, Number(spec.expected_pages || 1));
-  const timeoutMs = Math.max(10_000, Number(spec.timeout_ms || 60_000));
+  const timeoutMs = Number(spec.timeout_ms || 30000);
   const seedUrl = String(spec.seed_url);
   const seedOrigin = new URL(seedUrl).origin;
   const { tmpDir, configPath } = writePlaywrightConfig({
@@ -96,11 +95,8 @@ async function runMcpTrial({
   ];
 
   const client = new StdioMcpClient(PLAYWRIGHT_MCP_BIN, mcpArgs, process.env);
-  const browserInstanceId = nextInstanceId("playwright-mcp-browser");
-  let openElapsedMs = null;
-  let launched = false;
-  let firstNav = true;
-  let crawlResult = { items: [], firstResultMs: null, lastConsumedMs: null };
+  let observed;
+  let crawlResult;
 
   try {
     await client.initialize(timeoutMs);
@@ -112,48 +108,39 @@ async function runMcpTrial({
       started,
       openPage: () => ({ page: null, close: async () => {} }),
       visitPage: async (_page, current) => {
-        const navStart = performance.now();
         await client.callTool("browser_navigate", { url: current }, timeoutMs);
-        launched = true;
-        if (firstNav) {
-          openElapsedMs = performance.now() - navStart;
-          firstNav = false;
-        }
+        observed ??= observeToolBrowser(chromeInfo, client.proc.pid);
         const evalRes = await client.callTool(
           "browser_evaluate",
           { function: INSPECT_PAGE_FN, format: "json" },
           timeoutMs,
         );
         const data = extractJsonObjectFromText(extractMcpText(evalRes));
-        return buildInspectedVisit(data, { account, viewport, sandbox });
+        return buildInspectedVisit(data, { scenario: spec.scenario, sandbox: observed.sandbox });
       },
     });
-    if (launched) {
-      try {
-        await client.callTool("browser_close", {}, 10_000);
-      } catch {
-        // best-effort close before shutdown
-      }
-    }
   } finally {
-    await client.close();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    try {
+      if (observed) await client.callTool("browser_close", {}, 10_000);
+    } finally {
+      await client.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   }
 
   return buildRenderedTrialOutput({
     label: "playwright-mcp",
     targetPages,
     items: crawlResult.items,
-    launched,
+    launched: true,
     firstResultMs: crawlResult.firstResultMs,
     lastConsumedMs: crawlResult.lastConsumedMs,
     closeCompletedMs: performance.now() - started,
-    openElapsedMs,
+    // The server launches its browser inside the first navigation.
+    openElapsedMs: null,
     engineInstanceId,
-    browserInstanceId,
     spec,
-    sandbox,
-    chromeVersion: chromeInfo.versionString,
+    ...observed,
   });
 }
 
@@ -163,13 +150,11 @@ async function runCliTrial({
   hostIp,
   viewport,
   requireSandbox,
-  account,
-  sandbox,
   started,
   engineInstanceId,
 }) {
   const targetPages = Math.max(1, Number(spec.expected_pages || 1));
-  const timeoutMs = Math.max(10_000, Number(spec.timeout_ms || 60_000));
+  const timeoutMs = Number(spec.timeout_ms || 30000);
   const seedUrl = String(spec.seed_url);
   const seedOrigin = new URL(seedUrl).origin;
   const { tmpDir, configPath } = writePlaywrightConfig({
@@ -180,11 +165,8 @@ async function runCliTrial({
   });
 
   const sessionFlag = `-s=${nextInstanceId("gf-pwcli")}`;
-  const browserInstanceId = nextInstanceId("playwright-cli-browser");
-  let openElapsedMs = null;
-  let launched = false;
-  let firstNav = true;
-  let crawlResult = { items: [], firstResultMs: null, lastConsumedMs: null };
+  let observed;
+  let crawlResult;
 
   try {
     crawlResult = await runBoundedCrawl({
@@ -195,16 +177,13 @@ async function runCliTrial({
       started,
       openPage: () => ({ page: null, close: async () => {} }),
       visitPage: async (_page, current) => {
-        const navStart = performance.now();
-        if (firstNav) {
-          await execPlaywrightCli(
-            [sessionFlag, "open", current, `--config=${configPath}`],
+        if (!observed) {
+          const opened = await execPlaywrightCli(
+            [sessionFlag, "open", current, `--config=${configPath}`, "--json"],
             process.env,
             timeoutMs,
           );
-          launched = true;
-          openElapsedMs = performance.now() - navStart;
-          firstNav = false;
+          observed = observeToolBrowser(chromeInfo, JSON.parse(opened.stdout).pid);
         } else {
           await execPlaywrightCli([sessionFlag, "goto", current], process.env, timeoutMs);
         }
@@ -214,54 +193,46 @@ async function runCliTrial({
           timeoutMs,
         );
         const data = extractJsonObjectFromText(evalRes.stdout);
-        return buildInspectedVisit(data, { account, viewport, sandbox });
+        return buildInspectedVisit(data, { scenario: spec.scenario, sandbox: observed.sandbox });
       },
     });
   } finally {
-    if (launched) {
-      try {
-        await execPlaywrightCli([sessionFlag, "close"], process.env, 15_000);
-      } catch {
-        // best-effort close
-      }
+    try {
+      await execPlaywrightCli([sessionFlag, "close"], process.env, 15_000);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
-    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 
   return buildRenderedTrialOutput({
     label: "playwright-cli",
     targetPages,
     items: crawlResult.items,
-    launched,
+    launched: true,
     firstResultMs: crawlResult.firstResultMs,
     lastConsumedMs: crawlResult.lastConsumedMs,
     closeCompletedMs: performance.now() - started,
-    openElapsedMs,
+    // The CLI launches its browser inside the first navigation.
+    openElapsedMs: null,
     engineInstanceId,
-    browserInstanceId,
     spec,
-    sandbox,
-    chromeVersion: chromeInfo.versionString,
+    ...observed,
   });
 }
 
-async function runTrial(mode, spec, warmEngineInstanceId = null) {
+async function runTrial(mode, spec) {
   const started = performance.now();
   const chromeInfo = resolveCanonicalChrome(spec);
   const hostIp = extractHostIp(spec.proving_ground_addr);
   const viewport = requestedViewportForSpec(spec);
-  const account = typeof spec?.extra?.account === "string" ? spec.extra.account : "public";
   const requireSandbox = spec?.extra?.require_sandbox !== false;
-  const sandbox = sandboxFromRequire(requireSandbox);
-  const engineInstanceId = warmEngineInstanceId ?? nextInstanceId(`playwright-${mode}-cold`);
+  const engineInstanceId = nextInstanceId(`playwright-${mode}`);
   const common = {
     spec,
     chromeInfo,
     hostIp,
     viewport,
     requireSandbox,
-    account,
-    sandbox,
     started,
     engineInstanceId,
   };
@@ -281,12 +252,10 @@ runAdapterCli({
     }
     return { mode };
   },
-  onWarmStart: ({ mode }) => {
+  onWarmStart: () => {
     resolveCanonicalChrome(null);
-    return nextInstanceId(`playwright-${mode}-warm`);
   },
-  runTrial: (spec, warmEngineInstanceId, { mode }) =>
-    runTrial(mode, spec, warmEngineInstanceId ?? null),
+  runTrial: (spec, _warm, { mode }) => runTrial(mode, spec),
   usage: "usage: adapter.mjs [--mode mcp|cli] --spec <spec.json> --out <out.json> | --warm\n",
 }).catch((err) => {
   process.stderr.write(`${String(err)}\n`);

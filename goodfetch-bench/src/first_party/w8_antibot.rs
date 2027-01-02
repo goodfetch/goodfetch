@@ -293,6 +293,7 @@ pub(super) fn execute_collie_w8_trial(
     spec: &AdapterTrialSpec,
     pg_addr: SocketAddr,
     ablation_row: CollieRow,
+    teardown: &mut Option<MicroError>,
 ) -> Result<AdapterTrialOutput, MicroError> {
     let started = Instant::now();
     let label = "compare/collie/w8-antibot";
@@ -311,6 +312,8 @@ pub(super) fn execute_collie_w8_trial(
                 home_dir.path(),
                 Some(&browsers_root),
                 label,
+                super::shutdown::Budget::new(started, spec.timeout_ms),
+                teardown,
                 |stdout, stdin| {
                     drive_w8_fresh_connection(
                         stdout, stdin, "collie", &run_id, &prepared, started, label,
@@ -333,12 +336,14 @@ pub(super) fn execute_collie_w8_trial(
                 deps,
                 label,
                 "dialing linked Collie engine for W8 failed",
+                super::shutdown::Budget::new(started, spec.timeout_ms),
                 |reader, writer| {
                     drive_w8_fresh_connection(
                         reader, writer, "collie", &run_id, &prepared, started, label,
                     )
                 },
-            )?;
+            )
+            .and_then(|reply| reply.record(teardown))?;
             let launched = super::linked_browser_launched(&work, 0);
             (items, first_ms, last_ms, launched)
         };
@@ -359,6 +364,7 @@ pub(super) fn execute_foxhound_w8_cold(
     spec: &AdapterTrialSpec,
     pg_addr: SocketAddr,
     started: Instant,
+    teardown: &mut Option<MicroError>,
 ) -> Result<AdapterTrialOutput, super::FoxhoundTrialError> {
     let label = "compare/foxhound/w8-antibot";
     let browsers_root = super::resolve_verified_first_party_browsers_path(spec, label)?;
@@ -372,10 +378,7 @@ pub(super) fn execute_foxhound_w8_cold(
         source,
     })?;
     let run_id = format!("{W8_RUN_ID_PREFIX}-foxhound-cold");
-    let transport = match spec.extra.get("transport").and_then(Value::as_str) {
-        Some("attached") => super::EngineTransportMode::Attached,
-        _ => super::EngineTransportMode::Linked,
-    };
+    let transport = super::EngineTransportMode::from_spec(spec);
     let shipped_bin = super::spec_shipped_bin(spec, label)?;
 
     let (items, first_ms, last_ms, browser_launched) = match (shipped_bin.as_deref(), transport) {
@@ -385,6 +388,8 @@ pub(super) fn execute_foxhound_w8_cold(
                 home_dir.path(),
                 Some(&browsers_root),
                 label,
+                super::shutdown::Budget::new(started, spec.timeout_ms),
+                teardown,
                 |stdout, stdin| {
                     drive_w8_fresh_connection(
                         stdout, stdin, "foxhound", &run_id, &prepared, started, label,
@@ -401,6 +406,8 @@ pub(super) fn execute_foxhound_w8_cold(
                 home_dir.path(),
                 Some(&browsers_root),
                 label,
+                super::shutdown::Budget::new(started, spec.timeout_ms),
+                teardown,
                 |stdout, stdin| {
                     drive_w8_fresh_connection(
                         stdout, stdin, "foxhound", &run_id, &prepared, started, label,
@@ -439,12 +446,14 @@ pub(super) fn execute_foxhound_w8_cold(
                 deps,
                 label,
                 "dialing linked Foxhound engine for W8 failed",
+                super::shutdown::Budget::new(started, spec.timeout_ms),
                 |reader, writer| {
                     drive_w8_fresh_connection(
                         reader, writer, "foxhound", &run_id, &prepared, started, label,
                     )
                 },
-            )?;
+            )
+            .and_then(|reply| reply.record(teardown))?;
             let launched = super::linked_browser_launched(&work, 0);
             (items, first_ms, last_ms, launched)
         }
@@ -495,7 +504,9 @@ pub(super) fn finalize_w8_trial_output(
         handler_calls: None,
         handled_mode: None,
         rendered_lifetime: None,
+        teardown_error: None,
         container_pod: None,
+        http_client: None,
     }
 }
 
@@ -660,14 +671,11 @@ where
     .await;
     *next_id += 1;
 
-    match run_result {
-        Ok(outcome) => {
-            let finished = finish_reply?;
-            check_rpc_ok(&finished, "run.finish", label)?;
-            Ok(outcome)
-        }
-        Err(err) => Err(err),
-    }
+    // A task error cannot mask a broken transport during cleanup.
+    let finished = finish_reply?;
+    let outcome = run_result?;
+    check_rpc_ok(&finished, "run.finish", label)?;
+    Ok(outcome)
 }
 
 #[expect(
@@ -1141,6 +1149,40 @@ mod tests {
             prepared.settings.pointer("/browser/access_mode"),
             Some(&json!("identified"))
         );
+    }
+
+    #[tokio::test]
+    async fn a_failed_page_cannot_hide_a_lost_session_during_finish() {
+        let spec = sample_w8_spec(GuaranteeAxis::Default);
+        let prepared = prepare_first_party_w8_plan(
+            "foxhound",
+            &spec,
+            spec.proving_ground_addr.parse().expect("address"),
+            CollieRow::Default,
+        )
+        .expect("prepare");
+        let replies = br#"{"jsonrpc":"2.0","id":1,"result":{}}
+{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"page refused"}}
+"#;
+        let mut lines = BufReader::new(&replies[..]).lines();
+        let mut next_id = 1;
+
+        let failure = drive_w8_on_session(
+            &mut lines,
+            &mut tokio::io::sink(),
+            &mut next_id,
+            "finish-eof",
+            &prepared,
+            Instant::now(),
+            "test/finish-eof",
+        )
+        .await
+        .expect_err("no finish reply");
+
+        assert!(matches!(
+            failure,
+            MicroError::Io { source, .. } if source.kind() == std::io::ErrorKind::UnexpectedEof
+        ));
     }
 
     #[test]

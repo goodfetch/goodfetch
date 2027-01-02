@@ -1,8 +1,8 @@
 //! Layer 3 Spider (`spider 2.53.9`) competitor adapter speaking symmetric
 //! `cold` (`--spec <in> --out <out>`) and `warm` (`--warm` NDJSON
 //! `ready` -> `run` -> `done` -> `quit`) protocols (spec #4144, ticket #4175;
-//! fairness fixes in #4730: bounded `subscribe` channel, single `/robots.txt`
-//! fetch, and canonical `CHROME_BIN` version parity for chrome mode).
+//! fairness fixes in #4730: bounded page delivery, a `/robots.txt`
+//! fetch per discovered origin, and canonical `CHROME_BIN` version parity).
 
 #![expect(
     clippy::disallowed_methods,
@@ -10,17 +10,22 @@
     reason = "standalone external competitor crate outside the Goodfetch workspace; workspace goodfetch-runtime/TaskTracker/Clock/sync wrappers are not dependencies"
 )]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{BufRead, Read as _, Seek as _, SeekFrom, Write as _};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use spider::page::{Page, get_page_selectors};
+use spider::reqwest::{Client, dns};
+use spider::url::{Position, Url};
 use spider::website::Website;
-use tokio::sync::broadcast::error::{RecvError, TryRecvError};
+use tokio::sync::{OnceCell, mpsc};
 
 #[cfg(feature = "jemalloc")]
 #[global_allocator]
@@ -388,20 +393,41 @@ fn resolve_canonical_chrome(expected_from_spec: Option<&str>) -> Result<ChromeBi
 
 fn subscribe_capacity(concurrency: u32) -> usize {
     let workers = usize::try_from(concurrency.max(1)).unwrap_or(4);
-    workers.saturating_mul(2).clamp(16, 64)
+    // Scheduled crawls can buffer two waves before sending must wait.
+    workers.saturating_mul(2).clamp(16, 512)
 }
 
 struct TrialSpec {
     scenario: String,
     seed_url: String,
+    proving_ground_addr: SocketAddr,
     expected_pages: u64,
     concurrency: u32,
+    timeout: Duration,
     respect_robots: bool,
     render_js: bool,
     expected_chrome_version: Option<String>,
 }
 
+const RETRY_LIMIT: u8 = 0;
+
 impl TrialSpec {
+    fn scheduled(&self) -> bool {
+        self.respect_robots || self.scenario == "handled"
+    }
+
+    fn worker_limit(&self) -> usize {
+        usize::try_from(self.concurrency.max(1)).unwrap_or(4)
+    }
+
+    fn website_page_budget(&self) -> u32 {
+        u32::try_from(self.expected_pages.max(1)).unwrap_or(u32::MAX)
+    }
+
+    fn scheduled_page_budget(&self) -> usize {
+        usize::try_from(self.expected_pages.max(1)).unwrap_or(usize::MAX)
+    }
+
     fn from_value(v: &Value) -> Result<Self, String> {
         let scenario = v
             .get("scenario")
@@ -432,8 +458,20 @@ impl TrialSpec {
         Ok(Self {
             scenario,
             seed_url,
+            proving_ground_addr: v
+                .get("proving_ground_addr")
+                .and_then(Value::as_str)
+                .ok_or("missing `proving_ground_addr`")?
+                .parse()
+                .map_err(|_| "invalid `proving_ground_addr`")?,
             expected_pages,
             concurrency,
+            timeout: Duration::from_millis(
+                v.get("timeout_ms")
+                    .and_then(Value::as_u64)
+                    .filter(|ms| *ms > 0)
+                    .unwrap_or(30_000),
+            ),
             respect_robots,
             render_js,
             expected_chrome_version,
@@ -475,7 +513,12 @@ async fn main() {
                         .and_then(TrialSpec::from_value)
                     {
                         Ok(spec) => run_spider_trial(&spec).await,
-                        Err(err) => error_output(&err, 0.0),
+                        Err(err) => setup_error(
+                            &err,
+                            0.0,
+                            msg["spec"]["scenario"].as_str().unwrap_or_default(),
+                            msg["spec"]["render_js"].as_bool().unwrap_or(false),
+                        ),
                     };
                     emit_line(&json!({
                         "type": "done",
@@ -518,6 +561,217 @@ async fn main() {
     }
 }
 
+#[derive(Default)]
+struct Delivery {
+    items: Vec<Value>,
+    first_result_ms: Option<f64>,
+    last_consumed_ms: Option<f64>,
+    handler_calls: Option<u64>,
+    error: Option<String>,
+}
+
+impl Delivery {
+    fn record(&mut self, item: Result<Value, String>, started: Instant) {
+        match item {
+            Ok(item) => {
+                self.items.push(item);
+                let now_ms = started.elapsed().as_secs_f64() * 1000.0;
+                self.first_result_ms.get_or_insert(now_ms);
+                self.last_consumed_ms = Some(now_ms);
+            }
+            Err(err) => {
+                self.error.get_or_insert(err);
+            }
+        }
+    }
+}
+
+fn page_item(
+    page: &Page,
+    handler_calls: Option<&mut u64>,
+    is_rendered: bool,
+) -> Result<Value, String> {
+    let status = page.status_code.as_u16();
+    let url = page.get_url_final();
+    // Spider maps some transport failures to a synthetic 400. A genuine
+    // HTTP error still comes with a response header map.
+    if page.headers.is_none() && page.error_status.is_some() {
+        return Err(format!(
+            "Spider did not receive an HTTP response from {url}"
+        ));
+    }
+    let bytes = page.size();
+    if let Some(count) = handler_calls {
+        *count += 1;
+        if status == 200 {
+            let fields = extract_handled_fields(page.get_html_bytes_u8(), url)?;
+            let title = fields.get("title").and_then(Value::as_str);
+            return Ok(json!({
+                "url": url,
+                "status": status,
+                "title": title,
+                "format": "fields",
+                "fields": fields,
+                "bytes": bytes,
+            }));
+        }
+    }
+    if status == 200 && is_rendered {
+        let html = page.get_html_bytes_u8();
+        let script_marker = extract_rendered_script_marker(html);
+        let observed_viewport = extract_rendered_viewport(html);
+        let sandbox_disabled = std::env::var("CHROME_ARGS")
+            .ok()
+            .is_some_and(|args| args.split_whitespace().any(|a| a == "--no-sandbox"));
+        let mut rendered_page = serde_json::Map::new();
+        rendered_page.insert("account".to_owned(), json!("public"));
+        if let Some((width, height)) = observed_viewport {
+            rendered_page.insert(
+                "viewport".to_owned(),
+                json!({ "width": width, "height": height }),
+            );
+        }
+        rendered_page.insert(
+            "sandbox".to_owned(),
+            json!({ "state": if sandbox_disabled { "disabled" } else { "full" } }),
+        );
+        return Ok(json!({
+            "url": url,
+            "status": status,
+            "script_marker": script_marker,
+            "rendered_page": Value::Object(rendered_page),
+            "bytes": bytes,
+        }));
+    }
+    if status == 200 || ((400..500).contains(&status) && status != 429) {
+        Ok(json!({ "url": url, "status": status, "bytes": bytes }))
+    } else {
+        Err(format!(
+            "Spider request to {url} failed with status {status}"
+        ))
+    }
+}
+
+async fn crawl_website(
+    mut website: Website,
+    is_rendered: bool,
+    started: Instant,
+) -> Result<Delivery, String> {
+    let delivery = Arc::new(Mutex::new(Delivery::default()));
+    let collector = Arc::clone(&delivery);
+    // Spider calls this hook with each completed page before its lossy
+    // broadcast. Always accept the links, including on a delivery error.
+    // Only the finished record and its timestamp need synchronization.
+    website.with_on_should_crawl_callback_closure(Some(move |page: &Page| {
+        let item = page_item(page, None, is_rendered);
+        if let Ok(mut records) = collector.lock() {
+            records.record(item, started);
+        }
+        true
+    }));
+
+    #[cfg(feature = "chrome")]
+    if is_rendered {
+        website.crawl().await;
+    } else {
+        website.crawl_raw().await;
+    }
+    #[cfg(not(feature = "chrome"))]
+    website.crawl_raw().await;
+    drop(website);
+    // Fail on a live callback or poisoned collector even if the buffered
+    // rows look complete.
+    Arc::try_unwrap(delivery)
+        .map_err(|_| "Spider page callback outlived the crawl")?
+        .into_inner()
+        .map_err(|_| "Spider page collector panicked".to_owned())
+}
+
+async fn crawl_scheduled(
+    mut website: Website,
+    spec: &TrialSpec,
+    started: Instant,
+    attempts: &Arc<AtomicU64>,
+) -> Result<Delivery, String> {
+    let (sender, mut pages) = mpsc::channel(subscribe_capacity(spec.concurrency));
+    let is_handled = spec.scenario == "handled";
+    let is_rendered = spec.render_js;
+    let reading = tokio::spawn(async move {
+        let mut delivery = Delivery {
+            handler_calls: is_handled.then_some(0),
+            ..Delivery::default()
+        };
+        while let Some(page) = pages.recv().await {
+            let item = page_item(&page, delivery.handler_calls.as_mut(), is_rendered);
+            delivery.record(item, started);
+            if delivery.error.is_some() {
+                break;
+            }
+        }
+        delivery
+    });
+    let (client, _control) = website.setup_base();
+    let crawl_result = crawl_pages(spec, sender, client, attempts).await;
+    let mut delivery = reading
+        .await
+        .map_err(|err| format!("collector task failed: {err}"))?;
+    if let Err(err) = crawl_result {
+        delivery.error.get_or_insert(err);
+    }
+    Ok(delivery)
+}
+
+fn is_http_trial(scenario: &str, render_js: bool) -> bool {
+    !render_js
+        && matches!(
+            scenario,
+            "raw" | "realistic" | "handled" | "polite" | "extraction"
+        )
+}
+
+fn setup_error(message: &str, elapsed_ms: f64, scenario: &str, render_js: bool) -> Value {
+    let mut output = error_output(message, elapsed_ms);
+    if is_http_trial(scenario, render_js) {
+        output["http_client"] = http_client(None, Some(0));
+    }
+    output
+}
+
+fn http_client(applied: Option<&TrialSpec>, page_attempts: Option<u64>) -> Value {
+    // In 2.53.9 the balance feature may replace Website's semaphore under
+    // load. Direct runs can omit the opt-in that the manifest sets.
+    let worker_limit = applied
+        .filter(|spec| {
+            spec.scheduled()
+                || std::env::var("SPIDER_RESPECT_CONCURRENCY_UNDER_LOAD")
+                    .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+        })
+        .map(TrialSpec::worker_limit);
+    let page_budget = applied.map(|spec| {
+        if spec.scheduled() {
+            spec.scheduled_page_budget()
+        } else {
+            spec.website_page_budget() as usize
+        }
+    });
+    json!({
+        "page_attempts": page_attempts,
+        // Both paths stop scheduling at the cap, without a refusal hook.
+        "budget_rejections": null,
+        "settings": {
+            "worker_limit": worker_limit,
+            "page_budget": page_budget,
+            "request_timeout_ms": applied.map(|spec| spec.timeout.as_millis()),
+            "retry_limit": applied.map(|_| RETRY_LIMIT),
+            // reqwest's retry policy does not bound cancelled pool checkouts in hyper-util.
+            "transport_retry_limit": null,
+            "client_scope": applied.map(|_| "job"),
+            "policy_scope": applied.map(|spec| if spec.respect_robots { "job" } else { "disabled" }),
+            "document_cache": applied.map(|_| "bypassed"),
+        },
+    })
+}
+
 async fn run_spider_trial(spec: &TrialSpec) -> Value {
     let started = Instant::now();
     if spec.render_js {
@@ -533,150 +787,72 @@ async fn run_spider_trial(spec: &TrialSpec) -> Value {
         }
     }
 
-    let target = spec.expected_pages.max(1);
     let mut website = Website::new(&spec.seed_url);
-    // Always disable Spider's built-in `configure_robots_parser` fetch so
-    // `/robots.txt` is never fetched twice: when `respect_robots` is enabled we
-    // fetch `/robots.txt` once below and expand all `Disallow:` rules (both
-    // RFC 9309 wildcard and literal paths) into `blacklist_url`.
     website
         .with_respect_robots_txt(false)
+        .with_retry(RETRY_LIMIT)
+        .with_request_timeout(Some(spec.timeout))
         .with_subdomains(spec.scenario == "polite")
-        .with_limit(u32::try_from(target).unwrap_or(u32::MAX))
-        .with_concurrency_limit(Some(usize::try_from(spec.concurrency.max(1)).unwrap_or(4)));
+        .with_limit(spec.website_page_budget())
+        .with_concurrency_limit(Some(spec.worker_limit()));
+    // The pinned HTTP build omits cache_request. ETag storage is opt-in.
+    website.configuration.with_etag_cache(false);
 
-    if spec.scenario == "polite" {
-        website.with_external_domains(Some(
-            (1..=target.min(1000)).map(|d| format!("polite-{d}.localhost")),
-        ));
-    }
-
-    if spec.respect_robots {
-        let disallowed_urls =
-            fetch_robots_disallows(&spec.seed_url, spec.scenario == "polite", target).await;
-        if !disallowed_urls.is_empty() {
-            website.with_blacklist_url(Some(disallowed_urls));
-        }
-    }
-
-    if let Some(client) = build_local_redirect_client(
-        &mut website,
-        &spec.seed_url,
-        spec.scenario == "polite",
-        target,
-    ) {
-        website.set_http_client(client);
-    }
-
-    let is_handled = spec.scenario == "handled";
-    let is_rendered = spec.render_js;
-    let capacity = subscribe_capacity(spec.concurrency);
-    let mut pages = website.subscribe(capacity);
-    let (done, mut ended) = tokio::sync::oneshot::channel::<()>();
-    let reading = tokio::spawn(async move {
-        let mut items: Vec<Value> = Vec::new();
-        let mut first_result_ms: Option<f64> = None;
-        let mut last_consumed_ms: Option<f64> = None;
-        let mut record_page = |page: spider::page::Page| -> Result<(), String> {
-            let status = page.status_code.as_u16();
-            let url = page.get_url().to_owned();
-            if status == 200 || status >= 400 {
-                let now_ms = started.elapsed().as_secs_f64() * 1000.0;
-                if first_result_ms.is_none() {
-                    first_result_ms = Some(now_ms);
-                }
-                last_consumed_ms = Some(now_ms);
-                let bytes = page.get_bytes().map_or(0, <[u8]>::len) as u64;
-                if is_handled && status == 200 {
-                    let fields = extract_handled_fields(page.get_html_bytes_u8(), &url)?;
-                    let title = fields
-                        .get("title")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
-                    items.push(json!({
-                        "url": url,
-                        "status": status,
-                        "title": title,
-                        "format": "fields",
-                        "fields": fields,
-                        "bytes": bytes,
-                    }));
-                } else if is_rendered && status == 200 {
-                    let html = page.get_html_bytes_u8();
-                    let script_marker = extract_rendered_script_marker(html);
-                    let observed_viewport = extract_rendered_viewport(html);
-                    let sandbox_disabled = std::env::var("CHROME_ARGS")
-                        .ok()
-                        .is_some_and(|args| args.split_whitespace().any(|a| a == "--no-sandbox"));
-                    let mut rendered_page = serde_json::Map::new();
-                    rendered_page.insert("account".to_owned(), json!("public"));
-                    if let Some((width, height)) = observed_viewport {
-                        rendered_page.insert(
-                            "viewport".to_owned(),
-                            json!({ "width": width, "height": height }),
-                        );
-                    }
-                    rendered_page.insert(
-                        "sandbox".to_owned(),
-                        json!({ "state": if sandbox_disabled { "disabled" } else { "full" } }),
-                    );
-                    items.push(json!({
-                        "url": url,
-                        "status": status,
-                        "script_marker": script_marker,
-                        "rendered_page": Value::Object(rendered_page),
-                        "bytes": bytes,
-                    }));
-                } else {
-                    items.push(json!({
-                        "url": url,
-                        "status": status,
-                        "bytes": bytes,
-                    }));
-                }
+    let client =
+        match build_local_redirect_client(&mut website, &spec.seed_url, spec.proving_ground_addr) {
+            Ok(client) => client,
+            Err(err) => {
+                return setup_error(
+                    &err,
+                    started.elapsed().as_secs_f64() * 1000.0,
+                    &spec.scenario,
+                    spec.render_js,
+                );
             }
-            Ok(())
         };
-        loop {
-            tokio::select! {
-                page = pages.recv() => match page {
-                    Ok(page) => record_page(page)?,
-                    Err(RecvError::Lagged(lost)) => return Err(format!("page stream lost {lost} pages")),
-                    Err(RecvError::Closed) => return Ok((items, first_result_ms, last_consumed_ms)),
-                },
-                _ = &mut ended => loop {
-                    match pages.try_recv() {
-                        Ok(page) => record_page(page)?,
-                        Err(TryRecvError::Lagged(lost)) => return Err(format!("page stream lost {lost} pages")),
-                        Err(_) => return Ok((items, first_result_ms, last_consumed_ms)),
-                    }
-                },
-            }
-        }
-    });
+    website.set_http_client(client);
 
-    #[cfg(feature = "chrome")]
-    if spec.render_js {
-        website.crawl().await;
+    // Website's link callback runs after the seed fetch. Only the Page
+    // scheduler exposes a pre-dispatch hook for every page.
+    let (result, attempts) = if spec.scheduled() {
+        let attempts = Arc::default();
+        let result = crawl_scheduled(website, spec, started, &attempts).await;
+        (result, Some(attempts.load(Ordering::Relaxed)))
     } else {
-        website.crawl_raw().await;
-    }
-    #[cfg(not(feature = "chrome"))]
-    website.crawl_raw().await;
-
-    let _ = done.send(());
-    let (items, first_result_ms, last_consumed_ms) = match reading.await {
-        Ok(Ok(res)) => res,
-        Ok(Err(err)) => return error_output(&err, started.elapsed().as_secs_f64() * 1000.0),
-        Err(err) => {
-            return error_output(
-                &format!("collector task failed: {err}"),
-                started.elapsed().as_secs_f64() * 1000.0,
-            );
-        }
+        (crawl_website(website, spec.render_js, started).await, None)
     };
     let close_completed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let mut output = delivery_output(result, spec, close_completed_ms);
+    if is_http_trial(&spec.scenario, spec.render_js) {
+        output["http_client"] = http_client(Some(spec), attempts);
+    }
+    output
+}
 
+fn delivery_output(
+    result: Result<Delivery, String>,
+    spec: &TrialSpec,
+    close_completed_ms: f64,
+) -> Value {
+    let Delivery {
+        items,
+        first_result_ms,
+        last_consumed_ms,
+        handler_calls,
+        error,
+    } = match result {
+        Ok(delivery) => delivery,
+        Err(err) => return error_output(&err, close_completed_ms),
+    };
+    if let Some(err) = error {
+        let mut output = error_output(&err, close_completed_ms);
+        if let Some(count) = handler_calls {
+            output["handler_calls"] = json!(count);
+        }
+        return output;
+    }
+
+    let target = spec.expected_pages.max(1);
     let fetched = items.len() as u64;
     let steady_rate_per_sec =
         compute_steady_rate_per_sec(fetched, first_result_ms, last_consumed_ms);
@@ -687,7 +863,7 @@ async fn run_spider_trial(spec: &TrialSpec) -> Value {
         Value::String(format!("Spider fetched {fetched}/{target} pages"))
     };
 
-    json!({
+    let mut output = json!({
         "ok": ok,
         "error": error,
         "pages_fetched": fetched,
@@ -700,7 +876,11 @@ async fn run_spider_trial(spec: &TrialSpec) -> Value {
             "close_completed_ms": close_completed_ms,
             "steady_rate_per_sec": steady_rate_per_sec,
         },
-    })
+    });
+    if let Some(count) = handler_calls {
+        output["handler_calls"] = json!(count);
+    }
+    output
 }
 
 fn compute_steady_rate_per_sec(
@@ -888,117 +1068,196 @@ fn extract_handled_fields(
     Err("Spider handled scenario requires building with `--features handled`".to_owned())
 }
 
-/// Fetch `{origin}/robots.txt` once and expand all `User-agent: *` `Disallow:`
-/// rules (both RFC 9309 `*` wildcard patterns and literal paths) into concrete
-/// `blacklist_url` entries so Spider enforces robots.txt without issuing a
-/// second `/robots.txt` request.
-async fn fetch_robots_disallows(
-    seed_url: &str,
-    include_polite_domains: bool,
-    target: u64,
-) -> Vec<spider::compact_str::CompactString> {
-    let Ok(parsed) = spider::url::Url::parse(seed_url) else {
-        return Vec::new();
-    };
-    let origin = parsed.origin().ascii_serialization();
-    if origin == "null" {
-        return Vec::new();
-    }
-    let robots_url = format!("{origin}/robots.txt");
-    let client = if let Some(host) = parsed.host_str()
-        && is_localhost_domain(host)
-    {
-        let port = parsed.port_or_known_default().unwrap_or(80);
-        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-        let Ok(client) = spider::reqwest::Client::builder()
-            .resolve(host, addr)
-            .build()
-        else {
-            return Vec::new();
+// Spider 2.53.9's Website uses one robots parser for all origins. It can
+// also terminate on a leaf while sibling links remain in the current stream.
+// For policy checks and article handlers, keep a bounded queue in front
+// of Spider's HTTP client, Page and link extraction.
+async fn crawl_pages(
+    spec: &TrialSpec,
+    sender: mpsc::Sender<Page>,
+    client: Client,
+    attempts: &Arc<AtomicU64>,
+) -> Result<(), String> {
+    let seed = Url::parse(&spec.seed_url).map_err(|e| e.to_string())?;
+    let mut pending = VecDeque::from([seed.clone()]);
+    let mut queued = HashSet::from([seed.clone()]);
+    let mut policies = HashMap::new();
+    let mut jobs = tokio::task::JoinSet::new();
+    let limit = spec.worker_limit();
+    let mut remaining = spec.scheduled_page_budget();
+    let external = Arc::new(
+        [spider::CaseInsensitiveString::from("*")]
+            .into_iter()
+            .collect(),
+    );
+    let failure = loop {
+        while jobs.len() < limit.min(remaining)
+            && let Some(url) = pending.pop_front()
+        {
+            let policy = spec.respect_robots.then(|| {
+                Arc::clone(
+                    policies
+                        .entry(url.origin())
+                        .or_insert_with(|| Arc::new(OnceCell::new())),
+                )
+            });
+            let client = client.clone();
+            let external = Arc::clone(&external);
+            let attempts = Arc::clone(attempts);
+            jobs.spawn(async move {
+                if let Some(policy) = policy {
+                    let rules = policy
+                        .get_or_init(|| fetch_robots_disallows(&client, &url))
+                        .await;
+                    let rules = rules.as_ref().map_err(Clone::clone)?;
+                    if !rules.allows(&url[Position::BeforePath..Position::AfterQuery]) {
+                        return Ok::<_, String>(None);
+                    }
+                }
+                attempts.fetch_add(1, Ordering::Relaxed);
+                let mut page = Page::new_page(url.as_str(), &client).await;
+                page.set_external(external);
+                let final_url = Url::parse(page.get_url_final()).map_err(|e| e.to_string())?;
+                let selectors = get_page_selectors(final_url.as_str(), false, false);
+                let links = page.links(&selectors, &Some(Box::new(final_url))).await;
+                Ok(Some((page, links)))
+            });
+        }
+        let Some(result) = jobs.join_next().await else {
+            return Ok(());
         };
-        client
-    } else {
-        spider::reqwest::Client::new()
+        let (page, links) = match result {
+            Ok(Ok(Some(page))) => page,
+            Ok(Ok(None)) => continue,
+            Ok(Err(err)) => break err,
+            Err(err) => break err.to_string(),
+        };
+        if sender.send(page).await.is_err() {
+            break "Spider page stream closed".to_owned();
+        }
+        remaining -= 1;
+        for link in links {
+            let Ok(mut next) = Url::parse(&link) else {
+                continue;
+            };
+            next.set_fragment(None);
+            let host_ok = if spec.scenario == "polite" {
+                next.host_str().is_some_and(is_localhost_domain)
+            } else {
+                next.host_str() == seed.host_str()
+            };
+            if host_ok
+                && next.scheme() == seed.scheme()
+                && next.port_or_known_default() == seed.port_or_known_default()
+                && queued.insert(next.clone())
+            {
+                pending.push_back(next);
+            }
+        }
     };
-    let Ok(resp) = client.get(&robots_url).send().await else {
-        return Vec::new();
-    };
-    if !resp.status().is_success() {
-        return Vec::new();
-    }
-    let Ok(body) = resp.text().await else {
-        return Vec::new();
-    };
-    expand_robots_disallows(&body, seed_url, include_polite_domains, target)
+    // Dropping a JoinSet requests cancellation but does not wait for it.
+    // Finish cancellation before reporting the last admitted dispatch.
+    jobs.shutdown().await;
+    Err(failure)
 }
 
-fn expand_robots_disallows(
-    robots_body: &str,
-    seed_url: &str,
-    include_polite_domains: bool,
-    target: u64,
-) -> Vec<spider::compact_str::CompactString> {
-    let Ok(parsed) = spider::url::Url::parse(seed_url) else {
-        return Vec::new();
-    };
-    let origin = parsed.origin().ascii_serialization();
-    if origin == "null" {
-        return Vec::new();
+async fn fetch_robots_disallows(client: &Client, url: &Url) -> Result<RobotsRules, String> {
+    let robots_url = url.join("/robots.txt").map_err(|e| e.to_string())?;
+    let response = client
+        .get(robots_url.clone())
+        .send()
+        .await
+        .map_err(|e| format!("robots.txt request failed: {e:?}"))?;
+    let status = response.status();
+    if status.is_client_error() && status.as_u16() != 429 {
+        return Ok(RobotsRules::default());
     }
-    let seed_segments: Vec<&str> = parsed.path().split('/').collect();
-    let mut concrete_paths = Vec::new();
-    let mut applies = false;
-    for raw in robots_body.lines() {
-        let line = raw.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        let lower = line.to_ascii_lowercase();
-        if lower.starts_with("user-agent:") {
-            applies = line["user-agent:".len()..].trim() == "*";
-        } else if applies && lower.starts_with("disallow:") {
-            let pat = line["disallow:".len()..].trim();
-            if pat.is_empty() {
+    if !status.is_success() {
+        return Err(format!("{robots_url} returned HTTP {status}"));
+    }
+    let body = response.text().await.map_err(|e| e.to_string())?;
+    Ok(RobotsRules::parse(&body))
+}
+
+// The Proving ground publishes rules for the wildcard agent. Match the
+// actual discovered path, including wildcards in the middle of a rule.
+#[derive(Default)]
+struct RobotsRules(Vec<(String, bool)>);
+
+impl RobotsRules {
+    fn parse(body: &str) -> Self {
+        let mut rules = Self::default();
+        let mut applies = false;
+        let mut saw_rule = false;
+        for line in body.lines() {
+            let Some((key, value)) = line.split('#').next().unwrap_or("").split_once(':') else {
                 continue;
-            }
-            let path = if pat.contains('*') {
-                let pat_segments: Vec<&str> = pat.split('/').collect();
-                let expanded: Vec<&str> = pat_segments
-                    .iter()
-                    .enumerate()
-                    .map(|(i, seg)| {
-                        if *seg == "*" {
-                            seed_segments.get(i).copied().unwrap_or("")
-                        } else {
-                            *seg
-                        }
-                    })
-                    .collect();
-                expanded.join("/")
-            } else {
-                pat.to_owned()
             };
-            if !path.is_empty() && !path.contains('*') {
-                concrete_paths.push(path);
+            let value = value.trim();
+            match key.trim().to_ascii_lowercase().as_str() {
+                "user-agent" => {
+                    applies = (!saw_rule && applies) || value == "*";
+                    saw_rule = false;
+                }
+                key @ ("allow" | "disallow") => {
+                    saw_rule = true;
+                    if applies && !value.is_empty() {
+                        rules.0.push((value.to_owned(), key == "allow"));
+                    }
+                }
+                _ => {}
             }
         }
+        rules
     }
-    let mut urls = Vec::new();
-    let scheme = parsed.scheme();
-    let port_suffix = parsed.port().map_or_else(String::new, |p| format!(":{p}"));
-    for path in &concrete_paths {
-        urls.push(spider::compact_str::CompactString::from(format!(
-            "{origin}{path}"
-        )));
-        if include_polite_domains {
-            for d in 1..=target.min(1000) {
-                urls.push(spider::compact_str::CompactString::from(format!(
-                    "{scheme}://polite-{d}.localhost{port_suffix}{path}"
-                )));
-            }
+
+    fn allows(&self, path: &str) -> bool {
+        self.0
+            .iter()
+            .filter(|(pattern, _)| matches_robots_pattern(pattern, path))
+            .max_by_key(|(pattern, allow)| (pattern.len(), *allow))
+            .is_none_or(|(_, allow)| *allow)
+    }
+}
+
+fn matches_robots_pattern(pattern: &str, path: &str) -> bool {
+    let anchored = pattern.ends_with('$');
+    let pattern = pattern.strip_suffix('$').unwrap_or(pattern);
+    let Some((prefix, wildcards)) = pattern.split_once('*') else {
+        return if anchored {
+            path == pattern
+        } else {
+            path.starts_with(pattern)
+        };
+    };
+    let Some(mut tail) = path.strip_prefix(prefix) else {
+        return false;
+    };
+    let mut parts = wildcards.split('*').peekable();
+    while let Some(part) = parts.next() {
+        if anchored && parts.peek().is_none() {
+            return tail.ends_with(part);
         }
+        let Some((_, rest)) = tail.split_once(part) else {
+            return false;
+        };
+        tail = rest;
     }
-    urls
+    true
+}
+
+struct LocalhostResolver(SocketAddr);
+
+impl dns::Resolve for LocalhostResolver {
+    fn resolve(&self, name: dns::Name) -> dns::Resolving {
+        let addr = self.0;
+        Box::pin(async move {
+            if !is_localhost_domain(name.as_str()) {
+                return Err("name outside the Proving ground".into());
+            }
+            Ok(Box::new(std::iter::once(addr)) as dns::Addrs)
+        })
+    }
 }
 
 fn is_localhost_domain(host: &str) -> bool {
@@ -1023,21 +1282,21 @@ fn is_local_proving_ground_host(host: &str) -> bool {
 /// on the local Proving ground. When crawling a local Proving ground host,
 /// allow redirects within the seed's local host/namespace up to 10 hops while
 /// keeping Spider's standard HTTP client builder settings, and map `*.localhost`
-/// directly to `127.0.0.1` so crawls work inside egress-denied network
-/// namespaces whose `/etc/hosts` only lists `localhost`.
+/// directly to the trial's socket address, including a shaped network peer.
 fn build_local_redirect_client(
     website: &mut Website,
     seed_url: &str,
-    include_polite_domains: bool,
-    target: u64,
-) -> Option<spider::reqwest::Client> {
-    let parsed = spider::url::Url::parse(seed_url).ok()?;
-    let seed_host = parsed.host_str()?.to_owned();
+    address: SocketAddr,
+) -> Result<Client, String> {
+    let parsed = Url::parse(seed_url).map_err(|e| e.to_string())?;
+    if parsed.port_or_known_default() != Some(address.port()) {
+        return Err("seed port differs from the Proving ground address".to_owned());
+    }
+    let seed_host = parsed.host_str().ok_or("seed URL missing host")?.to_owned();
     if !is_local_proving_ground_host(&seed_host) {
-        return None;
+        return Err("seed URL outside the Proving ground".to_owned());
     }
     let allow_localhost_subdomains = is_localhost_domain(&seed_host);
-    let redirect_seed_host = seed_host.clone();
     let policy = spider::reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() >= 10 {
             return attempt.error("too many redirects");
@@ -1047,30 +1306,26 @@ fn build_local_redirect_client(
         if scheme != "http" && scheme != "https" {
             return attempt.error("redirect to non-HTTP scheme");
         }
-        let Some(target_host) = target_url.host_str() else {
-            return attempt.error("redirect missing host");
-        };
-        let host_allowed = target_host == redirect_seed_host
-            || (allow_localhost_subdomains && is_localhost_domain(target_host));
-        if host_allowed {
+        if attempt
+            .previous()
+            .last()
+            .is_some_and(|last| last.origin() == target_url.origin())
+        {
             attempt.follow()
         } else {
             attempt.error("redirect left local Proving ground host")
         }
     });
     website.configure_headers();
-    let mut builder = website.configure_http_client_builder().redirect(policy);
+    let mut builder = website
+        .configure_http_client_builder()
+        .no_proxy()
+        .retry(spider::reqwest::retry::never())
+        .redirect(policy);
     if allow_localhost_subdomains {
-        let port = parsed.port_or_known_default().unwrap_or(80);
-        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-        builder = builder.resolve(&seed_host, addr);
-        if include_polite_domains {
-            for d in 1..=target.min(1000) {
-                builder = builder.resolve(&format!("polite-{d}.localhost"), addr);
-            }
-        }
+        builder = builder.dns_resolver(Arc::new(LocalhostResolver(address)));
     }
-    builder.build().ok()
+    builder.build().map_err(|e| e.to_string())
 }
 
 fn error_output(msg: &str, elapsed_ms: f64) -> Value {
@@ -1100,8 +1355,7 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::os::unix::fs::PermissionsExt as _;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     use super::*;
 
@@ -1115,7 +1369,11 @@ mod tests {
 
     impl TestServer {
         fn start() -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+            Self::listen("127.0.0.1:0")
+        }
+
+        fn listen(address: &str) -> Self {
+            let listener = TcpListener::bind(address).expect("bind loopback");
             let port = listener.local_addr().expect("local addr").port();
             listener.set_nonblocking(true).expect("nonblocking");
             let robots_fetches = Arc::new(AtomicUsize::new(0));
@@ -1137,12 +1395,61 @@ mod tests {
                                 continue;
                             }
                             let req = String::from_utf8_lossy(&buf[..n]);
+                            let second_origin =
+                                req.to_ascii_lowercase().contains("host: two.localhost:");
                             let path = req
                                 .lines()
                                 .next()
                                 .and_then(|line| line.split_whitespace().nth(1))
                                 .unwrap_or("/");
                             let (status, content_type, body) = match path {
+                                "/robots.txt" if req.to_ascii_lowercase().contains("host: busy.localhost:") => {
+                                    r_count.fetch_add(1, Ordering::SeqCst);
+                                    ("429 Too Many Requests", "text/plain", String::new())
+                                }
+                                "/robots.txt" if req.to_ascii_lowercase().contains("host: down.localhost:") => {
+                                    r_count.fetch_add(1, Ordering::SeqCst);
+                                    ("503 Service Unavailable", "text/plain", String::new())
+                                }
+                                "/robots.txt" if req.to_ascii_lowercase().contains("host: absent.localhost:") => {
+                                    r_count.fetch_add(1, Ordering::SeqCst);
+                                    ("404 Not Found", "text/plain", String::new())
+                                }
+                                "/robots.txt" if second_origin => {
+                                    r_count.fetch_add(1, Ordering::SeqCst);
+                                    ("200 OK", "text/plain", "User-agent: *\nDisallow: /sites/*/other\n".to_owned())
+                                }
+                                "/sites/513/1" => (
+                                    "200 OK", "text/html",
+                                    format!("<html><body>{}</body></html>", (2..=513)
+                                        .map(|page| format!(r#"<a href="/sites/513/{page}">{page}</a>"#))
+                                        .collect::<String>()),
+                                ),
+                                leaf if leaf.starts_with("/sites/513/") => (
+                                    "200 OK", "text/html", "<html>Leaf</html>".to_owned(),
+                                ),
+                                "/sites/11/1" => (
+                                    "200 OK", "text/html",
+                                    format!("<html><body>{}</body></html>", (1..=11)
+                                        .map(|page| format!(r#"<a href="/sites/11/{page}">{page}</a>"#))
+                                        .collect::<String>()),
+                                ),
+                                leaf if leaf.starts_with("/sites/11/") => (
+                                    "200 OK", "text/html", "<html><body>Article</body></html>".to_owned(),
+                                ),
+                                "/sites/3/origins" => (
+                                    "200 OK",
+                                    "text/html",
+                                    format!(r#"<html><body>
+                                        <a href="/sites/3/private">blocked</a>
+                                        <a href="http://two.localhost:{port}/sites/3/private">allowed</a>
+                                        <a href="http://two.localhost:{port}/sites/3/other">blocked</a>
+                                        <a href="http://two.localhost:{port}/sites/3/3">allowed</a>
+                                    </body></html>"#),
+                                ),
+                                "/sites/3/private" if second_origin => (
+                                    "200 OK", "text/html", "<html>Allowed</html>".to_owned(),
+                                ),
                                 "/robots.txt" => {
                                     r_count.fetch_add(1, Ordering::SeqCst);
                                     (
@@ -1152,7 +1459,7 @@ mod tests {
                                             .to_owned(),
                                     )
                                 }
-                                "/sites/3/private" | "/secret" => {
+                                "/sites/3/private" | "/sites/3/other" | "/secret" => {
                                     d_count.fetch_add(1, Ordering::SeqCst);
                                     (
                                         "200 OK",
@@ -1183,6 +1490,9 @@ mod tests {
                                     "<html><body><a href=\"/sites/3/moved/2\">m</a></body></html>"
                                         .to_owned(),
                                 ),
+                                "/sites/3/broken" => ("503 Service Unavailable", "text/html", String::new()),
+                                "/sites/3/drop" => continue,
+                                "/sites/3/bad" => ("400 Bad Request", "text/plain", String::new()),
                                 "/sites/3/moved/2" => {
                                     let response = "HTTP/1.1 301 Moved Permanently\r\nLocation: /sites/3/final-2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                                     let _ = stream.write_all(response.as_bytes());
@@ -1238,8 +1548,10 @@ mod tests {
         assert_eq!(subscribe_capacity(8), 16);
         assert_eq!(subscribe_capacity(16), 32);
         assert_eq!(subscribe_capacity(32), 64);
-        assert_eq!(subscribe_capacity(64), 64);
-        assert_eq!(subscribe_capacity(512), 64);
+        assert_eq!(subscribe_capacity(64), 128);
+        assert_eq!(subscribe_capacity(200), 400);
+        assert_eq!(subscribe_capacity(512), 512);
+        assert_eq!(subscribe_capacity(u32::MAX), 512);
     }
 
     #[test]
@@ -1251,16 +1563,16 @@ Disallow: /ignored
 User-agent: *
 # comment
 Disallow: /sites/*/private
+Allow: /sites/*/private/visible$
 Disallow: /corpus/private
 ";
-        let urls =
-            expand_robots_disallows(robots, "http://polite-1.localhost:8080/sites/5/1", true, 2);
-        let strings: Vec<&str> = urls.iter().map(|s| s.as_str()).collect();
-        assert!(strings.contains(&"http://polite-1.localhost:8080/sites/5/private"));
-        assert!(strings.contains(&"http://polite-2.localhost:8080/sites/5/private"));
-        assert!(strings.contains(&"http://polite-1.localhost:8080/corpus/private"));
-        assert!(strings.contains(&"http://polite-2.localhost:8080/corpus/private"));
-        assert!(!strings.iter().any(|u| u.contains("/ignored")));
+        let rules = RobotsRules::parse(robots);
+        assert!(!rules.allows("/sites/5/private"));
+        assert!(!rules.allows("/sites/9/private/nested"));
+        assert!(!rules.allows("/corpus/private"));
+        assert!(rules.allows("/ignored"));
+        assert!(rules.allows("/sites/9/private/visible"));
+        assert!(!rules.allows("/sites/9/private/visible/extra"));
     }
 
     #[test]
@@ -1326,8 +1638,10 @@ Disallow: /corpus/private
         let spec = TrialSpec {
             scenario: "raw".to_owned(),
             seed_url: format!("http://127.0.0.1:{}/sites/3/1", server.port),
+            proving_ground_addr: SocketAddr::from(([127, 0, 0, 1], server.port)),
             expected_pages: 3,
             concurrency: 4,
+            timeout: Duration::from_secs(5),
             respect_robots: true,
             render_js: false,
             expected_chrome_version: None,
@@ -1335,6 +1649,23 @@ Disallow: /corpus/private
         let out = run_spider_trial(&spec).await;
         assert_eq!(out["ok"], Value::Bool(true), "unexpected output: {out}");
         assert_eq!(out["pages_fetched"], json!(3), "unexpected output: {out}");
+        assert_eq!(
+            out["http_client"],
+            json!({
+                "page_attempts": 3,
+                "budget_rejections": null,
+                "settings": {
+                    "worker_limit": 4,
+                    "page_budget": 3,
+                    "request_timeout_ms": 5000,
+                    "retry_limit": 0,
+                    "transport_retry_limit": null,
+                    "client_scope": "job",
+                    "policy_scope": "job",
+                    "document_cache": "bypassed",
+                },
+            })
+        );
         assert!(out["delivery_timing"]["first_result_ms"].is_number());
         assert!(out["delivery_timing"]["last_consumed_ms"].is_number());
         assert!(out["delivery_timing"]["close_completed_ms"].is_number());
@@ -1351,28 +1682,371 @@ Disallow: /corpus/private
     }
 
     #[tokio::test]
+    async fn polite_discovers_origins_and_fetches_distinct_rules_for_each() {
+        let server = TestServer::start();
+        let spec = TrialSpec {
+            scenario: "polite".to_owned(),
+            seed_url: format!("http://one.localhost:{}/sites/3/origins", server.port),
+            proving_ground_addr: SocketAddr::from(([127, 0, 0, 1], server.port)),
+            expected_pages: 3,
+            concurrency: 4,
+            timeout: Duration::from_secs(5),
+            respect_robots: true,
+            render_js: false,
+            expected_chrome_version: None,
+        };
+        let out = run_spider_trial(&spec).await;
+        assert_eq!(server.robots_fetches.load(Ordering::SeqCst), 2, "{out}");
+        assert_eq!(server.disallowed_fetches.load(Ordering::SeqCst), 0);
+        assert_eq!(out["ok"], json!(true), "{out}");
+        assert_eq!(out["pages_fetched"], json!(3), "{out}");
+        assert!(
+            out["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["url"]
+                    == format!("http://two.localhost:{}/sites/3/private", server.port))
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn routes_both_robots_and_pages_to_the_proving_ground_address() {
+        let server = TestServer::listen("127.0.0.2:0");
+        let spec = TrialSpec::from_value(&json!({
+            "scenario":"polite", "expected_pages":3, "respect_robots":true,
+            "seed_url":format!("http://one.localhost:{}/sites/3/origins", server.port),
+            "proving_ground_addr":format!("127.0.0.2:{}", server.port),
+        }))
+        .unwrap();
+        let out = run_spider_trial(&spec).await;
+        assert_eq!(out["ok"], json!(true), "{out}");
+        assert_eq!(server.robots_fetches.load(Ordering::SeqCst), 2);
+        assert_eq!(server.disallowed_fetches.load(Ordering::SeqCst), 0);
+    }
+
+    impl TestServer {
+        async fn one_page(&self, scenario: &str, respect: bool, host: &str, path: &str) -> Value {
+            let spec = TrialSpec::from_value(&json!({
+                "scenario": scenario, "respect_robots": respect, "expected_pages": 1,
+                "seed_url": format!("http://{host}:{}{path}", self.port),
+                "proving_ground_addr": format!("127.0.0.1:{}", self.port),
+            }))
+            .unwrap();
+            run_spider_trial(&spec).await
+        }
+    }
+
+    fn assert_no_delivery(out: &Value) {
+        assert_eq!(out["ok"], false, "{out}");
+        assert!(out["error"].is_string(), "{out}");
+        assert_eq!(out["pages_fetched"], 0);
+        assert_eq!(out["items"], json!([]));
+    }
+
+    async fn assert_policy_blocks_page(host: &str) {
+        let server = TestServer::start();
+        let out = server.one_page("polite", true, host, "/secret").await;
+        assert_no_delivery(&out);
+        assert_eq!(server.robots_fetches.load(Ordering::SeqCst), 1);
+        assert_eq!(server.disallowed_fetches.load(Ordering::SeqCst), 0);
+        assert_eq!(out["http_client"]["page_attempts"], 0);
+    }
+
+    #[tokio::test]
+    async fn robots_429_blocks_the_page_without_retry() {
+        assert_policy_blocks_page("busy.localhost").await;
+    }
+
+    #[tokio::test]
+    async fn robots_503_blocks_the_page_without_retry() {
+        assert_policy_blocks_page("down.localhost").await;
+    }
+
+    #[tokio::test]
+    async fn robots_404_allows_the_page_without_retry() {
+        let server = TestServer::start();
+        let out = server
+            .one_page("polite", true, "absent.localhost", "/secret")
+            .await;
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(server.robots_fetches.load(Ordering::SeqCst), 1);
+        assert_eq!(server.disallowed_fetches.load(Ordering::SeqCst), 1);
+        assert_eq!(out["http_client"]["page_attempts"], 1);
+        assert_eq!(out["pages_fetched"], 1);
+        assert_eq!(out["items"][0]["status"], 200);
+    }
+
+    fn assert_bad_request_delivered(out: &Value) {
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(out["pages_fetched"], 1);
+        let items = out["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["status"], 400);
+    }
+
+    #[tokio::test]
+    async fn raw_bad_request_delivers_the_http_response() {
+        let server = TestServer::start();
+        let out = server
+            .one_page("raw", false, "one.localhost", "/sites/3/bad")
+            .await;
+        assert_bad_request_delivered(&out);
+        assert_eq!(server.robots_fetches.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn raw_dropped_connection_delivers_no_response() {
+        let server = TestServer::start();
+        let out = server
+            .one_page("raw", false, "one.localhost", "/sites/3/drop")
+            .await;
+        assert_no_delivery(&out);
+        assert_eq!(server.robots_fetches.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn polite_bad_request_delivers_the_http_response() {
+        let server = TestServer::start();
+        let out = server
+            .one_page("polite", true, "one.localhost", "/sites/3/bad")
+            .await;
+        assert_bad_request_delivered(&out);
+        assert_eq!(server.robots_fetches.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn polite_dropped_connection_delivers_no_response() {
+        let server = TestServer::start();
+        let out = server
+            .one_page("polite", true, "one.localhost", "/sites/3/drop")
+            .await;
+        assert_no_delivery(&out);
+        assert_eq!(server.robots_fetches.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn native_crawl_reports_each_page_when_a_burst_exceeds_the_delivery_queue() {
+        let server = TestServer::start();
+        let base = format!("http://one.localhost:{}/sites/513", server.port);
+        let spec = TrialSpec::from_value(&json!({
+            "scenario": "raw", "expected_pages": 513, "concurrency": 200,
+            "seed_url": format!("{base}/1"),
+            "proving_ground_addr": format!("127.0.0.1:{}", server.port),
+        }))
+        .unwrap();
+        let out = run_spider_trial(&spec).await;
+        assert_eq!(out["ok"], json!(true), "{}", out["error"]);
+        assert_eq!(out["pages_fetched"], json!(513));
+        let items = out["items"].as_array().unwrap();
+        let urls = items
+            .iter()
+            .map(|item| item["url"].as_str().unwrap())
+            .collect::<HashSet<_>>();
+        assert_eq!(urls.len(), 513);
+        assert!(urls.contains(spec.seed_url.as_str()));
+        assert!(items.iter().all(|item| item["status"] == 200));
+        assert_eq!(items.iter().filter(|item| item["bytes"] == 17).count(), 512);
+    }
+
+    #[tokio::test]
+    async fn serial_handled_crawl_consumes_every_link_on_a_wide_page() {
+        let server = TestServer::start();
+        let spec = TrialSpec::from_value(&json!({
+            "scenario": "handled", "expected_pages": 11, "concurrency": 1,
+            "seed_url": format!("http://article.localhost:{}/sites/11/1", server.port),
+            "proving_ground_addr": format!("127.0.0.1:{}", server.port),
+        }))
+        .unwrap();
+        let out = run_spider_trial(&spec).await;
+        assert_eq!(out["pages_fetched"], json!(11), "{}", out["error"]);
+        assert_eq!(out["handler_calls"], json!(11));
+        assert_eq!(server.robots_fetches.load(Ordering::SeqCst), 0);
+        let urls = out["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["url"].as_str().unwrap())
+            .collect::<HashSet<_>>();
+        assert_eq!(urls.len(), 11);
+    }
+
+    #[tokio::test]
+    async fn scheduled_pages_wait_for_a_busy_handler_without_dropping_results() {
+        let server = TestServer::start();
+        let spec = TrialSpec::from_value(&json!({
+            "scenario": "handled", "expected_pages": 11, "concurrency": 4,
+            "seed_url": format!("http://article.localhost:{}/sites/11/1", server.port),
+            "proving_ground_addr": format!("127.0.0.1:{}", server.port),
+        }))
+        .unwrap();
+        let mut website = Website::new(&spec.seed_url);
+        let client =
+            build_local_redirect_client(&mut website, &spec.seed_url, spec.proving_ground_addr)
+                .unwrap();
+        let (sender, mut pages) = tokio::sync::mpsc::channel::<Page>(1);
+        let consume = async {
+            let mut urls = HashSet::new();
+            while let Some(page) = pages.recv().await {
+                urls.insert(page.get_url_final().to_owned());
+            }
+            urls
+        };
+        let attempts = Arc::default();
+        let (result, urls) = tokio::join!(crawl_pages(&spec, sender, client, &attempts), consume);
+        result.unwrap();
+        assert_eq!(urls.len(), 11);
+    }
+
+    #[tokio::test]
+    async fn handled_bad_request_calls_the_handler_without_fields() {
+        let server = TestServer::start();
+        let out = server
+            .one_page("handled", false, "127.0.0.1", "/sites/3/bad")
+            .await;
+        assert_bad_request_delivered(&out);
+        assert_eq!(out["handler_calls"], 1);
+        assert!(out["items"][0].get("fields").is_none());
+    }
+
+    #[tokio::test]
+    async fn handled_server_error_calls_the_handler_without_delivery() {
+        let server = TestServer::start();
+        let out = server
+            .one_page("handled", false, "127.0.0.1", "/sites/3/broken")
+            .await;
+        assert_no_delivery(&out);
+        assert_eq!(out["handler_calls"], 1);
+    }
+
+    #[tokio::test]
+    async fn handled_dropped_connection_never_calls_the_handler() {
+        let server = TestServer::start();
+        let out = server
+            .one_page("handled", false, "127.0.0.1", "/sites/3/drop")
+            .await;
+        assert_no_delivery(&out);
+        assert_eq!(out["handler_calls"], 0);
+    }
+
+    #[tokio::test]
+    async fn handled_trial_counts_materialized_handlers_and_reports_their_delivery() {
+        let server = TestServer::start();
+        let spec = TrialSpec::from_value(&json!({
+            "scenario": "handled", "expected_pages": 1,
+            "seed_url": format!("http://127.0.0.1:{}/sites/3/3", server.port),
+            "proving_ground_addr":format!("127.0.0.1:{}", server.port),
+        }))
+        .unwrap();
+        let out = run_spider_trial(&spec).await;
+        assert_eq!(out["ok"], json!(true), "{out}");
+        assert_eq!(out["handler_calls"], json!(1));
+        assert_eq!(out["items"][0]["fields"].as_object().unwrap().len(), 20);
+        assert_eq!(
+            out["delivery_timing"]["first_result_ms"],
+            out["delivery_timing"]["last_consumed_ms"]
+        );
+    }
+
+    #[tokio::test]
+    async fn policy_failure_prevents_page_admission() {
+        let server = TestServer::start();
+        let spec = TrialSpec::from_value(&json!({
+            "scenario": "polite", "respect_robots": true,
+            "seed_url": format!("http://busy.localhost:{}/secret", server.port),
+            "proving_ground_addr": format!("127.0.0.1:{}", server.port),
+        }))
+        .unwrap();
+        let out = run_spider_trial(&spec).await;
+        assert_eq!(out["ok"], json!(false), "{out}");
+        assert_eq!(server.robots_fetches.load(Ordering::SeqCst), 1);
+        assert_eq!(out["http_client"]["page_attempts"], json!(0));
+    }
+
+    #[tokio::test]
+    async fn handled_dispatch_counts_a_dropped_connection_before_delivery() {
+        let server = TestServer::start();
+        let spec = TrialSpec::from_value(&json!({
+            "scenario": "handled", "concurrency": 1,
+            "seed_url": format!("http://one.localhost:{}/sites/3/drop", server.port),
+            "proving_ground_addr": format!("127.0.0.1:{}", server.port),
+        }))
+        .unwrap();
+        let out = run_spider_trial(&spec).await;
+        assert_eq!(out["ok"], json!(false), "{out}");
+        assert_eq!(out["handler_calls"], json!(0));
+        assert_eq!(out["http_client"]["page_attempts"], json!(1));
+        assert_eq!(out["http_client"]["settings"]["worker_limit"], json!(1));
+    }
+
+    #[tokio::test]
+    async fn website_discloses_its_budget_without_deriving_attempts_from_delivery() {
+        let server = TestServer::start();
+        let spec = TrialSpec::from_value(&json!({
+            "scenario": "raw", "expected_pages": 4_294_967_296_u64,
+            "seed_url": format!("http://127.0.0.1:{}/sites/3/3", server.port),
+            "proving_ground_addr": format!("127.0.0.1:{}", server.port),
+        }))
+        .unwrap();
+        let out = run_spider_trial(&spec).await;
+        assert_eq!(out["pages_fetched"], json!(1));
+        let client = &out["http_client"];
+        assert_eq!(client.get("page_attempts"), Some(&Value::Null));
+        assert_eq!(client["settings"]["page_budget"], json!(u32::MAX));
+        assert_eq!(client["settings"]["policy_scope"], json!("disabled"));
+    }
+
+    #[tokio::test]
+    async fn invalid_http_seed_cannot_claim_applied_client_controls() {
+        let spec = TrialSpec::from_value(&json!({
+            "scenario": "raw", "seed_url": "invalid",
+            "proving_ground_addr": "127.0.0.1:1234",
+        }))
+        .unwrap();
+        let out = run_spider_trial(&spec).await;
+        assert_eq!(out["ok"], json!(false));
+        assert_eq!(out["http_client"]["page_attempts"], json!(0));
+        assert_eq!(
+            out["http_client"]["settings"].get("worker_limit"),
+            Some(&Value::Null)
+        );
+    }
+
+    #[tokio::test]
+    async fn server_error_does_not_count_as_a_delivered_page() {
+        let server = TestServer::start();
+        let spec = TrialSpec::from_value(&json!({
+            "scenario": "raw", "expected_pages": 1,
+            "seed_url": format!("http://127.0.0.1:{}/sites/3/broken", server.port),
+            "proving_ground_addr":format!("127.0.0.1:{}", server.port),
+        }))
+        .unwrap();
+        let out = run_spider_trial(&spec).await;
+        assert_eq!(out["ok"], json!(false), "{out}");
+        assert_eq!(out["pages_fetched"], json!(0));
+    }
+
+    #[tokio::test]
     async fn fetch_robots_disallows_resolves_localhost_subdomains_to_loopback() {
         let server = TestServer::start();
-        let disallows = fetch_robots_disallows(
-            &format!("http://polite-1.localhost:{}/sites/3/1", server.port),
-            true,
-            2,
+        let seed_url = format!("http://polite-1.localhost:{}/sites/3/1", server.port);
+        let mut website = Website::new(&seed_url);
+        let client = build_local_redirect_client(
+            &mut website,
+            &seed_url,
+            SocketAddr::from(([127, 0, 0, 1], server.port)),
         )
-        .await;
-        let strings: Vec<&str> = disallows.iter().map(|s| s.as_str()).collect();
+        .unwrap();
+        website.set_http_client(client);
+        let (client, _control) = website.setup_base();
+        let rules = fetch_robots_disallows(&client, &Url::parse(&seed_url).unwrap())
+            .await
+            .unwrap();
         assert_eq!(server.robots_fetches.load(Ordering::SeqCst), 1);
-        assert!(
-            strings.contains(
-                &format!("http://polite-1.localhost:{}/sites/3/private", server.port).as_str()
-            ),
-            "expected polite-1 disallow, got {strings:?}"
-        );
-        assert!(
-            strings.contains(
-                &format!("http://polite-2.localhost:{}/sites/3/private", server.port).as_str()
-            ),
-            "expected polite-2 disallow, got {strings:?}"
-        );
+        assert!(!rules.allows("/sites/3/private"));
+        assert!(!rules.allows("/sites/9/private"));
+        assert!(rules.allows("/sites/3/1"));
     }
 
     #[tokio::test]
@@ -1381,8 +2055,10 @@ Disallow: /corpus/private
         let spec = TrialSpec {
             scenario: "realistic".to_owned(),
             seed_url: format!("http://127.0.0.1:{}/sites/3/redir-start", server.port),
+            proving_ground_addr: SocketAddr::from(([127, 0, 0, 1], server.port)),
             expected_pages: 2,
             concurrency: 4,
+            timeout: Duration::from_secs(5),
             respect_robots: false,
             render_js: false,
             expected_chrome_version: None,
@@ -1390,6 +2066,15 @@ Disallow: /corpus/private
         let out = run_spider_trial(&spec).await;
         assert_eq!(out["ok"], Value::Bool(true), "unexpected output: {out}");
         assert_eq!(out["pages_fetched"], json!(2), "unexpected output: {out}");
+        assert!(
+            out["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["url"]
+                    == format!("http://127.0.0.1:{}/sites/3/final-2", server.port)),
+            "{out}"
+        );
     }
 
     #[test]
@@ -1414,6 +2099,7 @@ Disallow: /corpus/private
 <div class="ad-slot"><p>Sponsored offer</p></div>
 <p>Second paragraph.</p>
 <p>Third paragraph.</p>
+<p>Fourth.</p><p>Fifth.</p><p>Sixth.</p><p>Seventh.</p><p>Eighth.</p>
 </article>
 </main>
 <footer><p>Tidewater Supply imprint and terms</p></footer>
@@ -1440,8 +2126,11 @@ Disallow: /corpus/private
         assert_eq!(fields["paragraph_1"], json!("First paragraph."));
         assert_eq!(fields["paragraph_2"], json!("Second paragraph."));
         assert_eq!(fields["paragraph_3"], json!("Third paragraph."));
-        assert_eq!(fields["paragraph_4"], Value::Null);
-        assert_eq!(fields["paragraph_8"], Value::Null);
+        assert_eq!(fields["paragraph_4"], json!("Fourth."));
+        assert_eq!(fields["paragraph_5"], json!("Fifth."));
+        assert_eq!(fields["paragraph_6"], json!("Sixth."));
+        assert_eq!(fields["paragraph_7"], json!("Seventh."));
+        assert_eq!(fields["paragraph_8"], json!("Eighth."));
     }
 
     #[test]
@@ -1460,6 +2149,8 @@ Disallow: /corpus/private
 </html>"#;
         let fields = extract_handled_fields(html, "http://article.localhost/sites/1/1")
             .expect("extract handled fields with missing attributes");
+        assert_eq!(fields["paragraph_4"], Value::Null);
+        assert_eq!(fields["paragraph_8"], Value::Null);
         assert_eq!(
             fields["id"],
             Value::Null,

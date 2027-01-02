@@ -213,67 +213,106 @@ pub fn inject_expected_chrome_version_spec(
     );
 }
 
-/// Probes the pinned ADR 0098 Chrome executable inside `browsers_root` and
-/// fails closed if its `--version` string mismatches `expected_from_spec` or
-/// ambient `GOODFETCH_EXPECTED_CHROME_VERSION` / `EXPECTED_CHROME_VERSION`.
-///
-/// # Errors
-///
-/// Returns a human-readable diagnostic if the pinned executable cannot be
-/// resolved, fails `--version`, or mismatches the expected version.
-pub fn verify_first_party_chrome_version(
-    browsers_root: &Path,
-    expected_from_spec: Option<&str>,
-) -> Result<String, String> {
-    let expected_env = ambient_expected_chrome_version();
-    verify_first_party_chrome_version_with(
-        browsers_root,
-        expected_from_spec,
-        expected_env.as_deref(),
-    )
+/// One observation per worker. A hit saves the subprocess launch only. We
+/// resolve the executable and check the job's pin on every call.
+#[derive(Default)]
+pub(crate) struct ChromeVersionCache {
+    observed: Option<(ChromeExecutable, String)>,
 }
 
-/// Pure, hermetic variant of [`verify_first_party_chrome_version`].
-///
-/// # Errors
-///
-/// Returns a diagnostic if the pinned Chrome executable cannot be resolved,
-/// fails `--version`, or mismatches the expected version.
-pub fn verify_first_party_chrome_version_with(
-    browsers_root: &Path,
-    expected_from_spec: Option<&str>,
-    expected_from_env: Option<&str>,
-) -> Result<String, String> {
-    verify_first_party_chrome_version_for(
-        Platform::current().build_platform(),
-        browsers_root,
-        expected_from_spec,
-        expected_from_env,
-    )
+#[derive(PartialEq, Eq)]
+struct ChromeExecutable {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+    size: u64,
+    changed: (i64, i64),
+    modified: (i64, i64),
 }
 
-fn verify_first_party_chrome_version_for(
-    build_platform: Option<BuildPlatform>,
-    browsers_root: &Path,
-    expected_from_spec: Option<&str>,
-    expected_from_env: Option<&str>,
-) -> Result<String, String> {
-    let (_, executable) = resolve_pinned_chrome_cache_and_executable_for(
-        build_platform,
-        Some(browsers_root),
-        None,
-        &[],
-    )?;
-    validate_chrome_executable(&executable)?;
-    let actual_version = probe_chrome_version(&executable)?;
-    let expected = expected_from_spec
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| expected_from_env.map(str::trim).filter(|s| !s.is_empty()));
-    if let Some(expected_ver) = expected {
-        assert_chrome_version_matches(&executable, &actual_version, expected_ver)?;
+impl ChromeExecutable {
+    #[cfg(unix)]
+    fn identify(path: &Path) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let metadata = std::fs::metadata(path).ok()?;
+        Some(Self {
+            path: path.to_owned(),
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            size: metadata.size(),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+        })
     }
-    Ok(actual_version)
+
+    // Windows reads the PE in-process. Without a Unix file identity, probe
+    // directly rather than trusting a pathname or timestamp alone.
+    #[cfg(not(unix))]
+    fn identify(_path: &Path) -> Option<Self> {
+        None
+    }
+}
+
+impl ChromeVersionCache {
+    pub(crate) fn verify(
+        &mut self,
+        browsers_root: &Path,
+        expected_from_spec: Option<&str>,
+    ) -> Result<String, String> {
+        self.verify_for(
+            Platform::current().build_platform(),
+            browsers_root,
+            expected_from_spec,
+            ambient_expected_chrome_version().as_deref(),
+        )
+    }
+
+    fn probe(&mut self, executable: &Path) -> Result<String, String> {
+        let Some(identity) = ChromeExecutable::identify(executable) else {
+            self.observed = None;
+            return probe_chrome_version(executable);
+        };
+        if let Some((cached, version)) = &self.observed
+            && cached == &identity
+        {
+            return Ok(version.clone());
+        }
+        let version = probe_chrome_version(executable)?;
+        if ChromeExecutable::identify(executable).as_ref() != Some(&identity) {
+            return Err(format!(
+                "Chrome executable changed during version probe: {}",
+                executable.display()
+            ));
+        }
+        self.observed = Some((identity, version.clone()));
+        Ok(version)
+    }
+
+    fn verify_for(
+        &mut self,
+        build_platform: Option<BuildPlatform>,
+        browsers_root: &Path,
+        expected_from_spec: Option<&str>,
+        expected_from_env: Option<&str>,
+    ) -> Result<String, String> {
+        let (_, executable) = resolve_pinned_chrome_cache_and_executable_for(
+            build_platform,
+            Some(browsers_root),
+            None,
+            &[],
+        )?;
+        validate_chrome_executable(&executable)?;
+        let actual_version = self.probe(&executable)?;
+        let expected = expected_from_spec
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| expected_from_env.map(str::trim).filter(|s| !s.is_empty()));
+        if let Some(expected_ver) = expected {
+            assert_chrome_version_matches(&executable, &actual_version, expected_ver)?;
+        }
+        Ok(actual_version)
+    }
 }
 
 /// Locates both the canonical ADR 0098 Browser cache root and the pinned Chrome
@@ -687,6 +726,54 @@ mod tests {
         stage_fake_adr0098_cache_for(TEST_CFT_PLATFORM, root, version_line)
     }
 
+    #[cfg(unix)]
+    fn stage_host_chrome(root: &Path, version: &str) -> PathBuf {
+        match Platform::current().build_platform() {
+            Some(platform) if platform.chrome_for_testing_executable().is_some() => {
+                stage_fake_adr0098_cache_for(platform, root, version)
+            }
+            _ => {
+                let link = root.join(INSTALLED_BROWSER_LINK);
+                write_stub_chrome(&link, version, true);
+                link
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn warm_chrome_cache_rechecks_pins_and_reprobes_a_replaced_binary() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path();
+        let old = "Google Chrome for Testing 136.0.7103.92";
+        let new = "Google Chrome for Testing 137.0.7103.92";
+        let exe = stage_host_chrome(root, old);
+        let probes = exe.with_extension("probed");
+        let record_probe = |path: &Path, version: &str, marker: char| {
+            std::fs::write(
+                path,
+                format!(
+                    "#!/bin/sh\n[ \"$1\" = --version ] || exit 1\nprintf '{marker}' >> \"$0.probed\"\necho '{version}'\n"
+                ),
+            )
+            .expect("record each version probe");
+        };
+        record_probe(&exe, old, 'x');
+        let mut cache = ChromeVersionCache::default();
+        let mut verify = |pin| cache.verify(root, Some(pin));
+        assert_eq!(verify(old).expect("first probe"), old);
+        assert_eq!(verify(old).expect("warm hit"), old);
+        verify(new).expect_err("pin changed");
+        assert_eq!(std::fs::read(&probes).expect("first probe"), b"x");
+        let replacement = root.join("replacement");
+        write_stub_chrome(&replacement, new, true);
+        record_probe(&replacement, new, 'y');
+        std::fs::rename(replacement, &exe).expect("replace in place");
+        verify(old).expect_err("binary changed");
+        assert_eq!(verify(new).expect("new probe"), new);
+        assert_eq!(std::fs::read(probes).expect("both probes"), b"xy");
+    }
+
     #[test]
     fn version_matching_supports_exact_and_numeric_and_fails_closed_on_mismatch() {
         let exe = Path::new("/opt/chrome");
@@ -822,31 +909,34 @@ mod tests {
 
         // First-party parity passes on matching spec/env and fails closed on mismatch.
         assert_eq!(
-            verify_first_party_chrome_version_for(
-                Some(TEST_CFT_PLATFORM),
-                &cache_root,
-                Some("Google Chrome for Testing 136.0.7103.92"),
-                None,
-            )
-            .expect("matching version must pass"),
+            ChromeVersionCache::default()
+                .verify_for(
+                    Some(TEST_CFT_PLATFORM),
+                    &cache_root,
+                    Some("Google Chrome for Testing 136.0.7103.92"),
+                    None,
+                )
+                .expect("matching version must pass"),
             "Google Chrome for Testing 136.0.7103.92"
         );
-        let err = verify_first_party_chrome_version_for(
-            Some(TEST_CFT_PLATFORM),
-            &cache_root,
-            Some("Google Chrome for Testing 999.0.0.0"),
-            None,
-        )
-        .expect_err("mismatched spec expected version must fail closed");
+        let err = ChromeVersionCache::default()
+            .verify_for(
+                Some(TEST_CFT_PLATFORM),
+                &cache_root,
+                Some("Google Chrome for Testing 999.0.0.0"),
+                None,
+            )
+            .expect_err("mismatched spec expected version must fail closed");
         assert!(err.contains("CHROME_BIN version mismatch"), "got: {err}");
 
-        let env_err = verify_first_party_chrome_version_for(
-            Some(TEST_CFT_PLATFORM),
-            &cache_root,
-            None,
-            Some("999.0.0.0"),
-        )
-        .expect_err("mismatched env expected version must fail closed");
+        let env_err = ChromeVersionCache::default()
+            .verify_for(
+                Some(TEST_CFT_PLATFORM),
+                &cache_root,
+                None,
+                Some("999.0.0.0"),
+            )
+            .expect_err("mismatched env expected version must fail closed");
         assert!(
             env_err.contains("CHROME_BIN version mismatch"),
             "got: {env_err}"
@@ -929,20 +1019,7 @@ mod tests {
         let env = TestEnv::new();
         let dir = TempDir::new().expect("tempdir");
         let cache_root = dir.path().join("browsers");
-        let expected_exe = match Platform::current().build_platform() {
-            Some(platform) if platform.chrome_for_testing_executable().is_some() => {
-                stage_fake_adr0098_cache_for(
-                    platform,
-                    &cache_root,
-                    "Google Chrome for Testing 159.0.8154.6",
-                )
-            }
-            _ => {
-                let link = cache_root.join(INSTALLED_BROWSER_LINK);
-                write_stub_chrome(&link, "Google Chrome for Testing 159.0.8154.6", true);
-                link
-            }
-        };
+        let expected_exe = stage_host_chrome(&cache_root, "Google Chrome for Testing 159.0.8154.6");
         let ambient_chrome = dir.path().join("ambient-system-chrome");
         write_stub_chrome(&ambient_chrome, "Google Chrome 158.0.0.1", true);
 
@@ -1040,13 +1117,9 @@ mod tests {
         );
         assert_eq!(canonical.version_string, "Chromium 140.0.7339.127");
 
-        let verified = verify_first_party_chrome_version_for(
-            platform,
-            &cache_root,
-            Some("Chromium 140.0.7339.127"),
-            None,
-        )
-        .expect("first-party version check must pass via opt-in chromium link");
+        let verified = ChromeVersionCache::default()
+            .verify_for(platform, &cache_root, Some("Chromium 140.0.7339.127"), None)
+            .expect("first-party version check must pass via opt-in chromium link");
         assert_eq!(verified, "Chromium 140.0.7339.127");
     }
 
@@ -1264,13 +1337,14 @@ mod tests {
         .expect("Windows PE cache must resolve without spawning");
         assert_eq!(canonical.version_string, "159.0.8154.6");
 
-        let verified = verify_first_party_chrome_version_for(
-            Some(platform),
-            &cache_root,
-            Some(&canonical.version_string),
-            None,
-        )
-        .expect("first-party version check must pass against PE version");
+        let verified = ChromeVersionCache::default()
+            .verify_for(
+                Some(platform),
+                &cache_root,
+                Some(&canonical.version_string),
+                None,
+            )
+            .expect("first-party version check must pass against PE version");
         assert_eq!(verified, "159.0.8154.6");
 
         let after = content_digest(&files_dir).expect("digest after");

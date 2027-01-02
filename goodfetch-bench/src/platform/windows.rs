@@ -5,6 +5,10 @@
 
 pub mod parse;
 
+use crate::competitor::LifecycleKind;
+use crate::platform::memory::SampledMemory;
+use crate::types::{CpuUsage, MemorySample, Metric, MissingReason, ProcessTreeUsage};
+
 pub use parse::{
     SystemTimesTicks, build_affinity_mask, build_windows_command_line,
     compute_system_cpu_idle_percent, evaluate_windows_memory_commit, job_cpu_usage,
@@ -27,8 +31,42 @@ pub struct WindowsJobSnapshot {
     pub live_pids: Vec<u32>,
     /// Sum of per-PID `PrivateWorkingSetSize` across all live Job Object descendants.
     pub sum_private_working_set_bytes: u64,
+    /// Listed descendants whose private working-set counters could not be read.
+    pub unreadable_working_sets: u32,
     /// Peak job commit memory (`PeakJobMemoryUsed`).
     pub peak_job_memory_bytes: Option<u64>,
+}
+
+#[cfg(any(target_os = "windows", test))]
+mod sampling {
+    use super::WindowsJobSnapshot;
+
+    pub(super) fn observe(job: &mut WindowsJobSnapshot, mut read: impl FnMut(u32) -> Option<u64>) {
+        job.sum_private_working_set_bytes = 0;
+        job.unreadable_working_sets = 0;
+        for &pid in &job.live_pids {
+            if let Some(bytes) = read(pid) {
+                job.sum_private_working_set_bytes =
+                    job.sum_private_working_set_bytes.saturating_add(bytes);
+            } else {
+                job.unreadable_working_sets = job.unreadable_working_sets.saturating_add(1);
+            }
+        }
+    }
+}
+
+impl WindowsJobSnapshot {
+    fn working_set(&self) -> Metric<u64> {
+        let listed = u32::try_from(self.live_pids.len()).unwrap_or(u32::MAX);
+        let bytes = self.sum_private_working_set_bytes;
+        if bytes == 0 || listed == 0 {
+            Metric::Missing(MissingReason::NoSamplesCollected {})
+        } else if self.active_processes > listed || self.unreadable_working_sets != 0 {
+            Metric::partial(bytes, "incomplete Job Object working-set sample")
+        } else {
+            Metric::Measured(bytes)
+        }
+    }
 }
 
 /// Cross-platform per-trial delta tracker for Windows warm adapter sessions
@@ -40,37 +78,36 @@ pub struct WindowsWarmTrialTracker {
     latest_user_ticks: i64,
     latest_kernel_ticks: i64,
     saw_cpu: bool,
-    peak_private_working_set_bytes: u64,
     peak_job_memory_bytes: Option<u64>,
-    ram_gb_seconds: f64,
-    memory_samples: u64,
+    memory: SampledMemory,
     max_processes: u32,
 }
 
-struct WindowsUsageParts {
-    cpu: crate::types::Metric<crate::types::CpuUsage>,
-    peak_memory_bytes: crate::types::Metric<u64>,
-    private_working_set_bytes: crate::types::Metric<u64>,
-    max_rss_bytes: crate::types::Metric<u64>,
-    ram_gb_seconds: f64,
-    memory_samples: u64,
+fn windows_usage(
+    cpu: Metric<CpuUsage>,
+    memory: &SampledMemory,
+    peak_job_memory_bytes: Option<u64>,
     processes_observed: u32,
     wall_seconds: f64,
-}
-
-fn build_windows_process_tree_usage(parts: WindowsUsageParts) -> crate::types::ProcessTreeUsage {
-    use crate::types::{MemorySample, Metric, MissingReason, ProcessTreeUsage};
-
-    let ram_metric = if parts.memory_samples > 0 {
-        Metric::Measured(parts.ram_gb_seconds)
-    } else {
-        Metric::Missing(MissingReason::NoSamplesCollected {})
+    lifecycle: LifecycleKind,
+) -> ProcessTreeUsage {
+    let private_working_set_bytes = memory.peak();
+    let max_rss_bytes = peak_job_memory_bytes.map_or(
+        Metric::Missing(MissingReason::NoSamplesCollected {}),
+        Metric::Measured,
+    );
+    // The job's lifetime high-water mark cannot identify an individual warm trial.
+    let peak_memory_bytes = match (lifecycle, peak_job_memory_bytes) {
+        (LifecycleKind::Cold, Some(peak)) => {
+            Metric::Measured(peak.max(private_working_set_bytes.copied_value().unwrap_or_default()))
+        }
+        _ => private_working_set_bytes.clone(),
     };
     ProcessTreeUsage {
-        cpu: parts.cpu,
-        peak_memory_bytes: parts.peak_memory_bytes,
-        ram_gb_seconds: ram_metric,
-        memory_samples: parts.memory_samples,
+        cpu,
+        peak_memory_bytes,
+        ram_gb_seconds: memory.ram_gb_seconds(wall_seconds),
+        memory_samples: memory.samples,
         memory_sample: MemorySample {
             sum_pss_bytes: Metric::Unsupported,
             sum_uss_bytes: Metric::Unsupported,
@@ -78,12 +115,12 @@ fn build_windows_process_tree_usage(parts: WindowsUsageParts) -> crate::types::P
             cgroup_working_set_bytes: Metric::Unsupported,
             cgroup_peak_bytes: Metric::Unsupported,
             phys_footprint_bytes: Metric::Unsupported,
-            private_working_set_bytes: parts.private_working_set_bytes,
-            max_rss_bytes: parts.max_rss_bytes,
+            private_working_set_bytes,
+            max_rss_bytes,
             idle_memory_bytes: Metric::NotApplicable,
         },
-        processes_observed: parts.processes_observed.max(1),
-        wall_seconds: parts.wall_seconds,
+        processes_observed: processes_observed.max(1),
+        wall_seconds,
     }
 }
 
@@ -119,21 +156,12 @@ impl WindowsWarmTrialTracker {
                     .map_or(peak, |prev| prev.max(peak)),
             );
         }
-        if snap.sum_private_working_set_bytes > 0 {
-            self.peak_private_working_set_bytes = self
-                .peak_private_working_set_bytes
-                .max(snap.sum_private_working_set_bytes);
-            self.ram_gb_seconds +=
-                crate::platform::accumulate_ram_gb_seconds(snap.sum_private_working_set_bytes, dt);
-            self.memory_samples = self.memory_samples.saturating_add(1);
-        }
+        self.memory.record(snap.working_set(), dt);
     }
 
     /// Finalizes tagged [`crate::types::ProcessTreeUsage`] for this warm trial.
     #[must_use]
-    pub fn into_usage(self, wall_seconds: f64) -> crate::types::ProcessTreeUsage {
-        use crate::types::{Metric, MissingReason};
-
+    pub fn into_usage(self, wall_seconds: f64) -> ProcessTreeUsage {
         let cpu = if self.saw_cpu {
             let delta_user = self
                 .latest_user_ticks
@@ -147,30 +175,14 @@ impl WindowsWarmTrialTracker {
         } else {
             Metric::Missing(MissingReason::NoSamplesCollected {})
         };
-        let private_working_set_bytes = if self.memory_samples > 0 {
-            Metric::Measured(self.peak_private_working_set_bytes)
-        } else {
-            Metric::Missing(MissingReason::NoSamplesCollected {})
-        };
-        let max_rss_bytes = self.peak_job_memory_bytes.map_or(
-            Metric::Missing(MissingReason::NoSamplesCollected {}),
-            Metric::Measured,
-        );
-        let peak_memory_bytes = if self.memory_samples > 0 {
-            Metric::Measured(self.peak_private_working_set_bytes)
-        } else {
-            max_rss_bytes.clone()
-        };
-        build_windows_process_tree_usage(WindowsUsageParts {
+        windows_usage(
             cpu,
-            peak_memory_bytes,
-            private_working_set_bytes,
-            max_rss_bytes,
-            ram_gb_seconds: self.ram_gb_seconds,
-            memory_samples: self.memory_samples,
-            processes_observed: self.max_processes,
+            &self.memory,
+            self.peak_job_memory_bytes,
+            self.max_processes,
             wall_seconds,
-        })
+            LifecycleKind::Warm,
+        )
     }
 }
 
@@ -187,6 +199,7 @@ mod native {
     use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt as _;
+    use std::os::windows::io::{AsRawHandle as _, BorrowedHandle, OwnedHandle};
     use std::path::Path;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
@@ -208,20 +221,21 @@ mod native {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     use windows_sys::Win32::System::Threading::{
         CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
-        GetExitCodeProcess, GetSystemTimes, OpenProcess, PROCESS_INFORMATION,
+        GetExitCodeProcess, GetSystemTimes, INFINITE, OpenProcess, PROCESS_INFORMATION,
         PROCESS_QUERY_LIMITED_INFORMATION, ResumeThread, STARTUPINFOW, TerminateProcess,
         WaitForSingleObject,
     };
 
     use crate::backend::{HostBackend, IdentityContext};
     use crate::identity::{HostIdentity, HostSystemMetadata, format_utc_now};
+    use crate::platform::read_through_file;
+    use crate::platform::timing::{ColdClock, Finish};
     use crate::platform::windows::parse::{
         SystemTimesTicks, build_affinity_mask, build_windows_command_line,
         compute_system_cpu_idle_percent, evaluate_windows_memory_commit, job_cpu_usage,
         parse_typeperf_disk_busy, parse_windows_host_metadata, validate_windows_page_cache,
         windows_capabilities,
     };
-    use crate::platform::{accumulate_ram_gb_seconds, read_through_file};
     use crate::types::{
         CommandSpec, CpuUsage, HostCapabilities, HostError, HostProbe, Metric, MissingReason,
         OptionalCapabilityState, PageCacheMode, ProcessTreeUsage, RunTermination, ThermalState,
@@ -359,12 +373,7 @@ mod native {
     }
 
     impl JobGuard {
-        fn try_wait(&mut self) -> Result<Option<RunTermination>, HostError> {
-            // SAFETY: `self.process` is a valid Win32 process handle owned by this guard.
-            let wait_rc = unsafe { WaitForSingleObject(self.process, 0) };
-            if wait_rc != WAIT_OBJECT_0 {
-                return Ok(None);
-            }
+        fn exit_status(&mut self) -> Result<RunTermination, HostError> {
             let mut exit_code: u32 = 0;
             // SAFETY: `self.process` has exited and `exit_code` is writable.
             let ok = unsafe { GetExitCodeProcess(self.process, &raw mut exit_code) };
@@ -375,17 +384,25 @@ mod native {
                     source: std::io::Error::last_os_error(),
                 });
             }
-            Ok(Some(RunTermination::Exited {
+            Ok(RunTermination::Exited {
                 code: Some(exit_code.cast_signed()),
-            }))
+            })
         }
 
-        fn terminate_job(&mut self) -> u32 {
+        fn signal_job(&mut self) {
             // SAFETY: `self.job` is a valid Win32 Job Object handle owned by this guard.
             let _ = unsafe { TerminateJobObject(self.job, 1) };
             // SAFETY: `self.process` is a valid Win32 process handle owned by this guard;
             // terminating it directly prevents a hang if job assignment did not occur.
             let _ = unsafe { TerminateProcess(self.process, 1) };
+        }
+
+        fn terminate_job(&mut self) -> u32 {
+            self.signal_job();
+            self.settle_job()
+        }
+
+        fn settle_job(&mut self) -> u32 {
             if !self.reaped {
                 // SAFETY: bounded wait reaps the terminated root process without risking an indefinite hang.
                 let _ = unsafe { WaitForSingleObject(self.process, 5_000) };
@@ -421,43 +438,31 @@ mod native {
         cpu: CpuUsage,
         saw_cpu: bool,
         peak_job_memory_bytes: Option<u64>,
-        peak_private_working_set_bytes: u64,
-        ram_gb_seconds: f64,
-        memory_samples: u64,
+        memory: super::SampledMemory,
         max_processes: u32,
         seen_pids: BTreeSet<u32>,
     }
 
     impl JobAccumulator {
         fn sample(&mut self, job: HANDLE, dt: f64) {
-            if let Some(acct) = query_job_accounting(job) {
-                let usage = job_cpu_usage(acct.TotalUserTime, acct.TotalKernelTime);
+            let (snap, processes) = read_job(job);
+            if snap.saw_accounting {
+                let usage = job_cpu_usage(snap.total_user_ticks, snap.total_kernel_ticks);
                 self.saw_cpu = true;
                 self.cpu.user_seconds = self.cpu.user_seconds.max(usage.user_seconds);
                 self.cpu.system_seconds = self.cpu.system_seconds.max(usage.system_seconds);
-                self.max_processes = self
-                    .max_processes
-                    .max(acct.TotalProcesses.max(acct.ActiveProcesses));
+                self.max_processes = self.max_processes.max(processes.max(snap.active_processes));
             }
-            if let Some(peak) = query_job_peak_memory(job) {
+            if let Some(peak) = snap.peak_job_memory_bytes {
                 self.peak_job_memory_bytes = Some(
                     self.peak_job_memory_bytes
                         .map_or(peak, |prev| prev.max(peak)),
                 );
             }
-
-            let pids = query_job_pids(job);
-            let mut sum_private_ws = 0u64;
-            for pid in pids {
-                self.seen_pids.insert(pid);
-                sum_private_ws = sum_private_ws.saturating_add(read_pid_private_working_set(pid));
+            if dt > 0.0 || !snap.live_pids.is_empty() {
+                self.memory.record(snap.working_set(), dt);
             }
-            if sum_private_ws > 0 {
-                self.peak_private_working_set_bytes =
-                    self.peak_private_working_set_bytes.max(sum_private_ws);
-                self.ram_gb_seconds += accumulate_ram_gb_seconds(sum_private_ws, dt);
-                self.memory_samples = self.memory_samples.saturating_add(1);
-            }
+            self.seen_pids.extend(snap.live_pids);
         }
 
         fn into_usage(self, wall_seconds: f64) -> ProcessTreeUsage {
@@ -470,37 +475,14 @@ mod native {
             } else {
                 Metric::Missing(MissingReason::NoSamplesCollected {})
             };
-            let private_working_set_bytes = if self.memory_samples > 0 {
-                Metric::Measured(self.peak_private_working_set_bytes)
-            } else {
-                Metric::Missing(MissingReason::NoSamplesCollected {})
-            };
-            let max_rss_bytes = self.peak_job_memory_bytes.map_or(
-                Metric::Missing(MissingReason::NoSamplesCollected {}),
-                Metric::Measured,
-            );
-            let peak_opt = match (
-                self.peak_job_memory_bytes,
-                (self.memory_samples > 0).then_some(self.peak_private_working_set_bytes),
-            ) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (Some(a), None) | (None, Some(a)) => Some(a),
-                (None, None) => None,
-            };
-            let peak_memory_bytes = peak_opt.map_or(
-                Metric::Missing(MissingReason::NoSamplesCollected {}),
-                Metric::Measured,
-            );
-            super::build_windows_process_tree_usage(super::WindowsUsageParts {
+            super::windows_usage(
                 cpu,
-                peak_memory_bytes,
-                private_working_set_bytes,
-                max_rss_bytes,
-                ram_gb_seconds: self.ram_gb_seconds,
-                memory_samples: self.memory_samples,
-                processes_observed: observed,
+                &self.memory,
+                self.peak_job_memory_bytes,
+                observed,
                 wall_seconds,
-            })
+                super::LifecycleKind::Cold,
+            )
         }
     }
 
@@ -644,60 +626,77 @@ mod native {
         Ok(proc_info.hProcess)
     }
 
-    fn run_in_job_object(spec: &CommandSpec) -> Result<WorkloadRun, HostError> {
+    fn launch_job(spec: &CommandSpec) -> Result<JobGuard, HostError> {
         let job = create_configured_job(&spec.pinned_cores)?;
-        let process = match spawn_suspended_in_job(spec, job) {
-            Ok(handle) => handle,
+        match spawn_suspended_in_job(spec, job) {
+            Ok(process) => Ok(JobGuard {
+                job,
+                process,
+                reaped: false,
+            }),
             Err(err) => {
-                // SAFETY: closing job handle when suspended spawn or job assignment failed.
+                // SAFETY: closing the job handle when process creation or assignment failed.
                 unsafe {
                     CloseHandle(job);
                 }
-                return Err(err);
+                Err(err)
             }
-        };
+        }
+    }
 
-        let mut guard = JobGuard {
-            job,
-            process,
-            reaped: false,
-        };
-        let started = Instant::now();
-        let deadline = started + spec.timeout;
-        let sample_interval = spec
-            .sample_interval
-            .clamp(Duration::from_millis(5), Duration::from_millis(250));
-        let mut last_tick = started;
+    fn wait_for_exit(process: &OwnedHandle) -> std::io::Result<()> {
+        // SAFETY: the worker owns this duplicate of the synchronizable
+        // process handle through the wait, including during job termination.
+        if unsafe { WaitForSingleObject(process.as_raw_handle(), INFINITE) } == WAIT_OBJECT_0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
+    fn run_in_job_object(spec: &CommandSpec) -> Result<WorkloadRun, HostError> {
+        let (clock, mut guard) =
+            ColdClock::launch(spec.timeout, spec.sample_interval, wait_for_exit, || {
+                launch_job(spec)
+            })?;
         let mut acc = JobAccumulator::default();
-
-        let termination = loop {
-            let now = Instant::now();
-            let dt = now.saturating_duration_since(last_tick).as_secs_f64();
-            last_tick = now;
-            acc.sample(guard.job, dt);
-
-            if let Some(term) = guard.try_wait()? {
+        // SAFETY: JobGuard owns the live process handle while it is duplicated.
+        let process = unsafe { BorrowedHandle::borrow_raw(guard.process) }
+            .try_clone_to_owned()
+            .map_err(|source| HostError::Io {
+                context: "duplicating the workload process handle on Windows".to_owned(),
+                source,
+            })?;
+        let launch_unix_micros = clock.launch_unix_micros;
+        let finish = clock
+            .observe(
+                &mut guard,
+                process,
+                |guard, _, dt| acc.sample(guard.job, dt),
+                JobGuard::signal_job,
+            )
+            .map_err(|source| HostError::Io {
+                context: "waiting for workload exit status on Windows".to_owned(),
+                source,
+            })?;
+        let wall_seconds = finish.elapsed().as_secs_f64();
+        let (termination, surviving_children) = match finish {
+            Finish::TimedOut(_) => {
+                let surviving = guard.settle_job();
                 acc.sample(guard.job, 0.0);
-                break term;
+                (RunTermination::TimedOut, surviving)
             }
-
-            if Instant::now() >= deadline {
-                let surviving_children = guard.terminate_job();
+            Finish::Exited(_) => {
+                let status = guard.exit_status()?;
                 acc.sample(guard.job, 0.0);
-                return Ok(WorkloadRun {
-                    termination: RunTermination::TimedOut,
-                    usage: acc.into_usage(started.elapsed().as_secs_f64()),
-                    surviving_children,
-                });
+                acc.memory.include_until_exit(wall_seconds);
+                (status, guard.terminate_job())
             }
-
-            std::thread::sleep(sample_interval);
         };
-
-        let surviving_children = guard.terminate_job();
         Ok(WorkloadRun {
+            launch_unix_micros,
             termination,
-            usage: acc.into_usage(started.elapsed().as_secs_f64()),
+            usage: acc.into_usage(wall_seconds),
             surviving_children,
         })
     }
@@ -791,11 +790,11 @@ mod native {
         Vec::new()
     }
 
-    fn read_pid_private_working_set(pid: u32) -> u64 {
+    fn read_pid_private_working_set(pid: u32) -> Option<u64> {
         // SAFETY: opening process with read-only limited information access.
         let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) };
         if handle.is_null() {
-            return 0;
+            return None;
         }
         // SAFETY: an all-zero `PROCESS_MEMORY_COUNTERS_EX2` is valid.
         let mut counters: PROCESS_MEMORY_COUNTERS_EX2 = unsafe { std::mem::zeroed() };
@@ -814,9 +813,9 @@ mod native {
             CloseHandle(handle);
         }
         if ok == FALSE {
-            return 0;
+            return None;
         }
-        u64::try_from(counters.PrivateWorkingSetSize).unwrap_or(0)
+        u64::try_from(counters.PrivateWorkingSetSize).ok()
     }
 
     fn filetime_to_u64(ft: FILETIME) -> u64 {
@@ -891,23 +890,23 @@ mod native {
         if job_handle == 0 {
             return super::WindowsJobSnapshot::default();
         }
-        let job = job_handle as HANDLE;
+        read_job(job_handle as HANDLE).0
+    }
+
+    fn read_job(job: HANDLE) -> (super::WindowsJobSnapshot, u32) {
         let mut snap = super::WindowsJobSnapshot::default();
+        let mut total_processes = 0;
         if let Some(acct) = query_job_accounting(job) {
             snap.saw_accounting = true;
             snap.total_user_ticks = acct.TotalUserTime;
             snap.total_kernel_ticks = acct.TotalKernelTime;
             snap.active_processes = acct.ActiveProcesses;
+            total_processes = acct.TotalProcesses;
         }
         snap.peak_job_memory_bytes = query_job_peak_memory(job);
-        let pids = query_job_pids(job);
-        let mut sum_ws = 0u64;
-        for &pid in &pids {
-            sum_ws = sum_ws.saturating_add(read_pid_private_working_set(pid));
-        }
-        snap.live_pids = pids;
-        snap.sum_private_working_set_bytes = sum_ws;
-        snap
+        snap.live_pids = query_job_pids(job);
+        super::sampling::observe(&mut snap, read_pid_private_working_set);
+        (snap, total_processes)
     }
 
     pub(crate) fn terminate_and_drain_job(job_handle: isize) -> u32 {
@@ -957,7 +956,93 @@ pub(crate) use native::{
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::Metric;
+
+    fn two_process_job() -> WindowsJobSnapshot {
+        WindowsJobSnapshot {
+            live_pids: vec![100, 200],
+            active_processes: 2,
+            ..WindowsJobSnapshot::default()
+        }
+    }
+
+    #[test]
+    fn unreadable_windows_pids_cannot_reuse_a_previous_working_set() {
+        let mut job = two_process_job();
+        sampling::observe(&mut job, |pid| (pid == 100).then_some(1_000_000_000));
+        sampling::observe(&mut job, |_| None);
+        let mut tracker = WindowsWarmTrialTracker::default();
+        tracker.record_snapshot(&job, 1.0);
+        let usage = tracker.into_usage(1.0);
+        assert_eq!(job.unreadable_working_sets, 2);
+        assert_eq!(usage.memory_samples, 0);
+        assert!(matches!(
+            usage.memory_sample.private_working_set_bytes,
+            Metric::Missing(_)
+        ));
+        assert!(matches!(usage.ram_gb_seconds, Metric::Missing(_)));
+    }
+
+    #[test]
+    fn windows_per_pid_read_failure_is_not_a_zero_byte_child() {
+        let mut job = two_process_job();
+        sampling::observe(&mut job, |pid| (pid == 100).then_some(1_000_000_000));
+        let mut tracker = WindowsWarmTrialTracker::default();
+        tracker.record_snapshot(&job, 1.0);
+        let usage = tracker.into_usage(1.0);
+        assert_eq!(job.unreadable_working_sets, 1);
+        assert_eq!(usage.memory_samples, 1);
+        assert!(matches!(
+            usage.memory_sample.private_working_set_bytes,
+            Metric::Partial {
+                value: 1_000_000_000,
+                ..
+            }
+        ));
+        assert!(matches!(
+            usage.ram_gb_seconds,
+            Metric::Partial { value: 1.0, .. }
+        ));
+    }
+
+    fn windows_baseline() -> WindowsJobSnapshot {
+        WindowsJobSnapshot {
+            active_processes: 1,
+            live_pids: vec![100],
+            sum_private_working_set_bytes: 1_000_000_000,
+            ..WindowsJobSnapshot::default()
+        }
+    }
+
+    #[test]
+    fn windows_baseline_alone_cannot_price_memory() {
+        let mut tracker = WindowsWarmTrialTracker::with_baseline(&windows_baseline());
+        tracker.record_snapshot(&WindowsJobSnapshot::default(), 0.25);
+        assert!(matches!(
+            tracker.into_usage(0.25).ram_gb_seconds,
+            Metric::Missing(_)
+        ));
+    }
+
+    #[test]
+    fn windows_missing_child_keeps_cost_partial_after_a_complete_sample() {
+        let baseline = windows_baseline();
+        let mut tracker = WindowsWarmTrialTracker::with_baseline(&baseline);
+        let partial = WindowsJobSnapshot {
+            active_processes: 2,
+            ..baseline.clone()
+        };
+        tracker.record_snapshot(&partial, 0.25);
+        tracker.record_snapshot(&baseline, 0.75);
+        let usage = tracker.into_usage(1.0);
+        assert!(matches!(
+            usage.ram_gb_seconds,
+            Metric::Partial { value: 1.0, .. }
+        ));
+        assert!(matches!(
+            usage.memory_sample.private_working_set_bytes,
+            Metric::Partial { .. }
+        ));
+    }
 
     #[test]
     fn windows_warm_trial_tracker_computes_job_cpu_delta_and_descendant_working_set() {
@@ -969,6 +1054,7 @@ mod tests {
             active_processes: 1,
             live_pids: vec![100],
             sum_private_working_set_bytes: 10 * MIB,
+            unreadable_working_sets: 0,
             peak_job_memory_bytes: Some(12 * MIB),
         };
         let mut tracker = WindowsWarmTrialTracker::with_baseline(&baseline);
@@ -980,6 +1066,7 @@ mod tests {
                 active_processes: 3,
                 live_pids: vec![100, 200, 300],
                 sum_private_working_set_bytes: 42 * MIB,
+                unreadable_working_sets: 0,
                 peak_job_memory_bytes: Some(48 * MIB),
             },
             0.05,

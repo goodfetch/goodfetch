@@ -445,10 +445,13 @@ struct ValidateArgs {
     /// Number of smoke pages per crawl scenario.
     #[arg(long, default_value_t = 5)]
     smoke_pages: u64,
+    /// Requested worker limit, capped by the scenario and adapter.
+    #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u32).range(1..))]
+    concurrency: u32,
     /// Per-trial timeout in seconds.
     #[arg(long, default_value_t = 30)]
     timeout_secs: u64,
-    /// Compile axis profile to validate (`base` or `peak`).
+    /// Validate every build variant scheduled on this axis (`base` or `peak`).
     #[arg(long, value_enum, default_value_t = CompileAxis::Base)]
     compile_axis: CompileAxis,
     /// Guarantee axis profile to validate (`default` or `matched`).
@@ -505,19 +508,20 @@ struct CompareArgs {
     /// Optional explicit competitor slugs (repeatable).
     #[arg(long = "competitor")]
     competitors: Vec<String>,
-    /// Scenarios to execute (repeatable; defaults to raw, polite, extraction, browser).
+    /// Repeat to select scenarios. Defaults to raw, polite, extraction and browser.
+    /// Selecting both raw and realistic runs one graph at seven or more pages.
     #[arg(long = "scenario")]
     scenarios: Vec<String>,
     /// Number of interleaved paired blocks `B` (defaults to `calibration.toml`).
     #[arg(long)]
     blocks: Option<u32>,
-    /// Number of pre-Block-0 warmup iterations executed and discarded per warm arm before Block 0 (`0` disables warmup).
+    /// Discarded jobs per warm arm before Block 0. With 0, warm results are descriptive only.
     #[arg(long = "warmup", default_value_t = DEFAULT_COMPARE_WARMUP_ITERATIONS)]
     warmup: u32,
     /// Pages per crawl scenario trial.
     #[arg(long, default_value_t = 10)]
     pages: u64,
-    /// Worker concurrency per trial.
+    /// Requested maximum concurrency. Peers run at their common supported limit.
     #[arg(long, default_value_t = 4)]
     concurrency: u32,
     /// Symmetric lifecycle (`cold` or `warm`).
@@ -541,13 +545,13 @@ struct CompareArgs {
     /// Require Linux kernel `tc netem` shaper (fails closed with `unsupported_on_os` if unavailable).
     #[arg(long)]
     netem: bool,
-    /// Deterministic interleaving seed.
+    /// Site and initial shuffle seed. Each redo keeps the site seed and varies the shuffle.
     #[arg(long, default_value_t = DEFAULT_COMPARE_SEED)]
     seed: u64,
     /// Per-trial timeout in seconds.
     #[arg(long, default_value_t = 60)]
     timeout_secs: u64,
-    /// Existing NDJSON trial ledger to archive and update via interleaved `--redo`.
+    /// Existing NDJSON trial ledger. Redo archives prior attempts in place unless --ndjson supplies another path.
     #[arg(long)]
     redo: Option<PathBuf>,
     /// Mandatory typed invalidation reason when `--redo` is supplied
@@ -562,16 +566,21 @@ struct CompareArgs {
     /// (`goodfetch-proving-ground serve --copy online --online-config <path>`, `#4675`).
     #[arg(long)]
     online_config: Option<PathBuf>,
-    /// Explicit shipped `Base` executable verified via `--build-info-json` (#4717).
+    /// Shipped `Base` executable verified via `--build-info-json`. Select one eligible Product.
+    /// Strict runs with that Product on Base require Linux musl and mimalloc, with PGO
+    /// and symbol ordering off.
     #[arg(long)]
     base_bin: Option<PathBuf>,
-    /// Explicit shipped `Peak` executable verified via `--build-info-json` (#4717).
+    /// Shipped `Peak` executable verified via `--build-info-json`. Select one eligible Product.
+    /// Strict runs with that Product on Peak require Linux musl, mimalloc, held-out PGO
+    /// and symbol ordering.
     #[arg(long)]
     peak_bin: Option<PathBuf>,
     /// Optional competitor registry directory override.
     #[arg(long)]
     registry: Option<PathBuf>,
-    /// Optional path to write raw NDJSON trial records.
+    /// Write raw trials. For publication use trials.ndjson alongside report.json.
+    /// The claims and profiles files use the ledger stem, or the report stem without a ledger.
     #[arg(long)]
     ndjson: Option<PathBuf>,
     /// Path to write unified competitive report JSON (aligned with `xtask targets report` and `just targets`).
@@ -718,20 +727,24 @@ struct Baseline0Args {
     /// Optional full Baseline 0 JSON report output path.
     #[arg(long)]
     json: Option<PathBuf>,
-    /// Optional shipped Foxhound `Base` executable verified via `--build-info-json` (`#4179`, `#4790`).
+    /// Shipped Foxhound `Base` executable verified via `--build-info-json`.
+    /// Live strict runs require all four shipped Linux musl executables.
     #[arg(long)]
     foxhound_base_bin: Option<PathBuf>,
-    /// Optional shipped Foxhound `Peak` executable verified via `--build-info-json` (`#4179`, `#4790`).
+    /// Shipped Foxhound `Peak` executable verified via `--build-info-json`.
+    /// Live strict runs require all four shipped Linux musl executables.
     #[arg(long)]
     foxhound_peak_bin: Option<PathBuf>,
-    /// Optional shipped Collie `Base` executable verified via `--build-info-json` (`#4179`, `#4790`).
+    /// Shipped Collie `Base` executable verified via `--build-info-json`.
+    /// Live strict runs require all four shipped Linux musl executables.
     #[arg(long)]
     collie_base_bin: Option<PathBuf>,
-    /// Optional shipped Collie `Peak` executable verified via `--build-info-json` (`#4179`, `#4790`).
+    /// Shipped Collie `Peak` executable verified via `--build-info-json`.
+    /// Live strict runs require all four shipped Linux musl executables.
     #[arg(long)]
     collie_peak_bin: Option<PathBuf>,
-    /// Layer 3 adapter lifecycle (`cold` or `warm`; default: `warm`).
-    #[arg(long, default_value = "warm")]
+    /// Layer 3 lifecycle. Cold allows paired Collie page loads. Warm keeps unmatched jobs descriptive.
+    #[arg(long, default_value = Baseline0Request::default().lifecycle.label())]
     lifecycle: String,
     /// Optional lock file override.
     #[arg(long, hide = true)]
@@ -740,7 +753,8 @@ struct Baseline0Args {
 
 #[derive(Args)]
 struct PublishArgs {
-    /// Run folder containing `report.json`, `trials.ndjson` (or `trials.json`), and optional `traces/` or `callgrind/`.
+    /// Run folder with report.json, trials.ndjson (or trials.json), trials.claims.json,
+    /// trials.profiles.json and optional traces/ or callgrind/.
     #[arg(long)]
     run_dir: PathBuf,
     /// Repository root containing `bench/` and `docs/root/` (defaults to workspace root).
@@ -764,16 +778,18 @@ struct PublishArgs {
     /// Optional commit/PR link recorded on a harness-only correction run.
     #[arg(long)]
     correction_link: Option<String>,
-    /// Minimum required paired blocks per matrix cell (must be >= `5`, ADR 0025).
+    /// Requested minimum paired blocks per comparative cell (at least 5).
+    /// Publication uses the largest of this value, calibrated B (at least 12)
+    /// and the resolution floor for the predeclared claim family.
     #[arg(long, default_value_t = goodfetch_bench::stats::MIN_EXPLORATORY_BLOCKS)]
     min_blocks: usize,
-    /// Proving ground seed recorded for standalone reproduction.
-    #[arg(long, default_value_t = DEFAULT_COMPARE_SEED)]
-    seed: u64,
+    /// Optional check against the Proving ground seed recorded in the trial ledger.
+    #[arg(long)]
+    seed: Option<u64>,
     /// Optional explicit calibrated `calibration.toml` path.
     #[arg(long)]
     calibration_config: Option<PathBuf>,
-    /// Optional explicit predeclared `claims-manifest.json` path (overrides `<run_dir>/claims-manifest.json`).
+    /// Optional additional copy of the predeclared plan. It must match trials.claims.json.
     #[arg(long)]
     claims_manifest: Option<PathBuf>,
     /// Optional explicit versioned compute `price-table.toml` path (`#4674`).
@@ -1014,7 +1030,7 @@ fn run_compare_cli(args: CompareArgs) -> ExitCode {
         network_profile: args.network_profile,
         netem: args.netem,
         seed: args.seed,
-        trial_timeout: std::time::Duration::from_secs(args.timeout_secs.max(1)),
+        trial_timeout: std::time::Duration::from_secs(args.timeout_secs),
         redo_ledger: args.redo,
         redo_reason: args.redo_reason,
         collie_ablation: args.collie_ablation,
@@ -1069,7 +1085,8 @@ fn run_validate_cli(args: ValidateArgs) -> ExitCode {
     req.explicit_dir = args.dir;
     req.registry_dir = args.registry;
     req.smoke_pages = args.smoke_pages;
-    req.trial_timeout = std::time::Duration::from_secs(args.timeout_secs.max(1));
+    req.concurrency = args.concurrency;
+    req.trial_timeout = std::time::Duration::from_secs(args.timeout_secs);
     req.compile_axis = args.compile_axis;
     req.guarantee_axis = args.guarantee_axis;
     req.scenario_filter = args.scenario;
@@ -1101,7 +1118,12 @@ fn run_validate_cli(args: ValidateArgs) -> ExitCode {
                 }
                 for sc in &report.scenarios {
                     for v in &sc.violations {
-                        eprintln!("violation [{}/{}]: {v}", sc.scenario, sc.lifecycle.label());
+                        eprintln!(
+                            "violation [{}/{}/{}]: {v}",
+                            sc.scenario,
+                            sc.allocator,
+                            sc.lifecycle.label()
+                        );
                     }
                 }
                 ExitCode::FAILURE
@@ -1551,6 +1573,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn validate_accepts_a_positive_concurrency_for_local_contract_checks() {
+        let parse = |value| {
+            Cli::try_parse_from([
+                "goodfetch-bench",
+                "validate",
+                "spider",
+                "--concurrency",
+                value,
+            ])
+        };
+        assert!(parse("1").is_ok());
+        assert!(parse("4").is_ok());
+        assert!(parse("0").is_err());
+    }
+
+    #[test]
     fn compare_json_defaults_to_targets_compare_report_path() {
         let cli = Cli::try_parse_from(["goodfetch-bench", "compare"])
             .expect("default compare args parse");
@@ -1605,6 +1643,7 @@ mod tests {
         let Command::Baseline0(args) = cli.command else {
             panic!("expected Baseline0 subcommand");
         };
+        assert_eq!(args.lifecycle, "cold");
         assert_eq!(
             args.foxhound_base_bin,
             Some(PathBuf::from("/tmp/foxhound-base"))
@@ -1621,6 +1660,16 @@ mod tests {
             args.collie_peak_bin,
             Some(PathBuf::from("/tmp/collie-peak"))
         );
+    }
+
+    #[test]
+    fn baseline_0_retains_explicit_warm_diagnostics() {
+        let cli = Cli::try_parse_from(["goodfetch-bench", "baseline-0", "--lifecycle", "warm"])
+            .expect("warm lifecycle");
+        let Command::Baseline0(args) = cli.command else {
+            panic!("expected Baseline0 subcommand");
+        };
+        assert_eq!(args.lifecycle, "warm");
     }
 
     #[test]

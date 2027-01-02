@@ -176,6 +176,9 @@ importers:
       '@crawlee/playwright':
         specifier: 3.18.2
         version: 3.18.2(playwright@1.64.1)
+      '@crawlee/utils':
+        specifier: 3.18.2
+        version: 3.18.2
       playwright:
         specifier: 1.64.1
         version: 1.64.1

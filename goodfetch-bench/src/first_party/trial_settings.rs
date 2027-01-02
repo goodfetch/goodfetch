@@ -1,10 +1,18 @@
-//! Resolve Foxhound trial settings at the scopes consumed by the crawl and the Engine.
+//! Resolve first-party trial settings for each job, crawl and Engine.
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use goodfetch_engine::home::Home;
+use goodfetch_engine::settings::{catalog_value, nested};
+use goodfetch_protocol::catalog::Setting;
 use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::formats::USER_CONFIGURATION;
+use goodfetch_protocol::foxhound::crawl::{CRAWL_HANDLER_CONCURRENCY, CRAWL_RETRY_MAX};
+use goodfetch_protocol::foxhound::settings::SITE_PREFERENCES_RESPECT_ROBOTS_TXT;
+use goodfetch_protocol::politeness::POLITENESS_SHARING;
+use goodfetch_protocol::response_cache::CACHE_MODE;
+use goodfetch_protocol::settings::TIMEOUT_NAVIGATION;
 use serde_json::{Value, json};
 
 use super::{
@@ -15,10 +23,35 @@ use crate::adapter::AdapterTrialSpec;
 use crate::competitor::GuaranteeAxis;
 use crate::schema::MicroError;
 use crate::types::{
-    BrowserCacheVerifyMode, RenderedIdentityEffectiveSettings, RenderedIdentityProfile,
-    SessionRotationSettings, ViewportSize,
+    BrowserCacheVerifyMode, DocumentCacheState, HttpClientSettings, HttpScope,
+    RenderedIdentityEffectiveSettings, RenderedIdentityProfile, SessionRotationSettings,
+    ViewportSize,
 };
 use crate::witness::rendered::{DEFAULT_RENDERED_VIEWPORT, build_rendered_identity_settings};
+
+/// Only ordinary Matched jobs replace the engine's per-reply timeout.
+pub(super) fn with_job_deadline<T>(
+    spec: &AdapterTrialSpec,
+    started: Instant,
+    work: impl FnOnce() -> T,
+) -> T {
+    if spec.guarantee_axis == GuaranteeAxis::Matched
+        && !crate::antibot_w8::is_w8_scenario(&spec.scenario)
+    {
+        crate::ablation::with_rpc_budget(started, Duration::from_millis(spec.timeout_ms), work)
+    } else {
+        work()
+    }
+}
+
+/// Align adjustable browser deadlines without changing the per-action limit.
+/// The controller still bounds the entire job, including setup and shutdown.
+pub(super) fn apply_browser_timeouts(spec: &AdapterTrialSpec, settings: &mut Value) {
+    if spec.guarantee_axis == GuaranteeAxis::Matched {
+        settings["timeout"]["launch"] = json!(spec.timeout_ms);
+        settings["timeout"]["navigation"] = json!(spec.timeout_ms);
+    }
+}
 
 /// The witness discloses the full identity. Only run-scoped settings go to `crawl.start`.
 pub(super) struct TrialSettings {
@@ -32,10 +65,7 @@ impl TrialSettings {
         site_ip: &str,
         hosts: &[String],
     ) -> Result<Self, MicroError> {
-        let transport = match spec.extra.get("transport").and_then(Value::as_str) {
-            Some("attached") => EngineTransportMode::Attached,
-            _ => EngineTransportMode::Linked,
-        };
+        let transport = EngineTransportMode::from_spec(spec);
         let mut crawl = foxhound_settings_for_scenario(
             &spec.scenario,
             spec.guarantee_axis,
@@ -44,6 +74,19 @@ impl TrialSettings {
             spec.concurrency,
             transport,
         );
+        if spec.guarantee_axis == GuaranteeAxis::Matched
+            && crate::types::is_http_scenario(&spec.scenario)
+        {
+            // The fetch tier bounds the response head separately from the whole hop.
+            crawl.settings_json["timeout"]["first_byte"] = json!(spec.timeout_ms);
+            crawl.settings_json["timeout"]["navigation"] = json!(spec.timeout_ms);
+        }
+        let rendered_identity = if spec.scenario == "rendered" {
+            apply_browser_timeouts(spec, &mut crawl.settings_json);
+            Some(rendered_identity_from_spec(spec, &mut crawl.settings_json)?)
+        } else {
+            None
+        };
         if spec.guarantee_axis == GuaranteeAxis::Default {
             let pacing_override = crate::types::DefaultPacingOverride {
                 declared_delay_ms: Some(0),
@@ -62,11 +105,6 @@ impl TrialSettings {
                 )));
             }
         }
-        let rendered_identity = if spec.scenario == "rendered" {
-            Some(rendered_identity_from_spec(spec, &mut crawl.settings_json)?)
-        } else {
-            None
-        };
         Ok(Self {
             crawl,
             rendered_identity,
@@ -83,6 +121,40 @@ impl TrialSettings {
     }
 }
 
+/// Read the same overrides sent to `crawl.start`. Isolated homes and a clean
+/// environment leave the remaining controls at their catalog defaults. A job
+/// that failed before configuration cannot claim even those defaults.
+pub(super) fn http_settings(submitted: Option<&Value>) -> HttpClientSettings {
+    let settings = submitted.and_then(Value::as_object);
+    let value = |key: &Setting| match settings {
+        Some(settings) => nested(settings, key.name).unwrap_or_else(|| catalog_value(key)),
+        None => &Value::Null,
+    };
+    let count = |key: &Setting| u32::try_from(value(key).as_u64()?).ok();
+    let policy_scope = match (
+        value(&SITE_PREFERENCES_RESPECT_ROBOTS_TXT).as_bool(),
+        value(&POLITENESS_SHARING).as_str(),
+    ) {
+        (Some(false), _) => Some(HttpScope::Disabled),
+        (Some(true), Some("run")) => Some(HttpScope::Job),
+        (Some(true), Some("shared")) => Some(HttpScope::Shared),
+        _ => None,
+    };
+    HttpClientSettings {
+        worker_limit: count(&CRAWL_HANDLER_CONCURRENCY),
+        page_budget: None,
+        request_timeout_ms: value(&TIMEOUT_NAVIGATION).as_u64(),
+        retry_limit: count(&CRAWL_RETRY_MAX),
+        // ADR 0118 bounds resends per hop. The transport can also retry a
+        // cancelled checkout, so that bound cannot describe a whole dispatch.
+        transport_retry_limit: None,
+        // Foxhound opens one HTTP tier per Run, even on a reused engine.
+        client_scope: settings.map(|_| HttpScope::Job),
+        policy_scope,
+        document_cache: (value(&CACHE_MODE) == "off").then_some(DocumentCacheState::Bypassed),
+    }
+}
+
 /// A warm engine can reuse its temporary home only while both settings agree.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct BrowserHomeSettings {
@@ -91,6 +163,17 @@ pub(super) struct BrowserHomeSettings {
 }
 
 impl BrowserHomeSettings {
+    pub(super) fn from_spec(spec: &AdapterTrialSpec) -> Result<Self, MicroError> {
+        Ok(Self {
+            sandbox: override_setting(spec, "require_sandbox")?.unwrap_or(true),
+            cache_verify: override_setting(spec, "browser_cache_verify")?.unwrap_or_default(),
+        })
+    }
+
+    pub(super) fn cache_verify(self) -> BrowserCacheVerifyMode {
+        self.cache_verify
+    }
+
     pub(super) fn write_to(self, home_dir: &Path) -> Result<(), MicroError> {
         let version = ProductVersion::parse("0.0.0").expect("invariant: literal version");
         let home = Home::new(home_dir.to_owned());
@@ -140,149 +223,102 @@ impl BrowserHomeSettings {
     }
 }
 
+fn override_setting<'a, T: serde::Deserialize<'a>>(
+    spec: &'a AdapterTrialSpec,
+    name: &str,
+) -> Result<Option<T>, MicroError> {
+    spec.extra
+        .get(name)
+        .map(|value| {
+            T::deserialize(value).map_err(|error| {
+                MicroError::InvalidArgument(format!("invalid browser setting {name}: {error}"))
+            })
+        })
+        .transpose()
+}
+
 fn rendered_identity_from_spec(
     spec: &AdapterTrialSpec,
     settings_json: &mut Value,
 ) -> Result<RenderedIdentityEffectiveSettings, MicroError> {
-    let profile = spec
-        .extra
-        .get("identity_profile")
-        .and_then(Value::as_str)
-        .and_then(RenderedIdentityProfile::parse)
-        .unwrap_or(RenderedIdentityProfile::ActualDefaults);
-    let contexts_per_process = spec
-        .extra
-        .get("contexts_per_process")
-        .and_then(Value::as_u64)
-        .and_then(|n| u32::try_from(n).ok());
-    let browser_cache_verify = spec
-        .extra
-        .get("browser_cache_verify")
-        .and_then(Value::as_str)
-        .and_then(BrowserCacheVerifyMode::parse)
-        .unwrap_or(BrowserCacheVerifyMode::Changed);
-    let page_reuse = spec
-        .extra
-        .get("page_reuse")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let spare_page = spec
-        .extra
-        .get("spare_page")
-        .and_then(Value::as_str)
-        .unwrap_or("live");
-    let require_sandbox = spec
-        .extra
-        .get("require_sandbox")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
+    let profile = crate::witness::rendered::requested_identity_profile(spec)
+        .map_err(MicroError::InvalidArgument)?
+        .unwrap_or_default();
+    let contexts_per_process = override_setting(spec, "contexts_per_process")?;
+    let home = BrowserHomeSettings::from_spec(spec)?;
+    let page_reuse = override_setting(spec, "page_reuse")?.unwrap_or(true);
+    let spare_page = override_setting(spec, "spare_page")?.unwrap_or("live");
+    let mut defaults = SessionRotationSettings::default();
+    if profile == RenderedIdentityProfile::SharedPublicIdentity {
+        // A public job should not retire its only Session halfway through
+        // an otherwise healthy crawl. Explicit rotation sweeps stay intact.
+        defaults.max_uses = defaults.max_uses.max(spec.expected_pages);
+        defaults.max_age_ms = defaults.max_age_ms.max(spec.timeout_ms);
+    }
     let rotation = SessionRotationSettings {
-        max_uses: spec
-            .extra
-            .get("session_max_uses")
-            .and_then(Value::as_u64)
-            .unwrap_or(SessionRotationSettings::default().max_uses),
-        max_age_ms: spec
-            .extra
-            .get("session_max_age_ms")
-            .and_then(Value::as_u64)
-            .unwrap_or(SessionRotationSettings::default().max_age_ms),
-        max_error_score: spec
-            .extra
-            .get("session_max_error_score")
-            .and_then(Value::as_u64)
-            .unwrap_or(SessionRotationSettings::default().max_error_score),
+        max_uses: override_setting(spec, "session_max_uses")?.unwrap_or(defaults.max_uses),
+        max_age_ms: override_setting(spec, "session_max_age_ms")?.unwrap_or(defaults.max_age_ms),
+        max_error_score: override_setting(spec, "session_max_error_score")?
+            .unwrap_or(defaults.max_error_score),
     };
 
-    let effective = build_rendered_identity_settings(
+    let mut effective = build_rendered_identity_settings(
         profile,
         spec.concurrency.max(1),
         contexts_per_process,
         rotation,
         page_reuse,
         spare_page,
-        browser_cache_verify,
-        require_sandbox,
+        home.cache_verify,
+        home.sandbox,
     )
     .map_err(MicroError::InvalidArgument)?;
-    let requested_viewport = requested_viewport_from_spec(spec);
-    merge_rendered_identity_settings(settings_json, &effective, requested_viewport);
+    let requested_viewport = requested_viewport_from_spec(spec)?;
+    merge_rendered_identity_settings(settings_json, &mut effective, requested_viewport);
+    if profile == RenderedIdentityProfile::ActualDefaults
+        && (effective.contexts_per_process != 8
+            || effective.rotation != defaults
+            || !effective.page_reuse
+            || effective.spare_page != "live")
+    {
+        return Err(MicroError::InvalidArgument(
+            "actual_defaults cannot change the shipped Session pool or page reuse controls"
+                .to_owned(),
+        ));
+    }
     Ok(effective)
 }
 
-fn requested_viewport_from_spec(spec: &AdapterTrialSpec) -> ViewportSize {
-    spec.extra
-        .get("viewport")
-        .and_then(|vp| {
-            let w = u32::try_from(vp.get("width")?.as_u64()?).ok()?;
-            let h = u32::try_from(vp.get("height")?.as_u64()?).ok()?;
-            if w == 0 || h == 0 {
-                return None;
-            }
-            Some(ViewportSize {
-                width: w,
-                height: h,
-            })
-        })
-        .unwrap_or(DEFAULT_RENDERED_VIEWPORT)
+pub(super) fn requested_viewport_from_spec(
+    spec: &AdapterTrialSpec,
+) -> Result<ViewportSize, MicroError> {
+    let viewport = override_setting(spec, "viewport")?.unwrap_or(DEFAULT_RENDERED_VIEWPORT);
+    if viewport.width == 0 || viewport.height == 0 {
+        return Err(MicroError::InvalidArgument(
+            "viewport dimensions must be positive".to_owned(),
+        ));
+    }
+    Ok(viewport)
 }
 
 fn merge_rendered_identity_settings(
     settings_json: &mut Value,
-    effective: &RenderedIdentityEffectiveSettings,
+    effective: &mut RenderedIdentityEffectiveSettings,
     requested_viewport: ViewportSize,
 ) {
-    let Some(root) = settings_json.as_object_mut() else {
-        return;
-    };
-    let session_concurrency_json = match effective.session_pool_concurrency {
-        Some(n) => json!(n),
-        None => Value::Null,
-    };
-    root.insert(
-        "session".to_owned(),
-        json!({
-            "pool": {
-                "growth": effective.session_pool_growth,
-                "session_concurrency": session_concurrency_json,
-                "affinity": effective.session_pool_affinity,
-                "max_uses": effective.rotation.max_uses,
-                "max_age": effective.rotation.max_age_ms,
-                "max_error_score": effective.rotation.max_error_score,
-            }
-        }),
-    );
-    root.insert(
-        "governor".to_owned(),
-        json!({
-            "browser": {
-                "contexts_per_process": effective.contexts_per_process,
-            }
-        }),
-    );
-    if let Some(crawl_obj) = root.get_mut("crawl").and_then(Value::as_object_mut) {
-        crawl_obj.insert(
-            "handler".to_owned(),
-            json!({ "concurrency": effective.concurrent_pages }),
-        );
-        crawl_obj.insert(
-            "browser".to_owned(),
-            json!({
-                "page_reuse": effective.page_reuse,
-                "spare_page": effective.spare_page,
-            }),
-        );
+    let identity = &mut effective.resolved_settings;
+    for key in ["session", "governor"] {
+        settings_json[key] = identity[key].take();
     }
-    let browser_entry = root
-        .entry("browser".to_owned())
-        .or_insert_with(|| json!({}));
-    if let Some(browser_obj) = browser_entry.as_object_mut() {
-        browser_obj.insert(
-            "viewport".to_owned(),
-            json!({
-                "width": requested_viewport.width,
-                "height": requested_viewport.height,
-            }),
-        );
+    for key in ["handler", "browser"] {
+        settings_json["crawl"][key] = identity["crawl"][key].take();
     }
+    settings_json["browser"]["viewport"] = json!(requested_viewport);
+
+    // Disclose the settings actually sent after merging, plus the two
+    // user-scoped controls applied through the isolated trial home.
+    let mut resolved = settings_json.clone();
+    resolved["browser_cache"]["verify"] = identity["browser_cache"]["verify"].take();
+    resolved["security"] = identity["security"].take();
+    *identity = resolved;
 }

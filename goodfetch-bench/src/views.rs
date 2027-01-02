@@ -4,7 +4,7 @@
 //! Renders all three ADR 0025 views plus View 4 normalized compute-density cost:
 //! 1. **View 1 (Raw):** verified throughput (computed over true cell `window_ms`,
 //!    fixing legacy bug B), verified & `false_success` counts, merged `HdrHistogram`
-//!    quantiles (`p95` suppressed `< 20`, `p99` suppressed `< 100`).
+//!    quantiles (`p95` suppressed below 59 samples, `p99` below 299).
 //! 2. **View 2 (Per Verified Result):** `wall_ms`, `CPU·s`, `RAM·GB·s`, `memory.peak`.
 //! 3. **View 3 (Dedicated Host Economics, ADR 0025):** dedicated host-seconds and
 //!    `$/1,000 verified` from the versioned rate card (`"unknown"` when missing).
@@ -15,12 +15,14 @@
 //! external service charges, and per-origin fixed-rate work accounting
 //! (with provenance auditing isolated in [`provenance`]).
 
+mod http;
 mod provenance;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+pub use http::{HttpClientSummary, ObservedCount};
 pub use provenance::{
     SPIDER_REQUIRED_HTTP_ALLOCATORS, audit_trials_provenance, is_spider_http_workload,
     spider_documented_primary_allocator,
@@ -30,7 +32,7 @@ use crate::competitor::{CompileAxis, GuaranteeAxis, LifecycleKind};
 use crate::open_loop::histogram::{HdrHistogram, HdrHistogramSnapshot, QuantileSummary};
 use crate::schema::MicroError;
 use crate::trial_schema::{InvalidationState, Layer3TrialRecord};
-use crate::types::{Metric, MissingReason, NetworkLatencyProfile};
+use crate::types::{JobInputs, Metric, MissingReason, NetworkLatencyProfile};
 
 /// Default versioned public compute Price table identifier (`goodfetch-bench/price-table.toml`).
 pub const DEFAULT_RATE_CARD_VERSION: &str = "goodfetch-price-table.v1";
@@ -51,7 +53,7 @@ pub enum FeasibilityStatus {
     MeetsFloor,
     /// Unconditional completion rate is strictly below 95% (`< 95/100`, e.g. `94/100`).
     BelowFloor,
-    /// Zero planned blocks; feasibility is undefined.
+    /// There are no planned blocks or the cell was invalidated.
     Unavailable,
 }
 
@@ -204,9 +206,10 @@ impl CostValue {
 /// View 1 (ADR 0025): Raw throughput, latency quantiles, verified and false-success counts.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RawView {
-    /// Verified throughput (`verified_results / true_window_seconds`), using true cell `window_ms`.
-    pub throughput_verified_per_sec: f64,
-    /// Weighted harmonic mean of per-block fixed-work verified rates.
+    /// Verified results per second over the full window, absent for an invalidated cell.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub throughput_verified_per_sec: Option<f64>,
+    /// Weighted harmonic mean of per-block fixed-work rates, undefined if a block delivered nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harmonic_mean_rate_per_sec: Option<f64>,
     /// True cumulative cell window wall seconds (`sum_blocks window_ms / 1000`).
@@ -341,6 +344,9 @@ pub struct PerOriginPacingReport {
 /// and external service charges strictly distinct (`#4789`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FixedRateWorkSummary {
+    /// First invalid active block or ledger error. Retain observations but
+    /// withhold rates and unit costs for an invalid window.
+    pub invalidation: InvalidationState,
     /// Per-origin timestamp and policy compliance breakdown.
     pub per_origin: BTreeMap<String, PerOriginPacingReport>,
     /// Overall achieved verified delivery rate across the window (distinct from resource cost).
@@ -366,7 +372,7 @@ pub struct FixedRateWorkSummary {
     pub rate_card_version: String,
     /// Total dispatch attempts across all origins (including failures and retries).
     pub total_attempts: u64,
-    /// Total verified deliveries used as the sole cost divisor.
+    /// Total verified deliveries. Only a valid window can use this count as a cost divisor.
     pub verified_results: u64,
     /// Whether any trial included separate client-process resource accounting.
     pub includes_client_processes: bool,
@@ -394,6 +400,31 @@ pub struct ComputeDensityView {
     pub ram_gb_seconds_per_1k_verified: Option<f64>,
     /// Normalized compute-density cost per 1,000 verified results (`"unknown"` if any unit rate missing).
     pub usd_per_1k_verified: CostValue,
+}
+
+/// Whether one set of planned inputs describes every active job in a cell.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum JobConstraints {
+    /// Common inputs across all active jobs.
+    Consistent(JobInputs),
+    /// The records disagree or only some records supply an input contract.
+    Inconsistent,
+}
+
+/// Browser delivery under the observed profile, excluded from comparison and cost divisors.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DescriptiveDelivery {
+    /// Blocks where every requested job delivered its full result.
+    pub blocks_completed: usize,
+    /// Fraction of attempted blocks that completed, absent for an invalidated cell.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completion_rate: Option<f64>,
+    /// Pages delivered by jobs that passed the independent delivery oracle.
+    pub delivered_results: u64,
+    /// Delivered pages per second including failures, absent for an invalidated cell.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivered_per_sec: Option<f64>,
 }
 
 /// Complete ADR 0025 3+1 view bundle for one `(campaign, host_hard_hash, family,
@@ -424,6 +455,15 @@ pub struct CellThreePlusOneViews {
     /// Settings/controls profile distinguishing configurations beyond `guarantee_axis`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings_profile: Option<String>,
+    /// Predeclared exclusions in the active records of this cell.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub descriptive_reasons: BTreeSet<String>,
+    /// Requested inputs alongside the effective workload size and concurrency.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_constraints: Option<JobConstraints>,
+    /// Client-side dispatches, actual settings and site observations, when reported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_client: Option<HttpClientSummary>,
     /// Allocation strategy (`system`, `jemalloc`, `mimalloc`, etc.).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allocator: Option<String>,
@@ -437,8 +477,12 @@ pub struct CellThreePlusOneViews {
     pub blocks_total: usize,
     /// Count of active blocks passing all verification & `same_work` checks.
     pub blocks_completed: usize,
-    /// Completion rate `k_ok / B`.
-    pub completion_rate: f64,
+    /// Completion rate `k_ok / B`, absent for an invalidated cell.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completion_rate: Option<f64>,
+    /// Functional completion on a descriptive browser or rendered arm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub descriptive_delivery: Option<DescriptiveDelivery>,
     /// 95% completion feasibility status, reported separately from correctness and superiority (`#4788`).
     #[serde(default = "FeasibilityStatus::unavailable")]
     pub feasibility: FeasibilityStatus,
@@ -466,6 +510,27 @@ pub struct CellThreePlusOneViews {
     /// Aggregated Level 3 anti-bot `W8` cell evidence (`#4675`, ADR 0035, ADR 0150).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub antibot_w8: Option<crate::antibot_w8::W8CellSummary>,
+}
+
+impl CellThreePlusOneViews {
+    /// Rates share the same active blocks and are unavailable together on invalidation.
+    pub(crate) fn verified_rates(&self) -> Option<(f64, f64)> {
+        self.completion_rate
+            .zip(self.view1_raw.throughput_verified_per_sec)
+            .filter(|_| self.invalidation.is_valid())
+    }
+
+    /// Descriptive views retain the observed work without establishing a Standing or target.
+    #[must_use]
+    pub fn is_descriptive(&self) -> bool {
+        crate::types::is_descriptive_site_ledger_family(&self.family)
+            || !self.descriptive_reasons.is_empty()
+            || self
+                .settings_profile
+                .as_deref()
+                .and_then(crate::types::descriptive_controls)
+                .is_some()
+    }
 }
 
 /// Weighted harmonic mean for fixed-work rates: `sum(w_i) / sum(w_i / r_i)`.
@@ -560,10 +625,23 @@ struct CellGroupKey<'a> {
     compile_axis: CompileAxis,
     guarantee_axis: GuaranteeAxis,
     settings_profile: Option<&'a str>,
+    descriptive: bool,
     allocator: Option<&'a str>,
     concurrency: u32,
     network_profile: NetworkLatencyProfile,
     arm: &'a str,
+}
+
+impl CellGroupKey<'_> {
+    fn settings_label(self) -> Option<String> {
+        self.settings_profile.map(|label| {
+            if self.descriptive {
+                crate::types::descriptive_profile(label)
+            } else {
+                label.to_owned()
+            }
+        })
+    }
 }
 
 /// Builds deterministic ADR 0025 3+1 views for every active `(campaign,
@@ -576,19 +654,43 @@ struct CellGroupKey<'a> {
 ///
 /// # Errors
 ///
-/// Returns [`MicroError`] if merging incompatible `HdrHistogram` snapshots fails.
+/// Returns [`MicroError`] for duplicate tasks, missing windows, mixed builds
+/// in one arm or incompatible `HdrHistogram` snapshots.
 pub fn build_views(
     records: &[Layer3TrialRecord],
     rate_card: &ComputeRateCard,
 ) -> Result<Vec<CellThreePlusOneViews>, MicroError> {
-    let mut active: Vec<&Layer3TrialRecord> = records
+    group_cells(records, |r| !r.is_descriptive_site_ledger())?
+        .into_iter()
+        .map(|(key, records)| aggregate_cell_view(key, &records, rate_card))
+        .collect()
+}
+
+fn group_cells(
+    records: &[Layer3TrialRecord],
+    include: impl Fn(&Layer3TrialRecord) -> bool,
+) -> Result<BTreeMap<CellGroupKey<'_>, Vec<&Layer3TrialRecord>>, MicroError> {
+    crate::trial_schema::validate_active_identities(records)
+        .map_err(|error| MicroError::InvalidArgument(error.to_string()))?;
+    let mut active: Vec<_> = records
         .iter()
-        .filter(|r| r.is_active() && !r.is_descriptive_site_ledger())
+        .filter(|r| r.is_active() && include(r))
         .collect();
     active.sort_by(|a, b| a.canonical_sort_key().cmp(&b.canonical_sort_key()));
 
     let mut groups: BTreeMap<CellGroupKey<'_>, Vec<&Layer3TrialRecord>> = BTreeMap::new();
     for rec in active {
+        let descriptive = rec.is_descriptive();
+        let settings_profile = if descriptive {
+            let label = rec
+                .key
+                .settings_profile
+                .as_deref()
+                .unwrap_or_else(|| rec.key.guarantee_axis.label());
+            Some(crate::types::descriptive_controls(label).unwrap_or(label))
+        } else {
+            rec.key.settings_profile.as_deref()
+        };
         let key = CellGroupKey {
             campaign: rec.key.campaign.as_str(),
             host_hard_hash: rec.key.host_id.as_str(),
@@ -598,7 +700,8 @@ pub fn build_views(
             workload_size: rec.key.workload_size,
             compile_axis: rec.key.compile_axis,
             guarantee_axis: rec.key.guarantee_axis,
-            settings_profile: rec.key.settings_profile.as_deref(),
+            settings_profile,
+            descriptive,
             allocator: rec.key.allocator.as_deref(),
             concurrency: rec.key.concurrency,
             network_profile: rec.network_profile,
@@ -607,11 +710,37 @@ pub fn build_views(
         groups.entry(key).or_default().push(rec);
     }
 
-    let mut views = Vec::with_capacity(groups.len());
-    for (key, cell_records) in groups {
-        views.push(aggregate_cell_view(key, &cell_records, rate_card)?);
+    for (key, cell_records) in &groups {
+        let mut tasks = BTreeSet::new();
+        let mut identity = None;
+        for &rec in cell_records {
+            if !rec.has_measured_window() {
+                return Err(MicroError::InvalidArgument(format!(
+                    "invalid window for task `{}` of arm `{}` in block {} of family `{}`",
+                    rec.key.task, key.arm, rec.key.block, key.family
+                )));
+            }
+            // Validate declared builds here. Missing or wrong binary provenance
+            // has its own detailed audit, including prior-release trials.
+            let variant = (&rec.product, &rec.key.product_version, &rec.key.commit);
+            if identity
+                .replace(variant)
+                .is_some_and(|previous| previous != variant)
+            {
+                return Err(MicroError::InvalidArgument(format!(
+                    "mixed builds for arm `{}` in family `{}`",
+                    key.arm, key.family
+                )));
+            }
+            if !tasks.insert((rec.key.block, &rec.key.task)) {
+                return Err(MicroError::InvalidArgument(format!(
+                    "duplicate active task `{}` for arm `{}` in block {} of family `{}`",
+                    rec.key.task, key.arm, rec.key.block, key.family
+                )));
+            }
+        }
     }
-    Ok(views)
+    Ok(groups)
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -624,9 +753,14 @@ enum SumState {
 
 impl SumState {
     fn add(&mut self, value: f64) {
+        if !value.is_finite() || value < 0.0 {
+            self.mark_missing();
+            return;
+        }
         match self {
             Self::Empty => *self = Self::Sum(value),
-            Self::Sum(acc) => *acc += value,
+            Self::Sum(acc) if (*acc + value).is_finite() => *acc += value,
+            Self::Sum(_) => self.mark_missing(),
             Self::Missing => {}
         }
     }
@@ -663,11 +797,7 @@ impl TrialResourceAccumulator {
         }
         if let Some(ext) = &rec.external_service_charge_usd {
             match ext {
-                Metric::Measured(v) | Metric::Partial { value: v, .. }
-                    if v.is_finite() && *v >= 0.0 =>
-                {
-                    self.external_usd.add(*v);
-                }
+                Metric::Measured(v) => self.external_usd.add(*v),
                 Metric::NotApplicable => {}
                 _ => self.external_usd.mark_missing(),
             }
@@ -675,13 +805,16 @@ impl TrialResourceAccumulator {
     }
 
     fn record_usage(&mut self, usage: &crate::types::ProcessTreeUsage) {
-        if let Some(cpu) = usage.cpu.copied_value() {
-            self.cpu.add(cpu.total_seconds().max(0.0));
+        if let Some(cpu) = usage.cpu.measured_value()
+            && cpu.user_seconds >= 0.0
+            && cpu.system_seconds >= 0.0
+        {
+            self.cpu.add(cpu.total_seconds());
         } else {
             self.cpu.mark_missing();
         }
-        if let Some(ram) = usage.ram_gb_seconds.copied_value() {
-            self.ram.add(ram.max(0.0));
+        if let Some(ram) = usage.ram_gb_seconds.measured_value() {
+            self.ram.add(*ram);
         } else {
             self.ram.mark_missing();
         }
@@ -720,49 +853,57 @@ impl TrialResourceAccumulator {
     }
 }
 
-/// Combines primary process-tree `sum(PSS)` with optional separate client-process
-/// `sum(PSS)` without ever coercing missing/denied/unsupported samples to `0`.
-///
-/// - `Metric::NotApplicable` on `client_usage` contributes `0` additional bytes.
-/// - `Metric::Measured(v)` / `Metric::Partial { value, .. }` adds `v` via saturating addition.
-/// - `Metric::Missing(_)` / `Metric::Denied` / `Metric::Unsupported` on either primary or
-///   client propagates the absent metric so ranking never treats missing telemetry as `0`.
+/// A client recorded separately contributes its own peak without a common
+/// timestamp. Only the single-tree measurement can establish a simultaneous
+/// peak. Preserve independent maxima for diagnostics and keep their sum out
+/// of the ranking, even when both were fully measured.
 #[must_use]
 pub(crate) fn combined_trial_sum_pss_bytes(rec: &Layer3TrialRecord) -> Metric<u64> {
-    let (primary, primary_partial) = match &rec.usage.memory_sample.sum_pss_bytes {
-        Metric::Measured(v) => (*v, false),
-        Metric::Partial { value, .. } => (*value, true),
-        absent => return absent.clone(),
-    };
-    let Some(client) = rec.client_usage.as_ref() else {
-        return rec.usage.memory_sample.sum_pss_bytes.clone();
-    };
-    match &client.memory_sample.sum_pss_bytes {
-        Metric::NotApplicable => rec.usage.memory_sample.sum_pss_bytes.clone(),
-        Metric::Measured(c) => {
-            let sum = primary.saturating_add(*c);
-            if primary_partial {
-                Metric::Partial {
-                    value: sum,
-                    reason: "primary process-tree `sum_pss_bytes` sample was partial".to_owned(),
-                }
-            } else {
-                Metric::Measured(sum)
-            }
+    let primary = &rec.usage.memory_sample.sum_pss_bytes;
+    let Some(client) = &rec.client_usage else {
+        // A zero sample cannot establish a live process-tree peak. Mark the
+        // gap before taking maxima so another block cannot hide it.
+        if matches!(primary, Metric::Measured(0)) {
+            return Metric::Missing(MissingReason::SourceUnavailable {
+                detail: "zero sum(PSS) sample for the process tree".to_owned(),
+            });
         }
-        Metric::Partial { value: c, reason } => Metric::Partial {
-            value: primary.saturating_add(*c),
-            reason: reason.clone(),
-        },
-        absent => absent.clone(),
+        return primary.clone();
+    };
+    let other = &client.memory_sample.sum_pss_bytes;
+    if let (Metric::NotApplicable, reported) | (reported, Metric::NotApplicable) = (primary, other)
+    {
+        return match reported {
+            Metric::Measured(value) => {
+                Metric::partial(*value, "only one process tree reported PSS")
+            }
+            _ => reported.clone(),
+        };
     }
+    let Some(engine_peak) = primary.copied_value() else {
+        return primary.clone();
+    };
+    let Some(client_peak) = other.copied_value() else {
+        return other.clone();
+    };
+    let Some(sum) = engine_peak.checked_add(client_peak) else {
+        return Metric::Missing(MissingReason::SourceUnavailable {
+            detail: "sum of independent PSS peaks exceeds the byte counter".to_owned(),
+        });
+    };
+    let reason = if primary.is_measured() && other.is_measured() {
+        "upper bound from independent primary and client PSS peaks"
+    } else {
+        "incomplete coverage of independent primary and client PSS peaks"
+    };
+    Metric::partial(sum, reason)
 }
 
 #[derive(Default)]
 struct PeakMetricTracker {
     peak: Option<u64>,
     first_absent: Option<Metric<u64>>,
-    saw_missing_among: bool,
+    partial_reason: Option<String>,
 }
 
 impl PeakMetricTracker {
@@ -771,18 +912,13 @@ impl PeakMetricTracker {
             Metric::Measured(v) => {
                 self.peak = Some(self.peak.map_or(*v, |p| p.max(*v)));
             }
-            Metric::Partial { value: v, .. } => {
-                self.saw_missing_among = true;
+            Metric::Partial { value: v, reason } => {
+                self.partial_reason.get_or_insert_with(|| reason.clone());
                 self.peak = Some(self.peak.map_or(*v, |p| p.max(*v)));
             }
             absent => {
-                if matches!(
-                    absent,
-                    Metric::Missing(_) | Metric::Denied | Metric::Unsupported
-                ) {
-                    self.saw_missing_among = true;
-                }
-                if self.first_absent.is_none() {
+                // Inapplicable only describes the cell when every block agrees.
+                if matches!(self.first_absent, None | Some(Metric::NotApplicable)) {
                     self.first_absent = Some(absent.clone());
                 }
             }
@@ -791,10 +927,14 @@ impl PeakMetricTracker {
 
     fn finalize(self, metric_name: &str) -> Metric<u64> {
         match self.peak {
-            Some(v) if self.saw_missing_among => Metric::Partial {
-                value: v,
-                reason: format!("one or more trials lacked a `{metric_name}` sample"),
-            },
+            Some(v) if self.partial_reason.is_some() || self.first_absent.is_some() => {
+                Metric::Partial {
+                    value: v,
+                    reason: self.partial_reason.unwrap_or_else(|| {
+                        format!("one or more trials lacked a `{metric_name}` sample")
+                    }),
+                }
+            }
             Some(v) => Metric::Measured(v),
             None => self
                 .first_absent
@@ -814,7 +954,13 @@ struct CellMemoryHistories {
 
 impl CellMemoryHistories {
     fn record_trial(&mut self, rec: &Layer3TrialRecord) {
-        self.peak_memory.record(&rec.usage.peak_memory_bytes);
+        match (&rec.usage.peak_memory_bytes, &rec.client_usage) {
+            (Metric::Measured(bytes), Some(_)) => self.peak_memory.record(&Metric::partial(
+                *bytes,
+                "primary tree only, separate client peak lacks a shared observation",
+            )),
+            (sample, _) => self.peak_memory.record(sample),
+        }
         let combined_pss = combined_trial_sum_pss_bytes(rec);
         self.peak_sum_pss.record(&combined_pss);
         self.cgroup_peak
@@ -1011,34 +1157,69 @@ fn evaluate_origin_pacing(
     (report, respected)
 }
 
-type FixedRateBlockKey<'a> = (
-    &'a str,
-    &'a str,
-    &'a str,
-    LifecycleKind,
-    &'a str,
-    Option<u64>,
-    CompileAxis,
-    GuaranteeAxis,
-    Option<&'a str>,
-    u32,
-    u32,
-);
+#[derive(Default)]
+struct FixedRateTotals {
+    resources: TrialResourceAccumulator,
+    verified_results: u64,
+    trial_count: u64,
+    true_window_seconds: f64,
+    invalidation: InvalidationState,
+}
+
+/// Evaluate each assignment once, retaining the first invalidation and
+/// distinguishing an unavailable observation from a measured zero.
+pub(crate) fn observed_delivery(
+    row: &Layer3TrialRecord,
+    invalidation: &mut InvalidationState,
+) -> Option<u64> {
+    match row.delivered_results() {
+        Ok(count) => Some(count),
+        Err(cause) => {
+            *invalidation = invalidation.combine(&cause);
+            None
+        }
+    }
+}
+
+fn fixed_rate_totals(
+    trials: &[Layer3TrialRecord],
+    dispatch_verified: u64,
+) -> Result<FixedRateTotals, MicroError> {
+    let cells = group_cells(trials, |r| !r.is_previous_release() && !r.is_descriptive())?;
+    crate::trial_schema::validate_fixed_rate_source(trials, cells.values().flatten().copied())
+        .map_err(|error| MicroError::InvalidArgument(error.to_string()))?;
+    let mut totals = FixedRateTotals::default();
+    if cells.is_empty() {
+        totals.verified_results = dispatch_verified;
+    }
+    for records in cells.values() {
+        let mut windows = BTreeMap::new();
+        for &rec in records {
+            let window = windows.entry(rec.key.block).or_insert(0.0_f64);
+            *window = (*window).max(rec.window_ms);
+            totals.trial_count += 1;
+            if let Some(count) = observed_delivery(rec, &mut totals.invalidation) {
+                totals.verified_results = totals.verified_results.saturating_add(count);
+            }
+            totals.resources.record_trial(rec);
+        }
+        totals.true_window_seconds += windows.values().sum::<f64>() / 1_000.0;
+    }
+    Ok(totals)
+}
 
 /// Evaluates per-origin pacing timestamps and fixed-rate resource/cost accounting
 /// across one or more origins with independent policies (`#4789`).
 ///
-/// Charges all attempts (including failures, retries, and client processes) in
-/// CPU seconds, integrated memory, host wall time, and external service charges,
-/// while dividing strictly by verified deliveries.
+/// Charges the current release's attempts (including failures, retries, and
+/// client processes) in CPU seconds, integrated memory, host wall time, and
+/// external service charges, while dividing strictly by verified deliveries.
+/// Include the complete history of each replaced block. Ambiguous sources
+/// retain only dispatch observations.
 #[must_use]
 #[expect(
     clippy::cast_precision_loss,
     reason = "verified result counts fit cleanly within f64 exact integer precision"
-)]
-#[expect(
-    clippy::too_many_lines,
-    reason = "fixed-rate evaluator keeps per-origin pacing checks and full-scope block resource accounting cohesive"
 )]
 pub fn evaluate_fixed_rate_work(
     policies: &[OriginPacingPolicy],
@@ -1080,44 +1261,34 @@ pub fn evaluate_fixed_rate_work(
         per_origin.insert(origin.to_owned(), report);
     }
 
-    let active_trials: Vec<&Layer3TrialRecord> = trials
-        .iter()
-        .filter(|r| r.is_active() && !r.is_descriptive_site_ledger())
-        .collect();
-    let mut by_block: BTreeMap<FixedRateBlockKey<'_>, f64> = BTreeMap::new();
-    let mut resources = TrialResourceAccumulator::default();
-    let mut trial_verified = 0_u64;
-
-    for &rec in &active_trials {
-        if rec.window_ms.is_finite() && rec.window_ms > 0.0 {
-            let block_key: FixedRateBlockKey<'_> = (
-                rec.key.campaign.as_str(),
-                rec.family.as_str(),
-                rec.key.host_id.as_str(),
-                rec.lifecycle,
-                rec.key.workload_digest.as_str(),
-                rec.key.workload_size,
-                rec.key.compile_axis,
-                rec.key.guarantee_axis,
-                rec.key.settings_profile.as_deref(),
-                rec.key.concurrency,
-                rec.key.block,
-            );
-            let entry = by_block.entry(block_key).or_insert(0.0);
-            *entry = (*entry).max(rec.window_ms);
+    let mut missing = MissingReason::NoSamplesCollected {};
+    let FixedRateTotals {
+        resources,
+        verified_results,
+        trial_count,
+        true_window_seconds,
+        invalidation,
+    } = fixed_rate_totals(trials, dispatch_verified).unwrap_or_else(|err| {
+        // Ambiguous ledger entries prove neither delivery nor a resource total.
+        let reason = err.to_string();
+        missing = MissingReason::SourceUnavailable {
+            detail: reason.clone(),
+        };
+        FixedRateTotals {
+            invalidation: InvalidationState::InvalidatedOracle { reason },
+            ..FixedRateTotals::default()
         }
-        if rec.is_verified_delivery() {
-            trial_verified = trial_verified.saturating_add(rec.verified_results);
-        }
-        resources.record_trial(rec);
-    }
-
-    let verified_results = if active_trials.is_empty() {
-        dispatch_verified
+    });
+    let divisor = if invalidation.is_valid() {
+        verified_results
     } else {
-        trial_verified
+        // Dispatches have no block id. Keep pacing observations without
+        // inferring a rate from a window that includes invalidated work.
+        for origin in per_origin.values_mut() {
+            origin.achieved_rate_per_sec = None;
+        }
+        0
     };
-    let true_window_seconds: f64 = by_block.values().sum::<f64>() / 1_000.0;
     let global_span_secs = if global_max_end.is_finite()
         && global_min_start.is_finite()
         && global_max_end > global_min_start
@@ -1126,51 +1297,78 @@ pub fn evaluate_fixed_rate_work(
     } else {
         true_window_seconds
     };
-    let achieved_verified_rate_per_sec = (verified_results > 0 && global_span_secs > 0.0)
-        .then_some(verified_results as f64 / global_span_secs);
+    let achieved_verified_rate_per_sec =
+        (divisor > 0 && global_span_secs > 0.0).then(|| divisor as f64 / global_span_secs);
 
     let total_cpu_opt = resources.total_cpu_seconds();
     let total_ram_opt = resources.total_ram_gb_seconds();
-    let cpu_per_1k = (verified_results > 0)
-        .then(|| total_cpu_opt.map(|c| (c / verified_results as f64) * 1_000.0))
-        .flatten();
-    let ram_per_1k = (verified_results > 0)
-        .then(|| total_ram_opt.map(|r| (r / verified_results as f64) * 1_000.0))
-        .flatten();
+    let per_1k = |total: f64| (divisor > 0).then(|| (total / divisor as f64) * 1_000.0);
+    let cpu_per_1k = total_cpu_opt.and_then(per_1k);
+    let ram_per_1k = total_ram_opt.and_then(per_1k);
 
     FixedRateWorkSummary {
+        invalidation,
         per_origin,
         achieved_verified_rate_per_sec,
-        total_cpu_seconds: total_cpu_opt.map_or(
-            Metric::Missing(MissingReason::NoSamplesCollected {}),
-            Metric::Measured,
-        ),
-        total_ram_gb_seconds: total_ram_opt.map_or(
-            Metric::Missing(MissingReason::NoSamplesCollected {}),
-            Metric::Measured,
-        ),
+        total_cpu_seconds: total_cpu_opt
+            .map_or_else(|| Metric::Missing(missing.clone()), Metric::Measured),
+        total_ram_gb_seconds: total_ram_opt.map_or(Metric::Missing(missing), Metric::Measured),
         cpu_seconds_per_1k_verified: cpu_per_1k,
         ram_gb_seconds_per_1k_verified: ram_per_1k,
         compute_usd_per_1k_verified: compute_density_usd_per_1k(rate_card, cpu_per_1k, ram_per_1k),
         dedicated_host_usd_per_1k_verified: dedicated_host_usd_per_1k(
             rate_card,
             true_window_seconds,
-            verified_results,
+            divisor,
         ),
         external_service_usd_per_1k_verified: resources
-            .external_service_view(verified_results)
+            .external_service_view(divisor)
             .usd_per_1k_verified,
         rate_card_version: rate_card.version.clone(),
-        total_attempts: total_attempts.max(active_trials.len() as u64),
+        total_attempts: total_attempts.max(trial_count),
         verified_results,
         includes_client_processes: resources.includes_client_processes,
         all_origin_policies_respected,
     }
 }
 
+/// The delivery oracle can pass under an incompatible profile. Replay still
+/// requires the job's process and site observations, including every resource.
+fn descriptive_browser_results(row: &Layer3TrialRecord, verified: u64) -> Option<u64> {
+    use crate::witness::browser::{known_profile_difference, verify_browser_lifetime};
+    use crate::witness::traffic::confirms_job;
+
+    let size = row.key.workload_size.filter(|&n| n > 0)?;
+    if row.family == "browser" && size != 1 {
+        return None;
+    }
+    let proof = row.provenance.as_ref()?;
+    let job = proof.workload.as_ref()?;
+    let life = row.rendered_lifetime.as_ref()?;
+    let incompatible = !row.same_work_ok
+        && !row.witness_eligibility.is_eligible()
+        && row.verified_results == 0
+        && known_profile_difference(&row.key.arm, &row.family, &life.sandbox);
+    let matched = verified == size;
+    ((matched || incompatible)
+        && row.oracle_ok
+        && !row.timed_out
+        && row.failed_reason.is_none()
+        && row.false_success_count == 0
+        && row.surviving_children == 0
+        && !row.has_action_witness_failure()
+        && job.adapter_reported_success == Some(true)
+        && job.adapter_reported_browser_launch == Some(true)
+        && proof.observed_browser_sandbox.as_ref() == Some(&life.sandbox)
+        && verify_browser_lifetime(&row.key.arm, row.lifecycle, &job.inputs.controls, life).is_ok()
+        && confirms_job(job.traffic.as_ref()?, &row.family, size, &job.inputs.target))
+    .then_some(size)
+}
+
 struct CellBlockRollup<'a> {
     blocks_total: usize,
     blocks_completed: usize,
+    descriptive_delivery: Option<DescriptiveDelivery>,
     invalidation: InvalidationState,
     true_window_seconds: f64,
     total_verified: u64,
@@ -1185,11 +1383,24 @@ struct CellBlockRollup<'a> {
 }
 
 impl<'a> CellBlockRollup<'a> {
+    /// Uneven instrumentation must not let a fast subset represent the cell.
+    fn latency_quantiles(&self, trials: usize) -> Result<Option<QuantileSummary>, MicroError> {
+        if self.snapshots.len() != trials
+            || self
+                .snapshots
+                .iter()
+                .any(|snapshot| snapshot.total_count == 0)
+        {
+            return Ok(None);
+        }
+        merge_histograms(&self.snapshots)
+    }
+
     #[expect(
         clippy::cast_precision_loss,
         reason = "verified result counts fit well within f64 exact integer precision"
     )]
-    fn accumulate(cell_records: &[&'a Layer3TrialRecord]) -> Self {
+    fn accumulate(key: CellGroupKey<'_>, cell_records: &[&'a Layer3TrialRecord]) -> Self {
         let mut by_block: BTreeMap<u32, Vec<&'a Layer3TrialRecord>> = BTreeMap::new();
         for &rec in cell_records {
             by_block.entry(rec.key.block).or_default().push(rec);
@@ -1198,6 +1409,8 @@ impl<'a> CellBlockRollup<'a> {
         let mut out = Self {
             blocks_total: by_block.len(),
             blocks_completed: 0,
+            descriptive_delivery: (key.descriptive && matches!(key.family, "browser" | "rendered"))
+                .then(DescriptiveDelivery::default),
             invalidation: InvalidationState::Valid,
             true_window_seconds: 0.0,
             total_verified: 0,
@@ -1215,17 +1428,24 @@ impl<'a> CellBlockRollup<'a> {
             let mut block_window_ms = 0.0_f64;
             let mut block_verified = 0_u64;
             let mut block_failed = false;
+            let mut delivered = true;
 
             for &rec in block_recs {
-                out.invalidation = out.invalidation.combine(&rec.invalidation);
+                let credit = observed_delivery(rec, &mut out.invalidation);
                 if rec.window_ms.is_finite() && rec.window_ms > block_window_ms {
                     block_window_ms = rec.window_ms;
                 }
-                if rec.is_failed_or_disqualified() {
+                if let Some(count) = credit.filter(|&count| count > 0) {
+                    block_verified = block_verified.saturating_add(count);
+                } else {
                     block_failed = true;
                 }
-                if rec.is_verified_delivery() {
-                    block_verified = block_verified.saturating_add(rec.verified_results);
+                if let Some(summary) = &mut out.descriptive_delivery {
+                    if let Some(pages) = credit.and_then(|n| descriptive_browser_results(rec, n)) {
+                        summary.delivered_results = summary.delivered_results.saturating_add(pages);
+                    } else {
+                        delivered = false;
+                    }
                 }
                 out.total_false_success = out
                     .total_false_success
@@ -1252,6 +1472,9 @@ impl<'a> CellBlockRollup<'a> {
             if !block_failed {
                 out.blocks_completed += 1;
             }
+            if let Some(summary) = &mut out.descriptive_delivery {
+                summary.blocks_completed += usize::from(delivered);
+            }
             if block_window_secs > 0.0 && block_verified > 0 {
                 out.block_rates.push((
                     block_verified as f64 / block_window_secs,
@@ -1261,6 +1484,20 @@ impl<'a> CellBlockRollup<'a> {
         }
         out
     }
+}
+
+fn job_constraints(records: &[&Layer3TrialRecord]) -> Option<JobConstraints> {
+    let mut jobs = records.iter().map(|record| {
+        let job = record.provenance.as_ref()?.workload.as_ref()?;
+        Some(&job.inputs)
+    });
+    let first = jobs.next()?;
+    // Keep diagnostics available to callers. The claims verifier rejects a
+    // mismatched digest with the offending trial and precise reason.
+    if jobs.any(|job| job != first) {
+        return Some(JobConstraints::Inconsistent);
+    }
+    first.cloned().map(JobConstraints::Consistent)
 }
 
 #[expect(
@@ -1275,34 +1512,32 @@ fn aggregate_cell_view(
     let product = cell_records
         .first()
         .map_or_else(|| key.arm.to_owned(), |r| r.product.clone());
-    let rollup = CellBlockRollup::accumulate(cell_records);
-    let latency_quantiles = merge_histograms(&rollup.snapshots)?;
+    let mut rollup = CellBlockRollup::accumulate(key, cell_records);
+    let latency_quantiles = rollup.latency_quantiles(cell_records.len())?;
 
-    let throughput_verified_per_sec = if rollup.true_window_seconds > 0.0 {
-        rollup.total_verified as f64 / rollup.true_window_seconds
-    } else {
-        0.0
+    // Keep every observed count and the entire window. A single invalid block
+    // removes the basis for estimates, even if other blocks delivered results.
+    let valid = rollup.invalidation.is_valid();
+    let completion = |blocks: usize| {
+        (valid && rollup.blocks_total > 0).then(|| blocks as f64 / rollup.blocks_total as f64)
     };
-    let (wall_ms_per_verified, cpu_per_ver, ram_per_ver, cpu_per_1k, ram_per_1k) =
-        if rollup.total_verified > 0 {
-            let v = rollup.total_verified as f64;
-            let cpu_v = rollup.resources.total_cpu_seconds().map(|c| c / v);
-            let ram_v = rollup.resources.total_ram_gb_seconds().map(|r| r / v);
-            (
-                Some((rollup.true_window_seconds * 1000.0) / v),
-                cpu_v,
-                ram_v,
-                cpu_v.map(|c| c * 1000.0),
-                ram_v.map(|r| r * 1000.0),
-            )
-        } else {
-            (None, None, None, None, None)
-        };
-    let completion_rate = if rollup.blocks_total > 0 {
-        rollup.blocks_completed as f64 / rollup.blocks_total as f64
-    } else {
-        0.0
+    let per_second = |pages: u64| {
+        (valid && rollup.true_window_seconds > 0.0)
+            .then(|| pages as f64 / rollup.true_window_seconds)
     };
+    if let Some(summary) = &mut rollup.descriptive_delivery {
+        summary.completion_rate = completion(summary.blocks_completed);
+        summary.delivered_per_sec = per_second(summary.delivered_results);
+    }
+    let cost_divisor = if valid { rollup.total_verified } else { 0 };
+    let per_verified = |total: f64| (cost_divisor > 0).then(|| total / cost_divisor as f64);
+    let cpu_per_ver = rollup.resources.total_cpu_seconds().and_then(per_verified);
+    let ram_per_ver = rollup
+        .resources
+        .total_ram_gb_seconds()
+        .and_then(per_verified);
+    let cpu_per_1k = cpu_per_ver.map(|c| c * 1_000.0);
+    let ram_per_1k = ram_per_ver.map(|r| r * 1_000.0);
 
     Ok(CellThreePlusOneViews {
         campaign: key.campaign.to_owned(),
@@ -1314,27 +1549,43 @@ fn aggregate_cell_view(
         workload_size: key.workload_size,
         compile_axis: key.compile_axis,
         guarantee_axis: key.guarantee_axis,
-        settings_profile: key.settings_profile.map(str::to_owned),
+        descriptive_reasons: cell_records
+            .iter()
+            .filter_map(|record| record.provenance.as_ref()?.descriptive_reason.clone())
+            .collect(),
+        job_constraints: job_constraints(cell_records),
+        http_client: HttpClientSummary::from_trials(cell_records)?,
+        settings_profile: key.settings_label(),
         allocator: key.allocator.map(str::to_owned),
         concurrency: key.concurrency,
         network_profile: key.network_profile,
         arm: key.arm.to_owned(),
         blocks_total: rollup.blocks_total,
         blocks_completed: rollup.blocks_completed,
-        completion_rate,
-        feasibility: FeasibilityStatus::from_counts(rollup.blocks_completed, rollup.blocks_total),
+        completion_rate: completion(rollup.blocks_completed),
+        descriptive_delivery: rollup.descriptive_delivery,
+        feasibility: if valid {
+            FeasibilityStatus::from_counts(rollup.blocks_completed, rollup.blocks_total)
+        } else {
+            FeasibilityStatus::Unavailable
+        },
         invalidation: rollup.invalidation,
         rate_card_version: rate_card.version.clone(),
         view1_raw: RawView {
-            throughput_verified_per_sec,
-            harmonic_mean_rate_per_sec: weighted_harmonic_mean(&rollup.block_rates),
+            throughput_verified_per_sec: per_second(rollup.total_verified),
+            harmonic_mean_rate_per_sec: if valid && rollup.block_rates.len() == rollup.blocks_total
+            {
+                weighted_harmonic_mean(&rollup.block_rates)
+            } else {
+                None
+            },
             true_window_seconds: rollup.true_window_seconds,
             verified_results: rollup.total_verified,
             false_success_count: rollup.total_false_success,
             latency_quantiles,
         },
         view2_per_verified: PerVerifiedView {
-            wall_ms_per_verified,
+            wall_ms_per_verified: per_verified(rollup.true_window_seconds * 1_000.0),
             cpu_seconds_per_verified: cpu_per_ver,
             ram_gb_seconds_per_verified: ram_per_ver,
             peak_memory_bytes: rollup.mem.peak_memory.finalize("peak_memory_bytes"),
@@ -1348,7 +1599,7 @@ fn aggregate_cell_view(
             usd_per_1k_verified: dedicated_host_usd_per_1k(
                 rate_card,
                 rollup.true_window_seconds,
-                rollup.total_verified,
+                cost_divisor,
             ),
         },
         view4_compute_density: ComputeDensityView {
@@ -1356,9 +1607,7 @@ fn aggregate_cell_view(
             ram_gb_seconds_per_1k_verified: ram_per_1k,
             usd_per_1k_verified: compute_density_usd_per_1k(rate_card, cpu_per_1k, ram_per_1k),
         },
-        external_service_charges: rollup
-            .resources
-            .external_service_view(rollup.total_verified),
+        external_service_charges: rollup.resources.external_service_view(cost_divisor),
         mean_extraction_f1: weighted_arithmetic_mean(&rollup.f1_values),
         mean_extraction_rouge_lsum: weighted_arithmetic_mean(&rollup.rouge_values),
         antibot_w8: crate::antibot_w8::W8CellSummary::aggregate(&rollup.w8_evidence),

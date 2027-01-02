@@ -1,6 +1,10 @@
 //! Core runner, fail-closed host contract, sync-vs-async calibration, schema
 //! invariant validation, and Layer 1 vs Layer 3 disjointness tests (#4163).
 
+mod adapter_lifecycle;
+#[cfg(unix)]
+mod worker_shutdown;
+
 use std::path::Path;
 
 use goodfetch_bench::bricks::all_bricks;

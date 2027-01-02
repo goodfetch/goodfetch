@@ -6,12 +6,11 @@ import asyncio
 import io
 import json
 import os
-import stat
 import struct
 import sys
 import tempfile
-import time
 from pathlib import Path
+from runpy import run_path
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -22,6 +21,11 @@ if TYPE_CHECKING:
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import runtime as rt
+
+RUNTIME_PATH = Path(rt.__file__).resolve()
+check_chrome = run_path(
+    str(Path(__file__).resolve().parents[2] / "tests/_adapter_env.py")
+)["check_chrome"]
 
 
 def test_parse_disallow_rules_and_wildcard_matching() -> None:
@@ -55,78 +59,48 @@ def test_parse_disallow_rules_and_wildcard_matching() -> None:
 
 
 def test_resolve_canonical_chrome_enforces_existence_and_version_parity() -> None:
-    """Verify full/numeric CHROME_BIN matching, fallback, and fail-closed errors."""
-    with tempfile.TemporaryDirectory(prefix="gf-rt-chrome-") as tmp:
-        if sys.platform == "win32":
-            fake_bin = Path(tmp) / "chrome.cmd"
-            fake_bin.write_text(
-                "@echo Google Chrome for Testing 159.0.8154.6\n",
-                encoding="utf-8",
-                newline="\r\n",
-            )
-        else:
-            fake_bin = Path(tmp) / "chrome"
-            fake_bin.write_text(
-                "#!/bin/sh\necho 'Google Chrome for Testing 159.0.8154.6'\n",
-                encoding="utf-8",
-            )
-            fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IXUSR)
+    """Full, numeric and fallback lookups share a single Unix version probe."""
+    resolved = check_chrome("runtime-cache", os.environ, RUNTIME_PATH)
+    rt.assert_launched_chrome_parity(
+        "159.0.8154.6", rt.ChromeBinaryInfo(**resolved), "TestArm"
+    )
 
-        info_full = rt.resolve_canonical_chrome(
-            {},
-            env={
-                "CHROME_BIN": str(fake_bin),
-                "GOODFETCH_EXPECTED_CHROME_VERSION": (
-                    "Google Chrome for Testing 159.0.8154.6"
-                ),
-            },
-        )
-        assert info_full.executable_path == str(fake_bin)
-        assert info_full.numeric_version == "159.0.8154.6"
 
-        info_num = rt.resolve_canonical_chrome(
-            {"extra": {"expected_chrome_version": "159.0.8154.6"}},
-            env={"CHROME_BIN": str(fake_bin)},
-        )
-        assert info_num.version_string == "Google Chrome for Testing 159.0.8154.6"
+@pytest.mark.parametrize(
+    "pin",
+    [
+        pytest.param("155.0.0.1", id="different-number"),
+        pytest.param("Chromium 159.0.8154.6", id="different-product"),
+    ],
+)
+def test_chrome_rejects_mismatched_pin(pin: str) -> None:
+    """Changing the pin must fail even when the executable version is cached."""
+    check_chrome("runtime-pin", os.environ, RUNTIME_PATH, reject=pin)
 
-        info_fallback = rt.resolve_canonical_chrome(
-            {},
-            env={},
-            fallback_executable_path=str(fake_bin),
-        )
-        assert info_fallback.executable_path == str(fake_bin)
 
-        rt.assert_launched_chrome_parity("159.0.8154.6", info_full, "TestArm")
-        with pytest.raises(RuntimeError, match="does not match CHROME_BIN"):
-            rt.assert_launched_chrome_parity("158.0.0.1", info_full, "TestArm")
+def test_launched_chrome_rejects_a_different_version() -> None:
+    """The launched browser must match the resolved executable."""
+    info = rt.ChromeBinaryInfo(
+        "chrome", "Google Chrome for Testing 159.0.8154.6", "159.0.8154.6"
+    )
+    with pytest.raises(RuntimeError) as failure:
+        rt.assert_launched_chrome_parity("158.0.0.1", info, "TestArm")
+    assert failure.value.__cause__ is None
 
-        with pytest.raises(RuntimeError, match="CHROME_BIN version mismatch"):
-            rt.resolve_canonical_chrome(
-                {},
-                env={
-                    "CHROME_BIN": str(fake_bin),
-                    "GOODFETCH_EXPECTED_CHROME_VERSION": "155.0.0.1",
-                },
-            )
 
-        with pytest.raises(RuntimeError, match="CHROME_BIN version mismatch"):
-            rt.resolve_canonical_chrome(
-                {},
-                env={
-                    "CHROME_BIN": str(fake_bin),
-                    "GOODFETCH_EXPECTED_CHROME_VERSION": "Chromium 159.0.8154.6",
-                },
-            )
+def test_chrome_rejects_a_missing_executable(tmp_path: Path) -> None:
+    """A missing file must fail before any version probe."""
+    missing = tmp_path / "missing-chrome"
+    with pytest.raises(RuntimeError) as failure:
+        rt.resolve_canonical_chrome({}, env={"CHROME_BIN": str(missing)})
+    assert failure.value.__cause__ is None
 
-        with pytest.raises(RuntimeError, match="injected CHROME_BIN does not exist"):
-            rt.resolve_canonical_chrome(
-                {},
-                env={"CHROME_BIN": str(Path(tmp) / "missing-chrome")},
-            )
 
-        with pytest.raises(RuntimeError, match="CHROME_BIN must be set"):
-            rt.resolve_canonical_chrome({}, env={})
+def test_chrome_requires_a_binary_or_fallback() -> None:
+    """An empty environment without a fallback must fail at resolution."""
+    with pytest.raises(RuntimeError) as failure:
+        rt.resolve_canonical_chrome({}, env={})
+    assert failure.value.__cause__ is None
 
 
 def _build_synthetic_pe64(major: int, minor: int, build: int, patch: int) -> bytes:
@@ -225,61 +199,85 @@ def _build_synthetic_pe64_bomb(entries_per_level: int) -> bytes:
     return bytes(buf)
 
 
-def test_resolve_canonical_chrome_reads_pe_version_without_spawning() -> None:
-    """Read PE VS_VERSIONINFO without executing chrome.exe or mutating its directory."""
-    with tempfile.TemporaryDirectory(prefix="gf-rt-pe-") as tmp:
-        bin_dir = Path(tmp) / "files" / "chrome-win64"
-        bin_dir.mkdir(parents=True)
-        fake_exe = bin_dir / "chrome.exe"
-        fake_exe.write_bytes(_build_synthetic_pe64(159, 0, 8154, 6))
+def test_warm_chrome_version_detects_replacement(tmp_path: Path) -> None:
+    """Recheck the pin when a binary changes at the same path, size and mtime."""
+    executable = tmp_path / "chrome.exe"
+    replacement = tmp_path / "next.exe"
+    env = {"CHROME_BIN": str(executable)}
+    spec = {"extra": {"expected_chrome_version": "159.0.8154.6"}}
+    executable.write_bytes(_build_synthetic_pe64(159, 0, 8154, 6))
+    replacement.write_bytes(_build_synthetic_pe64(160, 0, 8154, 6))
+    for file in (executable, replacement):
+        os.utime(file, (1_700_000_000, 1_700_000_000))
+    assert rt.resolve_canonical_chrome(spec, env=env).numeric_version == "159.0.8154.6"
+    replacement.replace(executable)
+    with pytest.raises(RuntimeError):
+        rt.resolve_canonical_chrome(spec, env=env)
+    assert rt.resolve_canonical_chrome({}, env=env).numeric_version == "160.0.8154.6"
 
-        info = rt.resolve_canonical_chrome(
-            {"extra": {"expected_chrome_version": "159.0.8154.6"}},
-            env={"CHROME_BIN": str(fake_exe)},
-        )
-        assert info.executable_path == str(fake_exe)
-        assert info.version_string == "159.0.8154.6"
-        assert info.numeric_version == "159.0.8154.6"
 
-        prefixed = rt.resolve_canonical_chrome(
+@pytest.fixture
+def chrome_pe(tmp_path: Path) -> Path:
+    """Provide a non-runnable PE with valid VS_VERSIONINFO."""
+    executable = tmp_path / "files" / "chrome-win64" / "chrome.exe"
+    executable.parent.mkdir(parents=True)
+    executable.write_bytes(_build_synthetic_pe64(159, 0, 8154, 6))
+    return executable
+
+
+def test_resolve_canonical_chrome_reads_pe_version_without_spawning(
+    chrome_pe: Path,
+) -> None:
+    """Read PE metadata without executing chrome.exe or mutating its directory."""
+    info = rt.resolve_canonical_chrome(
+        {"extra": {"expected_chrome_version": "159.0.8154.6"}},
+        env={"CHROME_BIN": str(chrome_pe)},
+    )
+    assert info.executable_path == str(chrome_pe)
+    assert info.version_string == "159.0.8154.6"
+    assert info.numeric_version == "159.0.8154.6"
+    assert list(chrome_pe.parent.iterdir()) == [chrome_pe]
+
+
+def test_chrome_pe_accepts_a_full_pin(chrome_pe: Path) -> None:
+    """A full Chrome pin can match the numeric version in a PE resource."""
+    info = rt.resolve_canonical_chrome(
+        {},
+        env={
+            "CHROME_BIN": str(chrome_pe),
+            "GOODFETCH_EXPECTED_CHROME_VERSION": (
+                "Google Chrome for Testing 159.0.8154.6"
+            ),
+        },
+    )
+    assert info.numeric_version == "159.0.8154.6"
+    assert list(chrome_pe.parent.iterdir()) == [chrome_pe]
+
+
+def test_chrome_pe_rejects_another_build(chrome_pe: Path) -> None:
+    """A different build fails after reading the PE version successfully."""
+    with pytest.raises(RuntimeError) as failure:
+        rt.resolve_canonical_chrome(
             {},
             env={
-                "CHROME_BIN": str(fake_exe),
+                "CHROME_BIN": str(chrome_pe),
                 "GOODFETCH_EXPECTED_CHROME_VERSION": (
-                    "Google Chrome for Testing 159.0.8154.6"
+                    "Google Chrome for Testing 158.0.0.1"
                 ),
             },
         )
-        assert prefixed.numeric_version == "159.0.8154.6"
-
-        with pytest.raises(RuntimeError, match="CHROME_BIN version mismatch"):
-            rt.resolve_canonical_chrome(
-                {},
-                env={
-                    "CHROME_BIN": str(fake_exe),
-                    "GOODFETCH_EXPECTED_CHROME_VERSION": (
-                        "Google Chrome for Testing 158.0.0.1"
-                    ),
-                },
-            )
-
-        assert [p.name for p in bin_dir.iterdir()] == ["chrome.exe"]
+    assert failure.value.__cause__ is None
+    assert list(chrome_pe.parent.iterdir()) == [chrome_pe]
 
 
 def test_resolve_canonical_chrome_fails_closed_fast_on_self_aliasing_pe_bomb() -> None:
     """Fail closed in milliseconds on a 4096x4096 self-aliasing RT_VERSION bomb."""
-    with tempfile.TemporaryDirectory(prefix="gf-rt-pe-bomb-") as tmp:
-        bomb_exe = Path(tmp) / "bomb.exe"
-        bomb_exe.write_bytes(_build_synthetic_pe64_bomb(4096))
-
-        started = time.monotonic()
-        with pytest.raises(RuntimeError, match="failed to probe Chrome version"):
-            rt.resolve_canonical_chrome({}, env={"CHROME_BIN": str(bomb_exe)})
-        elapsed = time.monotonic() - started
-        assert elapsed < 1.0, (
-            "4096x4096 self-aliasing PE bomb must fail closed within 1s, "
-            f"took {elapsed:.3f}s"
-        )
+    check_chrome(
+        "runtime-invalid-pe",
+        os.environ,
+        RUNTIME_PATH,
+        invalid_pe=_build_synthetic_pe64_bomb(4096),
+    )
 
 
 def test_sync_adapter_cli_cold_and_warm_protocol() -> None:
@@ -422,8 +420,8 @@ def test_async_warm_loop_and_pod_cli_lifecycle() -> None:
     assert events == ["create:127.0.0.1:80", "reset", "exec:True:False", "close"]
 
 
-def test_timing_lifetime_w8_and_url_helpers() -> None:
-    """Verify steady rate, rendered lifetime schema, W8 grading, and URL scoping."""
+def test_timing_w8_and_url_helpers() -> None:
+    """Verify steady rate, W8 grading, and URL scoping."""
     assert rt.compute_steady_rate(1, 10.0, 20.0) is None
     assert rt.compute_steady_rate(5, 100.0, 1100.0) == pytest.approx(4.0)
     timing = rt.build_delivery_timing(5, 100.0, 1100.0, 1200.0)
@@ -439,26 +437,6 @@ def test_timing_lifetime_w8_and_url_helpers() -> None:
     }
     assert rt.parse_page_cache_mode("warm") == "warm"
     assert rt.parse_page_cache_mode("invalid") == "unchanged"
-    assert rt.sandbox_from_launch_args(["--no-sandbox"]) == {"state": "disabled"}
-    assert rt.sandbox_from_launch_args([]) == {"state": "full"}
-
-    lifetime = rt.build_rendered_lifetime(
-        spec={"extra": {"page_cache": "cold", "applied_page_cache": "cold"}},
-        engine_instance_id="eng-1",
-        browser_instance_id="br-1",
-        sandbox={"state": "full"},
-        open_elapsed_ms=42.5,
-        chrome_version="Chrome 159.0.0.0",
-    )
-    assert lifetime["driver_process"]["pid"] == os.getpid()
-    assert lifetime["engine_instance_id"] == "eng-1"
-    assert lifetime["browser_instance_ids"] == ["br-1"]
-    assert lifetime["requested_page_cache"] == "cold"
-    assert lifetime["opening_metrics"]["elapsed_opening_ms"] == {
-        "status": "measured",
-        "data": 42.5,
-    }
-    assert lifetime["chrome_version"] == "Chrome 159.0.0.0"
 
     assert rt.is_w8_scenario("w8-antibot")
     assert not rt.is_w8_scenario("rendered")
@@ -509,8 +487,116 @@ def test_timing_lifetime_w8_and_url_helpers() -> None:
     )
 
 
-def test_extract_handled_fields_and_rendered_page_pool() -> None:
-    """Verify duck-typed XPath field extraction and concurrent page-pool crawling."""
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        pytest.param(["--no-sandbox"], "disabled", id="disabled"),
+        pytest.param([], "full", id="full"),
+        pytest.param(None, "unknown", id="unknown"),
+        pytest.param(["--disable-seccomp-filter-sandbox"], "reduced", id="reduced"),
+    ],
+)
+def test_launch_sandbox_state(args: list[str] | None, expected: str) -> None:
+    """Distinguish unavailable arguments from an observed empty list."""
+    assert rt.sandbox_from_launch_args(args) == {"state": expected}
+
+
+def test_rendered_lifetime_has_no_implicit_engine_process() -> None:
+    """Preserve driver and browser observations without inventing an engine PID."""
+    lifetime = rt.build_rendered_lifetime(
+        spec={"extra": {"page_cache": "cold", "applied_page_cache": "cold"}},
+        engine_instance_id="eng-1",
+        browser_instance_id="br-1",
+        sandbox={"state": "full"},
+        open_elapsed_ms=42.5,
+        chrome_version="Chrome 159.0.0.0",
+    )
+    assert lifetime["driver_process"]["pid"] == os.getpid()
+    assert "engine_process" not in lifetime
+    assert lifetime["engine_instance_id"] == "eng-1"
+    assert lifetime["browser_instance_ids"] == ["br-1"]
+    assert lifetime["requested_page_cache"] == "cold"
+    assert lifetime["opening_metrics"]["elapsed_opening_ms"] == {
+        "status": "measured",
+        "data": 42.5,
+    }
+    assert lifetime["chrome_version"] == "Chrome 159.0.0.0"
+
+
+def _loaded_page(**changes: object) -> dict[str, object]:
+    return {
+        "url": "http://site.test/plain",
+        "readyState": "complete",
+        "status": 0,
+        "width": 817,
+        "height": 578,
+        "scriptMarker": "page-load-ready-plain",
+        "mainText": "Café\n\npage-load-ready-plain",
+        "bytes": 171,
+        "hrefs": [],
+        **changes,
+    }
+
+
+def test_loaded_browser_result_requires_an_observed_document() -> None:
+    """Preserve visible text and an unknown status from a complete document."""
+    item = rt.build_inspected_item(
+        _loaded_page(), scenario="browser", sandbox={"state": "unknown"}
+    )
+    assert item == {
+        "url": "http://site.test/plain",
+        "status": 0,
+        "script_marker": "page-load-ready-plain",
+        "main_text": "Café\n\npage-load-ready-plain",
+        "format": "text",
+        "bytes": 171,
+        "rendered_page": {
+            "account": "public",
+            "viewport": {"width": 817, "height": 578},
+            "sandbox": {"state": "unknown"},
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    "page",
+    [
+        pytest.param({}, id="missing-document"),
+        pytest.param(_loaded_page(url=""), id="empty-url"),
+        pytest.param(_loaded_page(url="file://local/plain"), id="local-file"),
+        pytest.param(_loaded_page(status=False), id="boolean-status"),
+        pytest.param(_loaded_page(status=404), id="not-found"),
+        pytest.param(_loaded_page(readyState="interactive"), id="still-loading"),
+        pytest.param(_loaded_page(width=None), id="missing-width"),
+        pytest.param(_loaded_page(bytes=-1), id="negative-bytes"),
+        pytest.param(_loaded_page(scriptMarker=None), id="missing-marker"),
+        pytest.param(_loaded_page(mainText=""), id="empty-text"),
+    ],
+)
+def test_loaded_browser_rejects_invalid_page_evidence(page: dict[str, object]) -> None:
+    """A missing or invalid document cannot produce a delivered browser item."""
+    with pytest.raises(ValueError):
+        rt.build_inspected_item(page, scenario="browser", sandbox={"state": "unknown"})
+
+
+def test_rendered_result_rejects_an_unknown_status() -> None:
+    """A rendered crawl needs a confirmed successful response."""
+    with pytest.raises(ValueError):
+        rt.build_inspected_item(
+            _loaded_page(), scenario="rendered", sandbox={"state": "unknown"}
+        )
+
+
+def test_loaded_browser_rejects_a_failed_navigation() -> None:
+    """An observed HTTP failure takes precedence over an unknown page status."""
+    with pytest.raises(ValueError):
+        rt.build_inspected_item(
+            _loaded_page(), scenario="browser", sandbox={"state": "unknown"}, status=404
+        )
+
+
+def test_extract_handled_fields_from_xpath() -> None:
+    """Extract normalized text and links from the supplied XPath document."""
 
     class FakeEl:
         def __init__(self, text: str, attrs: dict[str, str] | None = None) -> None:
@@ -543,6 +629,9 @@ def test_extract_handled_fields_and_rendered_page_pool() -> None:
     assert fields["home_label"] == "Home"
     assert fields["paragraph_1"] is None
 
+
+def test_rendered_page_pool_returns_observed_pages() -> None:
+    """Deliver each in-scope page once with the observed rendering context."""
     graph: dict[str, list[str]] = {
         "http://site.test/1": [
             "http://site.test/2",
@@ -568,7 +657,8 @@ def test_extract_handled_fields_and_rendered_page_pool() -> None:
             wait_until: str,
             timeout: int,
         ) -> Awaitable[FakeResp]:
-            del wait_until, timeout
+            assert wait_until == "load"
+            assert timeout == 5000
 
             async def _visit() -> FakeResp:
                 self.url = url
@@ -577,16 +667,15 @@ def test_extract_handled_fields_and_rendered_page_pool() -> None:
 
             return _visit()
 
-        async def content(self) -> str:
-            return f"<html><title>{self.url}</title></html>"
-
-        async def title(self) -> str:
-            return self.url
-
         async def evaluate(self, expression: str) -> dict[str, Any]:
             del expression
             return {
+                "url": self.url,
+                "readyState": "complete",
+                "status": 0,
+                "bytes": 78,
                 "scriptMarker": "m1",
+                "publicContextMarker": "fixture-origin",
                 "width": 1280,
                 "height": 720,
                 "hrefs": graph.get(self.url, []),
@@ -613,12 +702,18 @@ def test_extract_handled_fields_and_rendered_page_pool() -> None:
             concurrency=2,
             timeout_ms=5000,
             started=0.0,
-            viewport={"width": 1280, "height": 720},
-            account="public",
+            scenario="rendered",
             sandbox={"state": "full"},
         )
     )
     assert len(items) == 3
+    assert all(item["status"] == 200 and item["bytes"] == 78 for item in items)
+    assert all(item["rendered_page"]["account"] == "public" for item in items)
+    assert all(
+        item["rendered_page"]["public_context_marker"] == "fixture-origin"
+        for item in items
+    )
+    assert all("title" not in item and "main_text" not in item for item in items)
     assert sorted(item["url"] for item in items) == [
         "http://site.test/1",
         "http://site.test/2",

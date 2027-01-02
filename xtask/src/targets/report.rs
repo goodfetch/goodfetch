@@ -64,7 +64,7 @@ fn markdown(platform: &str, rows: &[Row], measured: &Measured) -> String {
          `local-controlled`, never published (ADR 0076): measured on {platform}, on the builds \
          `just targets` makes with the release profile for {build}. The targets are ADR 0134's; a target never fails a change, \
          and the owner weighs each miss at the owner test.\n\n\
-         | Target | Product | Figure | Executable's pages | Target value | Verdict | Gap |\n|---|---|---:|---:|---:|---|---:|\n"
+         | Target | Product | Memory metric | Figure | Executable's pages | Target value | Verdict | Gap |\n|---|---|---|---:|---:|---:|---|---:|\n"
     );
     for row in rows {
         let verdict = match row.verdict {
@@ -74,9 +74,10 @@ fn markdown(platform: &str, rows: &[Row], measured: &Measured) -> String {
         };
         let _ = writeln!(
             text,
-            "| {} | {} | {} | {} | {} | {verdict} | {} |",
+            "| {} | {} | {} | {} | {} | {} | {verdict} | {} |",
             row.title,
             row.product,
+            row.metric.as_deref().unwrap_or("–"),
             row.figure.as_deref().unwrap_or("–"),
             row.executable_pages.as_deref().unwrap_or("–"),
             row.value,
@@ -118,13 +119,16 @@ fn markdown(platform: &str, rows: &[Row], measured: &Measured) -> String {
          file-backed resident pages (its mappings' `Rss` less `Anonymous` in `/proc/<pid>/smaps`), \
          the part of the figure that is its code and read-only data rather than what it allocated. \
          Each crawl peak's target is the tighter of its scenario's own and the bar of spec #2165, \
-         Spider's median peak at the same size and 16 in flight in the sizes cell of the latest \
-         `just compare` report, and the crawl's \
-         pages per second is Foxhound's median in scenario 1 of that report{}.\n",
-        if measured.spider.is_some() {
+         Spider's median tree PSS peak when both tools measured PSS at the same size \
+         and 16 in flight in the latest eligible \
+         `just bench compare` report. The timing targets use the fastest eligible competitor \
+         for each measure separately. The steady rate is the median rate between 10% and 90% \
+         of each crawl. The other timing target uses the median delay from process launch \
+         to the first request.{}\n",
+        if measured.comparison.is_some() {
             ""
         } else {
-            ", which does not exist yet"
+            " No eligible comparison is available."
         }
     );
     text

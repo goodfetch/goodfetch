@@ -1,5 +1,5 @@
 //! Shared domain types for the Collie actionability scenario (`#2440`):
-//! Guard-on vs Guard-off (`force` on every action) mode, Proving ground
+//! Guard-on and Guard-off modes, Proving ground
 //! actionability task plans, adapter action summaries, Provenance `unguarded`
 //! auditing, and same-work verification.
 
@@ -8,8 +8,93 @@ use serde_json::Value;
 
 use crate::types::WitnessEligibility;
 
-/// Whether a Collie or Playwright row runs with the actionability Guard enabled
-/// (`GuardOn`) or disabled via `force` on every action (`GuardOff`, `#2440`).
+/// Canonical scenario identifier for the Collie Guard-on / Guard-off comparison.
+pub const COLLIE_SCENARIO_NAME: &str = "collie";
+
+/// Arm identifier for Collie with the Guard enabled (`force: false`).
+pub const COLLIE_GUARD_ON_ARM: &str = "collie";
+
+/// Arm identifier for Collie with the Guard disabled (`force: true` on every action).
+pub const COLLIE_GUARD_OFF_ARM: &str = "collie-guard-off";
+
+/// Arm identifier for Playwright default (`force: false`).
+pub const PLAYWRIGHT_GUARD_ON_ARM: &str = "playwright";
+
+/// Playwright requests force on click and fill. A key press has no force option.
+pub const PLAYWRIGHT_GUARD_OFF_ARM: &str = "playwright-guard-off";
+
+/// Static specification of one built-in row in the Collie scenario.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct CollieRowSpec {
+    /// Arm identifier recorded in trial ledgers and reports.
+    pub arm: &'static str,
+    /// Underlying competitor manifest slug in `goodfetch-bench/competitors/`.
+    pub competitor: &'static str,
+    /// Guard mode (`guard-on` or `guard-off`).
+    pub guard_mode: CollieGuardMode,
+    /// Whether `force` is passed on every locator action.
+    pub force_every_action: bool,
+    /// Transport used to drive the browser (`raw-json-rpc` or `playwright-api`).
+    pub transport: &'static str,
+}
+
+const COLLIE_SCENARIO_ROWS: [CollieRowSpec; 4] = [
+    CollieRowSpec {
+        arm: COLLIE_GUARD_ON_ARM,
+        competitor: "collie",
+        guard_mode: CollieGuardMode::GuardOn,
+        force_every_action: false,
+        transport: "raw-json-rpc",
+    },
+    CollieRowSpec {
+        arm: COLLIE_GUARD_OFF_ARM,
+        competitor: "collie",
+        guard_mode: CollieGuardMode::GuardOff,
+        force_every_action: true,
+        transport: "raw-json-rpc",
+    },
+    CollieRowSpec {
+        arm: PLAYWRIGHT_GUARD_ON_ARM,
+        competitor: "playwright",
+        guard_mode: CollieGuardMode::GuardOn,
+        force_every_action: false,
+        transport: "playwright-api",
+    },
+    CollieRowSpec {
+        arm: PLAYWRIGHT_GUARD_OFF_ARM,
+        competitor: "playwright",
+        guard_mode: CollieGuardMode::GuardOff,
+        force_every_action: false,
+        transport: "playwright-api",
+    },
+];
+
+/// Returns the Guard-on and Guard-off rows for Collie and Playwright.
+/// With the Guard off, Collie forces every action over raw JSON-RPC.
+/// Playwright sets `force: true` on clicks and fills only. Key presses
+/// have no force option.
+#[must_use]
+pub const fn collie_scenario_rows() -> &'static [CollieRowSpec] {
+    &COLLIE_SCENARIO_ROWS
+}
+
+/// Expands a competitor participating in the `"collie"` scenario into the
+/// `(arm_name, guard_mode)` execution rows scheduled in each paired block.
+#[must_use]
+pub fn expand_collie_competitor_rows(competitor_name: &str) -> Vec<(String, CollieGuardMode)> {
+    let rows = collie_scenario_rows()
+        .iter()
+        .filter(|row| row.competitor == competitor_name)
+        .map(|row| (row.arm.to_owned(), row.guard_mode))
+        .collect::<Vec<_>>();
+    if rows.is_empty() {
+        vec![(competitor_name.to_owned(), CollieGuardMode::GuardOff)]
+    } else {
+        rows
+    }
+}
+
+/// Whether the arm uses the Guard or requests direct input where supported.
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
@@ -18,12 +103,21 @@ pub enum CollieGuardMode {
     /// Actionability Guard active (`force: false`).
     #[default]
     GuardOn,
-    /// Actionability Guard disabled (`force: true` on every action, marked
-    /// unguarded in Provenance for Collie).
+    /// Unguarded dispatch. Collie forces every action and marks it in Provenance.
+    /// Playwright forces clicks and fills only. Puppeteer uses direct input.
     GuardOff,
 }
 
 impl CollieGuardMode {
+    /// The ordinary arm has the manifest name. Competitors without a built-in
+    /// row use the same unguarded policy as [`expand_collie_competitor_rows`].
+    pub(crate) fn for_arm(arm: &str) -> Self {
+        collie_scenario_rows()
+            .iter()
+            .find(|row| row.arm == arm)
+            .map_or(Self::GuardOff, |row| row.guard_mode)
+    }
+
     /// Stable kebab-case label (`"guard-on"` or `"guard-off"`).
     #[must_use]
     pub const fn label(self) -> &'static str {
@@ -33,7 +127,7 @@ impl CollieGuardMode {
         }
     }
 
-    /// Whether every locator action carries `force: true`.
+    /// Whether the plan requests unguarded input where supported.
     #[must_use]
     pub const fn force(self) -> bool {
         match self {
@@ -514,7 +608,8 @@ pub struct ActionTrialVerdict {
 pub struct CollieActionSummary {
     /// Active guard mode (`guard-on` or `guard-off`).
     pub guard_mode: CollieGuardMode,
-    /// Whether `force: true` was passed on every action.
+    /// Whether the adapter reports unguarded input where supported. The
+    /// separate `force_every_action` placement requires Collie Provenance.
     pub force: bool,
     /// Total locator actions attempted across all pages in the trial.
     pub actions_attempted: u64,

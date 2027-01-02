@@ -1,367 +1,27 @@
-//! Competitor manifest, `licenses.toml`, and lockfile pin verification plus
-//! canonical competitor configuration digest computation (ADR 0025; #2452, #179).
+//! Verify recorded arm versions against the manifests and lockfiles at the
+//! run's source commits (ADR 0025).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::Deserialize;
 
-use super::git::{GitInspector, normalize_git_rel_path};
-use super::types::{PublishError, is_first_party_arm, sha256_prefixed};
-use crate::competitor::{
-    COMPETITOR_LICENSES_FILE, COMPETITOR_MANIFEST_FILE, competitor_dir_candidates,
-};
+use super::builds::RunSources;
+use super::types::{CommitSha, PublishError, PublishVersion, is_first_party_arm, sha256_prefixed};
+use crate::competitor::{COMPETITOR_MANIFEST_FILE, competitor_dir_candidates};
 use crate::identity::HostIdentity;
+use crate::publication_inputs::{
+    GitInspector, compute_commit_config_digest, normalize_git_rel_path, resolve_arm_at_commit,
+};
 use crate::stats::StandingComparison;
 use crate::trial_schema::Layer3TrialRecord;
 use crate::views::CellThreePlusOneViews;
-
-/// Computes the canonical configuration digest (`sha256:<hex>`) for a competitor
-/// from its `competitor.toml` text and sorted crawl program files.
-///
-/// Strips `version`, `lockfile`, and `profiles.*.notes` from `competitor.toml`
-/// and strips pinned version numbers from `Cargo.toml`, `package.json`, and
-/// `pyproject.toml` (preserving dependency names, features/extras, and crawl
-/// program sources) so a version bump alone never changes the digest (`#2452`, `#179`).
-///
-/// # Errors
-///
-/// Returns [`PublishError::InvalidRunData`] if `manifest_toml` is not valid TOML.
-pub fn compute_config_digest_from_parts(
-    manifest_toml: &str,
-    program_files: &BTreeMap<String, Vec<u8>>,
-) -> Result<String, PublishError> {
-    let mut value: toml::Value =
-        toml::from_str(manifest_toml).map_err(|err| PublishError::InvalidRunData {
-            reason: format!("parsing competitor manifest for config digest: {err}"),
-        })?;
-    if let Some(table) = value.as_table_mut() {
-        table.remove("version");
-        table.remove("lockfile");
-        if let Some(profiles) = table
-            .get_mut("profiles")
-            .and_then(toml::Value::as_table_mut)
-        {
-            for (_, profile) in profiles.iter_mut() {
-                if let Some(profile_tbl) = profile.as_table_mut() {
-                    profile_tbl.remove("notes");
-                }
-            }
-        }
-    }
-    let canonical_manifest =
-        toml::to_string(&value).map_err(|err| PublishError::InvalidRunData {
-            reason: format!("serializing canonical competitor manifest: {err}"),
-        })?;
-
-    let mut payload = Vec::new();
-    payload.extend_from_slice(b"competitor.toml\0");
-    payload.extend_from_slice(canonical_manifest.as_bytes());
-    payload.push(0);
-    for (rel_path, contents) in program_files {
-        if is_ignored_digest_path(rel_path) {
-            continue;
-        }
-        let normalized = canonicalize_program_file(rel_path, contents);
-        payload.extend_from_slice(rel_path.as_bytes());
-        payload.push(0);
-        payload.extend_from_slice(&normalized);
-        payload.push(0);
-    }
-    Ok(sha256_prefixed(&payload))
-}
-
-fn is_ignored_digest_path(rel_path: &str) -> bool {
-    let file_name = Path::new(rel_path)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(rel_path);
-    matches!(
-        file_name,
-        "competitor.toml"
-            | "Cargo.lock"
-            | "pnpm-lock.yaml"
-            | "package-lock.json"
-            | "uv.lock"
-            | "go.sum"
-    )
-}
-
-fn canonicalize_program_file(rel_path: &str, contents: &[u8]) -> Vec<u8> {
-    let file_name = Path::new(rel_path)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(rel_path);
-    let Ok(text) = std::str::from_utf8(contents) else {
-        return contents.to_vec();
-    };
-    match file_name {
-        "Cargo.toml" => {
-            canonicalize_cargo_toml(text).map_or_else(|| contents.to_vec(), String::into_bytes)
-        }
-        "package.json" => {
-            canonicalize_package_json(text).map_or_else(|| contents.to_vec(), String::into_bytes)
-        }
-        "pyproject.toml" => {
-            canonicalize_pyproject_toml(text).map_or_else(|| contents.to_vec(), String::into_bytes)
-        }
-        _ => contents.to_vec(),
-    }
-}
-
-fn canonicalize_cargo_toml(text: &str) -> Option<String> {
-    let mut val: toml::Value = toml::from_str(text).ok()?;
-    let root = val.as_table_mut()?;
-    if let Some(pkg) = root.get_mut("package").and_then(toml::Value::as_table_mut) {
-        pkg.remove("version");
-    }
-    for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
-        if let Some(deps) = root.get_mut(section).and_then(toml::Value::as_table_mut) {
-            for (_, dep) in deps.iter_mut() {
-                match dep {
-                    toml::Value::String(ver) => "*".clone_into(ver),
-                    toml::Value::Table(tbl) => {
-                        tbl.remove("version");
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    toml::to_string(&val).ok()
-}
-
-fn canonicalize_package_json(text: &str) -> Option<String> {
-    let mut val: serde_json::Value = serde_json::from_str(text).ok()?;
-    let root = val.as_object_mut()?;
-    root.remove("version");
-    for section in ["dependencies", "devDependencies", "optionalDependencies"] {
-        if let Some(deps) = root
-            .get_mut(section)
-            .and_then(serde_json::Value::as_object_mut)
-        {
-            for ver in deps.values_mut() {
-                if ver.is_string() {
-                    *ver = serde_json::Value::String("*".to_owned());
-                }
-            }
-        }
-    }
-    serde_json::to_string(&val).ok()
-}
-
-fn canonicalize_pyproject_toml(text: &str) -> Option<String> {
-    let mut val: toml::Value = toml::from_str(text).ok()?;
-    let root = val.as_table_mut()?;
-    if let Some(project) = root.get_mut("project").and_then(toml::Value::as_table_mut) {
-        project.remove("version");
-        if let Some(deps) = project
-            .get_mut("dependencies")
-            .and_then(toml::Value::as_array_mut)
-        {
-            for dep in deps.iter_mut() {
-                if let toml::Value::String(spec) = dep {
-                    *spec = strip_python_dep_version(spec);
-                }
-            }
-        }
-    }
-    toml::to_string(&val).ok()
-}
-
-fn strip_python_dep_version(spec: &str) -> String {
-    let cut = spec
-        .find(['=', '<', '>', '~', '!', ';'])
-        .unwrap_or(spec.len());
-    spec[..cut].trim().to_owned()
-}
-
-const PYTHON_SHARED_RUNTIME_KEY: &str = "scaffolds/python/runtime.py";
-const PYTHON_SHARED_RUNTIME_REPO_REL: &str = "goodfetch-bench/scaffolds/python/runtime.py";
-const NODE_SHARED_RUNTIME_KEY: &str = "scaffolds/node/runtime.mjs";
-const NODE_SHARED_RUNTIME_REPO_REL: &str = "goodfetch-bench/scaffolds/node/runtime.mjs";
-
-#[derive(Default, Deserialize)]
-struct DigestRuntimeHints {
-    #[serde(default)]
-    ecosystem: Option<String>,
-    #[serde(default)]
-    run_cmd: DigestRunCmd,
-}
-
-#[derive(Default, Deserialize)]
-struct DigestRunCmd {
-    #[serde(default)]
-    default: Vec<String>,
-    #[serde(default)]
-    linux: Option<Vec<String>>,
-    #[serde(default)]
-    macos: Option<Vec<String>>,
-    #[serde(default)]
-    windows: Option<Vec<String>>,
-}
-
-impl DigestRunCmd {
-    fn references_file(&self, file_name: &str) -> bool {
-        self.default
-            .iter()
-            .chain(self.linux.iter().flatten())
-            .chain(self.macos.iter().flatten())
-            .chain(self.windows.iter().flatten())
-            .any(|token| token.rsplit(['/', '\\']).next() == Some(file_name))
-    }
-}
-
-fn shared_runtime_specs(
-    manifest_toml: &str,
-    files: &BTreeMap<String, Vec<u8>>,
-) -> Vec<(&'static str, &'static str)> {
-    let hints: DigestRuntimeHints = toml::from_str(manifest_toml).unwrap_or_default();
-    let ecosystem = hints
-        .ecosystem
-        .as_deref()
-        .map(|s| s.trim().to_ascii_lowercase());
-
-    let uses_python = files.contains_key("adapter.py")
-        || ecosystem.as_deref() == Some("python")
-        || hints.run_cmd.references_file("adapter.py");
-    let uses_node = files.contains_key("adapter.mjs")
-        || ecosystem.as_deref() == Some("node")
-        || hints.run_cmd.references_file("adapter.mjs");
-
-    let mut specs = Vec::new();
-    if uses_python {
-        specs.push((PYTHON_SHARED_RUNTIME_KEY, PYTHON_SHARED_RUNTIME_REPO_REL));
-    }
-    if uses_node {
-        specs.push((NODE_SHARED_RUNTIME_KEY, NODE_SHARED_RUNTIME_REPO_REL));
-    }
-    specs
-}
-
-fn bench_root_for_competitor_dir(competitor_dir: &Path) -> Option<PathBuf> {
-    let resolved = if competitor_dir
-        .parent()
-        .and_then(Path::file_name)
-        .and_then(|n| n.to_str())
-        == Some("competitors")
-    {
-        competitor_dir.to_path_buf()
-    } else {
-        std::fs::canonicalize(competitor_dir).ok()?
-    };
-    let parent = resolved.parent()?;
-    if parent.file_name().and_then(|n| n.to_str()) != Some("competitors") {
-        return None;
-    }
-    parent.parent().map(Path::to_path_buf)
-}
-
-/// Computes the canonical configuration digest for a competitor directory on disk.
-///
-/// Includes `competitor.toml` (excluding `version` and `lockfile`), all crawl
-/// program source files (excluding lockfiles, `node_modules`, `.venv`, `target`),
-/// and the relevant shared `scaffolds/{python,node}/runtime.{py,mjs}` file when
-/// `adapter.py` or `adapter.mjs` is present locally or referenced by
-/// `competitor.toml` (including delegated `run_cmd` / `ecosystem` arms) under
-/// `<bench_root>/competitors/<name>`.
-///
-/// # Errors
-///
-/// Returns [`PublishError`] if `competitor.toml` cannot be read or parsed.
-pub fn compute_competitor_config_digest(competitor_dir: &Path) -> Result<String, PublishError> {
-    let manifest_path = competitor_dir.join("competitor.toml");
-    let manifest_toml =
-        std::fs::read_to_string(&manifest_path).map_err(|source| PublishError::Io {
-            path: manifest_path,
-            source,
-        })?;
-    let mut files = BTreeMap::new();
-    collect_program_files(competitor_dir, competitor_dir, &mut files)?;
-    if let Some(bench_root) = bench_root_for_competitor_dir(competitor_dir) {
-        for (virtual_key, _) in shared_runtime_specs(&manifest_toml, &files) {
-            let runtime_path = bench_root.join(virtual_key);
-            if runtime_path.is_file() {
-                let bytes = std::fs::read(&runtime_path).map_err(|source| PublishError::Io {
-                    path: runtime_path,
-                    source,
-                })?;
-                files.insert(virtual_key.to_owned(), bytes);
-            }
-        }
-    }
-    compute_config_digest_from_parts(&manifest_toml, &files)
-}
-
-fn collect_program_files(
-    base_dir: &Path,
-    dir: &Path,
-    out: &mut BTreeMap<String, Vec<u8>>,
-) -> Result<(), PublishError> {
-    let entries = std::fs::read_dir(dir).map_err(|source| PublishError::Io {
-        path: dir.to_path_buf(),
-        source,
-    })?;
-    let mut paths: Vec<PathBuf> = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|source| PublishError::Io {
-            path: dir.to_path_buf(),
-            source,
-        })?;
-        paths.push(entry.path());
-    }
-    paths.sort();
-
-    for path in paths {
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if matches!(
-            name,
-            "competitor.toml"
-                | "Cargo.lock"
-                | "pnpm-lock.yaml"
-                | "package-lock.json"
-                | "uv.lock"
-                | "go.sum"
-                | "node_modules"
-                | ".venv"
-                | "target"
-                | "__pycache__"
-                | ".git"
-        ) {
-            continue;
-        }
-        if path.is_dir() {
-            collect_program_files(base_dir, &path, out)?;
-        } else if path.is_file() {
-            let rel = path
-                .strip_prefix(base_dir)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .replace('\\', "/");
-            let bytes = std::fs::read(&path).map_err(|source| PublishError::Io {
-                path: path.clone(),
-                source,
-            })?;
-            out.insert(rel, bytes);
-        }
-    }
-    Ok(())
-}
 
 pub(super) struct VerifiedArmInfo {
     pub(super) version: String,
     pub(super) config_digest: String,
     pub(super) manifest_path: Option<String>,
     pub(super) licenses_path: Option<String>,
-}
-
-struct ResolvedCommitArm {
-    competitor_dir: String,
-    manifest_rel: String,
-    manifest_text: String,
-    licenses_rel: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -371,78 +31,9 @@ struct MinimalCompetitorManifest {
     lockfile: Option<String>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct MinimalLicensesFile {
-    #[serde(default)]
-    package: Vec<MinimalLicenseException>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct MinimalLicenseException {
-    ecosystem: String,
-    name: String,
-    version: String,
-    license: String,
-    reason: String,
-}
-
-fn validate_licenses_toml(rel_path: &str, raw: &str) -> Result<(), PublishError> {
-    let parsed: MinimalLicensesFile =
-        toml::from_str(raw).map_err(|err| PublishError::InvalidRunData {
-            reason: format!("parsing `{rel_path}`: {err}"),
-        })?;
-    for (idx, pkg) in parsed.package.iter().enumerate() {
-        if pkg.ecosystem.trim().is_empty()
-            || pkg.name.trim().is_empty()
-            || pkg.version.trim().is_empty()
-            || pkg.license.trim().is_empty()
-            || pkg.reason.trim().is_empty()
-        {
-            return Err(PublishError::InvalidRunData {
-                reason: format!(
-                    "`{rel_path}` package entry #{idx} has an empty required field (ecosystem/name/version/license/reason)"
-                ),
-            });
-        }
-    }
-    Ok(())
-}
-
-fn resolve_arm_at_commit(
-    repo_root: &Path,
-    commit: &str,
-    arm: &str,
-    git: &dyn GitInspector,
-) -> Result<Option<ResolvedCommitArm>, PublishError> {
-    for slug in competitor_dir_candidates(arm) {
-        let manifest_rel = format!("goodfetch-bench/competitors/{slug}/{COMPETITOR_MANIFEST_FILE}");
-        if let Some(manifest_text) = git.file_at_commit(repo_root, commit, &manifest_rel)? {
-            let licenses_rel_candidate =
-                format!("goodfetch-bench/competitors/{slug}/{COMPETITOR_LICENSES_FILE}");
-            let licenses_rel = if let Some(licenses_text) =
-                git.file_at_commit(repo_root, commit, &licenses_rel_candidate)?
-            {
-                validate_licenses_toml(&licenses_rel_candidate, &licenses_text)?;
-                Some(licenses_rel_candidate)
-            } else {
-                None
-            };
-            return Ok(Some(ResolvedCommitArm {
-                competitor_dir: slug,
-                manifest_rel,
-                manifest_text,
-                licenses_rel,
-            }));
-        }
-    }
-    Ok(None)
-}
-
 pub(super) fn verify_competitor_locks_and_digests(
     repo_root: &Path,
-    commit: &str,
+    sources: &RunSources<'_>,
     host: &HostIdentity,
     views: &[CellThreePlusOneViews],
     standings: &[StandingComparison],
@@ -467,19 +58,53 @@ pub(super) fn verify_competitor_locks_and_digests(
     }
 
     let mut result = BTreeMap::new();
+    let commit = sources.current.as_str();
+    if let Some(prior) = &sources.previous {
+        let version = PublishVersion::parse(prior.version)?;
+        let tag = CommitSha::parse(&git.version_commit(repo_root, &version)?)?;
+        if !prior.commit.matches(tag.as_str()) {
+            return Err(PublishError::InvalidCommit {
+                commit: prior.commit.as_str().to_owned(),
+                reason: format!("previous release v{version} points to {tag}"),
+            });
+        }
+    }
     for arm in arms {
         let host_version = host.pinned_version(&arm);
         let trial_versions = trial_versions_by_arm.get(&arm);
+        if is_first_party_arm(super::types::measured_product_arm(&arm))
+            && let Some(measured) = trial_versions
+            && (measured.len() != 1
+                || host_version.is_some_and(|version| !measured.contains(version)))
+        {
+            return Err(PublishError::InvalidClaimsEvidence {
+                reason: format!("inconsistent measured or host version for `{arm}`"),
+            });
+        }
 
-        let info = if is_first_party_arm(&arm) {
-            let version = host_version
-                .map(str::to_owned)
-                .or_else(|| trial_versions.and_then(|s| s.iter().next().cloned()))
-                .unwrap_or_else(|| "0.0.0".to_owned());
-            verify_first_party_arm(repo_root, commit, &arm, version, git)?
-        } else {
-            verify_external_competitor_arm(repo_root, commit, &arm, host, trial_versions, git)?
-        };
+        let info =
+            if let Some(base) = arm.strip_suffix("@previous") {
+                let prior = sources.previous.as_ref().ok_or_else(|| {
+                    PublishError::InvalidClaimsEvidence {
+                        reason: format!("missing validated source for `{arm}`"),
+                    }
+                })?;
+                verify_first_party_arm(
+                    repo_root,
+                    prior.commit.as_str(),
+                    base,
+                    prior.version.to_owned(),
+                    git,
+                )?
+            } else if is_first_party_arm(&arm) {
+                let version = host_version
+                    .map(str::to_owned)
+                    .or_else(|| trial_versions.and_then(|s| s.iter().next().cloned()))
+                    .unwrap_or_else(|| "0.0.0".to_owned());
+                verify_first_party_arm(repo_root, commit, &arm, version, git)?
+            } else {
+                verify_external_competitor_arm(repo_root, commit, &arm, host, trial_versions, git)?
+            };
         result.insert(arm, info);
     }
 
@@ -671,36 +296,6 @@ fn verify_external_competitor_arm(
     })
 }
 
-fn compute_commit_config_digest(
-    repo_root: &Path,
-    commit: &str,
-    competitor_dir: &str,
-    manifest_text: &str,
-    git: &dyn GitInspector,
-) -> Result<String, PublishError> {
-    let prefix = format!("goodfetch-bench/competitors/{competitor_dir}");
-    let prefix_slash = format!("{prefix}/");
-    let paths = git.list_dir_at_commit(repo_root, commit, &prefix)?;
-    let mut files = BTreeMap::new();
-    for full_rel in paths {
-        let Some(rel) = full_rel.strip_prefix(&prefix_slash) else {
-            continue;
-        };
-        if is_ignored_digest_path(rel) {
-            continue;
-        }
-        if let Some(contents) = git.file_at_commit(repo_root, commit, &full_rel)? {
-            files.insert(rel.to_owned(), contents.into_bytes());
-        }
-    }
-    for (virtual_key, repo_rel) in shared_runtime_specs(manifest_text, &files) {
-        if let Some(contents) = git.file_at_commit(repo_root, commit, repo_rel)? {
-            files.insert(virtual_key.to_owned(), contents.into_bytes());
-        }
-    }
-    compute_config_digest_from_parts(manifest_text, &files)
-}
-
 fn competitor_lock_packages<'a>(arm: &'a str, resolved_dir: &'a str) -> Vec<&'a str> {
     match arm {
         "playwright" | "playwright-guard-off" => vec!["playwright", "playwright-core"],
@@ -828,7 +423,8 @@ fn pnpm_lock_pins_package(packages: &[&str], lockfile_contents: &str, version: &
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::publish::PublishVersion;
+    use crate::publication_inputs::competitor_config_digest_at_commit;
+    use crate::publish::{compute_competitor_config_digest, compute_config_digest_from_parts};
 
     struct StubGit {
         files: BTreeMap<String, String>,
@@ -896,6 +492,189 @@ mod tests {
              license = \"MIT\"\n\
              lifecycles = [\"cold\", \"warm\"]\n"
         )
+    }
+
+    #[rstest::rstest]
+    #[case::adapter(
+        "{dir}/../delegate/adapter.mjs",
+        "competitors/delegate/adapter.mjs",
+        true
+    )]
+    #[case::dependencies(
+        "{dir}/../delegate/adapter.mjs",
+        "competitors/delegate/package.json",
+        true
+    )]
+    #[case::http_route("{dir}/adapter.py", "scaffolds/python/http_route.py", true)]
+    #[case::frontier("{dir}/adapter.py", "scaffolds/python/http_frontier.py", true)]
+    #[case::robots("{dir}/adapter.py", "scaffolds/python/robots.py", true)]
+    #[case::unused("{dir}/adapter.py", "scaffolds/python/http_adapter_checks.py", false)]
+    #[case::service_crawl("{dir}/adapter.py", "scaffolds/http/service_crawl.py", true)]
+    #[case::container_pod("{dir}/adapter.py", "scaffolds/http/container_pod.py", true)]
+    #[case::browser_type_only("{dir}/adapter.py", "scaffolds/http/service_browser.py", false)]
+    #[case::service_browser(
+        "{dir}/../delegate/adapter.py",
+        "scaffolds/http/service_browser.py",
+        true
+    )]
+    #[case::browser_without_crawl(
+        "{dir}/../delegate/adapter.py",
+        "scaffolds/http/service_crawl.py",
+        false
+    )]
+    #[case::browser_without_pod(
+        "{dir}/../delegate/adapter.py",
+        "scaffolds/http/container_pod.py",
+        false
+    )]
+    fn config_tracks_program_dependencies_on_disk_and_at_commit(
+        #[case] entry: &str,
+        #[case] changed: &str,
+        #[case] affects_program: bool,
+    ) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let comp_dir = tmp.path().join("competitors/demo");
+        let eco = if Path::new(entry)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("py"))
+        {
+            "python"
+        } else {
+            "node"
+        };
+        let manifest = format!(
+            "{}\n[run_cmd]\ndefault = [\"{eco}\", \"{entry}\"]\n",
+            minimal_manifest("demo", eco)
+        );
+        let mut files = BTreeMap::from([
+            ("competitors/demo/competitor.toml", manifest.as_str()),
+            ("scaffolds/node/runtime.mjs", "runtime"),
+            ("scaffolds/python/runtime.py", "runtime"),
+            ("scaffolds/python/http_route.py", "route"),
+            (
+                "scaffolds/python/http_frontier.py",
+                "from robots import OriginRobots",
+            ),
+            ("scaffolds/python/robots.py", "robots"),
+            ("scaffolds/python/http_adapter_checks.py", "test"),
+            ("scaffolds/http/container_pod.py", "pod"),
+            ("scaffolds/http/service_browser.py", "browser"),
+            (
+                "scaffolds/http/service_crawl.py",
+                "if TYPE_CHECKING:\n    from service_browser import ServiceBrowser",
+            ),
+            (
+                "competitors/delegate/adapter.py",
+                "from service_browser import ServiceBrowser",
+            ),
+            ("competitors/delegate/adapter.mjs", "export default 1;"),
+            ("competitors/delegate/package.json", r#"{"name":"demo"}"#),
+        ]);
+        if entry == "{dir}/adapter.py" {
+            files.insert(
+                "competitors/demo/adapter.py",
+                "from http_route import HttpRoute\nfrom http_frontier import HttpTrial\n\
+                 import container_pod\nimport service_crawl",
+            );
+        }
+        let digest = |files: &BTreeMap<&str, &str>| {
+            let mut git = StubGit {
+                files: BTreeMap::new(),
+            };
+            for (&path, &source) in files {
+                let full = tmp.path().join(path);
+                std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+                std::fs::write(full, source).unwrap();
+                git.files
+                    .insert(format!("goodfetch-bench/{path}"), source.to_owned());
+            }
+            let disk = compute_competitor_config_digest(&comp_dir).unwrap();
+            let committed =
+                compute_commit_config_digest(tmp.path(), "abc", "demo", &manifest, &git).unwrap();
+            assert_eq!(disk, committed);
+            disk
+        };
+        let original = digest(&files);
+        files.insert(changed, "new program");
+        assert_eq!(digest(&files) != original, affects_program);
+    }
+
+    #[rstest::rstest]
+    #[case::cli_log("playwright-cli", ".playwright-cli/console.log", "", false)]
+    #[case::mcp_log("playwright-mcp", ".playwright-mcp/console.log", "", false)]
+    #[case::go_test("colly", "main_test.go", "", false)]
+    #[case::adapter_test("playwright", "adapter.test.mjs", "", false)]
+    #[case::handler_test("foxhound", "handled.test.mjs", "", false)]
+    #[case::checks("scrapy", "adapter_checks.py", "", false)]
+    #[case::image_test("firecrawl-local", "test_build_image.py", "", false)]
+    #[case::image_builder("firecrawl-local", "build_image.py", "", true)]
+    #[case::unrelated_helper("demo", "adapter_checks.py", "", true)]
+    #[case::run_command(
+        "scrapy",
+        "adapter_checks.py",
+        "[run_cmd]\ndefault = ['python', '{dir}/adapter_checks.py']",
+        true
+    )]
+    #[case::build_command(
+        "firecrawl-local",
+        "test_build_image.py",
+        "[build_cmd]\nwindows = ['python', '{dir}\\test_build_image.py']",
+        true
+    )]
+    fn configuration_tracks_only_program_inputs(
+        #[case] name: &str,
+        #[case] path: &str,
+        #[case] commands: &str,
+        #[case] affects_program: bool,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("competitors").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = format!("{}\n{commands}", minimal_manifest(name, "http"));
+        std::fs::write(dir.join("competitor.toml"), &manifest).unwrap();
+        let prefix = format!("goodfetch-bench/competitors/{name}");
+        let mut git = StubGit {
+            files: BTreeMap::from([(format!("{prefix}/competitor.toml"), manifest.clone())]),
+        };
+        let committed = |git: &StubGit| {
+            competitor_config_digest_at_commit(tmp.path(), "abc", name, git).unwrap()
+        };
+        let original = committed(&git);
+
+        let file = dir.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, "new file").unwrap();
+        let disk = compute_competitor_config_digest(&dir).unwrap();
+        assert_eq!(disk != original, affects_program);
+        git.files
+            .insert(format!("{prefix}/{path}"), "new file".into());
+        assert_eq!(disk, committed(&git));
+    }
+
+    #[test]
+    fn importing_a_test_module_makes_it_part_of_the_program() {
+        let manifest = minimal_manifest("crawlee-py", "python");
+        let mut files = BTreeMap::from([
+            ("adapter.py".to_owned(), b"import adapter_checks".to_vec()),
+            ("adapter_checks.py".to_owned(), b"limit = 2".to_vec()),
+        ]);
+        let original = compute_config_digest_from_parts(&manifest, &files).unwrap();
+        files.insert("adapter_checks.py".to_owned(), b"limit = 3".to_vec());
+        assert_ne!(
+            compute_config_digest_from_parts(&manifest, &files).unwrap(),
+            original
+        );
+    }
+
+    #[test]
+    fn committed_configuration_requires_a_manifest() {
+        let git = StubGit {
+            files: BTreeMap::new(),
+        };
+        assert!(matches!(
+            competitor_config_digest_at_commit(Path::new("."), "abc", "demo", &git),
+            Err(PublishError::InvalidRunData { .. })
+        ));
     }
 
     #[test]
@@ -1237,21 +1016,31 @@ mod tests {
         let manifest_toml =
             std::fs::read_to_string(live_dir.join("competitor.toml")).expect("read manifest");
 
-        let mut local_files = BTreeMap::new();
-        collect_program_files(&live_dir, &live_dir, &mut local_files)
-            .expect("collect live local files");
         assert!(
-            !local_files.contains_key("adapter.mjs"),
+            !live_dir.join("adapter.mjs").exists(),
             "{slug} is expected to be a dedicated-manifest delegating competitor without local adapter.mjs"
         );
 
+        let mut files = BTreeMap::from([(
+            "licenses.toml".to_owned(),
+            std::fs::read(live_dir.join("licenses.toml")).expect("read licenses"),
+        )]);
+        let parent = match slug {
+            "playwright-cli" => "playwright-mcp",
+            _ => "puppeteer-stagehand",
+        };
+        for file in ["adapter.mjs", "package.json", "pnpm-workspace.yaml"] {
+            let source = format!("competitors/{parent}/{file}");
+            files.insert(
+                source.clone(),
+                std::fs::read(bench_root.join(source)).unwrap(),
+            );
+        }
         let without_runtime =
-            compute_config_digest_from_parts(&manifest_toml, &local_files).expect("no runtime");
-        let mut with_runtime_files = local_files;
-        with_runtime_files.insert(NODE_SHARED_RUNTIME_KEY.to_owned(), runtime_bytes);
+            compute_config_digest_from_parts(&manifest_toml, &files).expect("no runtime");
+        files.insert("scaffolds/node/runtime.mjs".to_owned(), runtime_bytes);
         let expected_with_runtime =
-            compute_config_digest_from_parts(&manifest_toml, &with_runtime_files)
-                .expect("with runtime");
+            compute_config_digest_from_parts(&manifest_toml, &files).expect("with runtime");
 
         let actual = compute_competitor_config_digest(&live_dir).expect("live digest");
         assert_eq!(

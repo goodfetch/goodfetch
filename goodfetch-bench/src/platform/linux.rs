@@ -6,6 +6,8 @@
 
 #[cfg(target_os = "linux")]
 mod containment;
+#[cfg(target_os = "linux")]
+mod memory;
 pub mod parse;
 pub(crate) mod proc_metrics;
 mod psi;
@@ -924,6 +926,8 @@ pub struct LinuxSmapsAggregate {
     pub saw_any: bool,
     /// Count of PIDs that returned `PermissionDenied` on `smaps_rollup`.
     pub denied_count: usize,
+    /// Other unreadable or malformed process snapshots in this tree walk.
+    pub missed_count: usize,
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -1534,9 +1538,10 @@ pub use containment::apply_linux_core_affinity_pre_exec;
 pub(crate) use containment::{
     apply_warm_child_affinity, collect_proc_descendants, discover_scope_cgroup,
     is_pid_alive_not_zombie, kill_cgroup_unit, proc_ticks_delta_to_cpu_usage, read_cgroup_cpu_stat,
-    read_cgroup_memory_peak_bytes, read_cgroup_pids, read_cgroup_working_set_bytes,
-    sample_pids_cpu_ticks, sample_pids_smaps,
+    read_cgroup_pids, sample_pids_cpu_ticks,
 };
+#[cfg(target_os = "linux")]
+pub(crate) use memory::LinuxTrialMemory;
 #[cfg(target_os = "linux")]
 pub use native::{LinuxHostBackend, discover_native_cpu_topology, read_linux_listen_overflows};
 

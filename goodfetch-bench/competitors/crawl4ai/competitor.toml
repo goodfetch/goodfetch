@@ -10,11 +10,13 @@ lifecycles = ["cold", "warm"]
 
 [build_cmd]
 default = ["uv", "sync", "--locked", "--project", "{dir}"]
+env = { UV_PROJECT_ENVIRONMENT = "{dir}/.venv" }
 
 [run_cmd]
 default = ["uv", "run", "--project", "{dir}", "--no-sync", "python", "{dir}/adapter.py"]
 
 [run_cmd.env]
+UV_PROJECT_ENVIRONMENT = "{dir}/.venv"
 CRAWL4AI_NO_CLOUD_NOTICE = "1"
 
 [profiles.base_default]
@@ -22,34 +24,36 @@ allocator = "system"
 row_class = "main"
 pgo = "none"
 symbol_ordering = false
-notes = "Crawl4AI 0.9.6 AsyncHTTPCrawlerStrategy + DefaultMarkdownGenerator with native defaults (Apache-2.0 with Crawl4AI attribution addendum)."
+notes = "Crawl4AI 0.9.6 AsyncHTTPCrawlerStrategy.crawl with bounded adapter discovery and lxml selectors (Apache-2.0 with Crawl4AI attribution addendum)."
 
 [profiles.base_matched]
 allocator = "system"
 row_class = "main"
 pgo = "none"
 symbol_ordering = false
-notes = "Crawl4AI 0.9.6 AsyncHTTPCrawlerStrategy + DefaultMarkdownGenerator with matched concurrency and robots policy."
+notes = "Crawl4AI 0.9.6 AsyncHTTPCrawlerStrategy.crawl with bounded adapter discovery, no retries and lxml selectors."
 
 [profiles.peak_default]
 allocator = "system"
 row_class = "main"
 pgo = "none"
 symbol_ordering = false
-notes = "Crawl4AI 0.9.6 AsyncHTTPCrawlerStrategy + DefaultMarkdownGenerator with native defaults."
+notes = "Crawl4AI 0.9.6 AsyncHTTPCrawlerStrategy.crawl with bounded adapter discovery and lxml selectors."
 
 [profiles.peak_matched]
 allocator = "system"
 row_class = "main"
 pgo = "none"
 symbol_ordering = false
-notes = "Crawl4AI 0.9.6 AsyncHTTPCrawlerStrategy + DefaultMarkdownGenerator tuned for matched guarantees."
+notes = "Crawl4AI 0.9.6 AsyncHTTPCrawlerStrategy.crawl with bounded adapter discovery, no retries and lxml selectors."
 
 [scenarios.raw]
 supported = true
 guarantees = ["no-browser-on-http"]
 
 [scenarios.polite]
+# Each logical origin gets a separate AsyncHTTPCrawlerStrategy connection
+# pool. Its before_request hook routes aiohttp to the selected network peer.
 supported = true
 guarantees = ["respects-robots-txt", "no-browser-on-http"]
 

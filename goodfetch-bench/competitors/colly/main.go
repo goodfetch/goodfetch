@@ -10,14 +10,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/PuerkitoBio/goquery"
@@ -57,15 +61,35 @@ type AdapterItem struct {
 	Bytes    int                `json:"bytes"`
 }
 
+// A setup failure leaves unapplied settings null. The item target never
+// caps page dispatches, so the page budget and rejection count stay null.
+type HTTPClientSettings struct {
+	WorkerLimit         *int    `json:"worker_limit"`
+	PageBudget          *uint64 `json:"page_budget"`
+	RequestTimeoutMs    *int64  `json:"request_timeout_ms"`
+	RetryLimit          *int    `json:"retry_limit"`
+	TransportRetryLimit *int    `json:"transport_retry_limit"`
+	ClientScope         *string `json:"client_scope"`
+	PolicyScope         *string `json:"policy_scope"`
+	DocumentCache       *string `json:"document_cache"`
+}
+
+type HTTPClientEvidence struct {
+	PageAttempts     uint64             `json:"page_attempts"`
+	BudgetRejections *uint64            `json:"budget_rejections"`
+	Settings         HTTPClientSettings `json:"settings"`
+}
+
 type TrialOutput struct {
-	OK              bool            `json:"ok"`
-	Error           *string         `json:"error,omitempty"`
-	PagesFetched    int             `json:"pages_fetched"`
-	Items           []AdapterItem   `json:"items"`
-	BrowserLaunched bool            `json:"browser_launched"`
-	ElapsedMs       float64         `json:"elapsed_ms"`
-	DeliveryTiming  *DeliveryTiming `json:"delivery_timing,omitempty"`
-	HandlerCalls    *int            `json:"handler_calls,omitempty"`
+	OK              bool               `json:"ok"`
+	Error           *string            `json:"error,omitempty"`
+	PagesFetched    int                `json:"pages_fetched"`
+	Items           []AdapterItem      `json:"items"`
+	BrowserLaunched bool               `json:"browser_launched"`
+	ElapsedMs       float64            `json:"elapsed_ms"`
+	DeliveryTiming  *DeliveryTiming    `json:"delivery_timing,omitempty"`
+	HandlerCalls    *int               `json:"handler_calls,omitempty"`
+	HTTPClient      HTTPClientEvidence `json:"http_client"`
 }
 
 type WarmIn struct {
@@ -159,20 +183,6 @@ func extractMainArticle(doc *goquery.Document, requestedFormat string) (string, 
 			}
 		})
 	}
-	if len(parts) == 0 {
-		clone := doc.Clone()
-		clone.Find("header, nav, aside, footer, script, style, .ad-slot").Remove()
-		root := clone.Find("main")
-		if root.Length() == 0 {
-			root = clone.Find("body")
-		}
-		root.Find("p").Each(func(_ int, s *goquery.Selection) {
-			txt := collapseWS(s.Text())
-			if txt != "" {
-				parts = append(parts, txt)
-			}
-		})
-	}
 	if requestedFormat == "markdown" {
 		heading := collapseWS(doc.Find("article.item h1.name").First().Text())
 		if heading != "" {
@@ -204,6 +214,73 @@ func newTransport(pgAddr string, timeout time.Duration) *http.Transport {
 	}
 }
 
+// Colly fetches robots.txt through the client, outside its page LimitRule.
+// In polite trials both paths share the same slots through body consumption.
+type trialTransport struct {
+	*http.Transport
+	slots         chan struct{}
+	cancelOnRetry bool
+}
+
+type trialBody struct {
+	io.ReadCloser
+	release func()
+}
+
+func (b trialBody) Close() error {
+	defer b.release()
+	return b.ReadCloser.Close()
+}
+
+func (t trialTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if t.slots != nil {
+		select {
+		case t.slots <- struct{}{}:
+		case <-req.Context().Done():
+			return nil, req.Context().Err()
+		}
+	}
+	var cancel context.CancelFunc
+	if t.cancelOnRetry {
+		// Cancel on a second connection request within this redirect hop.
+		// Go can still select a pooled connection over cancellation, so
+		// the transport retry limit stays unknown on both axes.
+		var ctx context.Context
+		ctx, cancel = context.WithCancel(req.Context())
+		var requested atomic.Bool
+		trace := &httptrace.ClientTrace{
+			GetConn: func(string) {
+				if requested.Swap(true) {
+					cancel()
+				}
+			},
+		}
+		req = req.WithContext(httptrace.WithClientTrace(ctx, trace))
+	}
+	resp, err := t.Transport.RoundTrip(req)
+	if t.slots != nil || cancel != nil {
+		release := sync.OnceFunc(func() {
+			if t.slots != nil {
+				<-t.slots
+			}
+			if cancel != nil {
+				cancel()
+			}
+		})
+		if err != nil {
+			release()
+		} else {
+			resp.Body = trialBody{resp.Body, release}
+		}
+	}
+	// Colly's robots parser treats 429 as permission and hides 5xx failures.
+	if err == nil && (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500) {
+		resp.Body.Close()
+		return nil, fmt.Errorf("HTTP %s", resp.Status)
+	}
+	return resp, err
+}
+
 func runTrial(spec TrialSpec) TrialOutput {
 	started := time.Now()
 	target := spec.ExpectedPages
@@ -215,7 +292,7 @@ func runTrial(spec TrialSpec) TrialOutput {
 		concurrency = 4
 	}
 	timeout := time.Duration(spec.TimeoutMs) * time.Millisecond
-	if timeout < time.Second {
+	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
 	parsedSeed, err := url.Parse(spec.SeedURL)
@@ -232,21 +309,33 @@ func runTrial(spec TrialSpec) TrialOutput {
 	seedPort := parsedSeed.Port()
 	extFmt := requestedExtractionFormat(spec)
 
-	opts := []colly.CollectorOption{
-		colly.Async(true),
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	// Init applies Colly's defaults. NewCollector would then let inherited
+	// COLLY_* values override the trial's cache, redirects and request limits.
+	c := &colly.Collector{}
+	c.Init()
+	c.Context = ctx
+	c.Async = true
+	c.ParseHTTPErrorResponse = true
+	c.IgnoreRobotsTxt = !spec.RespectRobots
+	transport := trialTransport{
+		Transport:     newTransport(spec.ProvingGroundAddr, timeout),
+		cancelOnRetry: spec.GuaranteeAxis == "matched",
 	}
-	if !spec.RespectRobots {
-		opts = append(opts, colly.IgnoreRobotsTxt())
+	if spec.RespectRobots {
+		transport.slots = make(chan struct{}, concurrency)
 	}
-	c := colly.NewCollector(opts...)
-	transport := newTransport(spec.ProvingGroundAddr, timeout)
 	defer transport.CloseIdleConnections()
 	c.WithTransport(transport)
 	c.SetRequestTimeout(timeout)
-	_ = c.Limit(&colly.LimitRule{
+	if err := c.Limit(&colly.LimitRule{
 		DomainGlob:  "*",
 		Parallelism: concurrency,
-	})
+	}); err != nil {
+		msg := fmt.Sprintf("Colly limit: %v", err)
+		return TrialOutput{Error: &msg, Items: []AdapterItem{}, ElapsedMs: float64(time.Since(started).Microseconds()) / 1000.0}
+	}
 
 	var mu sync.Mutex
 	items := make([]AdapterItem, 0, target)
@@ -255,6 +344,37 @@ func runTrial(spec TrialSpec) TrialOutput {
 	var firstResultMs *float64
 	var lastConsumedMs *float64
 	handlerCalls := 0
+
+	// Colly calls this after its LimitRule admits the page, immediately
+	// before Client.Do. Redirects stay inside Do and robots bypass the hook.
+	var attempts atomic.Uint64
+	c.OnRequestHeaders(func(_ *colly.Request) { attempts.Add(1) })
+
+	// Visit checks robots synchronously, then schedules the page asynchronously.
+	// Colly's cache does not coalesce simultaneous misses on a new origin.
+	var originLocks sync.Map
+	recordError := func(err error) {
+		var duplicate *colly.AlreadyVisitedError
+		if err != nil && !errors.Is(err, colly.ErrRobotsTxtBlocked) && !errors.As(err, &duplicate) {
+			cancel(err)
+		}
+	}
+	c.OnError(func(_ *colly.Response, err error) { recordError(err) })
+	visit := func(raw string) {
+		if spec.RespectRobots {
+			u, err := url.Parse(raw)
+			if err != nil {
+				cancel(err)
+				return
+			}
+			lock, _ := originLocks.LoadOrStore(u.Host, new(sync.Mutex))
+			lock.(*sync.Mutex).Lock()
+			defer lock.(*sync.Mutex).Unlock()
+		}
+		if ctx.Err() == nil {
+			recordError(c.Visit(raw))
+		}
+	}
 
 	shouldFollow := func(raw string, base *url.URL) (string, bool) {
 		ref, err := url.Parse(raw)
@@ -281,10 +401,36 @@ func runTrial(spec TrialSpec) TrialOutput {
 		finalURL := r.Request.URL.String()
 		status := r.StatusCode
 		body := r.Body
+		mu.Lock()
+		if spec.Scenario == "handled" {
+			handlerCalls++
+		}
+		if status != http.StatusOK && (status < 400 || status >= 500) {
+			mu.Unlock()
+			cancel(fmt.Errorf("unexpected HTTP %d at %s", status, finalURL))
+			return
+		}
+		if _, duplicate := seen[finalURL]; duplicate || len(seen) >= target {
+			mu.Unlock()
+			return
+		}
+		seen[finalURL] = struct{}{}
+		queued[finalURL] = struct{}{}
+		mu.Unlock()
 
 		var doc *goquery.Document
 		if status == 200 && len(body) > 0 {
 			doc, _ = goquery.NewDocumentFromReader(bytes.NewReader(body))
+		}
+
+		item := AdapterItem{URL: finalURL, Status: status, Bytes: len(body)}
+		if spec.Scenario == "handled" && doc != nil {
+			fields := extractHandledFields(doc)
+			label := "fields"
+			item.Title, item.Format, item.Fields = fields["title"], &label, fields
+		} else if (spec.Scenario == "extraction" || spec.ExtractMainContent) && doc != nil {
+			title, mainText := extractMainArticle(doc, extFmt)
+			item.Title, item.MainText, item.Format = &title, &mainText, &extFmt
 		}
 
 		var nextLinks []string
@@ -299,42 +445,14 @@ func runTrial(spec TrialSpec) TrialOutput {
 		}
 
 		mu.Lock()
-		if len(items) < target && (status == 200 || status >= 400) {
-			if _, dup := seen[finalURL]; !dup {
-				seen[finalURL] = struct{}{}
-				nowMs := float64(time.Since(started).Microseconds()) / 1000.0
-				if firstResultMs == nil {
-					v := nowMs
-					firstResultMs = &v
-				}
-				v := nowMs
-				lastConsumedMs = &v
-
-				item := AdapterItem{
-					URL:    finalURL,
-					Status: status,
-					Bytes:  len(body),
-				}
-				if spec.Scenario == "handled" && status == 200 && doc != nil {
-					fields := extractHandledFields(doc)
-					fmtLabel := "fields"
-					item.Title = fields["title"]
-					item.Format = &fmtLabel
-					item.Fields = fields
-					handlerCalls++
-				} else if (spec.Scenario == "extraction" || spec.ExtractMainContent) && status == 200 && doc != nil {
-					title, mainText := extractMainArticle(doc, extFmt)
-					fmtLabel := extFmt
-					item.Title = &title
-					item.MainText = &mainText
-					item.Format = &fmtLabel
-				}
-				items = append(items, item)
-			}
+		items = append(items, item)
+		nowMs := float64(time.Since(started).Microseconds()) / 1000.0
+		if firstResultMs == nil {
+			firstResultMs = &nowMs
 		}
-		needMore := len(items) < target
+		lastConsumedMs = &nowMs
 		var toVisit []string
-		if needMore {
+		if len(seen) < target {
 			for _, nxt := range nextLinks {
 				if _, ok := queued[nxt]; !ok {
 					queued[nxt] = struct{}{}
@@ -345,12 +463,12 @@ func runTrial(spec TrialSpec) TrialOutput {
 		mu.Unlock()
 
 		for _, nxt := range toVisit {
-			_ = c.Visit(nxt)
+			visit(nxt)
 		}
 	})
 
 	queued[spec.SeedURL] = struct{}{}
-	_ = c.Visit(spec.SeedURL)
+	visit(spec.SeedURL)
 	c.Wait()
 
 	closeCompletedMs := float64(time.Since(started).Microseconds()) / 1000.0
@@ -360,15 +478,32 @@ func runTrial(spec TrialSpec) TrialOutput {
 		rate := float64(fetched-1) / ((*lastConsumedMs - *firstResultMs) / 1000.0)
 		steadyRate = &rate
 	}
-	ok := fetched >= target
+	ok := fetched >= target && ctx.Err() == nil
 	var errMsg *string
-	if !ok {
+	if err := context.Cause(ctx); err != nil {
+		msg := fmt.Sprintf("Colly request failed: %v", err)
+		errMsg = &msg
+	} else if !ok {
 		msg := fmt.Sprintf("Colly fetched %d/%d pages", fetched, target)
 		errMsg = &msg
 	}
 	var hc *int
 	if spec.Scenario == "handled" {
 		hc = &handlerCalls
+	}
+	timeoutMs := timeout.Milliseconds()
+	noRetries := 0
+	clientScope, policyScope := "job", "disabled"
+	if !c.IgnoreRobotsTxt {
+		policyScope = "job"
+	}
+	settings := HTTPClientSettings{
+		WorkerLimit: &concurrency, RequestTimeoutMs: &timeoutMs, RetryLimit: &noRetries,
+		ClientScope: &clientScope, PolicyScope: &policyScope,
+	}
+	if c.CacheDir == "" {
+		bypassed := "bypassed"
+		settings.DocumentCache = &bypassed
 	}
 	return TrialOutput{
 		OK:              ok,
@@ -384,6 +519,7 @@ func runTrial(spec TrialSpec) TrialOutput {
 			SteadyRatePerSec: steadyRate,
 		},
 		HandlerCalls: hc,
+		HTTPClient:   HTTPClientEvidence{PageAttempts: attempts.Load(), Settings: settings},
 	}
 }
 

@@ -43,6 +43,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use tokio_util::task::TaskTracker;
+use tokio_util::task::task_tracker::TaskTrackerToken;
 
 use self::benchmark::BenchmarkCounters;
 use crate::client_hello::ClientHello;
@@ -52,7 +54,7 @@ use crate::connection_record::{
 };
 use crate::interface::OWN_TARGETS;
 use crate::online::Verdict;
-use crate::sync::{AtomicU64, Mutex, Ordering};
+use crate::sync::{AsyncMutex, AtomicU64, Mutex, Ordering};
 use crate::task::{Effect, Finding};
 
 /// The most reports and TLS handshakes kept (STYLE.md: every buffer is bounded).
@@ -95,15 +97,47 @@ pub(crate) struct Observations {
 }
 
 enum Recorder {
-    Full {
-        state: Box<Mutex<State>>,
-        record: ConnectionRecord,
-    },
+    Full(Box<FullRecord>),
     Benchmark(BenchmarkCounters),
 }
 
 #[derive(Default)]
+struct FullRecord {
+    state: Mutex<State>,
+    record: ConnectionRecord,
+    writes: ResponseWrites,
+}
+
+/// A control request waits for the write polls already handing bytes to
+/// clients. Later polls can proceed without extending that wait.
+#[derive(Default)]
+struct ResponseWrites {
+    active: Mutex<TaskTracker>,
+    draining: AsyncMutex<TaskTracker>,
+}
+
+impl ResponseWrites {
+    async fn finish_started(&self) {
+        let mut draining = self.draining.lock().await;
+        // A cancelled reader may have left an earlier batch in progress.
+        if !draining.is_empty() {
+            draining.wait().await;
+        }
+        {
+            let mut active = self.active.lock();
+            if active.is_empty() {
+                return;
+            }
+            *draining = std::mem::take(&mut *active);
+            draining.close();
+        }
+        draining.wait().await;
+    }
+}
+
+#[derive(Default)]
 struct State {
+    generation: u64,
     requests: Vec<Request>,
     unrecorded_requests: u64,
     hosts: BTreeMap<Arc<str>, ByteCount>,
@@ -524,9 +558,16 @@ pub(crate) enum Recorded {
     Verdict(Verdict),
 }
 
-/// A recorded request's place in the record.
+/// A request's place in one attempt. A connection can outlive a reset.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct RequestId(usize);
+pub(crate) struct RequestId {
+    generation: u64,
+    sequence: usize,
+}
+
+/// When the tap handed a batch of bytes to the transport.
+#[derive(Clone, Copy)]
+pub(crate) struct WriteTime(u64);
 
 /// What `GET /observations` serves.
 #[derive(Serialize)]
@@ -553,10 +594,7 @@ impl Observations {
         mode: ObservationMode,
     ) -> Self {
         let recorder = match mode {
-            ObservationMode::Full => Recorder::Full {
-                state: Box::default(),
-                record: ConnectionRecord::default(),
-            },
+            ObservationMode::Full => Recorder::Full(Box::default()),
             ObservationMode::BenchmarkCounters => {
                 Recorder::Benchmark(BenchmarkCounters::new(&hosts))
             }
@@ -575,6 +613,20 @@ impl Observations {
     /// `--benchmark-observations` mode.
     pub(crate) fn is_benchmark_mode(&self) -> bool {
         matches!(self.recorder, Recorder::Benchmark(_))
+    }
+
+    /// Capture admission before reading the body. Recording only at completion
+    /// can credit a late robots.txt response to a request already in flight.
+    pub(crate) fn begin_benchmark_request(
+        &self,
+        authority: &str,
+        method: &str,
+        target: &str,
+    ) -> Option<impl Drop + '_> {
+        match &self.recorder {
+            Recorder::Benchmark(counters) => counters.begin(authority, method, target),
+            Recorder::Full(_) => None,
+        }
     }
 
     /// Records one completed HTTP request into the lock-free benchmark
@@ -600,14 +652,26 @@ impl Observations {
         }
     }
 
+    /// Publish accepted response bytes before reading or clearing the log.
+    pub(crate) async fn finish_response_writes(&self) {
+        if let Recorder::Full(full) = &self.recorder {
+            full.writes.finish_started().await;
+        }
+    }
+
     /// Clears all recorded requests, effects, reports, verdicts, findings,
     /// handshakes, and connection records for a fresh attempt while keeping
     /// the served host table and bound network fixture addresses intact.
     pub(crate) fn reset(&self) {
         match &self.recorder {
-            Recorder::Full { state, record } => {
-                *state.lock() = State::default();
-                record.reset();
+            Recorder::Full(full) => {
+                let mut state = full.state.lock();
+                *state = State {
+                    generation: state.generation.wrapping_add(1),
+                    ..State::default()
+                };
+                drop(state);
+                full.record.reset();
             }
             Recorder::Benchmark(counters) => counters.reset(),
         }
@@ -651,8 +715,8 @@ impl Observations {
     /// instead of the whole record.
     pub(crate) fn request_count(&self) -> u64 {
         match &self.recorder {
-            Recorder::Full { state, .. } => {
-                let state = state.lock();
+            Recorder::Full(full) => {
+                let state = full.state.lock();
                 state.requests.len() as u64 + state.unrecorded_requests
             }
             Recorder::Benchmark(counters) => counters.total_requests(),
@@ -665,8 +729,8 @@ impl Observations {
     /// count for a test whose record is too large to read whole.
     pub(crate) fn requests_of_the_case(&self, host: &str) -> u64 {
         match &self.recorder {
-            Recorder::Full { state, .. } => {
-                let state = state.lock();
+            Recorder::Full(full) => {
+                let state = full.state.lock();
                 state
                     .requests
                     .iter()
@@ -717,8 +781,9 @@ impl Observations {
         destination: SocketAddr,
     ) -> u64 {
         match &self.recorder {
-            Recorder::Full { record, .. } => {
-                record.accepted(self.stamp(), listener, source, destination)
+            Recorder::Full(full) => {
+                full.record
+                    .accepted(self.stamp(), listener, source, destination)
             }
             Recorder::Benchmark(_) => 0,
         }
@@ -733,8 +798,9 @@ impl Observations {
         outcome: Outcome,
     ) -> Option<RelayId> {
         match &self.recorder {
-            Recorder::Full { record, .. } => {
-                record.relay(self.stamp(), request, destination, source, outcome)
+            Recorder::Full(full) => {
+                full.record
+                    .relay(self.stamp(), request, destination, source, outcome)
             }
             Recorder::Benchmark(_) => None,
         }
@@ -747,15 +813,16 @@ impl Observations {
         outcome: Outcome,
         bytes: Carried,
     ) {
-        if let Recorder::Full { record, .. } = &self.recorder {
-            record.ended(relay, outcome, bytes);
+        if let Recorder::Full(full) = &self.recorder {
+            full.record.ended(relay, outcome, bytes);
         }
     }
 
     /// Records a query the DNS fixture received.
     pub(crate) fn record_dns_query(&self, source: SocketAddr, name: &str, record_type: &str) {
-        if let Recorder::Full { record, .. } = &self.recorder {
-            record.dns_query(self.stamp(), source, name, record_type);
+        if let Recorder::Full(full) = &self.recorder {
+            full.record
+                .dns_query(self.stamp(), source, name, record_type);
         }
     }
 
@@ -766,14 +833,15 @@ impl Observations {
         destination: SocketAddr,
         length: usize,
     ) {
-        if let Recorder::Full { record, .. } = &self.recorder {
-            record.udp_datagram(self.stamp(), source, destination, length);
+        if let Recorder::Full(full) = &self.recorder {
+            full.record
+                .udp_datagram(self.stamp(), source, destination, length);
         }
     }
 
     fn full_state(&self) -> Option<crate::sync::MutexGuard<'_, State>> {
         match &self.recorder {
-            Recorder::Full { state, .. } => Some(state.lock()),
+            Recorder::Full(full) => Some(full.state.lock()),
             Recorder::Benchmark(_) => None,
         }
     }
@@ -920,8 +988,8 @@ impl Observations {
     /// `--benchmark-observations` is active.
     pub(crate) fn document(&self) -> Vec<u8> {
         match &self.recorder {
-            Recorder::Full { state, record } => {
-                let state = state.lock();
+            Recorder::Full(full) => {
+                let state = full.state.lock();
                 let mut tasks = BTreeMap::new();
                 for (host, bytes) in &state.hosts {
                     if let Some(Some(task)) = self.hosts.get(&**host) {
@@ -931,7 +999,7 @@ impl Observations {
                             .add(*bytes);
                     }
                 }
-                record.with_document(|record| {
+                full.record.with_document(|record| {
                     serde_json::to_vec(&Document {
                         requests: &state.requests,
                         unrecorded_requests: state.unrecorded_requests,
@@ -971,7 +1039,9 @@ impl Observations {
         let Some(mut state) = self.full_state() else {
             return;
         };
-        if let Some(record) = state.requests.get_mut(request.0) {
+        if state.generation == request.generation
+            && let Some(record) = state.requests.get_mut(request.sequence)
+        {
             change(record);
         }
     }
@@ -1128,6 +1198,7 @@ impl Connection {
             let since = record
                 .timing
                 .answered_microseconds
+                .filter(|&answered| answered <= arrived)
                 .unwrap_or(record.timing.arrived_microseconds);
             record.followed_by = Some(NextRequest {
                 sequence,
@@ -1164,9 +1235,13 @@ impl Connection {
             followed_by: None,
             delivery: None,
         });
+        let id = RequestId {
+            generation: state.generation,
+            sequence,
+        };
         drop(state);
-        self.state().latest.insert(stream, RequestId(sequence));
-        Some(RequestId(sequence))
+        self.state().latest.insert(stream, id);
+        Some(id)
     }
 
     /// The latest request read on HTTP/2 stream `stream`, or on the
@@ -1201,12 +1276,31 @@ impl Connection {
         });
     }
 
-    /// Records the status of a request's final answer, as its head leaves.
-    pub(crate) fn answered(&self, request: RequestId, status: u16) {
-        let answered = self.observations.stopwatch.microseconds();
+    /// The tap holds this only from entry to return of one write poll.
+    pub(crate) fn begin_write(&self) -> Option<TaskTrackerToken> {
+        match &self.observations.recorder {
+            Recorder::Full(full) => Some(full.writes.active.lock().token()),
+            Recorder::Benchmark(_) => None,
+        }
+    }
+
+    pub(crate) fn write_time(&self) -> WriteTime {
+        WriteTime(self.observations.stopwatch.microseconds())
+    }
+
+    /// Only the write that completes the final response head counts.
+    pub(crate) fn answered(&self, request: RequestId, status: u16, written: WriteTime) {
         self.observations.update(request, |record| {
             record.status = Some(status);
-            record.timing.answered_microseconds = Some(answered);
+            record.timing.answered_microseconds = Some(written.0);
+            // A follow-up already logged used the arrival as its baseline.
+            // Keep that baseline only if the two requests really overlapped.
+            if let Some(next) = &mut record.followed_by {
+                let elapsed = written.0.saturating_sub(record.timing.arrived_microseconds);
+                if let Some(gap) = next.after_microseconds.checked_sub(elapsed) {
+                    next.after_microseconds = gap;
+                }
+            }
         });
     }
 }

@@ -1,0 +1,8 @@
+# Primary builds for direct HTTP targets, checked by the plan and the target reader.
+colly = "go-runtime"
+crawl4ai = "system"
+crawlee-js = "v8"
+crawlee-py = "system"
+scrapling = "system"
+scrapy = "system"
+spider = "jemalloc"

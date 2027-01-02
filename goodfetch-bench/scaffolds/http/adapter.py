@@ -25,19 +25,47 @@ from urllib.parse import urljoin, urlparse
 HREF_RE = re.compile(r'<a\s[^>]*href=["\']([^"\']+)["\']', re.IGNORECASE)
 
 
-def _fetch(pg_addr: str, raw_url: str, timeout_s: float) -> tuple[int, str, int]:
+def _remaining(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("HTTP request timed out")
+    return remaining
+
+
+def _fetch(
+    pg_addr: str, raw_url: str, timeout_s: float
+) -> tuple[int, str, int, str | None]:
     parsed = urlparse(raw_url)
     host, port_str = pg_addr.rsplit(":", 1)
     path = parsed.path or "/"
     if parsed.query:
         path = f"{path}?{parsed.query}"
     conn = http.client.HTTPConnection(host, int(port_str), timeout=timeout_s)
+    deadline = time.monotonic() + timeout_s
     try:
         headers = {"Host": parsed.netloc, "Connection": "close"}
         conn.request("GET", path, headers=headers)
-        resp = conn.getresponse()
-        body = resp.read()
-        return resp.status, body.decode("utf-8", errors="replace"), len(body)
+        # getresponse() detaches the socket on Connection: close. Keep it
+        # to apply the remaining hop timeout instead of renewing it per read.
+        sock = conn.sock
+        if sock is None:
+            raise ConnectionError("HTTP connection closed before response")
+        sock.settimeout(_remaining(deadline))
+        with conn.getresponse() as resp:
+            body = bytearray()
+            while not resp.isclosed():
+                sock.settimeout(_remaining(deadline))
+                chunk = resp.read1(64 * 1024)
+                if not chunk:
+                    break
+                body.extend(chunk)
+            if resp.length:
+                raise http.client.IncompleteRead(bytes(body), resp.length)
+            _remaining(deadline)
+        if resp.status == 429 or resp.status >= 500:
+            raise http.client.HTTPException(f"{raw_url} returned HTTP {resp.status}")
+        text = body.decode("utf-8", errors="replace")
+        return resp.status, text, len(body), resp.getheader("Location")
     finally:
         conn.close()
 
@@ -71,7 +99,8 @@ def _disallowed(path: str, rules: list[str]) -> bool:
 
 def _execute_crawl(spec: dict[str, Any]) -> dict[str, Any]:
     started = time.perf_counter()
-    timeout_s = max(1.0, float(spec.get("timeout_ms", 30000)) / 1000.0)
+    timeout_ms = max(1, int(spec.get("timeout_ms", 30_000)))
+    timeout_s = timeout_ms / 1000
     target_pages = max(1, int(spec.get("expected_pages", 1)))
     pg_addr = str(spec["proving_ground_addr"])
     respect_robots = bool(spec.get("respect_robots", False))
@@ -80,6 +109,8 @@ def _execute_crawl(spec: dict[str, Any]) -> dict[str, Any]:
     visited: set[str] = set()
     robots_cache: dict[str, list[str]] = {}
     items: list[dict[str, Any]] = []
+    page_attempts = 0
+    error = None
 
     while queue and len(items) < target_pages:
         url = queue.popleft()
@@ -87,15 +118,38 @@ def _execute_crawl(spec: dict[str, Any]) -> dict[str, Any]:
             continue
         visited.add(url)
         parsed = urlparse(url)
-        if respect_robots:
-            if parsed.netloc not in robots_cache:
-                robots_url = f"{parsed.scheme}://{parsed.netloc}/robots.txt"
-                status, body, _ = _fetch(pg_addr, robots_url, timeout_s)
-                rules = _parse_disallow(body) if status == 200 else []
-                robots_cache[parsed.netloc] = rules
-            if _disallowed(parsed.path or "/", robots_cache[parsed.netloc]):
-                continue
-        status, body, size = _fetch(pg_addr, url, timeout_s)
+        try:
+            if respect_robots:
+                if parsed.netloc not in robots_cache:
+                    robots_url = f"{parsed.scheme}://{parsed.netloc}/robots.txt"
+                    status, body, _, _ = _fetch(pg_addr, robots_url, timeout_s)
+                    if 300 <= status < 400:
+                        raise http.client.HTTPException("unsupported robots redirect")
+                    rules = _parse_disallow(body) if status == 200 else []
+                    robots_cache[parsed.netloc] = rules
+                if _disallowed(parsed.path or "/", robots_cache[parsed.netloc]):
+                    continue
+
+            page_attempts += 1
+            status, body, size, location = _fetch(pg_addr, url, timeout_s)
+            if status == 301 and location:
+                # The realistic site moves a page once within its origin.
+                url = urljoin(url, location)
+                target = urlparse(url)
+                if (target.scheme, target.netloc) != (parsed.scheme, parsed.netloc):
+                    raise http.client.HTTPException("cross-origin redirect")
+                if url in visited or (
+                    respect_robots
+                    and _disallowed(target.path or "/", robots_cache[parsed.netloc])
+                ):
+                    continue
+                visited.add(url)
+                status, body, size, _ = _fetch(pg_addr, url, timeout_s)
+            if 300 <= status < 400:
+                raise http.client.HTTPException("unsupported page redirect")
+        except (OSError, http.client.HTTPException) as exc:
+            error = str(exc)
+            break
         if status == 200:
             items.append({"url": url, "status": status, "bytes": size})
             for href in HREF_RE.findall(body):
@@ -106,10 +160,24 @@ def _execute_crawl(spec: dict[str, Any]) -> dict[str, Any]:
     ok = len(items) >= target_pages
     return {
         "ok": ok,
-        "error": None if ok else f"fetched {len(items)}/{target_pages} pages",
+        "error": None if ok else error or f"fetched {len(items)}/{target_pages} pages",
         "pages_fetched": len(items),
         "items": items,
         "browser_launched": False,
+        "http_client": {
+            "page_attempts": page_attempts,
+            "budget_rejections": None,
+            "settings": {
+                "worker_limit": 1,
+                "page_budget": None,
+                "request_timeout_ms": timeout_ms,
+                "retry_limit": 0,
+                "transport_retry_limit": 0,
+                "client_scope": "request",
+                "policy_scope": "job" if respect_robots else "disabled",
+                "document_cache": "bypassed",
+            },
+        },
         "elapsed_ms": (time.perf_counter() - started) * 1000.0,
     }
 
@@ -152,7 +220,10 @@ def _call_service(port: int, spec: dict[str, Any]) -> dict[str, Any]:
         }
         conn.request("POST", "/crawl", body=body, headers=headers)
         resp = conn.getresponse()
-        return json.loads(resp.read().decode("utf-8"))
+        result = json.loads(resp.read().decode("utf-8"))
+        if not isinstance(result, dict):
+            raise ValueError("expected a crawl result object")
+        return result
     finally:
         conn.close()
 

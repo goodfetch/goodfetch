@@ -1,0 +1,70 @@
+{
+  "description": "Foxhound starts a handled crawl. The wait for run.finish expires and the Attached engine refuses run.abort during close. Distinct payloads identify both failures in the trial.",
+  "steps": [
+    {
+      "expect": {
+        "method": "hello",
+        "params": {
+          "protocol_version": "0.1",
+          "surface": "sdk_typescript",
+          "form": "typescript",
+          "needs": "foxhound",
+          "product_version": "0.0.0",
+          "log_level": "off"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "protocol_version": "0.1",
+          "product": "foxhound",
+          "product_version": "0.0.0",
+          "engine_instance": "0123456789abcdef"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "crawl.start",
+        "params": {
+          "labels": { "page": {} },
+          "datasets": [{ "name": "pages" }],
+          "seeds": [{ "url": "http://article.localhost/a", "label": "page" }],
+          "run_id": "cold",
+          "settings": {}
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "run_id": "cold",
+          "lifecycle": "running",
+          "needs": "foxhound",
+          "started_as": "new"
+        }
+      }
+    },
+    { "expect": { "method": "run.finish", "params": { "run_id": "cold" } } },
+    {
+      "reply": {
+        "error": {
+          "code": -32005,
+          "message": "finish-812",
+          "data": { "code": "deadline_exceeded", "retryable": true }
+        }
+      }
+    },
+    { "expect": { "method": "run.abort", "params": { "run_id": "cold" } } },
+    {
+      "reply": {
+        "error": {
+          "code": -32002,
+          "message": "abort-437",
+          "data": { "code": "run_in_use", "retryable": true, "run_id": "cold" }
+        }
+      }
+    }
+  ]
+}

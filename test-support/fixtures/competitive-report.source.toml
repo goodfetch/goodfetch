@@ -4,5 +4,5 @@
 # replace competitive-report.json with that output and format it with oxfmt.
 generator = "goodfetch-bench compare::tests::targets_summary_round_trips_tagged_metrics_and_cell_parameters"
 version = "goodfetch-bench.layer3.report.v1"
-date = "2026-12-14"
+date = "2027-01-01"
 command = "cargo test -p goodfetch-bench --lib compare::tests::targets_summary_round_trips_tagged_metrics_and_cell_parameters -- --exact"

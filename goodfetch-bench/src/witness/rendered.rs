@@ -26,8 +26,9 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::VisitAssessment;
 use crate::adapter::{AdapterItem, AdapterTrialSpec};
-use crate::competitor::LifecycleKind;
+use crate::competitor::{GuaranteeAxis, LifecycleKind};
 use crate::gate::QuietThresholds;
 pub use crate::platform::linux::proc_metrics::{
     parse_linux_proc_io_bytes_read, parse_linux_proc_stat_cpu_ticks,
@@ -36,7 +37,7 @@ pub use crate::platform::linux::proc_metrics::{
 use crate::types::{
     BrowserCacheVerifyMode, BrowserLifetimeScope, ExecutionClass, HostProbe, PageCacheMode,
     ProcessStartIdentity, RenderedIdentityEffectiveSettings, RenderedIdentityProfile,
-    RenderedLifetimeEvidence, SandboxCondition, SessionRotationSettings, ViewportSize,
+    RenderedLifetimeEvidence, SessionReuseScope, SessionRotationSettings, ViewportSize,
     WitnessEligibility,
 };
 use crate::witness::raw_visit::{
@@ -129,16 +130,11 @@ pub fn read_process_start_identity(pid: u32) -> Option<ProcessStartIdentity> {
     #[cfg(target_os = "linux")]
     {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        let start_time_ticks = parse_linux_proc_stat_start_time(&stat);
-        let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-        Some(ProcessStartIdentity {
+        Some(identity_from_stat(
+            std::path::Path::new("/proc"),
             pid,
-            start_time_ticks,
-            boot_id,
-        })
+            &stat,
+        ))
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -147,6 +143,24 @@ pub fn read_process_start_identity(pid: u32) -> Option<ProcessStartIdentity> {
             start_time_ticks: None,
             boot_id: None,
         })
+    }
+}
+
+/// Use the same stat snapshot for start time and any caller-side parent check.
+#[cfg(target_os = "linux")]
+pub(crate) fn identity_from_stat(
+    proc_root: &std::path::Path,
+    pid: u32,
+    stat: &str,
+) -> ProcessStartIdentity {
+    let boot_id = std::fs::read_to_string(proc_root.join("sys/kernel/random/boot_id"))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    ProcessStartIdentity {
+        pid,
+        start_time_ticks: parse_linux_proc_stat_start_time(stat),
+        boot_id,
     }
 }
 
@@ -167,11 +181,12 @@ pub fn read_process_bytes_read(pid: u32) -> Option<u64> {
 }
 
 /// Builds a disclosed [`RenderedIdentityEffectiveSettings`] configuration for
-/// one of the three distinct rendered identity profiles (`#4778`, ADR 0143):
+/// one of the rendered identity profiles (`#4778`, ADR 0143):
 ///
 /// 1. [`RenderedIdentityProfile::ActualDefaults`]
-/// 2. [`RenderedIdentityProfile::SharedPublicIdentitySixteenPages`]
-/// 3. [`RenderedIdentityProfile::SixteenSeparateIdentities`]
+/// 2. [`RenderedIdentityProfile::SharedPublicIdentity`]
+/// 3. [`RenderedIdentityProfile::SharedPublicIdentitySixteenPages`]
+/// 4. [`RenderedIdentityProfile::SixteenSeparateIdentities`]
 ///
 /// # Errors
 ///
@@ -205,6 +220,7 @@ pub fn build_rendered_identity_settings(
             RenderedIdentityProfile::ActualDefaults => {
                 (concurrent_pages, Some(1), 8_u32, concurrent_pages)
             }
+            RenderedIdentityProfile::SharedPublicIdentity => (concurrent_pages, None, 8, 1),
             RenderedIdentityProfile::SharedPublicIdentitySixteenPages => {
                 (16_u32, None, 8_u32, 1_u32)
             }
@@ -275,7 +291,7 @@ pub fn build_rendered_identity_settings(
 ///
 /// - Requires at least two configurations, all strictly
 ///   [`RenderedIdentityProfile::SixteenSeparateIdentities`] (never conflated
-///   with `ActualDefaults` or `SharedPublicIdentitySixteenPages`).
+///   with `ActualDefaults` or either shared identity profile).
 /// - Requires `session_pool_concurrency == Some(1)` and
 ///   `lending_isolation_preserved == true` on every entry.
 /// - Requires `rotation` (`max_uses`, `max_age_ms`, `max_error_score`) to be
@@ -580,6 +596,24 @@ impl Default for RenderedExpectedContract {
     }
 }
 
+/// The matched profile applies even when constructing the trial directly.
+/// Explicit identity sweeps use their own contract and never inherit this default.
+pub(crate) fn requested_identity_profile(
+    spec: &AdapterTrialSpec,
+) -> Result<Option<RenderedIdentityProfile>, String> {
+    match spec.extra.get("identity_profile") {
+        Some(value) => value
+            .as_str()
+            .and_then(RenderedIdentityProfile::parse)
+            .map(Some)
+            .ok_or_else(|| format!("unknown rendered identity_profile {value}")),
+        None if spec.scenario == "rendered" && spec.guarantee_axis == GuaranteeAxis::Matched => {
+            Ok(Some(RenderedIdentityProfile::SharedPublicIdentity))
+        }
+        None => Ok(None),
+    }
+}
+
 impl RenderedExpectedContract {
     /// Derives a [`RenderedExpectedContract`] from `spec.extra`, preserving
     /// strict defaults unless explicitly configured on the trial spec.
@@ -606,14 +640,7 @@ impl RenderedExpectedContract {
         if let Some(req_sb) = spec.extra.get("require_sandbox").and_then(Value::as_bool) {
             contract.require_sandbox = req_sb;
         }
-        if let Some(profile) = spec
-            .extra
-            .get("identity_profile")
-            .and_then(Value::as_str)
-            .and_then(RenderedIdentityProfile::parse)
-        {
-            contract.expected_identity_profile = Some(profile);
-        }
+        contract.expected_identity_profile = requested_identity_profile(spec).ok().flatten();
         if let Some(mode) = spec
             .extra
             .get("browser_cache_verify")
@@ -628,6 +655,8 @@ impl RenderedExpectedContract {
 
 /// Inputs to [`verify_rendered_trial`].
 pub struct RenderedTrialInput<'a> {
+    /// Competitor selected by the harness, independent of adapter claims.
+    pub arm: &'a str,
     /// Active trial specification.
     pub spec: &'a AdapterTrialSpec,
     /// Whether the adapter reported `ok = true`.
@@ -649,12 +678,12 @@ pub struct RenderedTrialInput<'a> {
 /// Independent verification verdict for a `rendered` trial (`#4778`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RenderedTrialVerdict {
-    /// Whether every rendered URL, script marker (including leaves), account,
-    /// viewport, sandbox, isolation, and cache condition check passed.
-    pub ok: bool,
-    /// Whether the rendered graph/observation mode supports independent verification.
+    /// Whether the complete visit and page witnesses passed, including when
+    /// an observed browser profile separately precludes comparison.
+    pub delivery_ok: bool,
+    /// Whether observations and browser profile support strict comparison.
     pub eligibility: WitnessEligibility,
-    /// Distinct expected pages that passed every check with exact multiplicity 1.
+    /// Distinct pages with verified delivery and exact multiplicity 1.
     pub verified_pages: u64,
     /// Count of adapter-reported pages that were not verified.
     pub false_success_count: u64,
@@ -685,16 +714,165 @@ pub struct RenderedTrialVerdict {
     pub failure_reason: Option<String>,
 }
 
+impl RenderedTrialVerdict {
+    /// Strict comparison requires successful delivery and an eligible profile.
+    #[must_use]
+    pub const fn ok(&self) -> bool {
+        self.delivery_ok && self.eligibility.is_eligible()
+    }
+}
+
+fn shared_public_profile(profile: RenderedIdentityProfile) -> bool {
+    matches!(
+        profile,
+        RenderedIdentityProfile::SharedPublicIdentity
+            | RenderedIdentityProfile::SharedPublicIdentitySixteenPages
+    )
+}
+
+/// Check the same engine disclosures on live delivery and offline replay.
+/// Other drivers can demonstrate a shared context without Foxhound settings.
+pub(crate) fn verify_rendered_identity_settings(
+    arm: &str,
+    life: &RenderedLifetimeEvidence,
+    expected_profile: RenderedIdentityProfile,
+    concurrent_pages: u32,
+    require_lending_isolation: bool,
+) -> Result<(), String> {
+    let shared = shared_public_profile(expected_profile);
+    let Some(settings) = &life.identity_settings else {
+        if shared && !matches!(arm, "foxhound" | "foxhound@previous") {
+            return Ok(());
+        }
+        return Err(format!(
+            "missing disclosed identity_settings for required profile `{}`",
+            expected_profile.as_str()
+        ));
+    };
+    if settings.profile != expected_profile {
+        return Err(format!(
+            "identity profile mismatch: expected `{}`, got `{}`",
+            expected_profile.as_str(),
+            settings.profile.as_str()
+        ));
+    }
+    if shared && settings.session_pool_concurrency.is_some() {
+        return Err("shared public Session has an isolated Session pool limit".to_owned());
+    }
+    if expected_profile == RenderedIdentityProfile::SharedPublicIdentity
+        && settings.concurrent_pages != concurrent_pages
+    {
+        return Err(format!(
+            "shared public Session requested {concurrent_pages} concurrent pages, reported {}",
+            settings.concurrent_pages
+        ));
+    }
+    if require_lending_isolation && !settings.lending_isolation_preserved {
+        return Err("identity_settings reports lending_isolation_preserved = false".to_owned());
+    }
+    Ok(())
+}
+
+fn verify_opening_cache_mode(life: &RenderedLifetimeEvidence) -> Result<(), String> {
+    if life.opening_metrics.cache_verify_mode != life.applied_browser_cache_verify {
+        return Err(format!(
+            "opening_metrics.cache_verify_mode `{}` disagrees with applied `{}`",
+            life.opening_metrics.cache_verify_mode.as_str(),
+            life.applied_browser_cache_verify.as_str()
+        ));
+    }
+    Ok(())
+}
+
+/// The fixture proves shared origin storage. Driver IDs can contradict that
+/// proof but are never substitutes for the page observation.
+enum PublicSessionEvidence {
+    Shared,
+    Unobserved,
+    SeparateServicePages,
+    Contradicted(&'static str),
+}
+
+fn verify_public_session(
+    input: &RenderedTrialInput<'_>,
+    lifetime: &RenderedLifetimeEvidence,
+) -> PublicSessionEvidence {
+    use PublicSessionEvidence::{Contradicted, SeparateServicePages, Shared, Unobserved};
+    let separate_service =
+        input.arm == "firecrawl" && lifetime.session_reuse == SessionReuseScope::FreshPerJob;
+    if lifetime.session_reuse != SessionReuseScope::SharedWithinJob && !separate_service {
+        return Contradicted("matched rendered requires session_reuse=shared_within_job");
+    }
+
+    let mut missing = false;
+    let mut marker = None;
+    let mut session = None;
+    let mut context = None;
+    for item in input.items {
+        let Some(page) = &item.rendered_page else {
+            missing = true;
+            continue;
+        };
+        if !separate_service {
+            for (known, observed) in [
+                (&mut session, page.session_id.as_deref()),
+                (&mut context, page.browser_context_id.as_deref()),
+            ] {
+                if let Some(id) = observed
+                    && (id.trim().is_empty() || *known.get_or_insert(id) != id)
+                {
+                    return Contradicted(
+                        "multiple or invalid Session or browser context IDs for one public Session",
+                    );
+                }
+            }
+        }
+        match page.public_context_marker.as_deref() {
+            None | Some("" | "unavailable") => missing = true,
+            Some("reused") => {
+                return Contradicted("rendered seed inherited storage from a previous job");
+            }
+            Some("isolated") if separate_service && item.url != input.spec.seed_url => {}
+            Some("isolated") => {
+                return Contradicted("rendered page did not share the seed's public context");
+            }
+            Some(value)
+                if value.strip_prefix("public-").is_some_and(|id| {
+                    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric())
+                }) =>
+            {
+                if *marker.get_or_insert(value) != value {
+                    return Contradicted("rendered public context marker changed within the job");
+                }
+            }
+            Some(_) => return Contradicted("invalid rendered public context marker"),
+        }
+    }
+    if missing || marker.is_none() {
+        Unobserved
+    } else if separate_service {
+        SeparateServicePages
+    } else {
+        Shared
+    }
+}
+
 /// Evaluates one `rendered` trial independently against the Proving ground
 /// `rendered.localhost` graph, server observations, per-page script markers
 /// (including leaves), account, viewport, sandbox, lending/isolation, and
 /// cache conditions (`#4778`).
 #[must_use]
+pub fn verify_rendered_trial(input: &RenderedTrialInput<'_>) -> RenderedTrialVerdict {
+    assess_rendered_trial(input).verdict
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "rendered witness keeps two-sided server verification, leaf script markers, per-page identity/viewport/sandbox checks, and lifetime invariants cohesive"
 )]
-pub fn verify_rendered_trial(input: &RenderedTrialInput<'_>) -> RenderedTrialVerdict {
+pub(crate) fn assess_rendered_trial(
+    input: &RenderedTrialInput<'_>,
+) -> VisitAssessment<RenderedTrialVerdict> {
     let graph = match ExpectedRawGraph::from_spec(
         "rendered",
         &input.spec.seed_url,
@@ -703,8 +881,8 @@ pub fn verify_rendered_trial(input: &RenderedTrialInput<'_>) -> RenderedTrialVer
     ) {
         Ok(g) => g,
         Err(err) => {
-            return RenderedTrialVerdict {
-                ok: false,
+            return VisitAssessment::unavailable(RenderedTrialVerdict {
+                delivery_ok: false,
                 eligibility: WitnessEligibility::Ineligible {
                     reason: err.to_string(),
                 },
@@ -722,7 +900,7 @@ pub fn verify_rendered_trial(input: &RenderedTrialInput<'_>) -> RenderedTrialVer
                 lending_isolation_ok: false,
                 cache_condition_ok: false,
                 failure_reason: Some(err.to_string()),
-            };
+            });
         }
     };
 
@@ -731,35 +909,31 @@ pub fn verify_rendered_trial(input: &RenderedTrialInput<'_>) -> RenderedTrialVer
         .filter(|&page| is_rendered_leaf_page(expected_pages, page))
         .count() as u64;
 
-    let mut failures: Vec<String> = Vec::new();
     let mut eligibility = WitnessEligibility::Eligible;
 
     // 1. Server-side independent visit verification (supports both <1,000 raw
     //    requests and >=1,000 `--benchmark-observations` digest).
-    let server_ok = if let Some(obs) = input.observations {
+    let site_failure = if let Some(obs) = input.observations {
         let server = verify_raw_server_observations(&graph, Some(obs));
         if !server.eligibility.is_eligible() {
-            eligibility = server.eligibility.clone();
+            eligibility = server.eligibility;
         }
-        if !server.ok {
-            if let Some(reason) = server.failure_reason {
-                failures.push(reason);
-            } else {
-                failures.push("server rendered observations failed verification".to_owned());
-            }
-        }
-        server.ok
+        (!server.ok).then(|| {
+            server
+                .failure_reason
+                .unwrap_or_else(|| "server rendered observations failed verification".to_owned())
+        })
     } else {
+        let reason = "rendered witness missing Proving ground `/observations` payload".to_owned();
         eligibility = WitnessEligibility::Ineligible {
-            reason: "rendered witness missing Proving ground `/observations` payload".to_owned(),
+            reason: reason.clone(),
         };
-        failures.push("rendered witness missing Proving ground `/observations` payload".to_owned());
-        false
+        Some(reason)
     };
 
     if !eligibility.is_eligible() {
-        return RenderedTrialVerdict {
-            ok: false,
+        return VisitAssessment::unavailable(RenderedTrialVerdict {
+            delivery_ok: false,
             eligibility,
             verified_pages: 0,
             false_success_count: 0,
@@ -774,21 +948,39 @@ pub fn verify_rendered_trial(input: &RenderedTrialInput<'_>) -> RenderedTrialVer
             unexpected_pages: 0,
             lending_isolation_ok: false,
             cache_condition_ok: false,
-            failure_reason: Some(failures.join("; ")),
-        };
+            failure_reason: site_failure,
+        });
     }
 
+    let server_ok = site_failure.is_none();
+    let mut failures: Vec<_> = site_failure.iter().cloned().collect();
     if !input.browser_launched {
         failures.push(
             "rendered witness failed: adapter did not launch a browser (`browser_launched = false`)"
                 .to_owned(),
         );
     }
+    if input.reported_pages != expected_pages {
+        failures.push(format!(
+            "adapter reported {} pages for a {expected_pages}-page graph",
+            input.reported_pages
+        ));
+    }
 
     // 2. Trial-level lifetime, cache, sandbox, and lending/isolation invariants.
     let mut lending_isolation_ok = true;
     let mut cache_condition_ok = true;
     let mut trial_sandbox_incompatible = false;
+    let mut known_sandbox_difference = false;
+    let mut profile_differences = Vec::new();
+    let mut public_session = None;
+    let expected_profile = match requested_identity_profile(input.spec) {
+        Ok(requested) => requested.or(input.contract.expected_identity_profile),
+        Err(reason) => {
+            failures.push(reason);
+            None
+        }
+    };
 
     if let Some(lt) = input.rendered_lifetime {
         if input.contract.require_lending_isolation && !lt.lending_isolation.is_preserved() {
@@ -826,13 +1018,9 @@ pub fn verify_rendered_trial(input: &RenderedTrialInput<'_>) -> RenderedTrialVer
                 lt.applied_browser_cache_verify.as_str()
             ));
         }
-        if lt.opening_metrics.cache_verify_mode != lt.applied_browser_cache_verify {
+        if let Err(reason) = verify_opening_cache_mode(lt) {
             cache_condition_ok = false;
-            failures.push(format!(
-                "opening_metrics.cache_verify_mode `{}` disagrees with applied `{}`",
-                lt.opening_metrics.cache_verify_mode.as_str(),
-                lt.applied_browser_cache_verify.as_str()
-            ));
+            failures.push(reason);
         }
         if let Some(expected_cv) = input.contract.expected_browser_cache_verify
             && lt.applied_browser_cache_verify != expected_cv
@@ -846,47 +1034,69 @@ pub fn verify_rendered_trial(input: &RenderedTrialInput<'_>) -> RenderedTrialVer
         }
         if input.contract.require_sandbox && !lt.sandbox.is_full() {
             trial_sandbox_incompatible = true;
-            failures.push(format!(
+            let detail = format!(
                 "incompatible sandbox at trial level: expected full sandbox, got {:?}",
                 lt.sandbox
-            ));
+            );
+            known_sandbox_difference =
+                super::browser::known_sandbox_difference(input.arm, &lt.sandbox);
+            if known_sandbox_difference {
+                profile_differences.push(detail);
+            } else {
+                failures.push(detail);
+            }
         }
-        if let Some(expected_profile) = input.contract.expected_identity_profile {
-            match &lt.identity_settings {
-                Some(settings) => {
-                    if settings.profile != expected_profile {
-                        failures.push(format!(
-                            "identity profile mismatch: expected `{}`, got `{}`",
-                            expected_profile.as_str(),
-                            settings.profile.as_str()
-                        ));
-                    }
-                    if input.contract.require_lending_isolation
-                        && !settings.lending_isolation_preserved
-                    {
-                        lending_isolation_ok = false;
-                        failures.push(
-                            "identity_settings reports lending_isolation_preserved = false"
-                                .to_owned(),
-                        );
-                    }
+        if let Some(expected_profile) = expected_profile {
+            if shared_public_profile(expected_profile) {
+                public_session = Some(verify_public_session(input, lt));
+            }
+            if let Err(reason) = verify_rendered_identity_settings(
+                input.arm,
+                lt,
+                expected_profile,
+                input.spec.concurrency,
+                input.contract.require_lending_isolation,
+            ) {
+                if input.contract.require_lending_isolation
+                    && lt
+                        .identity_settings
+                        .as_ref()
+                        .is_some_and(|s| !s.lending_isolation_preserved)
+                {
+                    lending_isolation_ok = false;
                 }
-                None => {
-                    failures.push(format!(
-                        "missing disclosed identity_settings for required profile `{}`",
-                        expected_profile.as_str()
-                    ));
-                }
+                failures.push(reason);
             }
         }
     }
 
-    // 3. Index delivered items by normalized identity.
+    if input.rendered_lifetime.is_none() {
+        failures.push("rendered trial missing lifetime evidence".to_owned());
+        cache_condition_ok = false;
+        lending_isolation_ok = false;
+    }
+
+    // 3. This graph has a single origin. The normalized host/path alone
+    // would also accept the same path served on an unrelated port.
     let mut by_identity: BTreeMap<NormalizedIdentity, Vec<&AdapterItem>> = BTreeMap::new();
     let mut unexpected_pages = 0_u64;
+    let origin = url::Url::parse(&input.spec.seed_url)
+        .ok()
+        .map(|seed| seed.origin());
     for item in input.items {
-        match NormalizedIdentity::parse_url(&item.url) {
-            Ok(id) if graph.expected_200.contains(&id) => {
+        let identity = url::Url::parse(&item.url).ok().and_then(|url| {
+            if Some(url.origin()) != origin
+                || url.query().is_some()
+                || url.fragment().is_some()
+                || !url.username().is_empty()
+                || url.password().is_some()
+            {
+                return None;
+            }
+            Some(NormalizedIdentity::from_parts(url.host_str()?, url.path()))
+        });
+        match identity {
+            Some(id) if graph.expected_200.contains(&id) => {
                 by_identity.entry(id).or_default().push(item);
             }
             _ => {
@@ -904,6 +1114,17 @@ pub fn verify_rendered_trial(input: &RenderedTrialInput<'_>) -> RenderedTrialVer
     let mut incompatible_sandbox_pages = 0_u64;
     let mut verified_pages = 0_u64;
     let mut first_page_failure: Option<String> = None;
+    // The pinned service has a fixed 1280x800 viewport. Only this precise
+    // observation may explain a difference from the standard request.
+    let service_viewport = ViewportSize {
+        width: 1280,
+        height: 800,
+    };
+    let fixed_viewport = input.arm == "firecrawl"
+        && input.contract.expected_viewport == Some(DEFAULT_RENDERED_VIEWPORT)
+        && !input.items.iter().any(|item| {
+            item.rendered_page.as_ref().and_then(|p| p.viewport) == Some(DEFAULT_RENDERED_VIEWPORT)
+        });
 
     // Track (session_id -> browser_context_id) and (browser_context_id -> session_id)
     // to catch distinct Sessions sharing a browser context (ADR 0143 / #4748 violation).
@@ -923,9 +1144,12 @@ pub fn verify_rendered_trial(input: &RenderedTrialInput<'_>) -> RenderedTrialVer
         }
 
         let item = group[0];
-        let mut page_ok = group.len() == 1 && item.status == 200;
+        // A Dataset Record has no HTTP status. The independently observed
+        // exact graph must prove every response was 200 for an unknown status.
+        let status_ok = item.status == 200 || (item.status == 0 && server_ok);
+        let mut page_ok = group.len() == 1 && status_ok;
 
-        if item.status != 200 && first_page_failure.is_none() {
+        if !status_ok && first_page_failure.is_none() {
             first_page_failure = Some(format!(
                 "{}: expected HTTP 200, got {}",
                 expected_id.target, item.status
@@ -977,35 +1201,37 @@ pub fn verify_rendered_trial(input: &RenderedTrialInput<'_>) -> RenderedTrialVer
         if let Some(expected_vp) = input.contract.expected_viewport {
             let actual_vp = item.rendered_page.as_ref().and_then(|p| p.viewport);
             if actual_vp != Some(expected_vp) {
-                page_ok = false;
                 wrong_viewport_pages = wrong_viewport_pages.saturating_add(1);
-                if first_page_failure.is_none() {
-                    first_page_failure = Some(format!(
-                        "{}: wrong viewport (expected {}x{}, got {:?})",
-                        expected_id.target, expected_vp.width, expected_vp.height, actual_vp
-                    ));
+                if !fixed_viewport || actual_vp != Some(service_viewport) {
+                    page_ok = false;
+                    first_page_failure.get_or_insert_with(|| {
+                        format!(
+                            "{}: wrong viewport (expected {}x{}, got {:?})",
+                            expected_id.target, expected_vp.width, expected_vp.height, actual_vp
+                        )
+                    });
                 }
             }
         }
 
-        // Sandbox check (per-page or trial-level).
-        if input.contract.require_sandbox {
-            let page_sandbox = item
-                .rendered_page
-                .as_ref()
-                .and_then(|p| p.sandbox.as_ref())
-                .or_else(|| input.rendered_lifetime.map(|lt| &lt.sandbox));
-            let sandbox_ok = page_sandbox.is_some_and(SandboxCondition::is_full);
-            if !sandbox_ok || trial_sandbox_incompatible {
-                page_ok = false;
-                incompatible_sandbox_pages = incompatible_sandbox_pages.saturating_add(1);
-                if first_page_failure.is_none() {
-                    first_page_failure = Some(format!(
-                        "{}: incompatible sandbox (expected Full, got {:?})",
-                        expected_id.target, page_sandbox
-                    ));
-                }
-            }
+        // Even a diagnostic arm must bind every observed page to the same
+        // browser evidence. An unexpected PID is a real contradiction.
+        let process_matches = item
+            .rendered_page
+            .as_ref()
+            .zip(input.rendered_lifetime)
+            .is_some_and(|(page, life)| super::browser::matches_browser_process(page, life));
+        if !process_matches || trial_sandbox_incompatible {
+            incompatible_sandbox_pages = incompatible_sandbox_pages.saturating_add(1);
+        }
+        if !process_matches || (trial_sandbox_incompatible && !known_sandbox_difference) {
+            page_ok = false;
+            first_page_failure.get_or_insert_with(|| {
+                format!(
+                    "{}: incompatible sandbox or inconsistent browser process",
+                    expected_id.target
+                )
+            });
         }
 
         // Context isolation check: two distinct Sessions must never share one browser_context_id.
@@ -1062,12 +1288,16 @@ pub fn verify_rendered_trial(input: &RenderedTrialInput<'_>) -> RenderedTrialVer
             "wrong or missing account on {wrong_account_pages} page(s)"
         ));
     }
-    if wrong_viewport_pages > 0 {
+    if fixed_viewport && wrong_viewport_pages == expected_pages && verified_pages == expected_pages
+    {
+        profile_differences
+            .push("fixed service viewport 1280x800 differs from requested 1280x720".to_owned());
+    } else if wrong_viewport_pages > 0 {
         failures.push(format!(
             "wrong or missing viewport on {wrong_viewport_pages} page(s)"
         ));
     }
-    if incompatible_sandbox_pages > 0 {
+    if incompatible_sandbox_pages > 0 && !known_sandbox_difference {
         failures.push(format!(
             "incompatible or disabled sandbox on {incompatible_sandbox_pages} page(s)"
         ));
@@ -1076,20 +1306,46 @@ pub fn verify_rendered_trial(input: &RenderedTrialInput<'_>) -> RenderedTrialVer
         failures.push(format!("first mismatch: {detail}"));
     }
 
-    let ok = input.adapter_ok
+    match public_session {
+        Some(PublicSessionEvidence::Contradicted(reason)) => {
+            lending_isolation_ok = false;
+            failures.push(reason.to_owned());
+        }
+        Some(PublicSessionEvidence::Unobserved) => {
+            const REASON: &str = "unproved shared public Session: missing rendered context marker";
+            if failures.is_empty() && input.adapter_ok {
+                eligibility = WitnessEligibility::Ineligible {
+                    reason: REASON.to_owned(),
+                };
+            }
+            lending_isolation_ok = false;
+            failures.push(REASON.to_owned());
+        }
+        Some(PublicSessionEvidence::SeparateServicePages) => {
+            profile_differences
+                .push("service does not provide one shared public Session per job".to_owned());
+        }
+        Some(PublicSessionEvidence::Shared) | None => {}
+    }
+
+    let delivery_ok = input.adapter_ok
+        && failures.is_empty()
         && input.browser_launched
         && server_ok
         && lending_isolation_ok
         && cache_condition_ok
-        && !trial_sandbox_incompatible
         && missing_pages == 0
         && duplicate_pages == 0
         && unexpected_pages == 0
         && unexecuted_script_pages == 0
         && wrong_account_pages == 0
-        && wrong_viewport_pages == 0
-        && incompatible_sandbox_pages == 0
         && verified_pages == expected_pages;
+    if delivery_ok && !profile_differences.is_empty() {
+        eligibility = WitnessEligibility::Ineligible {
+            reason: profile_differences.join("; "),
+        };
+    }
+    failures.extend(profile_differences);
 
     let false_success_count = if input.adapter_ok {
         input.reported_pages.saturating_sub(verified_pages)
@@ -1097,9 +1353,9 @@ pub fn verify_rendered_trial(input: &RenderedTrialInput<'_>) -> RenderedTrialVer
         0
     };
 
-    RenderedTrialVerdict {
-        ok,
-        eligibility: WitnessEligibility::Eligible,
+    let verdict = RenderedTrialVerdict {
+        delivery_ok,
+        eligibility,
         verified_pages,
         false_success_count,
         leaf_pages_expected,
@@ -1113,7 +1369,11 @@ pub fn verify_rendered_trial(input: &RenderedTrialInput<'_>) -> RenderedTrialVer
         unexpected_pages,
         lending_isolation_ok,
         cache_condition_ok,
-        failure_reason: if ok { None } else { Some(failures.join("; ")) },
+        failure_reason: (!failures.is_empty()).then(|| failures.join("; ")),
+    };
+    VisitAssessment {
+        verdict,
+        site_failure,
     }
 }
 
@@ -1128,6 +1388,37 @@ pub enum BrowserLifetimeCondition {
     /// (must be explicitly disclosed as `BrowserLifetimeScope::FreshPerJob`,
     /// never mislabeled as `ReusedAcrossJobs`).
     EngineWarmFreshBrowserPerJob,
+    /// Only the wrapper persists. Every job creates a new tool or linked
+    /// engine instance and launches its own browser.
+    DriverWarmFreshEnginePerJob,
+}
+
+/// Expected warm boundary for each adapter. Cold trials always require a
+/// fresh driver, engine and browser regardless of the adapter.
+#[must_use]
+pub fn expected_lifetime_condition(
+    arm: &str,
+    lifecycle: LifecycleKind,
+) -> BrowserLifetimeCondition {
+    match (lifecycle, arm) {
+        (LifecycleKind::Warm, "firecrawl" | "lightpanda") => {
+            BrowserLifetimeCondition::PersistentAcrossJobs
+        }
+        (
+            LifecycleKind::Warm,
+            "collie"
+            | "scrapy"
+            | "stagehand"
+            | "agent-browser"
+            | "playwright-cli"
+            | "playwright-mcp"
+            | "chrome-devtools-mcp"
+            | "browser-use"
+            | "camoufox"
+            | "patchright",
+        ) => BrowserLifetimeCondition::DriverWarmFreshEnginePerJob,
+        _ => BrowserLifetimeCondition::EngineWarmFreshBrowserPerJob,
+    }
 }
 
 /// Verdict returned by [`verify_lifecycle_sequence`] across a block/cell's
@@ -1145,10 +1436,8 @@ pub struct LifecycleSequenceVerdict {
 /// Verifies process start identity, engine lifetime, browser lifetime, and
 /// requested cache condition across a sequence of `warm` or `cold` trials (`#4778`).
 ///
-/// - **Warm:** A persistent driver spawning a new engine for each job is
-///   **rejected** (invalidating the mislabeled warm run). Driver start
-///   identity, engine instance/process identity, browser lifetime condition,
-///   and requested cache condition must all hold across consecutive jobs.
+/// - **Warm:** Require the adapter's declared driver, engine and browser
+///   boundaries. A warm wrapper cannot prove engine or browser reuse.
 /// - **Cold:** Every required boundary (driver process, engine instance/process,
 ///   and browser processes/instances) must be strictly new across trials, and
 ///   requested cache condition must match applied cache condition.
@@ -1158,36 +1447,89 @@ pub fn verify_lifecycle_sequence(
     trials: &[&RenderedLifetimeEvidence],
     browser_condition: BrowserLifetimeCondition,
 ) -> LifecycleSequenceVerdict {
-    let mut violations = Vec::new();
+    let issues = lifecycle_issues(lifecycle, trials, browser_condition);
+    let mut violations = issues.unavailable;
+    violations.extend(issues.mismatches);
+    LifecycleSequenceVerdict {
+        ok: violations.is_empty(),
+        violations,
+    }
+}
 
+/// Both invalidate a sequence, but only an observed mismatch refutes a claim.
+pub(super) struct LifecycleIssues {
+    pub(super) unavailable: Vec<String>,
+    pub(super) mismatches: Vec<String>,
+}
+
+pub(super) fn lifecycle_issues(
+    lifecycle: LifecycleKind,
+    trials: &[&RenderedLifetimeEvidence],
+    browser_condition: BrowserLifetimeCondition,
+) -> LifecycleIssues {
+    let mut unavailable = Vec::new();
+    let mut mismatches = Vec::new();
+
+    if trials.is_empty() {
+        unavailable.push("no browser lifetime evidence".to_owned());
+    }
     for (idx, trial) in trials.iter().enumerate() {
+        let observed = |process: &ProcessStartIdentity| {
+            process.pid > 0
+                && process.start_time_ticks.is_some()
+                && process
+                    .boot_id
+                    .as_deref()
+                    .is_some_and(|id| !id.trim().is_empty())
+        };
+        if !observed(&trial.driver_process) {
+            unavailable.push(format!(
+                "trial #{idx}: missing driver process start identity"
+            ));
+        }
+        if !trial.engine_process.as_ref().is_some_and(observed) {
+            unavailable.push(format!(
+                "trial #{idx}: missing engine process start identity"
+            ));
+        }
+        if trial.browser_processes.is_empty() || !trial.browser_processes.iter().all(observed) {
+            unavailable.push(format!(
+                "trial #{idx}: missing browser process start identity"
+            ));
+        }
+        if trial.engine_instance_id.trim().is_empty() {
+            unavailable.push(format!("trial #{idx}: missing engine_instance_id"));
+        }
+        if trial.browser_lifetime == BrowserLifetimeScope::None {
+            mismatches.push(format!("trial #{idx}: declared no browser launch"));
+        }
         if trial.requested_page_cache != trial.applied_page_cache {
-            violations.push(format!(
+            mismatches.push(format!(
                 "trial #{idx}: requested page_cache `{}` was not satisfied (applied `{}`)",
                 trial.requested_page_cache.label(),
                 trial.applied_page_cache.label()
             ));
         }
         if trial.requested_browser_cache_verify != trial.applied_browser_cache_verify {
-            violations.push(format!(
+            mismatches.push(format!(
                 "trial #{idx}: requested browser_cache.verify `{}` was not satisfied (applied `{}`)",
                 trial.requested_browser_cache_verify.as_str(),
                 trial.applied_browser_cache_verify.as_str()
             ));
         }
-        if trial.engine_instance_id.trim().is_empty() {
-            violations.push(format!("trial #{idx}: missing engine_instance_id"));
+        if let Err(reason) = verify_opening_cache_mode(trial) {
+            mismatches.push(format!("trial #{idx}: {reason}"));
         }
     }
 
     match lifecycle {
-        LifecycleKind::Warm => verify_warm_transitions(trials, browser_condition, &mut violations),
-        LifecycleKind::Cold => verify_cold_boundaries(trials, &mut violations),
+        LifecycleKind::Warm => verify_warm_transitions(trials, browser_condition, &mut mismatches),
+        LifecycleKind::Cold => verify_cold_boundaries(trials, &mut mismatches),
     }
 
-    LifecycleSequenceVerdict {
-        ok: violations.is_empty(),
-        violations,
+    LifecycleIssues {
+        unavailable,
+        mismatches,
     }
 }
 
@@ -1196,69 +1538,51 @@ fn verify_warm_transitions(
     browser_condition: BrowserLifetimeCondition,
     violations: &mut Vec<String>,
 ) {
-    for pair in trials.windows(2).enumerate() {
-        let (idx, [prev, curr]) = (pair.0, [pair.1[0], pair.1[1]]);
-        let step = format!("warm transition #{idx}->#{}", idx + 1);
-
-        // 1. Driver process start identity must persist.
-        if !prev.driver_process.same_instance(&curr.driver_process) {
+    let persistent_browser = browser_condition == BrowserLifetimeCondition::PersistentAcrossJobs;
+    let fresh_engine = browser_condition == BrowserLifetimeCondition::DriverWarmFreshEnginePerJob;
+    for (idx, curr) in trials.iter().enumerate() {
+        if !persistent_browser && curr.browser_lifetime != BrowserLifetimeScope::FreshPerJob {
             violations.push(format!(
-                "{step}: warm driver process changed ({:?} -> {:?})",
-                prev.driver_process, curr.driver_process
+                "warm trial #{idx}: expected a fresh browser per job"
             ));
         }
-
-        // 2. Persistent driver spawning a new engine for each job MUST FAIL warm reuse.
-        if prev.engine_instance_id != curr.engine_instance_id {
-            violations.push(format!(
-                "{step}: mislabeled warm run — persistent driver spawned a new engine per job (`{}` -> `{}`)",
-                prev.engine_instance_id, curr.engine_instance_id
-            ));
-        }
-        if let (Some(prev_eng), Some(curr_eng)) = (&prev.engine_process, &curr.engine_process)
-            && !prev_eng.same_instance(curr_eng)
-        {
-            violations.push(format!(
-                "{step}: mislabeled warm run — engine process start identity changed ({prev_eng:?} -> {curr_eng:?})"
-            ));
-        }
-
-        // 3. Browser lifetime verification.
-        let browser_reused_by_pid = !prev.browser_processes.is_empty()
-            && !curr.browser_processes.is_empty()
-            && prev
+        for (prior, prev) in trials[..idx].iter().enumerate() {
+            let step = format!("warm transition #{prior}->#{idx}");
+            if !prev.driver_process.same_instance(&curr.driver_process) {
+                violations.push(format!("{step}: warm driver process changed"));
+            }
+            let same_engine = prev.engine_instance_id == curr.engine_instance_id;
+            let same_process = prev.engine_process == curr.engine_process;
+            if fresh_engine {
+                // Linked engines live inside the driver. Their fresh instances
+                // share a PID, unlike a separate CLI or MCP tool process.
+                let linked = prev.engine_process.as_ref() == Some(&prev.driver_process)
+                    && curr.engine_process.as_ref() == Some(&curr.driver_process);
+                if same_engine || (same_process && !linked) {
+                    violations.push(format!("{step}: expected a fresh engine per job"));
+                }
+            } else if !same_engine {
+                violations.push(format!(
+                    "{step}: persistent driver spawned a new engine per job"
+                ));
+            } else if !same_process {
+                violations.push(format!("{step}: engine process start identity changed"));
+            }
+            let reused = prev
                 .browser_processes
                 .iter()
-                .any(|p| curr.browser_processes.iter().any(|c| p.same_instance(c)));
-        let browser_reused_by_label = !prev.browser_instance_ids.is_empty()
-            && !curr.browser_instance_ids.is_empty()
-            && prev
-                .browser_instance_ids
-                .iter()
-                .any(|p| curr.browser_instance_ids.contains(p));
-        let pids_disjoint = !prev.browser_processes.is_empty()
-            && !curr.browser_processes.is_empty()
-            && !browser_reused_by_pid;
-
-        // If OS process start identities prove browsers were replaced, claiming reuse is always invalid.
-        if pids_disjoint && curr.browser_lifetime == BrowserLifetimeScope::ReusedAcrossJobs {
-            violations.push(format!(
-                "{step}: mislabeled browser reuse — claimed `reused_across_jobs` but browser process start identities are disjoint ({:?} vs {:?})",
-                prev.browser_processes, curr.browser_processes
-            ));
-        }
-
-        if browser_condition == BrowserLifetimeCondition::PersistentAcrossJobs {
-            let proved_reuse =
-                if !prev.browser_processes.is_empty() && !curr.browser_processes.is_empty() {
-                    browser_reused_by_pid
-                } else {
-                    browser_reused_by_label
-                };
-            if !proved_reuse {
-                violations.push(format!(
-                    "{step}: warm browser reuse not satisfied (no persistent browser process or instance across jobs)"
-                ));
+                .any(|p| curr.browser_processes.contains(p));
+            if persistent_browser {
+                if !reused || curr.browser_lifetime != BrowserLifetimeScope::ReusedAcrossJobs {
+                    violations.push(format!("{step}: warm browser reuse not satisfied"));
+                }
+            } else if reused
+                || prev
+                    .browser_instance_ids
+                    .iter()
+                    .any(|id| curr.browser_instance_ids.contains(id))
+            {
+                violations.push(format!("{step}: warm job reused a browser declared fresh"));
             }
         }
     }
@@ -1323,13 +1647,13 @@ fn verify_cold_boundaries(trials: &[&RenderedLifetimeEvidence], violations: &mut
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::competitor::{CompileAxis, GuaranteeAxis};
+    use crate::competitor::CompileAxis;
     use crate::types::{
         BrowserOpeningMetrics, LendingIsolationEvidence, Metric, RenderedPageEvidence,
-        SessionReuseScope, ThermalState,
+        SandboxCondition, ThermalState,
     };
 
-    fn make_spec(pages: u64) -> AdapterTrialSpec {
+    fn make_spec(pages: u64, guarantee_axis: GuaranteeAxis) -> AdapterTrialSpec {
         AdapterTrialSpec {
             scenario: "rendered".to_owned(),
             seed_url: format!("http://rendered.localhost:18080/sites/{pages}/1"),
@@ -1337,8 +1661,8 @@ mod tests {
             expected_pages: pages,
             concurrency: 16,
             compile_axis: CompileAxis::Peak,
-            guarantee_axis: GuaranteeAxis::Matched,
-            profile_name: "peak-matched".to_owned(),
+            guarantee_axis,
+            profile_name: format!("peak-{}", guarantee_axis.label()),
             respect_robots: false,
             render_js: true,
             extract_main_content: false,
@@ -1377,7 +1701,8 @@ mod tests {
                     sandbox: Some(SandboxCondition::Full),
                     session_id: Some(format!("sess-{}", (p - 1) % 16 + 1)),
                     browser_context_id: Some(format!("ctx-{}", (p - 1) % 16 + 1)),
-                    browser_pid: Some(4200 + u32::try_from((p - 1) % 2).unwrap_or(0)),
+                    public_context_marker: Some("public-fixture".into()),
+                    browser_pid: Some(300),
                 }),
                 bytes: 640,
             })
@@ -1479,111 +1804,564 @@ mod tests {
         assert_eq!(parse_linux_proc_io_bytes_read(io), Some(403_000_000));
     }
 
+    struct RenderedJob {
+        spec: AdapterTrialSpec,
+        observations: Value,
+        items: Vec<AdapterItem>,
+        lifetime: RenderedLifetimeEvidence,
+        contract: RenderedExpectedContract,
+    }
+
+    impl RenderedJob {
+        fn new(pages: u64, axis: GuaranteeAxis) -> Self {
+            Self {
+                spec: make_spec(pages, axis),
+                observations: make_observations(pages),
+                items: make_rendered_items(pages),
+                lifetime: make_lifetime(
+                    (100, 1000),
+                    (200, 1005),
+                    "eng-1",
+                    (300, 1010),
+                    BrowserLifetimeScope::FreshPerJob,
+                ),
+                contract: RenderedExpectedContract::default(),
+            }
+        }
+
+        fn shared() -> Self {
+            let mut job = Self::new(3, GuaranteeAxis::Matched);
+            job.contract = RenderedExpectedContract::from_spec(&job.spec);
+            job.lifetime.session_reuse = SessionReuseScope::SharedWithinJob;
+            job.lifetime.identity_settings = Some(
+                build_rendered_identity_settings(
+                    RenderedIdentityProfile::SharedPublicIdentity,
+                    job.spec.concurrency,
+                    None,
+                    SessionRotationSettings::default(),
+                    true,
+                    "live",
+                    BrowserCacheVerifyMode::Changed,
+                    true,
+                )
+                .expect("shared identity settings"),
+            );
+            for item in &mut job.items {
+                let page = item.rendered_page.as_mut().expect("page evidence");
+                page.session_id = Some("session".into());
+                page.browser_context_id = Some("context".into());
+            }
+            job
+        }
+
+        fn input(&self) -> RenderedTrialInput<'_> {
+            RenderedTrialInput {
+                arm: "foxhound",
+                spec: &self.spec,
+                adapter_ok: true,
+                reported_pages: self.spec.expected_pages,
+                items: &self.items,
+                browser_launched: true,
+                observations: Some(&self.observations),
+                rendered_lifetime: Some(&self.lifetime),
+                contract: &self.contract,
+            }
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::fresh_per_job(SessionReuseScope::FreshPerJob)]
+    #[case::no_session(SessionReuseScope::None)]
+    #[case::reused_across_jobs(SessionReuseScope::ReusedAcrossJobs)]
+    #[case::distinct_contexts_declared_shared(SessionReuseScope::SharedWithinJob)]
+    fn matched_rendered_requires_shared_public_scope_without_product_specific_settings(
+        #[case] scope: SessionReuseScope,
+    ) {
+        let mut job = RenderedJob::new(3, GuaranteeAxis::Matched);
+        job.lifetime.identity_settings = None;
+        job.lifetime.session_reuse = scope;
+        job.contract = RenderedExpectedContract::from_spec(&job.spec);
+
+        let verdict = verify_rendered_trial(&RenderedTrialInput {
+            arm: "playwright",
+            ..job.input()
+        });
+
+        assert_eq!(
+            job.contract.expected_identity_profile,
+            Some(RenderedIdentityProfile::SharedPublicIdentity)
+        );
+        assert!(!verdict.ok(), "{verdict:?}");
+        assert!(!verdict.lending_isolation_ok);
+    }
+
+    #[rstest::rstest]
+    #[case::shared("playwright", Some("public-fixture"), true, true, true)]
+    #[case::undisclosed_settings("foxhound", Some("public-fixture"), false, true, true)]
+    #[case::previous_undisclosed("foxhound@previous", Some("public-fixture"), false, true, true)]
+    #[case::missing("playwright", None, false, false, false)]
+    #[case::unavailable("playwright", Some("unavailable"), false, false, false)]
+    #[case::isolated("playwright", Some("isolated"), false, true, false)]
+    #[case::changed_context("playwright", Some("public-other"), false, true, false)]
+    #[case::invalid("playwright", Some("invalid"), false, true, false)]
+    #[case::reused("playwright", Some("reused"), false, true, false)]
+    fn public_context_marker_is_required_even_without_optional_driver_ids(
+        #[case] arm: &str,
+        #[case] marker: Option<&str>,
+        #[case] delivered: bool,
+        #[case] eligible: bool,
+        #[case] isolated: bool,
+    ) {
+        let mut job = RenderedJob::new(3, GuaranteeAxis::Matched);
+        for item in &mut job.items {
+            let page = item.rendered_page.as_mut().expect("page evidence");
+            page.session_id = None;
+            page.browser_context_id = None;
+        }
+        job.items[2]
+            .rendered_page
+            .as_mut()
+            .unwrap()
+            .public_context_marker = marker.map(str::to_owned);
+        job.lifetime.identity_settings = None;
+        job.lifetime.session_reuse = SessionReuseScope::SharedWithinJob;
+
+        let verdict = verify_rendered_trial(&RenderedTrialInput { arm, ..job.input() });
+
+        assert_eq!(verdict.ok(), delivered, "{verdict:?}");
+        assert_eq!(verdict.delivery_ok, delivered);
+        assert_eq!(verdict.eligibility.is_eligible(), eligible);
+        assert_eq!(verdict.lending_isolation_ok, isolated);
+        assert_eq!(verdict.false_success_count, 0);
+    }
+
+    #[rstest::rstest]
+    #[case::shared(None, 16, true, true, true)]
+    #[case::isolated_pool(Some(1), 16, true, false, true)]
+    #[case::wrong_concurrency(None, 1, true, false, true)]
+    #[case::lost_isolation(None, 16, false, false, false)]
+    fn shared_profile_checks_the_disclosed_foxhound_settings(
+        #[case] pool_limit: Option<u32>,
+        #[case] concurrent_pages: u32,
+        #[case] preserved: bool,
+        #[case] ok: bool,
+        #[case] isolation_ok: bool,
+    ) {
+        let mut job = RenderedJob::shared();
+        let settings = job.lifetime.identity_settings.as_mut().expect("settings");
+        settings.session_pool_concurrency = pool_limit;
+        settings.concurrent_pages = concurrent_pages;
+        settings.lending_isolation_preserved = preserved;
+
+        let verdict = verify_rendered_trial(&job.input());
+
+        assert_eq!(verdict.ok(), ok, "{verdict:?}");
+        assert_eq!(verdict.lending_isolation_ok, isolation_ok);
+    }
+
+    #[test]
+    fn shared_profile_rejects_an_opening_cache_mode_that_was_not_applied() {
+        let mut job = RenderedJob::shared();
+        job.lifetime.opening_metrics.cache_verify_mode = BrowserCacheVerifyMode::EveryLaunch;
+
+        let verdict = verify_rendered_trial(&job.input());
+
+        assert!(!verdict.ok());
+        assert!(!verdict.cache_condition_ok);
+    }
+
+    #[rstest::rstest]
+    #[case::other_session(Some("other"), "context")]
+    #[case::other_context_without_session(None, "other")]
+    fn shared_profile_rejects_conflicting_session_or_context_ids(
+        #[case] session: Option<&str>,
+        #[case] context: &str,
+    ) {
+        let mut job = RenderedJob::shared();
+        let page = job.items[2].rendered_page.as_mut().expect("page evidence");
+        page.session_id = session.map(str::to_owned);
+        page.browser_context_id = Some(context.into());
+
+        let verdict = verify_rendered_trial(&job.input());
+
+        assert!(!verdict.ok());
+        assert!(!verdict.lending_isolation_ok);
+    }
+
+    #[rstest::rstest]
+    #[case::exact_count(3, true, 0)]
+    #[case::overreported(4, false, 1)]
+    fn rendered_witness_reconciles_reported_and_delivered_pages(
+        #[case] reported_pages: u64,
+        #[case] ok: bool,
+        #[case] false_successes: u64,
+    ) {
+        let job = RenderedJob::new(3, GuaranteeAxis::Default);
+
+        let verdict = verify_rendered_trial(&RenderedTrialInput {
+            reported_pages,
+            ..job.input()
+        });
+
+        assert_eq!(verdict.ok(), ok, "{verdict:?}");
+        assert_eq!(verdict.verified_pages, 3);
+        assert_eq!(verdict.false_success_count, false_successes);
+    }
+
+    #[test]
+    fn rendered_witness_cannot_verify_pages_without_a_browser_lifetime() {
+        let job = RenderedJob::new(3, GuaranteeAxis::Default);
+
+        let verdict = verify_rendered_trial(&RenderedTrialInput {
+            rendered_lifetime: None,
+            ..job.input()
+        });
+
+        assert!(!verdict.ok());
+        assert_eq!(verdict.verified_pages, 0);
+        assert!(!verdict.lending_isolation_ok);
+        assert!(!verdict.cache_condition_ok);
+    }
+
+    #[test]
+    fn rendered_witness_rejects_an_unproved_public_identity_profile() {
+        let mut job = RenderedJob::new(3, GuaranteeAxis::Default);
+        job.contract.expected_identity_profile =
+            Some(RenderedIdentityProfile::SharedPublicIdentity);
+
+        let verdict = verify_rendered_trial(&job.input());
+
+        assert!(!verdict.ok());
+        assert!(!verdict.lending_isolation_ok);
+    }
+
+    #[test]
+    fn rendered_witness_rejects_delivery_on_another_port() {
+        let mut job = RenderedJob::new(3, GuaranteeAxis::Default);
+        job.items[0].url = "http://rendered.localhost:18081/sites/3/1".into();
+
+        let verdict = verify_rendered_trial(&job.input());
+
+        assert!(!verdict.ok());
+        assert_eq!(verdict.unexpected_pages, 1);
+        assert_eq!(verdict.missing_pages, 1);
+    }
+
+    #[rstest::rstest]
+    #[case::confirmed(0, true, true, true, 3, 0)]
+    #[case::unobserved(0, false, false, false, 0, 0)]
+    #[case::known_failure(503, true, false, true, 2, 1)]
+    fn unknown_page_status_requires_a_verified_server_response(
+        #[case] status: u16,
+        #[case] observed: bool,
+        #[case] ok: bool,
+        #[case] eligible: bool,
+        #[case] verified: u64,
+        #[case] false_successes: u64,
+    ) {
+        let mut job = RenderedJob::new(3, GuaranteeAxis::Default);
+        job.items[1].status = status;
+
+        let verdict = verify_rendered_trial(&RenderedTrialInput {
+            observations: observed.then_some(&job.observations),
+            ..job.input()
+        });
+
+        assert_eq!(verdict.ok(), ok, "{verdict:?}");
+        assert_eq!(verdict.eligibility.is_eligible(), eligible);
+        assert_eq!(verdict.verified_pages, verified);
+        assert_eq!(verdict.false_success_count, false_successes);
+    }
+
     #[test]
     fn leaf_script_marker_missing_on_single_leaf_fails_even_when_all_urls_reached() {
-        let spec = make_spec(15);
-        let obs = make_observations(15);
-        let mut items = make_rendered_items(15);
-        // Page 15 is a leaf (`first_child = 142 > 15`).
+        let mut job = RenderedJob::new(15, GuaranteeAxis::Default);
         assert!(is_rendered_leaf_page(15, 15));
-        items[14].script_marker = None;
+        job.items[14].script_marker = None;
 
-        let lt = make_lifetime(
-            (100, 1000),
-            (200, 1005),
-            "eng-1",
-            (300, 1010),
-            BrowserLifetimeScope::FreshPerJob,
-        );
-        let contract = RenderedExpectedContract::default();
-        let verdict = verify_rendered_trial(&RenderedTrialInput {
-            spec: &spec,
-            adapter_ok: true,
-            reported_pages: 15,
-            items: &items,
-            browser_launched: true,
-            observations: Some(&obs),
-            rendered_lifetime: Some(&lt),
-            contract: &contract,
-        });
-        assert!(!verdict.ok, "unexecuted leaf script must fail verification");
+        let verdict = verify_rendered_trial(&job.input());
+
+        assert!(!verdict.ok());
         assert_eq!(verdict.leaf_pages_unexecuted, 1);
         assert_eq!(verdict.unexecuted_script_pages, 1);
         assert_eq!(verdict.verified_pages, 14);
         assert_eq!(verdict.false_success_count, 1);
-        assert!(
-            verdict
-                .failure_reason
-                .as_deref()
-                .is_some_and(|r| r.contains("unexecuted script") && r.contains("leaf"))
-        );
+        assert_eq!(verdict.missing_pages, 0);
+        assert!(verdict.failure_reason.is_some());
     }
 
     #[test]
-    fn detects_wrong_account_wrong_viewport_and_incompatible_sandbox_when_all_urls_reached() {
-        let spec = make_spec(5);
-        let obs = make_observations(5);
-        let lt = make_lifetime(
-            (100, 1000),
-            (200, 1005),
-            "eng-1",
-            (300, 1010),
-            BrowserLifetimeScope::FreshPerJob,
-        );
-        let contract = RenderedExpectedContract::default();
+    fn wrong_account_rejects_the_affected_page_even_when_all_urls_were_reached() {
+        let mut job = RenderedJob::new(5, GuaranteeAxis::Default);
+        job.items[2].rendered_page.as_mut().unwrap().account = Some("wrong-user".into());
 
-        // Wrong account on page 3.
-        let mut wrong_acct = make_rendered_items(5);
-        wrong_acct[2].rendered_page.as_mut().unwrap().account = Some("wrong-user".to_owned());
-        let v_acct = verify_rendered_trial(&RenderedTrialInput {
-            spec: &spec,
-            adapter_ok: true,
-            reported_pages: 5,
-            items: &wrong_acct,
-            browser_launched: true,
-            observations: Some(&obs),
-            rendered_lifetime: Some(&lt),
-            contract: &contract,
-        });
-        assert!(!v_acct.ok);
-        assert_eq!(v_acct.wrong_account_pages, 1);
+        let verdict = verify_rendered_trial(&job.input());
 
-        // Wrong viewport on page 4.
-        let mut wrong_vp = make_rendered_items(5);
-        wrong_vp[3].rendered_page.as_mut().unwrap().viewport = Some(ViewportSize {
+        assert!(!verdict.ok());
+        assert_eq!(verdict.wrong_account_pages, 1);
+        assert_eq!(verdict.verified_pages, 4);
+    }
+
+    #[test]
+    fn wrong_viewport_rejects_the_affected_page_even_when_all_urls_were_reached() {
+        let mut job = RenderedJob::new(5, GuaranteeAxis::Default);
+        job.items[3].rendered_page.as_mut().unwrap().viewport = Some(ViewportSize {
             width: 800,
             height: 600,
         });
-        let v_vp = verify_rendered_trial(&RenderedTrialInput {
-            spec: &spec,
-            adapter_ok: true,
-            reported_pages: 5,
-            items: &wrong_vp,
-            browser_launched: true,
-            observations: Some(&obs),
-            rendered_lifetime: Some(&lt),
-            contract: &contract,
-        });
-        assert!(!v_vp.ok);
-        assert_eq!(v_vp.wrong_viewport_pages, 1);
 
-        // Incompatible sandbox on page 5.
-        let mut bad_sb = make_rendered_items(5);
-        bad_sb[4].rendered_page.as_mut().unwrap().sandbox = Some(SandboxCondition::Incompatible {
-            reason: "apparmor userns blocked".to_owned(),
-        });
-        let v_sb = verify_rendered_trial(&RenderedTrialInput {
-            spec: &spec,
-            adapter_ok: true,
-            reported_pages: 5,
-            items: &bad_sb,
-            browser_launched: true,
-            observations: Some(&obs),
-            rendered_lifetime: Some(&lt),
-            contract: &contract,
-        });
-        assert!(!v_sb.ok);
-        assert_eq!(v_sb.incompatible_sandbox_pages, 1);
+        let verdict = verify_rendered_trial(&job.input());
+
+        assert!(!verdict.ok());
+        assert_eq!(verdict.wrong_viewport_pages, 1);
+        assert_eq!(verdict.verified_pages, 4);
+    }
+
+    #[test]
+    fn incompatible_sandbox_rejects_the_affected_page_even_when_all_urls_were_reached() {
+        let mut job = RenderedJob::new(5, GuaranteeAxis::Default);
+        job.items[4].rendered_page.as_mut().unwrap().sandbox =
+            Some(SandboxCondition::Incompatible {
+                reason: "apparmor userns blocked".into(),
+            });
+
+        let verdict = verify_rendered_trial(&job.input());
+
+        assert!(!verdict.ok());
+        assert_eq!(verdict.incompatible_sandbox_pages, 1);
+        assert_eq!(verdict.verified_pages, 4);
+    }
+
+    fn warm_job() -> RenderedLifetimeEvidence {
+        make_lifetime(
+            (1, 10),
+            (2, 20),
+            "engine-1",
+            (3, 30),
+            BrowserLifetimeScope::FreshPerJob,
+        )
+    }
+
+    #[rstest::rstest]
+    #[case::recycled_pid(BrowserLifetimeScope::FreshPerJob, false, true)]
+    #[case::nonconsecutive_reuse(BrowserLifetimeScope::FreshPerJob, true, false)]
+    #[case::misreported_reuse(BrowserLifetimeScope::ReusedAcrossJobs, false, false)]
+    fn fresh_browser_per_job_requires_distinct_processes_and_an_accurate_scope(
+        #[case] scope: BrowserLifetimeScope,
+        #[case] repeat_first: bool,
+        #[case] ok: bool,
+    ) {
+        let first = warm_job();
+        let second = make_lifetime((1, 10), (2, 20), "engine-1", (3, 40), scope);
+        let mut jobs = vec![&first, &second];
+        if repeat_first {
+            jobs.push(&first);
+        }
+
+        let verdict = verify_lifecycle_sequence(
+            LifecycleKind::Warm,
+            &jobs,
+            BrowserLifetimeCondition::EngineWarmFreshBrowserPerJob,
+        );
+
+        assert_eq!(verdict.ok, ok, "{verdict:?}");
+    }
+
+    #[rstest::rstest]
+    #[case::engine(RenderedLifetimeEvidence { engine_process: None, ..warm_job() })]
+    #[case::browser(RenderedLifetimeEvidence { browser_processes: Vec::new(), ..warm_job() })]
+    #[case::driver({
+        let mut job = warm_job();
+        job.driver_process.start_time_ticks = None;
+        job
+    })]
+    fn unobserved_processes_cannot_prove_browser_freshness(#[case] job: RenderedLifetimeEvidence) {
+        let verdict = verify_lifecycle_sequence(
+            LifecycleKind::Warm,
+            &[&job],
+            BrowserLifetimeCondition::EngineWarmFreshBrowserPerJob,
+        );
+
+        assert!(!verdict.ok);
+        assert_eq!(verdict.violations.len(), 1);
+    }
+
+    #[rstest::rstest]
+    #[case::stagehand("stagehand", BrowserLifetimeCondition::DriverWarmFreshEnginePerJob)]
+    #[case::collie("collie", BrowserLifetimeCondition::DriverWarmFreshEnginePerJob)]
+    #[case::foxhound("foxhound", BrowserLifetimeCondition::EngineWarmFreshBrowserPerJob)]
+    fn warm_adapters_disclose_the_persistent_process_boundary(
+        #[case] arm: &str,
+        #[case] expected: BrowserLifetimeCondition,
+    ) {
+        assert_eq!(
+            expected_lifetime_condition(arm, LifecycleKind::Warm),
+            expected
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::new_instance("engine-2", true)]
+    #[case::wrapper_id("engine-1", false)]
+    fn stagehand_recreates_the_linked_engine_inside_a_warm_node_process(
+        #[case] second_id: &str,
+        #[case] ok: bool,
+    ) {
+        let warm = LifecycleKind::Warm;
+        let condition = expected_lifetime_condition("stagehand", warm);
+        let job = |id, pid| {
+            make_lifetime(
+                (1, 10),
+                (1, 10),
+                id,
+                (pid, 20),
+                BrowserLifetimeScope::FreshPerJob,
+            )
+        };
+        let first = job("engine-1", 2);
+        let second = job(second_id, 3);
+
+        let verdict = verify_lifecycle_sequence(warm, &[&first, &second], condition);
+
+        assert_eq!(verdict.ok, ok, "{verdict:?}");
+    }
+
+    fn conflicting_opening_cache_mode() -> RenderedLifetimeEvidence {
+        let mut job = make_lifetime(
+            (1, 10),
+            (1, 10),
+            "engine-1",
+            (2, 20),
+            BrowserLifetimeScope::FreshPerJob,
+        );
+        job.opening_metrics.cache_verify_mode = BrowserCacheVerifyMode::EveryLaunch;
+        job
+    }
+
+    #[rstest::rstest]
+    #[case::warm(LifecycleKind::Warm)]
+    #[case::cold(LifecycleKind::Cold)]
+    fn replay_rejects_an_opening_cache_mode_that_differs_from_the_applied_mode(
+        #[case] lifecycle: LifecycleKind,
+    ) {
+        let job = conflicting_opening_cache_mode();
+        let condition = expected_lifetime_condition("foxhound", lifecycle);
+
+        let verdict = verify_lifecycle_sequence(lifecycle, &[&job], condition);
+
+        assert!(!verdict.ok);
+        assert_eq!(verdict.violations.len(), 1);
+    }
+
+    #[rstest::rstest]
+    #[case::warm(LifecycleKind::Warm)]
+    #[case::cold(LifecycleKind::Cold)]
+    fn conflicting_opening_cache_mode_refutes_the_browser_lifetime(
+        #[case] lifecycle: LifecycleKind,
+    ) {
+        use crate::witness::browser::{BrowserEvidenceError, verify_browser_lifetime};
+
+        let job = conflicting_opening_cache_mode();
+
+        let verdict = verify_browser_lifetime("foxhound", lifecycle, &BTreeMap::new(), &job);
+
+        assert!(matches!(verdict, Err(BrowserEvidenceError::Mismatch(_))));
+    }
+
+    #[rstest::rstest]
+    #[case::agent_browser("agent-browser", true)]
+    #[case::playwright_cli("playwright-cli", true)]
+    #[case::playwright_mcp("playwright-mcp", true)]
+    #[case::chrome_devtools_mcp("chrome-devtools-mcp", true)]
+    #[case::scrapy("scrapy", true)]
+    #[case::stagehand("stagehand", true)]
+    #[case::browser_use("browser-use", true)]
+    #[case::camoufox("camoufox", true)]
+    #[case::patchright("patchright", true)]
+    #[case::collie("collie", true)]
+    #[case::playwright("playwright", false)]
+    #[case::puppeteer("puppeteer", false)]
+    #[case::foxhound("foxhound", false)]
+    #[case::firecrawl("firecrawl", false)]
+    #[case::lightpanda("lightpanda", false)]
+    fn warm_lifecycle_checks_the_actual_adapter_boundary(#[case] arm: &str, #[case] ok: bool) {
+        let first = warm_job();
+        let second = make_lifetime(
+            (1, 10),
+            (4, 40),
+            "engine-2",
+            (5, 50),
+            BrowserLifetimeScope::FreshPerJob,
+        );
+        let warm = LifecycleKind::Warm;
+        let condition = expected_lifetime_condition(arm, warm);
+
+        let verdict = verify_lifecycle_sequence(warm, &[&first, &second], condition);
+
+        assert_eq!(verdict.ok, ok, "{verdict:?}");
+    }
+
+    #[rstest::rstest]
+    #[case::agent_browser("agent-browser")]
+    #[case::playwright_cli("playwright-cli")]
+    #[case::playwright_mcp("playwright-mcp")]
+    #[case::chrome_devtools_mcp("chrome-devtools-mcp")]
+    #[case::scrapy("scrapy")]
+    #[case::stagehand("stagehand")]
+    #[case::browser_use("browser-use")]
+    #[case::camoufox("camoufox")]
+    #[case::patchright("patchright")]
+    #[case::collie("collie")]
+    #[case::lightpanda("lightpanda")]
+    fn repeating_the_same_job_cannot_prove_a_fresh_browser(#[case] arm: &str) {
+        let first = warm_job();
+        let warm = LifecycleKind::Warm;
+        let condition = expected_lifetime_condition(arm, warm);
+
+        let verdict = verify_lifecycle_sequence(warm, &[&first, &first], condition);
+
+        assert!(!verdict.ok);
+    }
+
+    #[rstest::rstest]
+    #[case::new_scrapy_instance_in_the_same_process("scrapy", "engine-2", false)]
+    #[case::persistent_playwright_engine("playwright", "engine-1", true)]
+    #[case::fresh_firecrawl_browser("firecrawl", "engine-1", false)]
+    fn warm_engine_process_and_fresh_browser_must_match_the_adapter(
+        #[case] arm: &str,
+        #[case] engine: &str,
+        #[case] ok: bool,
+    ) {
+        let warm = LifecycleKind::Warm;
+        let condition = expected_lifetime_condition(arm, warm);
+        let first = warm_job();
+        let second = make_lifetime(
+            (1, 10),
+            (2, 20),
+            engine,
+            (5, 50),
+            BrowserLifetimeScope::FreshPerJob,
+        );
+
+        let verdict = verify_lifecycle_sequence(warm, &[&first, &second], condition);
+
+        assert_eq!(verdict.ok, ok, "{verdict:?}");
+    }
+
+    #[rstest::rstest]
+    #[case::firecrawl("firecrawl", true)]
+    #[case::lightpanda("lightpanda", true)]
+    #[case::playwright("playwright", false)]
+    fn warm_browser_reuse_must_match_the_adapter(#[case] arm: &str, #[case] ok: bool) {
+        let warm = LifecycleKind::Warm;
+        let condition = expected_lifetime_condition(arm, warm);
+        let first = warm_job();
+        let mut second = first.clone();
+        second.browser_lifetime = BrowserLifetimeScope::ReusedAcrossJobs;
+
+        let verdict = verify_lifecycle_sequence(warm, &[&first, &second], condition);
+
+        assert_eq!(verdict.ok, ok, "{verdict:?}");
     }
 
     #[test]
@@ -1611,12 +2389,7 @@ mod tests {
             !verdict.ok,
             "spawning a new engine per job must fail warm reuse"
         );
-        assert!(
-            verdict
-                .violations
-                .iter()
-                .any(|v| v.contains("spawned a new engine per job"))
-        );
+        assert_eq!(verdict.violations.len(), 1);
     }
 
     #[test]
@@ -1644,114 +2417,93 @@ mod tests {
         assert!(!verdict.ok, "recycled PID must not spoof browser reuse");
     }
 
-    #[test]
-    fn cold_lifecycle_requires_new_driver_engine_and_browser_at_every_boundary() {
-        let t0 = make_lifetime(
+    #[rstest::rstest]
+    #[case::fresh((2002, 210), true)]
+    #[case::browser_reused((1002, 110), false)]
+    fn cold_lifecycle_requires_new_driver_engine_and_browser_at_every_boundary(
+        #[case] browser: (u32, u64),
+        #[case] ok: bool,
+    ) {
+        let first = make_lifetime(
             (1000, 100),
             (1001, 105),
             "cold-eng-1",
             (1002, 110),
             BrowserLifetimeScope::FreshPerJob,
         );
-        let t1_good = make_lifetime(
+        let second = make_lifetime(
             (2000, 200),
             (2001, 205),
             "cold-eng-2",
-            (2002, 210),
+            browser,
             BrowserLifetimeScope::FreshPerJob,
-        );
-        assert!(
-            verify_lifecycle_sequence(
-                LifecycleKind::Cold,
-                &[&t0, &t1_good],
-                BrowserLifetimeCondition::PersistentAcrossJobs,
-            )
-            .ok
         );
 
-        // Cold run leaking browser PID 1002 across boundary must fail!
-        let t1_leaked_browser = make_lifetime(
-            (2000, 200),
-            (2001, 205),
-            "cold-eng-2",
-            (1002, 110),
-            BrowserLifetimeScope::FreshPerJob,
-        );
-        let leaked = verify_lifecycle_sequence(
+        let verdict = verify_lifecycle_sequence(
             LifecycleKind::Cold,
-            &[&t0, &t1_leaked_browser],
+            &[&first, &second],
             BrowserLifetimeCondition::PersistentAcrossJobs,
         );
-        assert!(!leaked.ok);
-        assert!(
-            leaked
-                .violations
-                .iter()
-                .any(|v| v.contains("reused browser process"))
-        );
+
+        assert_eq!(verdict.ok, ok, "{verdict:?}");
+    }
+
+    fn identity_settings(
+        profile: RenderedIdentityProfile,
+        contexts_per_process: Option<u32>,
+    ) -> RenderedIdentityEffectiveSettings {
+        build_rendered_identity_settings(
+            profile,
+            16,
+            contexts_per_process,
+            SessionRotationSettings::default(),
+            true,
+            "live",
+            BrowserCacheVerifyMode::Changed,
+            true,
+        )
+        .expect("identity settings")
     }
 
     #[test]
-    fn identity_profiles_stay_distinct_and_process_sweep_holds_rotation_fixed() {
-        let defaults = build_rendered_identity_settings(
-            RenderedIdentityProfile::ActualDefaults,
-            16,
-            None,
-            SessionRotationSettings::default(),
-            true,
-            "live",
-            BrowserCacheVerifyMode::Changed,
-            true,
-        )
-        .unwrap();
-        let shared = build_rendered_identity_settings(
-            RenderedIdentityProfile::SharedPublicIdentitySixteenPages,
-            16,
-            None,
-            SessionRotationSettings::default(),
-            true,
-            "live",
-            BrowserCacheVerifyMode::Changed,
-            true,
-        )
-        .unwrap();
-        let iso_2proc = build_rendered_identity_settings(
-            RenderedIdentityProfile::SixteenSeparateIdentities,
-            16,
-            Some(8),
-            SessionRotationSettings::default(),
-            true,
-            "live",
-            BrowserCacheVerifyMode::Changed,
-            true,
-        )
-        .unwrap();
-        let iso_16proc = build_rendered_identity_settings(
-            RenderedIdentityProfile::SixteenSeparateIdentities,
-            16,
-            Some(1),
-            SessionRotationSettings::default(),
-            true,
-            "live",
-            BrowserCacheVerifyMode::Changed,
-            true,
-        )
-        .unwrap();
+    fn default_settings_retain_the_default_identity_profile() {
+        let defaults = identity_settings(RenderedIdentityProfile::ActualDefaults, None);
 
         assert_eq!(defaults.profile, RenderedIdentityProfile::ActualDefaults);
+    }
+
+    #[test]
+    fn sixteen_shared_pages_use_one_browser_without_an_isolated_pool_limit() {
+        let shared = identity_settings(
+            RenderedIdentityProfile::SharedPublicIdentitySixteenPages,
+            None,
+        );
+
         assert_eq!(shared.session_pool_concurrency, None);
         assert_eq!(shared.target_browser_processes, 1);
-        assert_eq!(iso_2proc.target_browser_processes, 2);
-        assert_eq!(iso_16proc.target_browser_processes, 16);
-        assert!(verify_process_count_sweep(&[iso_2proc.clone(), iso_16proc]).is_ok());
+    }
 
-        // Changing rotation during a process-count sweep must fail!
-        let mut drifted = iso_2proc.clone();
-        drifted.contexts_per_process = 4;
-        drifted.target_browser_processes = 4;
-        drifted.rotation.max_uses = 25;
-        let err = verify_process_count_sweep(&[iso_2proc, drifted]).unwrap_err();
-        assert!(err.iter().any(|e| e.contains("drifted rotation")));
+    #[test]
+    fn process_count_sweep_accepts_distinct_counts_at_fixed_rotation() {
+        let profile = RenderedIdentityProfile::SixteenSeparateIdentities;
+        let two = identity_settings(profile, Some(8));
+        let sixteen = identity_settings(profile, Some(1));
+
+        assert_eq!(two.target_browser_processes, 2);
+        assert_eq!(sixteen.target_browser_processes, 16);
+        assert!(verify_process_count_sweep(&[two, sixteen]).is_ok());
+    }
+
+    #[test]
+    fn process_count_sweep_rejects_a_rotation_change() {
+        let profile = RenderedIdentityProfile::SixteenSeparateIdentities;
+        let two = identity_settings(profile, Some(8));
+        let mut four = identity_settings(profile, Some(4));
+        four.rotation.max_uses = 25;
+
+        let errors = verify_process_count_sweep(&[two, four]).expect_err("rotation changed");
+
+        assert_eq!(errors.len(), 1);
     }
 
     #[test]

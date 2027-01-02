@@ -8,24 +8,27 @@ Speaks symmetric `cold` (`--spec <in> --out <out>`) and `warm` (`--warm` NDJSON
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import sys
-import time
-from collections import deque
+from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlparse
 
-from protego import Protego
 from scrapling.fetchers import FetcherSession
 
 if TYPE_CHECKING:
+    from scrapling.engines.static import _ASyncSessionLogic
     from scrapling.engines.toolbelt.custom import Response
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scaffolds" / "python"))
 
 import runtime as rt
+from http_frontier import HttpPage, HttpTrial
+from http_route import HttpRoute
+
+# FetcherSession 0.5.3 creates curl_cffi.AsyncSession with the default pool
+# of ten clients and exposes no pool-size option.
+CLIENTS_PER_SESSION = 10
 
 
 def _opt_text(raw: str | None) -> str | None:
@@ -42,7 +45,7 @@ def _extract_handled_fields(page: Response) -> dict[str, str | None]:
         found = page.css(selector)
         if not found:
             return None
-        return _opt_text(found[0].get_all_text())
+        return _opt_text(found[0].get_all_text(separator="", valid_values=False))
 
     def first_attr(selector: str, attr: str) -> str | None:
         found = page.css(selector)
@@ -64,13 +67,17 @@ def _extract_handled_fields(page: Response) -> dict[str, str | None]:
     child_links = page.css("ul.pages li > a")
     if len(child_links) >= 1:
         fields["first_child"] = _opt_text(child_links[0].attrib.get("href"))
-        fields["first_child_name"] = _opt_text(child_links[0].get_all_text())
+        fields["first_child_name"] = _opt_text(
+            child_links[0].get_all_text(separator="", valid_values=False)
+        )
     else:
         fields["first_child"] = None
         fields["first_child_name"] = None
     if len(child_links) >= 2:
         fields["second_child"] = _opt_text(child_links[1].attrib.get("href"))
-        fields["second_child_name"] = _opt_text(child_links[1].get_all_text())
+        fields["second_child_name"] = _opt_text(
+            child_links[1].get_all_text(separator="", valid_values=False)
+        )
     else:
         fields["second_child"] = None
         fields["second_child_name"] = None
@@ -79,7 +86,9 @@ def _extract_handled_fields(page: Response) -> dict[str, str | None]:
     for idx in range(1, 9):
         key = f"paragraph_{idx}"
         if idx - 1 < len(paragraphs):
-            fields[key] = _opt_text(paragraphs[idx - 1].get_all_text())
+            fields[key] = _opt_text(
+                paragraphs[idx - 1].get_all_text(separator="", valid_values=False)
+            )
         else:
             fields[key] = None
     return fields
@@ -88,24 +97,26 @@ def _extract_handled_fields(page: Response) -> dict[str, str | None]:
 def _extract_main_article(page: Response, requested_format: str) -> tuple[str, str]:
     """Extract title and multi-paragraph main content via Scrapling selectors."""
     title_nodes = page.css("title")
-    title = rt.collapse_ws(title_nodes[0].get_all_text()) if title_nodes else ""
+    title = (
+        rt.collapse_ws(title_nodes[0].get_all_text(separator="", valid_values=False))
+        if title_nodes
+        else ""
+    )
 
     paragraphs = [
-        rt.collapse_ws(node.get_all_text())
+        text
         for node in page.css("article.item > p")
-        if rt.collapse_ws(node.get_all_text())
+        if (text := rt.collapse_ws(node.get_all_text(separator="", valid_values=False)))
     ]
-    if not paragraphs:
-        paragraphs = [
-            rt.collapse_ws(node.get_all_text())
-            for node in page.css("main p")
-            if not node.css(".ad-slot") and rt.collapse_ws(node.get_all_text())
-        ]
 
     if requested_format == "markdown":
         heading_nodes = page.css("article.item h1.name")
         heading = (
-            rt.collapse_ws(heading_nodes[0].get_all_text()) if heading_nodes else ""
+            rt.collapse_ws(
+                heading_nodes[0].get_all_text(separator="", valid_values=False)
+            )
+            if heading_nodes
+            else ""
         )
         parts = ([f"# {heading}"] if heading else []) + paragraphs
         return title, "\n\n".join(parts)
@@ -114,171 +125,58 @@ def _extract_main_article(page: Response, requested_format: str) -> tuple[str, s
 
 async def run_trial(spec: dict[str, Any]) -> dict[str, Any]:
     """Run one Scrapling HTTP crawl or extraction trial against the Proving ground."""
-    started = time.perf_counter()
-    seed_url = str(spec["seed_url"])
-    scenario = str(spec.get("scenario", "raw"))
-    target = max(1, int(spec.get("expected_pages", 1)))
-    concurrency = max(1, int(spec.get("concurrency", 4)))
-    respect_robots = bool(spec.get("respect_robots", False))
-    extract_main = (
-        bool(spec.get("extract_main_content", False)) or scenario == "extraction"
-    )
-    guarantee_axis = str(spec.get("guarantee_axis", "matched"))
-    timeout_s = max(1.0, float(spec.get("timeout_ms", 30000)) / 1000.0)
-    extra = spec.get("extra") if isinstance(spec.get("extra"), dict) else {}
-    raw_format = str(extra.get("format", "text")).strip()
-    req_format = "markdown" if raw_format == "markdown" else "text"
+    trial = HttpTrial(spec)
+    route = HttpRoute(str(spec["proving_ground_addr"]))
+    async with AsyncExitStack() as stack:
+        # FetcherSession exposes neither a DNS hook nor the pool size. Lease
+        # a slot on a session belonging to this origin, growing on demand.
+        pools: dict[str, list[_ASyncSessionLogic]] = {}
 
-    parsed_seed = urlparse(seed_url)
-    seed_origin = f"{parsed_seed.scheme}://{parsed_seed.netloc}"
-    seed_port = parsed_seed.port
-
-    items: list[dict[str, Any]] = []
-    seen_urls: set[str] = set()
-    queued: set[str] = {seed_url}
-    queue: deque[str] = deque([seed_url])
-    robots_cache: dict[str, Protego | None] = {}
-    robots_locks: dict[str, asyncio.Lock] = {}
-    first_result_ms: float | None = None
-    last_consumed_ms: float | None = None
-    handler_calls = 0
-
-    stealthy_headers = guarantee_axis == "default"
-
-    async with FetcherSession(
-        impersonate=None,
-        stealthy_headers=stealthy_headers,
-        follow_redirects=True,
-        retries=0,
-        timeout=timeout_s,
-    ) as session:
-
-        async def _allowed_by_robots(url: str) -> bool:
-            if not respect_robots:
-                return True
-            parsed = urlparse(url)
-            origin = parsed.netloc
-            if origin not in robots_cache:
-                lock = robots_locks.setdefault(origin, asyncio.Lock())
-                async with lock:
-                    if origin not in robots_cache:
-                        robots_url = f"{parsed.scheme}://{origin}/robots.txt"
-                        try:
-                            resp = await session.get(
-                                robots_url,
-                                timeout=min(5.0, timeout_s),
-                            )
-                            if resp.status == 200:
-                                raw_robots = (
-                                    resp.body.decode("utf-8", errors="replace")
-                                    if resp.body
-                                    else str(resp.text)
-                                )
-                                robots_cache[origin] = Protego.parse(raw_robots)
-                            else:
-                                robots_cache[origin] = None
-                        except Exception:
-                            robots_cache[origin] = None
-            rules = robots_cache.get(origin)
-            return True if rules is None else bool(rules.can_fetch(url, "*"))
-
-        if respect_robots:
-            await _allowed_by_robots(seed_url)
-
-        sem = asyncio.Semaphore(concurrency)
-        in_flight: set[asyncio.Task[None]] = set()
-
-        async def _fetch_one(url: str) -> None:
-            nonlocal first_result_ms, last_consumed_ms, handler_calls
-            async with sem:
-                if len(items) >= target:
-                    return
-                if not await _allowed_by_robots(url):
-                    return
-                try:
-                    resp = await session.get(url, timeout=timeout_s)
-                except Exception:
-                    return
-                final_url = str(resp.url or url)
-                status = int(resp.status)
-                body_len = (
-                    len(resp.body) if resp.body else len(str(resp.text).encode("utf-8"))
+        async def get(url: str) -> Response:
+            wire, host = route.connect(url)
+            clients = pools.setdefault(host, [])
+            if not clients:
+                session = await stack.enter_async_context(
+                    FetcherSession(
+                        impersonate=None,
+                        stealthy_headers=spec.get("guarantee_axis") == "default",
+                        follow_redirects=True,
+                        retries=0,
+                        timeout=trial.timeout_ms / 1000,
+                    ),
                 )
+                clients.extend([session] * CLIENTS_PER_SESSION)
+            client = clients.pop()
+            try:
+                return await client.get(wire, headers={"Host": host})
+            finally:
+                clients.append(client)
 
-                if len(items) < target and (status == 200 or status >= 400):
-                    if final_url not in seen_urls:
-                        seen_urls.add(final_url)
-                        seen_urls.add(url)
-                        now_ms = (time.perf_counter() - started) * 1000.0
-                        if first_result_ms is None:
-                            first_result_ms = now_ms
-                        last_consumed_ms = now_ms
+        async def fetch_rules(url: str) -> tuple[int, str]:
+            response = await get(url)
+            return response.status, response.body.decode("utf-8", errors="replace")
 
-                        item: dict[str, Any] = {
-                            "url": final_url,
-                            "status": status,
-                            "bytes": body_len,
-                        }
-                        if scenario == "handled" and status == 200:
-                            fields = _extract_handled_fields(resp)
-                            item["title"] = fields.get("title")
-                            item["format"] = "fields"
-                            item["fields"] = fields
-                            handler_calls += 1
-                        elif extract_main and status == 200:
-                            title, main_text = _extract_main_article(resp, req_format)
-                            item["title"] = title
-                            item["main_text"] = main_text
-                            item["format"] = req_format
-                        items.append(item)
+        async def fetch(url: str) -> HttpPage:
+            response = await get(url)
+            page = trial.received(
+                route.delivered(url, str(response.url or url)),
+                int(response.status),
+                len(response.body),
+            )
+            if page.status == 200:
+                if trial.scenario == "handled":
+                    page.fields = _extract_handled_fields(response)
+                elif trial.extract:
+                    page.article = _extract_main_article(response, trial.format)
+                page.links = [
+                    str(href) for href in response.css("a[href]::attr(href)").getall()
+                ]
+            return page
 
-                if len(items) >= target or status != 200:
-                    return
-
-                for href in resp.css("a[href]::attr(href)").getall():
-                    resolved = rt.normalize_in_scope_url(
-                        final_url,
-                        str(href),
-                        seed_origin=seed_origin,
-                        seed_port=seed_port,
-                        allow_localhost_subdomains=(scenario == "polite"),
-                    )
-                    if resolved is not None and resolved not in queued:
-                        queued.add(resolved)
-                        queue.append(resolved)
-
-        while (queue or in_flight) and len(items) < target:
-            while queue and len(in_flight) < concurrency and len(items) < target:
-                nxt = queue.popleft()
-                task = asyncio.create_task(_fetch_one(nxt))
-                in_flight.add(task)
-                task.add_done_callback(in_flight.discard)
-            if in_flight:
-                await asyncio.wait(in_flight, return_when=asyncio.FIRST_COMPLETED)
-
-        if in_flight:
-            await asyncio.gather(*in_flight, return_exceptions=True)
-
-    close_completed_ms = (time.perf_counter() - started) * 1000.0
-    fetched = len(items)
-    ok = fetched >= target
-    result: dict[str, Any] = {
-        "ok": ok,
-        "error": None if ok else f"Scrapling fetched {fetched}/{target} pages",
-        "pages_fetched": fetched,
-        "items": items,
-        "browser_launched": False,
-        "elapsed_ms": close_completed_ms,
-        "delivery_timing": rt.build_delivery_timing(
-            fetched,
-            first_result_ms,
-            last_consumed_ms,
-            close_completed_ms,
-        ),
-    }
-    if scenario == "handled":
-        result["handler_calls"] = handler_calls
-    return result
+        await trial.crawl(fetch, fetch_rules)
+    # FetcherSession's retries=0 controls its own loop. libcurl can still
+    # replay a failed keep-alive request and exposes no retry limit here.
+    return trial.result(transport_retry_limit=None)
 
 
 async def _run_trial_entry(

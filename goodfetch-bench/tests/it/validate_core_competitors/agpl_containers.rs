@@ -18,7 +18,6 @@ use std::time::Duration;
 use goodfetch_bench::competitor::{
     COMPETITOR_LICENSES_FILE, CompetitorTier, ContainerScaffoldManifest, ContainerServiceRole,
     ContainerServiceSpec, Ecosystem, GuaranteeAxis, LifecycleKind, discover_competitors,
-    load_competitor_dir,
 };
 use goodfetch_bench::container_pod::{
     BENCH_POD_RUN_LABEL, ContainerPodError, ContainerRuntime, PodContainerInfo,
@@ -28,7 +27,7 @@ use goodfetch_bench::container_pod::{
 use goodfetch_bench::publish::{
     HoldStatus, IsoDate, ReviewWindowsRegistry, compute_competitor_config_digest,
 };
-use goodfetch_bench::validate::{ValidateRequest, validate_competitor};
+use goodfetch_bench::validate::{ValidateRequest, ValidateScenarioReport, validate_competitor};
 use rstest::rstest;
 
 fn cached_container_runtime() -> Option<ContainerRuntime> {
@@ -41,6 +40,36 @@ fn workspace_root() -> PathBuf {
         .parent()
         .expect("goodfetch-bench lives under workspace root")
         .to_path_buf()
+}
+
+#[test]
+fn serial_services_never_claim_parallel_crawl_throughput() {
+    let root = workspace_root();
+    let competitors = discover_competitors(&root.join("goodfetch-bench/competitors"), &root)
+        .expect("discover competitors");
+    let mut checked = 0;
+    for competitor in competitors {
+        let manifest = competitor.manifest;
+        if !matches!(
+            manifest.name.as_str(),
+            "firecrawl" | "firecrawl-local" | "webclaw" | "lightpanda"
+        ) {
+            continue;
+        }
+        for (scenario, capability) in manifest.scenarios {
+            if capability.supported && scenario != "browser" {
+                checked += 1;
+                assert_eq!(
+                    capability.max_concurrency,
+                    Some(1),
+                    "{}/{} is a serial adapter",
+                    manifest.name,
+                    scenario
+                );
+            }
+        }
+    }
+    assert_eq!(checked, 11);
 }
 
 #[test]
@@ -369,33 +398,25 @@ fn multi_container_pod_telemetry_sums_primary_and_sidecar_and_rejects_omitted_ch
 fn agpl_4672_container_scaffold_passes_live_validate_against_proving_ground(
     #[case] competitor: &str,
 ) {
-    let Some(runtime) = cached_container_runtime() else {
-        crate::skip_or_fail_missing_tool(
-            &format!("container scaffold `{competitor}` validation"),
-            "podman/docker not found on PATH",
-        );
-        return;
-    };
-    if runtime != ContainerRuntime::Podman {
+    check_live_container(competitor, Duration::from_secs(90));
+}
+
+fn check_live_container(competitor: &str, trial_timeout: Duration) {
+    if cached_container_runtime() != Some(ContainerRuntime::Podman) {
         crate::skip_or_fail_missing_tool(
             &format!("container scaffold `{competitor}` validation"),
             "rootless podman required for container scaffold validation",
         );
         return;
     }
-
     let root = workspace_root();
     let dir = root.join("goodfetch-bench/competitors").join(competitor);
-    let loaded = load_competitor_dir(&dir, &root)
-        .unwrap_or_else(|err| panic!("container scaffold `{competitor}` manifest invalid: {err}"));
-    let supported_scenarios = loaded
-        .manifest
-        .scenarios
-        .values()
-        .filter(|cap| cap.supported)
-        .count();
-    let expected_checks = supported_scenarios * loaded.manifest.lifecycles.len();
-
+    let supported: &[&str] = match competitor {
+        "lightpanda" => &["browser", "rendered"],
+        "firecrawl" => &["raw", "polite", "extraction", "rendered"],
+        "firecrawl-local" | "webclaw" => &["raw", "polite", "extraction"],
+        _ => unreachable!("unexpected service"),
+    };
     for guarantee_axis in [GuaranteeAxis::Matched, GuaranteeAxis::Default] {
         let mut req = ValidateRequest::for_target(competitor);
         req.explicit_dir = Some(dir.clone());
@@ -403,52 +424,92 @@ fn agpl_4672_container_scaffold_passes_live_validate_against_proving_ground(
         req.smoke_pages = 5;
         req.guarantee_axis = guarantee_axis;
         req.build_timeout = Duration::from_secs(600);
-        req.trial_timeout = Duration::from_secs(90);
-
+        req.trial_timeout = trial_timeout;
         let report = validate_competitor(&req).unwrap_or_else(|err| {
             panic!("validate infrastructure error for `{competitor}` ({guarantee_axis:?}): {err}")
         });
-        assert!(
-            report.manifest_ok,
-            "scaffold `{competitor}` manifest check failed: {:?}",
-            report.violations
-        );
-        assert!(
-            report.build_ok,
-            "scaffold `{competitor}` build failed: {:?}",
-            report.violations
-        );
-        assert!(
-            report.passed,
-            "scaffold `{competitor}` ({guarantee_axis:?}) failed validate:\nviolations={:?}\nscenarios={:#?}",
-            report.violations, report.scenarios
-        );
+        assert!(report.manifest_ok && report.build_ok, "{report:#?}");
+        assert_eq!(report.violations, Vec::<String>::new());
         assert_eq!(
-            report.scenarios.len(),
-            expected_checks,
-            "expected {expected_checks} checks for `{competitor}`"
+            report.passed,
+            matches!(competitor, "firecrawl-local" | "webclaw"),
+            "{competitor} ({guarantee_axis:?}): {report:#?}"
         );
-        for sc in &report.scenarios {
+        assert_eq!(report.scenarios.len(), supported.len() * 2);
+        for lifecycle in [LifecycleKind::Cold, LifecycleKind::Warm] {
+            for scenario in supported {
+                let cell = report
+                    .scenarios
+                    .iter()
+                    .find(|sc| sc.lifecycle == lifecycle && sc.scenario == *scenario)
+                    .unwrap_or_else(|| panic!("missing {scenario}/{lifecycle:?} in {report:#?}"));
+                assert_container_cell(competitor, cell);
+            }
+        }
+    }
+}
+
+fn assert_container_cell(competitor: &str, sc: &ValidateScenarioReport) {
+    let uses_browser = matches!(sc.scenario.as_str(), "browser" | "rendered");
+    let jobs = if sc.lifecycle == LifecycleKind::Warm {
+        2
+    } else {
+        1
+    };
+    let pages = if sc.scenario == "browser" { 1 } else { 5 };
+    assert_eq!(sc.jobs_checked, jobs, "{competitor}: {sc:#?}");
+    assert_eq!(sc.surviving_children, 0, "{competitor}: {sc:#?}");
+    assert_eq!(
+        (sc.adapter_pages, sc.observed_pages),
+        (pages, pages),
+        "{competitor}: {sc:#?}"
+    );
+    assert_eq!(sc.passed, !uses_browser, "{competitor}: {sc:#?}");
+    assert_eq!(sc.guarantees_ok, !uses_browser, "{competitor}: {sc:#?}");
+    let delivered = sc.scenario != "browser";
+    assert_eq!(sc.functional_smoke_ok, delivered, "{competitor}: {sc:#?}");
+    assert_eq!(sc.same_work_ok, delivered, "{competitor}: {sc:#?}");
+    assert_eq!(sc.oracle_ok, delivered, "{competitor}: {sc:#?}");
+    match (competitor, sc.scenario.as_str()) {
+        ("lightpanda", "browser") => {
+            // The pinned service emits the load marker but skips 110 of the
+            // 150 required resources. No sandbox exception excuses that work.
+            assert_eq!(sc.comparison_ineligible, Vec::<String>::new());
+            assert_eq!(sc.violations.len(), jobs as usize);
             assert!(
-                sc.same_work_ok,
-                "{competitor}/{}/{:?} ({guarantee_axis:?}) same_work failed: {:?}",
-                sc.scenario, sc.lifecycle, sc.violations
+                sc.violations
+                    .iter()
+                    .all(|message| message.contains("verified=41/151, missing=110,")),
+                "{sc:#?}"
             );
+        }
+        ("firecrawl" | "lightpanda", "rendered") => {
+            let [reason] = sc.comparison_ineligible.as_slice() else {
+                panic!("expected exactly one profile diagnostic: {sc:#?}");
+            };
+            assert!(reason.contains("sandbox"), "{sc:#?}");
+            if competitor == "firecrawl" {
+                assert!(
+                    reason.contains("Disabled") && reason.contains("1280x800"),
+                    "{sc:#?}"
+                );
+            } else {
+                assert!(
+                    reason.contains("Lightpanda has no Chromium renderer sandbox"),
+                    "{sc:#?}"
+                );
+            }
+            assert_eq!(sc.violations.len(), jobs as usize);
             assert!(
-                sc.oracle_ok,
-                "{competitor}/{}/{:?} ({guarantee_axis:?}) oracle failed: {:?}",
-                sc.scenario, sc.lifecycle, sc.violations
+                sc.violations
+                    .iter()
+                    .all(|message| message.ends_with(reason)),
+                "{sc:#?}"
             );
-            assert!(
-                sc.guarantees_ok,
-                "{competitor}/{}/{:?} ({guarantee_axis:?}) guarantees failed: {:?}",
-                sc.scenario, sc.lifecycle, sc.violations
-            );
-            assert_eq!(
-                sc.surviving_children, 0,
-                "{competitor}/{}/{:?} ({guarantee_axis:?}) left orphans",
-                sc.scenario, sc.lifecycle
-            );
+        }
+        _ => {
+            assert_eq!(sc.comparison_ineligible, Vec::<String>::new());
+            assert_eq!(sc.violations, Vec::<String>::new());
         }
     }
 }
@@ -681,88 +742,7 @@ fn agpl_4744_webclaw_and_firecrawl_scaffolds_discover_distinct_manifests_and_rev
 fn agpl_4744_container_scaffold_passes_live_validate_against_proving_ground(
     #[case] competitor: &str,
 ) {
-    let Some(runtime) = cached_container_runtime() else {
-        crate::skip_or_fail_missing_tool(
-            &format!("container scaffold `{competitor}` validation"),
-            "podman/docker not found on PATH",
-        );
-        return;
-    };
-    if runtime != ContainerRuntime::Podman {
-        crate::skip_or_fail_missing_tool(
-            &format!("container scaffold `{competitor}` validation"),
-            "rootless podman required for container scaffold validation",
-        );
-        return;
-    }
-
-    let root = workspace_root();
-    let dir = root.join("goodfetch-bench/competitors").join(competitor);
-    let loaded = load_competitor_dir(&dir, &root)
-        .unwrap_or_else(|err| panic!("container scaffold `{competitor}` manifest invalid: {err}"));
-    let supported_scenarios = loaded
-        .manifest
-        .scenarios
-        .values()
-        .filter(|cap| cap.supported)
-        .count();
-    let expected_checks = supported_scenarios * loaded.manifest.lifecycles.len();
-
-    for guarantee_axis in [GuaranteeAxis::Matched, GuaranteeAxis::Default] {
-        let mut req = ValidateRequest::for_target(competitor);
-        req.explicit_dir = Some(dir.clone());
-        req.workspace_root = Some(root.clone());
-        req.smoke_pages = 5;
-        req.guarantee_axis = guarantee_axis;
-        req.build_timeout = Duration::from_secs(600);
-        req.trial_timeout = Duration::from_secs(120);
-
-        let report = validate_competitor(&req).unwrap_or_else(|err| {
-            panic!("validate infrastructure error for `{competitor}` ({guarantee_axis:?}): {err}")
-        });
-        assert!(
-            report.manifest_ok,
-            "scaffold `{competitor}` manifest check failed: {:?}",
-            report.violations
-        );
-        assert!(
-            report.build_ok,
-            "scaffold `{competitor}` build failed: {:?}",
-            report.violations
-        );
-        assert!(
-            report.passed,
-            "scaffold `{competitor}` ({guarantee_axis:?}) failed validate:\nviolations={:?}\nscenarios={:#?}",
-            report.violations, report.scenarios
-        );
-        assert_eq!(
-            report.scenarios.len(),
-            expected_checks,
-            "expected {expected_checks} checks for `{competitor}`"
-        );
-        for sc in &report.scenarios {
-            assert!(
-                sc.same_work_ok,
-                "{competitor}/{}/{:?} ({guarantee_axis:?}) same_work failed: {:?}",
-                sc.scenario, sc.lifecycle, sc.violations
-            );
-            assert!(
-                sc.oracle_ok,
-                "{competitor}/{}/{:?} ({guarantee_axis:?}) oracle failed: {:?}",
-                sc.scenario, sc.lifecycle, sc.violations
-            );
-            assert!(
-                sc.guarantees_ok,
-                "{competitor}/{}/{:?} ({guarantee_axis:?}) guarantees failed: {:?}",
-                sc.scenario, sc.lifecycle, sc.violations
-            );
-            assert_eq!(
-                sc.surviving_children, 0,
-                "{competitor}/{}/{:?} ({guarantee_axis:?}) left orphans",
-                sc.scenario, sc.lifecycle
-            );
-        }
-    }
+    check_live_container(competitor, Duration::from_secs(120));
 }
 
 #[cfg(unix)]
@@ -993,7 +973,7 @@ fn python_container_pod_firecrawl_ports_are_bounded() {
     let root = workspace_root();
     let firecrawl_adapter = root.join("goodfetch-bench/competitors/firecrawl/adapter.py");
 
-    // Firecrawl port hygiene: _pick_distinct_ports bounds attempts and __init__ reserves proxy + pg ports.
+    // Service and metrics listeners must stay free through the delayed container startup.
     let port_check = r#"
 import importlib.util, sys
 adapter_path = sys.argv[1]
@@ -1001,23 +981,33 @@ spec = importlib.util.spec_from_file_location("firecrawl_adapter", adapter_path)
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 
-# 1. Bounded attempts when pick_free_port only returns >= 58000.
-orig_pick = mod.container_pod.pick_free_port
-attempts = 0
-def _high_port():
-    global attempts
-    attempts += 1
-    return 60000
-try:
-    mod.container_pod.pick_free_port = _high_port
+# Test the whole NuQ block. Outbound connections can claim an adjacent ephemeral
+# port during database startup, before Node binds the worker metrics listeners.
+if sys.platform == "linux":
+    from pathlib import Path
+    low, high = map(int, Path("/proc/sys/net/ipv4/ip_local_port_range").read_text().split())
+    nuq, = mod._pick_listener_ports(1, 3, set())
+    assert nuq + 2 < low or nuq > high, f"ephemeral NuQ ports {nuq}..{nuq + 2}"
+    ports = mod._pick_listener_ports(11, 1, set())
+    assert all(p < low or p > high for p in ports), f"ephemeral service ports {ports}"
+
+# 1. Bound attempts and reject even a single overlapping port in a block.
+from unittest.mock import patch
+with patch.object(mod.random, "randrange", return_value=20000) as pick:
     try:
-        mod._pick_distinct_ports(2, set(), max_attempts=8)
-    except RuntimeError:
-        assert attempts == 8, f"expected 8 bounded attempts, got {attempts}"
+        mod._pick_listener_ports(1, 3, {20001}, max_attempts=8)
+    except RuntimeError as err:
+        assert pick.call_count == 8 and "after 8 attempts" in str(err)
     else:
-        raise AssertionError("_pick_distinct_ports must raise RuntimeError after max_attempts")
-finally:
-    mod.container_pod.pick_free_port = orig_pick
+        raise AssertionError("reserved port inside the range was allocated")
+if sys.platform == "linux" and low >= 1026:
+    with patch.object(mod.random, "randrange", return_value=low - 1):
+        try:
+            mod._pick_listener_ports(1, 3, set(), max_attempts=1)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("last two ports intersect the outbound TCP range")
 
 # 2. _FirecrawlFullPodSession.__init__ reserves both self.proxy.port and pg_port at runtime.
 class _FakeProxy:
@@ -1027,46 +1017,39 @@ class _FakeProxy:
         self.port = 41234
         self.url = f"http://127.0.0.1:{self.port}"
 
-seen_distinct = []
-seen_contiguous = []
+seen = []
 
-def _fake_pick_distinct(count, reserved, max_attempts=256):
-    seen_distinct.append((count, set(reserved)))
-    allocated = [20000 + i * 10 for i in range(count)]
+def _fake_pick(count, width, reserved, max_attempts=256):
+    seen.append((count, width, set(reserved)))
+    allocated = [20000 + i * 10 for i in range(count)] if width == 1 else [30000]
     reserved.update(allocated)
     return allocated
 
-def _fake_pick_contiguous(width, reserved, max_attempts=256):
-    seen_contiguous.append((width, set(reserved)))
-    return 30000
-
 orig_detect = mod.container_pod.detect_runtime
 orig_proxy = mod.container_pod.LocalForwardProxy
-orig_distinct = mod._pick_distinct_ports
-orig_contiguous = mod._pick_contiguous_port_block
+orig_pick = mod._pick_listener_ports
 orig_start = mod._FirecrawlFullPodSession._start
 try:
     mod.container_pod.detect_runtime = lambda: "podman"
     mod.container_pod.LocalForwardProxy = _FakeProxy
-    mod._pick_distinct_ports = _fake_pick_distinct
-    mod._pick_contiguous_port_block = _fake_pick_contiguous
+    mod._pick_listener_ports = _fake_pick
     mod._FirecrawlFullPodSession._start = lambda self: None
     session = mod._FirecrawlFullPodSession("127.0.0.1", 45678)
 finally:
     mod.container_pod.detect_runtime = orig_detect
     mod.container_pod.LocalForwardProxy = orig_proxy
-    mod._pick_distinct_ports = orig_distinct
-    mod._pick_contiguous_port_block = orig_contiguous
+    mod._pick_listener_ports = orig_pick
     mod._FirecrawlFullPodSession._start = orig_start
 
-assert seen_distinct == [(11, {41234, 45678})], f"unexpected distinct call: {seen_distinct}"
-assert len(seen_contiguous) == 1 and seen_contiguous[0][0] == 3, f"unexpected contiguous call: {seen_contiguous}"
-assert {41234, 45678}.issubset(seen_contiguous[0][1]), f"missing reserved ports in contiguous call: {seen_contiguous}"
+assert len(seen) == 2, seen
+assert seen[0] == (11, 1, {41234, 45678}), seen
+assert seen[1] == (1, 3, {41234, 45678, *(20000 + i * 10 for i in range(11))}), seen
 assert session.proxy.port == 41234 and session.nuq_worker_start_port == 30000
 "#;
     let out = Command::new("python3")
         .arg("-c")
         .arg(port_check)
+        .env("GOODFETCH_BENCH_SCENARIO", "rendered")
         .arg(&firecrawl_adapter)
         .output()
         .expect("run firecrawl port check");

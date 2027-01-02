@@ -378,6 +378,7 @@ fn multi_paragraph_oracle_rejects_title_only_and_partial_and_accepts_full_main_c
         &pg_answers,
         4,
         Some(ExtractionFormat::Text),
+        "http://article.localhost/sites/4/1",
     );
     assert!(!l3_title_verdict.ok);
     assert_eq!(l3_title_verdict.verified_pages, 0);
@@ -433,6 +434,7 @@ fn multi_paragraph_oracle_rejects_title_only_and_partial_and_accepts_full_main_c
         &pg_answers,
         4,
         Some(ExtractionFormat::Text),
+        "http://article.localhost/sites/4/1",
     );
     assert!(
         l3_full_verdict.ok,

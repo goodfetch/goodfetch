@@ -2,253 +2,162 @@
 
 Speaks symmetric `cold` (`--spec <in> --out <out>`) and `warm` (`--warm` NDJSON
 `ready` -> `run` -> `done` -> `quit`) protocols using Crawl4AI's
-`AsyncHTTPCrawlerStrategy` and `DefaultMarkdownGenerator` across `raw`,
+`AsyncHTTPCrawlerStrategy` directly with a single lxml document across `raw`,
 `polite`, `realistic`, `handled`, and `extraction` workloads on both `Default`
 and `Matched` axes without launching a browser.
 """
 
 from __future__ import annotations
 
-import asyncio
+import math
 import os
 import sys
-import time
-from collections import deque
+from contextlib import AsyncExitStack
 from pathlib import Path
-from typing import Any
-from urllib.parse import urlparse
+from typing import TYPE_CHECKING, Any
 
-from crawl4ai import (
-    AsyncWebCrawler,
-    CacheMode,
-    CrawlerRunConfig,
-    DefaultMarkdownGenerator,
-    HTTPCrawlerConfig,
+from aiohttp import ClientOSError, ClientTimeout, ServerDisconnectedError
+from crawl4ai import CrawlerRunConfig, HTTPCrawlerConfig
+from crawl4ai.async_crawler_strategy import (
+    AsyncHTTPCrawlerStrategy,
+    HTTPCrawlerError,
+    HTTPStatusError,
 )
-from crawl4ai.async_crawler_strategy import AsyncHTTPCrawlerStrategy
-from crawl4ai.async_logger import AsyncLogger
 from lxml import etree
 from lxml import html as lxml_html
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from aiohttp import ClientHandlerType, ClientRequest, ClientResponse
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scaffolds" / "python"))
 
 import runtime as rt
+from http_frontier import HttpPage, HttpTrial
+from http_route import HttpRoute
 
 
-def _extract_handled_fields(html_text: str) -> dict[str, str | None]:
-    if not html_text or not html_text.strip():
-        return rt.empty_handled_fields()
+async def _single_attempt(
+    request: ClientRequest,
+    handler: ClientHandlerType,
+) -> ClientResponse:
+    # aiohttp automatically retries a dropped GET once. Surface the first
+    # failure through the strategy's public middleware hook in Matched.
     try:
-        doc = lxml_html.fromstring(html_text)
-    except (etree.ParserError, etree.XMLSyntaxError, ValueError):
-        return rt.empty_handled_fields()
-    return rt.extract_handled_fields_from_lxml(doc)
+        return await handler(request)
+    except (ClientOSError, ServerDisconnectedError) as exc:
+        raise RuntimeError(str(exc)) from exc
 
 
-def _extract_links(html_text: str) -> list[str]:
-    if not html_text or not html_text.strip():
-        return []
-    try:
-        doc = lxml_html.fromstring(html_text)
-    except (etree.ParserError, etree.XMLSyntaxError, ValueError):
-        return []
-    return [str(href) for href in doc.xpath("//a[@href]/@href")]
+def _article(doc: lxml_html.HtmlElement, requested_format: str) -> tuple[str, str]:
+    title = rt.collapse_ws(doc.xpath("string(//title[1])"))
+    paragraphs = [
+        text
+        for node in doc.cssselect("article.item > p")
+        if (text := rt.collapse_ws(node.text_content()))
+    ]
+    if requested_format == "markdown":
+        headings = doc.cssselect("article.item > h1.name")
+        if headings and (heading := rt.collapse_ws(headings[0].text_content())):
+            paragraphs.insert(0, f"# {heading}")
+    return title, "\n\n".join(paragraphs)
 
 
-def _extract_title(html_text: str) -> str:
-    if not html_text or not html_text.strip():
-        return ""
-    try:
-        doc = lxml_html.fromstring(html_text)
-    except (etree.ParserError, etree.XMLSyntaxError, ValueError):
-        return ""
-    matches = doc.xpath("//title")
-    return rt.collapse_ws(matches[0].text_content()) if matches else ""
+def build_request_hook(
+    route: HttpRoute, *, matched: bool, timeout_ms: int
+) -> Callable[[str, dict[str, Any]], None]:
+    """Configure Crawl4AI's outgoing aiohttp requests for one job."""
+
+    async def route_request(
+        request: ClientRequest,
+        handler: ClientHandlerType,
+    ) -> ClientResponse:
+        # aiohttp has already set Host from the logical URL. Route only
+        # the socket connection so relative redirects stay on the site.
+        request.url = request.url.with_host(route.host)
+        return await handler(request)
+
+    middlewares = (route_request, _single_attempt) if matched else (route_request,)
+    # Crawl4AI caps connection setup at 10 s and reads at 30 s. Matched
+    # uses one deadline across redirects, without aiohttp's second rounding.
+    timeout = (
+        ClientTimeout(total=timeout_ms / 1000, ceil_threshold=math.inf)
+        if matched
+        else None
+    )
+
+    def configure_request(_url: str, options: dict[str, Any]) -> None:
+        options["middlewares"] = middlewares
+        if timeout is not None:
+            options["timeout"] = timeout
+
+    return configure_request
 
 
 async def run_trial(spec: dict[str, Any]) -> dict[str, Any]:
-    """Run one Crawl4AI HTTP crawl or extraction trial against the Proving ground."""
-    started = time.perf_counter()
-    seed_url = str(spec["seed_url"])
-    scenario = str(spec.get("scenario", "raw"))
-    target = max(1, int(spec.get("expected_pages", 1)))
-    concurrency = max(1, int(spec.get("concurrency", 4)))
-    respect_robots = bool(spec.get("respect_robots", False))
-    extract_main = (
-        bool(spec.get("extract_main_content", False)) or scenario == "extraction"
+    """Fetch through Crawl4AI's HTTP strategy without converting HTML to Markdown."""
+    trial = HttpTrial(spec)
+    route = HttpRoute(str(spec["proving_ground_addr"]))
+    config = CrawlerRunConfig(verbose=False, page_timeout=trial.timeout_ms)
+    matched = spec.get("guarantee_axis", "matched") == "matched"
+    configure_request = build_request_hook(
+        route, matched=matched, timeout_ms=trial.timeout_ms
     )
-    extra = spec.get("extra") if isinstance(spec.get("extra"), dict) else {}
-    raw_format = str(extra.get("format", "text")).strip()
-    req_format = "markdown" if raw_format == "markdown" else "text"
+    async with AsyncExitStack() as stack:
+        strategies: dict[str, AsyncHTTPCrawlerStrategy] = {}
 
-    parsed_seed = urlparse(seed_url)
-    seed_origin = f"{parsed_seed.scheme}://{parsed_seed.netloc}"
-    seed_port = parsed_seed.port
-
-    logger = AsyncLogger(verbose=False)
-    strategy = AsyncHTTPCrawlerStrategy(
-        browser_config=HTTPCrawlerConfig(follow_redirects=True),
-        logger=logger,
-        max_connections=max(concurrency, 8),
-    )
-
-    items: list[dict[str, Any]] = []
-    seen_urls: set[str] = set()
-    queued: set[str] = {seed_url}
-    queue: deque[str] = deque([seed_url])
-    robots_cache: dict[str, list[str]] = {}
-    robots_locks: dict[str, asyncio.Lock] = {}
-    first_result_ms: float | None = None
-    last_consumed_ms: float | None = None
-    handler_calls = 0
-
-    run_config = CrawlerRunConfig(
-        verbose=False,
-        cache_mode=CacheMode.BYPASS,
-        check_robots_txt=False,
-        css_selector="article.item" if extract_main else None,
-        excluded_tags=["header", "nav", "aside", "footer"] if extract_main else None,
-        excluded_selector=".ad-slot" if extract_main else None,
-        markdown_generator=DefaultMarkdownGenerator(),
-    )
-
-    async with AsyncWebCrawler(crawler_strategy=strategy, logger=logger) as crawler:
-
-        async def _robots_for(url: str) -> list[str]:
-            if not respect_robots:
-                return []
-            parsed = urlparse(url)
-            origin = parsed.netloc
-            if origin not in robots_cache:
-                lock = robots_locks.setdefault(origin, asyncio.Lock())
-                async with lock:
-                    if origin not in robots_cache:
-                        robots_url = f"{parsed.scheme}://{origin}/robots.txt"
-                        try:
-                            res = await crawler.arun(
-                                robots_url,
-                                config=CrawlerRunConfig(
-                                    verbose=False,
-                                    cache_mode=CacheMode.BYPASS,
-                                ),
-                            )
-                            if res.status_code == 200 and res.html:
-                                robots_cache[origin] = rt.parse_disallow_rules(res.html)
-                            else:
-                                robots_cache[origin] = []
-                        except Exception:
-                            robots_cache[origin] = []
-            return robots_cache.get(origin, [])
-
-        if respect_robots:
-            await _robots_for(seed_url)
-
-        sem = asyncio.Semaphore(concurrency)
-        in_flight: set[asyncio.Task[None]] = set()
-
-        async def _fetch_one(url: str) -> None:
-            nonlocal first_result_ms, last_consumed_ms, handler_calls
-            async with sem:
-                if len(items) >= target:
-                    return
-                parsed_url = urlparse(url)
-                rules = await _robots_for(url)
-                if rules and rt.is_disallowed(parsed_url.path or "/", rules):
-                    return
-                try:
-                    res = await crawler.arun(url, config=run_config)
-                except Exception:
-                    return
-                status = int(res.status_code or 0)
-                final_url = str(res.redirected_url or res.url or url)
-                raw_html = res.html or ""
-                body_len = len(raw_html.encode("utf-8"))
-
-                if len(items) < target and (status == 200 or status >= 400):
-                    if final_url not in seen_urls:
-                        seen_urls.add(final_url)
-                        seen_urls.add(url)
-                        now_ms = (time.perf_counter() - started) * 1000.0
-                        if first_result_ms is None:
-                            first_result_ms = now_ms
-                        last_consumed_ms = now_ms
-
-                        item: dict[str, Any] = {
-                            "url": final_url,
-                            "status": status,
-                            "bytes": body_len,
-                        }
-                        if scenario == "handled" and status == 200:
-                            fields = _extract_handled_fields(raw_html)
-                            item["title"] = fields.get("title")
-                            item["format"] = "fields"
-                            item["fields"] = fields
-                            handler_calls += 1
-                        elif extract_main and status == 200:
-                            title = _extract_title(raw_html)
-                            md_text = str(res.markdown or "").strip()
-                            if req_format == "text":
-                                # Strip Markdown headings for plain-text output.
-                                plain_lines = [
-                                    line.lstrip("#").strip()
-                                    for line in md_text.splitlines()
-                                    if line.strip()
-                                ]
-                                main_text = "\n\n".join(plain_lines)
-                            else:
-                                main_text = md_text
-                            item["title"] = title
-                            item["main_text"] = main_text
-                            item["format"] = req_format
-                        items.append(item)
-
-                if len(items) >= target or status != 200:
-                    return
-
-                for href in _extract_links(raw_html):
-                    resolved = rt.normalize_in_scope_url(
-                        final_url,
-                        href,
-                        seed_origin=seed_origin,
-                        seed_port=seed_port,
-                        allow_localhost_subdomains=(scenario == "polite"),
+        async def request(url: str) -> tuple[int, str, str]:
+            # The strategy owns its aiohttp connector and does not expose a
+            # DNS resolver. Give each logical origin its own connection pool.
+            _, host = route.connect(url)
+            if host not in strategies:
+                strategy = await stack.enter_async_context(
+                    AsyncHTTPCrawlerStrategy(
+                        browser_config=HTTPCrawlerConfig(follow_redirects=True),
+                        max_connections=trial.concurrency,
                     )
-                    if resolved is not None and resolved not in queued:
-                        queued.add(resolved)
-                        queue.append(resolved)
+                )
+                strategy.set_hook("before_request", configure_request)
+                strategies[host] = strategy
+            try:
+                response = await strategies[host].crawl(url, config=config)
+            except HTTPCrawlerError as error:
+                # The strategy wraps a non-success status after consuming the
+                # response. It exposes the original status, but no HTML body.
+                if isinstance(error.__context__, HTTPStatusError):
+                    return error.__context__.status_code, url, ""
+                raise
+            return (
+                int(response.status_code),
+                route.delivered(url, str(response.redirected_url or url)),
+                response.html or "",
+            )
 
-        while (queue or in_flight) and len(items) < target:
-            while queue and len(in_flight) < concurrency and len(items) < target:
-                nxt = queue.popleft()
-                task = asyncio.create_task(_fetch_one(nxt))
-                in_flight.add(task)
-                task.add_done_callback(in_flight.discard)
-            if in_flight:
-                await asyncio.wait(in_flight, return_when=asyncio.FIRST_COMPLETED)
+        async def fetch_rules(url: str) -> tuple[int, str]:
+            status, _, text = await request(url)
+            return status, text
 
-        if in_flight:
-            await asyncio.gather(*in_flight, return_exceptions=True)
+        async def fetch(url: str) -> HttpPage:
+            status, final_url, html = await request(url)
+            page = trial.received(final_url, status, len(html.encode("utf-8")))
+            if status != 200:
+                return page
+            try:
+                doc = lxml_html.fromstring(html)
+            except (etree.ParserError, etree.XMLSyntaxError, ValueError):
+                if trial.scenario == "handled":
+                    page.fields = rt.empty_handled_fields()
+                return page
+            if trial.scenario == "handled":
+                page.fields = rt.extract_handled_fields_from_lxml(doc)
+            elif trial.extract:
+                page.article = _article(doc, trial.format)
+            page.links = [str(href) for href in doc.xpath("//a[@href]/@href")]
+            return page
 
-    close_completed_ms = (time.perf_counter() - started) * 1000.0
-    fetched = len(items)
-    ok = fetched >= target
-    result: dict[str, Any] = {
-        "ok": ok,
-        "error": None if ok else f"Crawl4AI fetched {fetched}/{target} pages",
-        "pages_fetched": fetched,
-        "items": items,
-        "browser_launched": False,
-        "elapsed_ms": close_completed_ms,
-        "delivery_timing": rt.build_delivery_timing(
-            fetched,
-            first_result_ms,
-            last_consumed_ms,
-            close_completed_ms,
-        ),
-    }
-    if scenario == "handled":
-        result["handler_calls"] = handler_calls
-    return result
+        await trial.crawl(fetch, fetch_rules)
+    return trial.result(transport_retry_limit=0 if matched else 1)
 
 
 async def _run_trial_entry(

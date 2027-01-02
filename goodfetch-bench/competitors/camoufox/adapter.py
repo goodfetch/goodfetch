@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from camoufox.async_api import AsyncCamoufox
+from camoufox.pkgman import launch_path
 
 if TYPE_CHECKING:
     from playwright.async_api import Page, Response
@@ -367,26 +368,14 @@ async def _run_trial(
         return await _run_w8_trial(spec, started, warm_engine_instance_id)
     target_pages = max(1, int(spec.get("expected_pages") or 1))
     concurrency = max(1, int(spec.get("concurrency") or 4))
-    timeout_ms = max(10_000, int(spec.get("timeout_ms") or 60_000))
+    timeout_ms = int(spec.get("timeout_ms") or 30_000)
     seed_url = str(spec["seed_url"])
     pg_host, pg_port = rt.parse_host_port(str(spec.get("proving_ground_addr") or ""))
     viewport = rt.requested_viewport(spec)
-    extra = spec.get("extra") or {}
-    account = str(extra.get("account") or "public")
-    sandbox = rt.sandbox_from_require(extra.get("require_sandbox") is not False)
-
-    browser_instance_id = rt.next_instance_id("camoufox-browser")
-    engine_instance_id = warm_engine_instance_id or rt.next_instance_id("camoufox-cold")
 
     proxy_server, proxy_port = await _start_local_http_forward_proxy(pg_host, pg_port)
-    items: list[dict[str, Any]] = []
-    first_result_ms: float | None = None
-    last_consumed_ms: float | None = None
-    open_elapsed_ms: float | None = None
-    launched = False
 
     try:
-        open_start = time.perf_counter()
         async with AsyncCamoufox(
             headless=True,
             window=(viewport["width"], viewport["height"]),
@@ -396,14 +385,14 @@ async def _run_trial(
                 "network.proxy.no_proxies_on": "",
             },
         ) as browser:
-            open_elapsed_ms = (time.perf_counter() - open_start) * 1000.0
-            launched = True
+            observation = rt.observe_browser(launch_path(), chromium=False)
             context = await browser.new_context(
                 ignore_https_errors=True,
                 viewport=viewport,
                 proxy={"server": f"http://127.0.0.1:{proxy_port}"},
             )
             try:
+                open_elapsed_ms = (time.perf_counter() - started) * 1000.0
                 (
                     items,
                     first_result_ms,
@@ -415,9 +404,8 @@ async def _run_trial(
                     concurrency=concurrency,
                     timeout_ms=timeout_ms,
                     started=started,
-                    viewport=viewport,
-                    account=account,
-                    sandbox=sandbox,
+                    scenario=spec["scenario"],
+                    sandbox=observation.sandbox,
                 )
             finally:
                 await context.close()
@@ -425,26 +413,16 @@ async def _run_trial(
         proxy_server.close()
         await proxy_server.wait_closed()
 
-    close_completed_ms = (time.perf_counter() - started) * 1000.0
-    ok = len(items) >= target_pages
-    return {
-        "ok": ok,
-        "error": None if ok else f"Camoufox fetched {len(items)}/{target_pages} pages",
-        "pages_fetched": len(items),
-        "items": items,
-        "browser_launched": launched,
-        "elapsed_ms": close_completed_ms,
-        "delivery_timing": rt.build_delivery_timing(
-            len(items), first_result_ms, last_consumed_ms, close_completed_ms
-        ),
-        "rendered_lifetime": rt.build_rendered_lifetime(
-            spec=spec,
-            engine_instance_id=engine_instance_id,
-            browser_instance_id=browser_instance_id,
-            sandbox=sandbox,
-            open_elapsed_ms=open_elapsed_ms,
-        ),
-    }
+    return rt.build_browser_trial_output(
+        label="Camoufox",
+        spec=spec,
+        items=items,
+        started=started,
+        open_elapsed_ms=open_elapsed_ms,
+        first_result_ms=first_result_ms,
+        last_consumed_ms=last_consumed_ms,
+        observation=observation,
+    )
 
 
 def main() -> int:

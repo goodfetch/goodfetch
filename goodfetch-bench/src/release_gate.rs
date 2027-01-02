@@ -22,16 +22,24 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::calibration::{
-    CalibrationConfig, CalibrationConfigError, LiteralMarginBounds, load_builtin_calibrated,
-    load_builtin_calibration, load_calibrated_from_path,
+    CalibrationConfig, CalibrationConfigError, LiteralMarginBounds,
+    ROPE_DELTA_THROUGHPUT_MEMORY_COST, load_builtin_calibrated, load_builtin_calibration,
+    load_matching_calibration,
 };
 use crate::collie_actions::{ActionTaskOutcomeKind, ActionTrialVerdict};
+use crate::competitor::default_workspace_root;
+use crate::publish::{
+    CellEligibilityKey, GitInspector, SystemGitInspector, rival_cell_comparable,
+    rival_correctness_failed, validate_previous_builds, validate_release_plan,
+};
 use crate::stats::{
     ClaimsManifest, MIN_EXPLORATORY_BLOCKS, PairedStatsConfig, PairingError, PrimaryMetric,
     StandingComparison, StandingVerdict, audit_spider_http_claims_primary, compare_campaign_claims,
 };
 use crate::trial_schema::{InvalidationState, Layer3TrialRecord, parse_ndjson};
-use crate::views::{CellThreePlusOneViews, ComputeRateCard, audit_trials_provenance, build_views};
+use crate::views::{
+    CellThreePlusOneViews, ComputeRateCard, FeasibilityStatus, audit_trials_provenance, build_views,
+};
 
 /// Schema version stamped on every `release-gate` JSON decision.
 pub const RELEASE_GATE_SCHEMA_VERSION: &str = "goodfetch-bench.release-gate.v1";
@@ -91,6 +99,16 @@ pub struct BlockingReason {
 /// Behind-competitor row surfaced for owner acceptance without blocking release (ADR 0025).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BehindCompetitorRow {
+    /// Predeclared claim to locate in the full Standings.
+    pub claim_id: String,
+    /// Exact rival workload, controls and build variant.
+    pub cell: CellEligibilityKey,
+    /// Candidate allocator used in this pair.
+    pub candidate_allocator: Option<String>,
+    /// Candidate build recorded on the Standing.
+    pub candidate_build: Option<String>,
+    /// Rival build recorded on the Standing.
+    pub rival_build: Option<String>,
     /// Goodfetch Product name.
     pub product: String,
     /// ADR 0025 family name.
@@ -114,19 +132,22 @@ pub struct BehindCompetitorRow {
 /// Non-blocking rival-only failure surfaced for auditability without vetoing a
 /// Goodfetch Product release (`#4791`, ADR 0025).
 ///
-/// A rival-only failure removes the rival's comparative ranking eligibility
-/// (`eligible_for_ranking == false`) without creating a standalone Goodfetch veto.
+/// A missed delivery counts against the completion floor. A correctness
+/// failure disqualifies the affected cell regardless of completion rate.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RivalFailureRow {
+    /// Affected measurement. Family-wide recovery exclusions have no single cell.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cell: Option<CellEligibilityKey>,
     /// Rival competitor arm identifier.
     pub competitor: String,
     /// ADR 0025 family / scenario name.
     pub family: String,
     /// Machine-readable failure kind (for example `rival_zero_verified_attempts`,
-    /// `rival_oracle_false_success`, `rival_trial_failure`, `rival_tool_failed`,
+    /// `rival_oracle_false_success`, `rival_delivery_failure`, `rival_trial_failure`, `rival_tool_failed`,
     /// `rival_reported_success_contradicted`, `rival_forced_dispatch_violation`).
     pub kind: String,
-    /// Always `false`: this rival is ineligible for comparative ranking on the affected cell.
+    /// Whether this cell remains eligible under the shared ranking rules.
     pub eligible_for_ranking: bool,
     /// Actionable human explanation.
     pub message: String,
@@ -232,12 +253,14 @@ pub struct ReleaseGateInput {
     #[serde(default)]
     pub candidate_trials: Vec<Layer3TrialRecord>,
     /// Optional path to candidate NDJSON trial file relative to input JSON.
+    /// Release mode also checks the adjacent `.claims.json` plan when present.
     #[serde(default)]
     pub candidate_trials_path: Option<PathBuf>,
     /// Previous release raw Layer 3 NDJSON trials for regression gating.
     #[serde(default)]
     pub previous_release_trials: Vec<Layer3TrialRecord>,
     /// Optional path to previous release NDJSON trial file relative to input JSON.
+    /// A named file must contain active comparative evidence in release mode.
     #[serde(default)]
     pub previous_release_trials_path: Option<PathBuf>,
     /// Pre-declared claims (must not be empty in `release` mode if supplied explicitly).
@@ -246,7 +269,8 @@ pub struct ReleaseGateInput {
     /// Predeclared structured claims and planned-block manifest shared with `publish` (`#4787`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claims_manifest: Option<ClaimsManifest>,
-    /// Optional path to `claims-manifest.json` relative to the input JSON file (`#4787`).
+    /// Path to the predeclared plan relative to the input JSON file.
+    /// An inline copy, when supplied, must agree with this file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claims_manifest_path: Option<PathBuf>,
     /// Optional explicit rate card override (defaults to [`ComputeRateCard::default_public`]).
@@ -288,8 +312,8 @@ fn default_rope_delta() -> f64 {
     load_builtin_calibration().rope_delta
 }
 
-/// Non-empty Baseline 0 establishment summary emitted when `release-gate` passes
-/// with no prior release trials (`#4179`).
+/// Baseline 0 summary for verified Goodfetch Products after a full release
+/// check with no prior release trials (`#4179`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BaselineEstablishedSummary {
     /// Candidate version establishing this baseline.
@@ -317,8 +341,8 @@ pub struct ReleaseGateDecision {
     pub blocking_reasons: Vec<BlockingReason>,
     /// Behind-competitor rows for owner acceptance (never block release alone).
     pub behind_competitors: Vec<BehindCompetitorRow>,
-    /// Non-blocking rival-only failures that remove rival eligibility without vetoing
-    /// Goodfetch's release (`#4791`, ADR 0025).
+    /// Non-blocking rival-only failures and their effect on ranking eligibility
+    /// (`#4791`, ADR 0025).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rival_failures: Vec<RivalFailureRow>,
     /// Invalidated cells discovered and propagated.
@@ -340,11 +364,23 @@ pub struct ReleaseGateDecision {
 /// Evaluates `release-gate` from a file or directory path, failing closed on any
 /// missing file, empty directory, parse error, missing product/family, or invalidation.
 #[must_use]
+pub fn evaluate_release_gate_path(path: &Path, mode: ReleaseGateMode) -> ReleaseGateDecision {
+    evaluate_release_gate_path_with_git(path, mode, &default_workspace_root(), &SystemGitInspector)
+}
+
+/// Resolves campaign files relative to the input and measured adapter
+/// capabilities from the supplied source repository, even for an archived run.
+#[must_use]
 #[expect(
     clippy::too_many_lines,
     reason = "path-based release-gate loader validates file existence, summary/trial formats, and calibration fail-closed"
 )]
-pub fn evaluate_release_gate_path(path: &Path, mode: ReleaseGateMode) -> ReleaseGateDecision {
+pub fn evaluate_release_gate_path_with_git(
+    path: &Path,
+    mode: ReleaseGateMode,
+    repo_root: &Path,
+    git: &dyn GitInspector,
+) -> ReleaseGateDecision {
     if !path.exists() {
         return fail_closed_insufficient(
             mode,
@@ -426,63 +462,131 @@ pub fn evaluate_release_gate_path(path: &Path, mode: ReleaseGateMode) -> Release
 
     let base_dir = input_file.parent().unwrap_or_else(|| Path::new("."));
     if mode == ReleaseGateMode::Release
-        && input.calibration.is_none()
-        && let Some(rel) = &input.calibration_path
+        && let Some(rel) = input.calibration_path.take()
     {
-        match load_calibrated_relative(base_dir, rel, mode) {
+        match load_calibrated_relative(base_dir, &rel, input.calibration.as_ref(), mode) {
             Ok(cfg) => input.calibration = Some(cfg),
             Err(decision) => return *decision,
         }
     }
-    if let Some(rel) = &input.candidate_trials_path {
-        let full = if rel.is_absolute() {
-            rel.clone()
-        } else {
-            base_dir.join(rel)
-        };
+    let mut plans = BTreeSet::new();
+    if let Some(rel) = input.claims_manifest_path.take() {
+        plans.insert(base_dir.join(rel));
+    }
+    let explicit_plan = !plans.is_empty() || input.claims_manifest.is_some();
+    if let Some(rel) = input.candidate_trials_path.take() {
+        let full = base_dir.join(rel);
+        // Candidate files and their pre-run plan travel together. An
+        // additional copy is an assertion of identity, never an override.
+        if mode == ReleaseGateMode::Release {
+            let plan = full.with_extension("claims.json");
+            let absent = plan
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+            if explicit_plan || !absent {
+                plans.insert(plan);
+            }
+        }
         match load_ndjson_file(&full) {
             Ok(mut rows) => input.candidate_trials.append(&mut rows),
             Err(msg) => return fail_closed_insufficient(mode, "missing_candidate_trials", msg),
         }
     }
-    if let Some(rel) = &input.previous_release_trials_path {
-        let full = if rel.is_absolute() {
-            rel.clone()
-        } else {
-            base_dir.join(rel)
-        };
+    if let Some(rel) = input.previous_release_trials_path.take() {
+        let full = base_dir.join(rel);
         match load_ndjson_file(&full) {
+            Ok(rows) if mode == ReleaseGateMode::Release && !has_previous_evidence(&rows) => {
+                return fail_closed_insufficient(
+                    mode,
+                    "missing_previous_trials",
+                    format!("no active comparison trials in `{}`", full.display()),
+                );
+            }
             Ok(mut rows) => input.previous_release_trials.append(&mut rows),
             Err(msg) => return fail_closed_insufficient(mode, "missing_previous_trials", msg),
         }
     }
-    if input.claims_manifest.is_none()
-        && let Some(rel) = &input.claims_manifest_path
-    {
-        let full = if rel.is_absolute() {
-            rel.clone()
-        } else {
-            base_dir.join(rel)
-        };
+    for full in plans {
         match load_claims_manifest_file(&full) {
+            Ok(manifest)
+                if input
+                    .claims_manifest
+                    .as_ref()
+                    .is_some_and(|p| p != &manifest) =>
+            {
+                return fail_closed_failed(
+                    mode,
+                    "invalid_claims_manifest",
+                    format!("claims manifest differs from {}", full.display()),
+                );
+            }
+            // Standalone baselines write an empty plan. External arms or
+            // previous releases still require a nonempty comparison below.
+            Ok(manifest) if !explicit_plan && manifest == ClaimsManifest::default() => {}
             Ok(manifest) => input.claims_manifest = Some(manifest),
             Err(msg) => return fail_closed_insufficient(mode, "missing_claims_manifest", msg),
         }
     }
 
-    evaluate_release_gate_input(&input, mode)
+    evaluate_release_gate_input_with_git(&input, mode, repo_root, git)
+}
+
+fn has_previous_evidence(rows: &[Layer3TrialRecord]) -> bool {
+    rows.iter()
+        .any(|row| row.is_active() && !row.is_descriptive())
 }
 
 /// Evaluates `release-gate` over an in-memory [`ReleaseGateInput`].
+#[must_use]
+pub fn evaluate_release_gate_input(
+    input: &ReleaseGateInput,
+    mode: ReleaseGateMode,
+) -> ReleaseGateDecision {
+    evaluate_release_gate_in_workspace(input, mode, &default_workspace_root())
+}
+
+pub(crate) fn evaluate_release_gate_in_workspace(
+    input: &ReleaseGateInput,
+    mode: ReleaseGateMode,
+    repo_root: &Path,
+) -> ReleaseGateDecision {
+    evaluate_release_gate_input_with_git(input, mode, repo_root, &SystemGitInspector)
+}
+
+/// Evaluates in-memory trials using the measured commits in the supplied
+/// repository. An unavailable adapter cannot establish a Standing.
 #[must_use]
 #[expect(
     clippy::too_many_lines,
     reason = "release-gate input evaluator keeps required-product/claim/trial guards, view aggregation, invalidation, standings, and baseline_established summary cohesive"
 )]
-pub fn evaluate_release_gate_input(
+pub fn evaluate_release_gate_input_with_git(
     input: &ReleaseGateInput,
     mode: ReleaseGateMode,
+    repo_root: &Path,
+    git: &dyn GitInspector,
 ) -> ReleaseGateDecision {
+    if mode == ReleaseGateMode::Release
+        && (input.calibration_path.is_some()
+            || input.rope_delta.to_bits() != ROPE_DELTA_THROUGHPUT_MEMORY_COST.to_bits())
+    {
+        return fail_closed_failed(
+            mode,
+            "invalid_calibration_config",
+            "release requires resolved calibration and the fixed 5% comparative margin".to_owned(),
+        );
+    }
+    if input.claims_manifest_path.is_some()
+        || input.candidate_trials_path.is_some()
+        || input.previous_release_trials_path.is_some()
+    {
+        return fail_closed_failed(
+            mode,
+            "invalid_claims_manifest",
+            "use the path-based release gate to resolve external trials and claims manifests"
+                .to_owned(),
+        );
+    }
     let mut blocking = Vec::new();
     let mut behind_competitors = Vec::new();
     let mut rival_failures = Vec::new();
@@ -523,6 +627,21 @@ pub fn evaluate_release_gate_input(
         true
     };
 
+    // Patch correctness can target a third-party tool. In a release,
+    // required_products also controls classification of rivals and losses.
+    if mode == ReleaseGateMode::Release
+        && let Some(product) = input
+            .required_products
+            .iter()
+            .find(|p| !crate::types::is_first_party_arm_name(p))
+    {
+        return fail_closed_failed(
+            mode,
+            "invalid_required_product",
+            format!("`{product}` is not a Goodfetch Product"),
+        );
+    }
+
     if input.required_products.is_empty() {
         saw_insufficient = true;
         blocking.push(BlockingReason {
@@ -549,7 +668,7 @@ pub fn evaluate_release_gate_input(
     let active_candidates: Vec<&Layer3TrialRecord> = input
         .candidate_trials
         .iter()
-        .filter(|r| r.is_active() && !r.is_descriptive_site_ledger())
+        .filter(|r| r.is_active() && !r.is_descriptive())
         .collect();
     if active_candidates.is_empty() {
         saw_insufficient = true;
@@ -561,11 +680,33 @@ pub fn evaluate_release_gate_input(
         });
     }
 
-    let active_previous: Vec<&Layer3TrialRecord> = input
-        .previous_release_trials
-        .iter()
-        .filter(|r| r.is_active() && !r.is_descriptive_site_ledger())
-        .collect();
+    let active_previous = has_previous_evidence(&input.previous_release_trials);
+    if mode == ReleaseGateMode::Release
+        && !input.previous_release_trials.is_empty()
+        && !active_previous
+    {
+        return fail_closed_insufficient(
+            mode,
+            "missing_previous_trials",
+            "no active comparison trials in previous_release_trials".to_owned(),
+        );
+    }
+
+    for trials in [&input.candidate_trials, &input.previous_release_trials] {
+        if let Err(error) = crate::trial_schema::validate_history(trials) {
+            return fail_closed_failed(mode, "invalid_trial_history", error.to_string());
+        }
+    }
+    if mode == ReleaseGateMode::Release {
+        let historical = input
+            .candidate_trials
+            .iter()
+            .filter(|row| row.key.arm.ends_with("@previous"))
+            .chain(&input.previous_release_trials);
+        if let Err(message) = crate::publish::validate_previous_campaigns(historical) {
+            return fail_closed_failed(mode, "ambiguous_previous_campaign", message);
+        }
+    }
 
     let views = match build_views(&input.candidate_trials, &input.rate_card) {
         Ok(v) => v,
@@ -628,21 +769,24 @@ pub fn evaluate_release_gate_input(
         &mut saw_insufficient,
         &mut saw_hard_failure,
     );
-    let provenance_audit = if input.previous_release_trials.is_empty() {
-        audit_trials_provenance(
-            &input.candidate_trials,
-            crate::types::ExecutionClass::StrictExclusive,
-        )
-    } else {
-        let mut combined_for_provenance =
-            Vec::with_capacity(input.candidate_trials.len() + input.previous_release_trials.len());
-        combined_for_provenance.extend(input.candidate_trials.iter().cloned());
-        combined_for_provenance.extend(input.previous_release_trials.iter().cloned());
-        audit_trials_provenance(
-            &combined_for_provenance,
-            crate::types::ExecutionClass::StrictExclusive,
-        )
-    };
+    let prepared = prepare_previous_trials(
+        input,
+        &mut blocking,
+        &mut saw_insufficient,
+        &mut saw_hard_failure,
+    );
+    let provenance_audit = &prepared.provenance;
+    if mode == ReleaseGateMode::Release
+        && let Some(violation) = provenance_audit.violations.iter().find(|violation| {
+            violation.kind == crate::types::ProvenanceViolationKind::ExecutionClass
+        })
+    {
+        return fail_closed_failed(
+            mode,
+            "provenance_execution_class",
+            violation.message.clone(),
+        );
+    }
     for violation in &provenance_audit.violations {
         saw_hard_failure = true;
         blocking.push(BlockingReason {
@@ -655,6 +799,7 @@ pub fn evaluate_release_gate_input(
     for excl in &provenance_audit.excluded_tools {
         if is_rival_arm(input, &excl.arm) {
             rival_failures.push(RivalFailureRow {
+                cell: None,
                 competitor: excl.arm.clone(),
                 family: excl.family.clone(),
                 kind: "rival_lacking_required_recovery".to_owned(),
@@ -666,13 +811,9 @@ pub fn evaluate_release_gate_input(
             });
         }
     }
-    let mut active_for_actions =
-        Vec::with_capacity(active_candidates.len() + active_previous.len());
-    active_for_actions.extend_from_slice(&active_candidates);
-    active_for_actions.extend_from_slice(&active_previous);
     let action_outcomes = check_action_witness_outcomes(
         input,
-        &active_for_actions,
+        mode,
         &mut blocking,
         &mut rival_failures,
         &mut saw_insufficient,
@@ -680,7 +821,16 @@ pub fn evaluate_release_gate_input(
     );
     check_required_coverage(input, &views, mode, &mut blocking, &mut saw_insufficient);
 
+    let comparable_rivals = assess_rival_cells(
+        input,
+        &views,
+        &provenance_audit.excluded_tools,
+        &mut rival_failures,
+    );
     let mut regression_sink = RegressionEvalSink {
+        repo_root,
+        git,
+        comparable_rivals: &comparable_rivals,
         blocking: &mut blocking,
         behind_competitors: &mut behind_competitors,
         saw_insufficient: &mut saw_insufficient,
@@ -689,9 +839,9 @@ pub fn evaluate_release_gate_input(
     let standings = evaluate_standings_and_regressions(
         input,
         mode,
-        calibration_ok,
+        calibration_ok && invalidated_cells.is_empty(),
         evaluated_on,
-        &provenance_audit.excluded_tools,
+        &prepared,
         &mut regression_sink,
     );
 
@@ -703,21 +853,14 @@ pub fn evaluate_release_gate_input(
         ReleaseGateDecisionKind::Pass
     };
 
-    let has_previous_trials = !input.previous_release_trials.is_empty()
-        || input
-            .candidate_trials
+    let has_previous_trials = active_previous
+        || active_candidates
             .iter()
-            .any(|r| r.is_active() && r.key.arm.ends_with("@previous"));
-    let baseline_established = if decision == ReleaseGateDecisionKind::Pass && !has_previous_trials
-    {
-        Some(build_baseline_established(
-            &input.candidate_version,
-            &views,
-            active_candidates.len(),
-        ))
-    } else {
-        None
-    };
+            .any(|r| r.key.arm.ends_with("@previous"));
+    let baseline_established = (mode == ReleaseGateMode::Release
+        && decision == ReleaseGateDecisionKind::Pass
+        && !has_previous_trials)
+        .then(|| build_baseline_established(input, &views, &active_candidates));
 
     ReleaseGateDecision {
         schema_version: RELEASE_GATE_SCHEMA_VERSION.to_owned(),
@@ -734,27 +877,41 @@ pub fn evaluate_release_gate_input(
     }
 }
 
+fn verified_candidate_cells<'a>(
+    input: &'a ReleaseGateInput,
+    views: &'a [CellThreePlusOneViews],
+) -> impl Iterator<Item = &'a CellThreePlusOneViews> {
+    views.iter().filter(|view| {
+        !view.is_descriptive()
+            && view.view1_raw.verified_results > 0
+            && view.invalidation.is_valid()
+            && !is_rival_arm(input, &view.arm)
+            && !view.arm.ends_with("@previous")
+    })
+}
+
 fn build_baseline_established(
-    candidate_version: &str,
+    input: &ReleaseGateInput,
     views: &[CellThreePlusOneViews],
-    total_active_trials: usize,
+    active_candidates: &[&Layer3TrialRecord],
 ) -> BaselineEstablishedSummary {
     let mut products = BTreeSet::new();
     let mut families = BTreeSet::new();
     let mut verified_cells = 0usize;
-    for view in views {
-        if view.invalidation.is_valid() && view.view1_raw.verified_results > 0 {
-            products.insert(view.product.clone());
-            families.insert(view.family.clone());
-            verified_cells += 1;
-        }
+    for view in verified_candidate_cells(input, views) {
+        products.insert(view.product.clone());
+        families.insert(view.family.clone());
+        verified_cells += 1;
     }
     BaselineEstablishedSummary {
-        candidate_version: candidate_version.to_owned(),
+        candidate_version: input.candidate_version.clone(),
         products: products.into_iter().collect(),
         families: families.into_iter().collect(),
         verified_cells,
-        total_active_trials,
+        total_active_trials: active_candidates
+            .iter()
+            .filter(|row| crate::types::is_first_party_arm_name(&row.key.arm))
+            .count(),
     }
 }
 
@@ -778,12 +935,43 @@ fn check_invalidations_and_correctness(
     saw_insufficient: &mut bool,
     saw_hard_failure: &mut bool,
 ) {
-    let any_raw_invalidated = input
+    let mut any_raw_invalidated = false;
+    for trial in input
         .candidate_trials
         .iter()
         .chain(input.previous_release_trials.iter())
-        .filter(|r| r.is_active() && !r.is_descriptive_site_ledger())
-        .any(|r| !r.invalidation.is_valid());
+        .filter(|r| r.invalidates_campaign())
+    {
+        let cause = trial.delivery_invalidation();
+        any_raw_invalidated |= !cause.is_valid();
+        // Comparative view invalidations are recorded below. A live child
+        // or a contaminated diagnostic can also compromise unrelated cells.
+        let (kind, message) = if trial.surviving_children != 0 {
+            *saw_hard_failure = true;
+            (
+                "surviving_children",
+                format!(
+                    "trial `{}` left {} running descendants",
+                    trial.key.attempt_id, trial.surviving_children
+                ),
+            )
+        } else if trial.is_descriptive() {
+            *saw_insufficient = true;
+            (cause.label(), cause.reason().unwrap_or_default().to_owned())
+        } else {
+            continue;
+        };
+        invalidated_cells.push(format!(
+            "{}:{}:{}:c{}",
+            trial.product, trial.family, trial.key.arm, trial.key.concurrency
+        ));
+        blocking.push(BlockingReason {
+            product: trial.product.clone(),
+            family_or_capability: trial.family.clone(),
+            kind: kind.to_owned(),
+            message,
+        });
+    }
     if any_raw_invalidated && input.declared_views_valid == Some(true) {
         *saw_hard_failure = true;
         blocking.push(BlockingReason {
@@ -795,7 +983,11 @@ fn check_invalidations_and_correctness(
         });
     }
 
-    for view in views.iter().chain(previous_views.iter()) {
+    for view in views
+        .iter()
+        .chain(previous_views)
+        .filter(|v| !v.is_descriptive())
+    {
         record_view_invalidation_and_counts(
             input,
             view,
@@ -807,12 +999,7 @@ fn check_invalidations_and_correctness(
         );
     }
 
-    check_first_party_and_rival_trial_correctness(
-        input,
-        blocking,
-        rival_failures,
-        saw_hard_failure,
-    );
+    check_first_party_trial_correctness(input, blocking, saw_hard_failure);
 }
 
 fn record_view_invalidation_and_counts(
@@ -858,6 +1045,7 @@ fn record_view_invalidation_and_counts(
     if view.view1_raw.verified_results == 0 {
         if is_rival {
             rival_failures.push(RivalFailureRow {
+                cell: Some(CellEligibilityKey::from_cell(view)),
                 competitor: view.arm.clone(),
                 family: view.family.clone(),
                 kind: "rival_zero_verified_attempts".to_owned(),
@@ -884,6 +1072,7 @@ fn record_view_invalidation_and_counts(
     if view.view1_raw.false_success_count > 0 {
         if is_rival {
             rival_failures.push(RivalFailureRow {
+                cell: Some(CellEligibilityKey::from_cell(view)),
                 competitor: view.arm.clone(),
                 family: view.family.clone(),
                 kind: "rival_oracle_false_success".to_owned(),
@@ -908,24 +1097,19 @@ fn record_view_invalidation_and_counts(
     }
 }
 
-fn check_first_party_and_rival_trial_correctness(
+fn check_first_party_trial_correctness(
     input: &ReleaseGateInput,
     blocking: &mut Vec<BlockingReason>,
-    rival_failures: &mut Vec<RivalFailureRow>,
     saw_hard_failure: &mut bool,
 ) {
-    // Separate Product correctness failures from the 95% completion feasibility floor (#4788)
-    // and from rival-only failures (#4791): any active first-party candidate trial failing
-    // `same_work_ok`, `oracle_ok`, or witness eligibility remains a hard release-gate failure,
-    // whereas rival-only failures remove rival eligibility without vetoing Goodfetch.
+    // Product correctness is independent of the completion floor.
     let mut correctness_failures: BTreeMap<(&str, &str, &str), usize> = BTreeMap::new();
-    let mut rival_trial_failures: BTreeMap<(&str, &str), usize> = BTreeMap::new();
     for rec in input
         .candidate_trials
         .iter()
         .chain(input.previous_release_trials.iter())
     {
-        if !rec.is_active() || rec.is_descriptive_site_ledger() {
+        if !rec.is_active() || rec.is_descriptive() {
             continue;
         }
         let base_arm = rec
@@ -933,31 +1117,19 @@ fn check_first_party_and_rival_trial_correctness(
             .arm
             .strip_suffix("@previous")
             .unwrap_or(rec.key.arm.as_str());
-        if crate::types::is_first_party_arm_name(base_arm) {
-            if !rec.same_work_ok
-                || !rec.oracle_ok
+        if crate::types::is_first_party_arm_name(base_arm)
+            && (rec.has_work_mismatch()
+                || rec.has_oracle_failure()
                 || !rec.witness_eligibility.is_eligible()
-                || rec.surviving_children > 0
-            {
-                *correctness_failures
-                    .entry((
-                        rec.product.as_str(),
-                        rec.family.as_str(),
-                        rec.key.arm.as_str(),
-                    ))
-                    .or_insert(0) += 1;
-            }
-        } else if is_rival_arm(input, &rec.key.arm)
-            && (!rec.same_work_ok
-                || !rec.oracle_ok
-                || !rec.witness_eligibility.is_eligible()
-                || rec.surviving_children > 0
-                || rec.timed_out
-                || rec.failed_reason.is_some())
+                || rec.surviving_children > 0)
         {
-            *rival_trial_failures
-                .entry((rec.key.arm.as_str(), rec.family.as_str()))
-                .or_insert(0) += 1;
+            *correctness_failures
+                .entry((
+                    rec.product.as_str(),
+                    rec.family.as_str(),
+                    rec.key.arm.as_str(),
+                ))
+                .or_default() += 1;
         }
     }
     for ((product, family, arm), count) in correctness_failures {
@@ -971,17 +1143,58 @@ fn check_first_party_and_rival_trial_correctness(
             ),
         });
     }
-    for ((competitor, family), count) in rival_trial_failures {
+}
+
+fn assess_rival_cells(
+    input: &ReleaseGateInput,
+    views: &[CellThreePlusOneViews],
+    excluded: &[crate::types::ExcludedRecoveryTool],
+    rival_failures: &mut Vec<RivalFailureRow>,
+) -> BTreeMap<CellEligibilityKey, FeasibilityStatus> {
+    let mut failures = BTreeMap::<(CellEligibilityKey, bool), usize>::new();
+    let mut incorrect = BTreeSet::new();
+    for row in &input.candidate_trials {
+        if !row.is_active() || row.is_descriptive() || !is_rival_arm(input, &row.key.arm) {
+            continue;
+        }
+        let correctness = rival_correctness_failed(row);
+        if correctness || row.is_failed_or_disqualified() {
+            let cell = CellEligibilityKey::from_trial(row);
+            if correctness {
+                incorrect.insert(cell.clone());
+            }
+            *failures.entry((cell, correctness)).or_default() += 1;
+        }
+    }
+
+    // ADR 0025 limits the 95% floor to the frontier. The paired Standing
+    // decides superiority, including when both arms have equal missed delivery.
+    let comparable: BTreeMap<_, _> = views
+        .iter()
+        .filter(|cell| {
+            is_rival_arm(input, &cell.arm) && rival_cell_comparable(cell, excluded, &incorrect)
+        })
+        .map(|cell| (CellEligibilityKey::from_cell(cell), cell.feasibility))
+        .collect();
+    for ((cell, correctness), count) in failures {
+        let (kind, detail) = if correctness {
+            ("rival_trial_failure", "failed verification")
+        } else {
+            ("rival_delivery_failure", "missed delivery")
+        };
         rival_failures.push(RivalFailureRow {
-            competitor: competitor.to_owned(),
-            family: family.to_owned(),
-            kind: "rival_trial_failure".to_owned(),
-            eligible_for_ranking: false,
+            competitor: cell.arm.clone(),
+            family: cell.family.clone(),
+            eligible_for_ranking: comparable.get(&cell) == Some(&FeasibilityStatus::MeetsFloor),
+            kind: kind.to_owned(),
             message: format!(
-                "rival `{competitor}` failed {count} active trial(s) on `{family}`; removed from ranking eligibility without vetoing Goodfetch"
+                "rival `{}` {detail} on {count} active trial(s) of `{}`",
+                cell.arm, cell.family
             ),
+            cell: Some(cell),
         });
     }
+    comparable
 }
 
 struct ActionGateSink<'a> {
@@ -1003,6 +1216,7 @@ impl ActionGateSink<'_> {
         let (first_party_kind, rival_kind) = kinds;
         if is_rival {
             self.rival_failures.push(RivalFailureRow {
+                cell: Some(CellEligibilityKey::from_trial(rec)),
                 competitor: arm.to_owned(),
                 family: rec.family.clone(),
                 kind: rival_kind.to_owned(),
@@ -1124,7 +1338,7 @@ impl ActionGateSink<'_> {
 
 fn check_action_witness_outcomes(
     input: &ReleaseGateInput,
-    active_candidates: &[&Layer3TrialRecord],
+    mode: ReleaseGateMode,
     blocking: &mut Vec<BlockingReason>,
     rival_failures: &mut Vec<RivalFailureRow>,
     saw_insufficient: &mut bool,
@@ -1137,14 +1351,33 @@ fn check_action_witness_outcomes(
         saw_hard_failure,
     };
     let mut collected = Vec::new();
-    for rec in active_candidates {
+    // Keep diagnostics visible. Explicit correctness-only checks also
+    // evaluate their action verdicts independently of speed comparisons.
+    for rec in input
+        .candidate_trials
+        .iter()
+        .chain(&input.previous_release_trials)
+        .filter(|r| r.is_active() && !r.is_descriptive_site_ledger())
+    {
         let Some(verdict) = rec.action_witness.as_ref() else {
             continue;
         };
         collected.push(verdict.clone());
-        sink.evaluate_trial(is_rival_arm(input, &rec.key.arm), rec, verdict);
+        if mode == ReleaseGateMode::PatchCorrectnessOnly || !rec.is_descriptive() {
+            sink.evaluate_trial(is_rival_arm(input, &rec.key.arm), rec, verdict);
+        }
     }
     collected
+}
+
+fn calibrated_block_floor(input: &ReleaseGateInput) -> usize {
+    let blocks = input
+        .calibration
+        .as_ref()
+        .map_or_else(|| load_builtin_calibration().blocks, |cal| cal.blocks);
+    usize::try_from(blocks)
+        .unwrap_or(usize::MAX)
+        .max(MIN_EXPLORATORY_BLOCKS)
 }
 
 fn check_required_coverage(
@@ -1158,22 +1391,16 @@ fn check_required_coverage(
     let mut families_by_product: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     let mut blocks_by_product_family: BTreeMap<(&str, &str), usize> = BTreeMap::new();
 
-    for view in views {
-        if view.view1_raw.verified_results > 0
-            && view.invalidation.is_valid()
-            && !is_rival_arm(input, &view.arm)
-            && !view.arm.ends_with("@previous")
-        {
-            products_present.insert(view.product.as_str());
-            families_by_product
-                .entry(view.product.as_str())
-                .or_default()
-                .insert(view.family.as_str());
-            let entry = blocks_by_product_family
-                .entry((view.product.as_str(), view.family.as_str()))
-                .or_insert(0);
-            *entry = (*entry).max(view.blocks_completed);
-        }
+    for view in verified_candidate_cells(input, views) {
+        products_present.insert(view.product.as_str());
+        families_by_product
+            .entry(view.product.as_str())
+            .or_default()
+            .insert(view.family.as_str());
+        let entry = blocks_by_product_family
+            .entry((view.product.as_str(), view.family.as_str()))
+            .or_insert(0);
+        *entry = (*entry).max(view.blocks_completed);
     }
 
     for req_product in &input.required_products {
@@ -1215,15 +1442,7 @@ fn check_required_coverage(
                         .get(&(req_product.as_str(), fam.as_str()))
                         .copied()
                         .unwrap_or(0);
-                    let required_blocks =
-                        input
-                            .calibration
-                            .as_ref()
-                            .map_or(MIN_EXPLORATORY_BLOCKS, |cal| {
-                                usize::try_from(cal.blocks)
-                                    .unwrap_or(MIN_EXPLORATORY_BLOCKS)
-                                    .max(MIN_EXPLORATORY_BLOCKS)
-                            });
+                    let required_blocks = calibrated_block_floor(input);
                     if blocks < required_blocks {
                         *saw_insufficient = true;
                         blocking.push(BlockingReason {
@@ -1335,6 +1554,7 @@ fn is_required_product_family(input: &ReleaseGateInput, product: &str, family: &
 
 struct PreparedPreviousTrials {
     combined: Vec<Layer3TrialRecord>,
+    provenance: crate::types::ProvenanceAudit,
     has_previous: bool,
     expected_blocks_by_cell: BTreeMap<PreviousCellKey, usize>,
     flagged_pair_cells: BTreeSet<PreviousCellKey>,
@@ -1360,7 +1580,7 @@ fn prepare_previous_trials(
     let mut inline_previous: Vec<&Layer3TrialRecord> = Vec::new();
 
     for rec in &input.candidate_trials {
-        if rec.is_descriptive_site_ledger() {
+        if rec.is_descriptive() {
             continue;
         }
         if rec.is_active() && rec.key.arm.ends_with("@previous") {
@@ -1386,7 +1606,7 @@ fn prepare_previous_trials(
     let external_previous: Vec<&Layer3TrialRecord> = input
         .previous_release_trials
         .iter()
-        .filter(|r| r.is_active() && !r.is_descriptive_site_ledger())
+        .filter(|r| r.is_active() && !r.is_descriptive())
         .collect();
     let has_previous = !inline_previous.is_empty() || !external_previous.is_empty();
 
@@ -1416,6 +1636,7 @@ fn prepare_previous_trials(
 
     let mut matched_prev_blocks: BTreeMap<(PrevCellMatchKey<'_>, String, String), BTreeSet<u32>> =
         BTreeMap::new();
+    let mut unmatched = Vec::new();
 
     for prev in inline_previous.into_iter().chain(external_previous) {
         let base_arm = prev
@@ -1427,6 +1648,7 @@ fn prepare_previous_trials(
         let prev_host = prev.key.host_id.trim();
 
         let Some(cand_entries) = cand_cells.get(&mk) else {
+            unmatched.push(prev);
             if let Some(cand_hosts) =
                 cand_hosts_by_arm_family.get(&(base_arm, prev.family.as_str()))
                 && (prev_host.is_empty() || !cand_hosts.contains(prev_host))
@@ -1548,6 +1770,8 @@ fn prepare_previous_trials(
                 .or_default()
                 .insert(tagged.key.block);
             combined.push(tagged);
+        } else {
+            unmatched.push(prev);
         }
     }
 
@@ -1590,8 +1814,18 @@ fn prepare_previous_trials(
         }
     }
 
+    // Guarantees, cache and sandbox checks must see the same paired blocks
+    // as the statistical tests. Unpaired attempts still require a provenance
+    // audit but cannot supply a Standing.
+    let paired_len = combined.len();
+    combined.extend(unmatched.into_iter().cloned());
+    let provenance =
+        audit_trials_provenance(&combined, crate::types::ExecutionClass::StrictExclusive);
+    combined.truncate(paired_len);
+
     PreparedPreviousTrials {
         combined,
+        provenance,
         has_previous,
         expected_blocks_by_cell,
         flagged_pair_cells,
@@ -1599,6 +1833,9 @@ fn prepare_previous_trials(
 }
 
 struct RegressionEvalSink<'a> {
+    repo_root: &'a Path,
+    git: &'a dyn GitInspector,
+    comparable_rivals: &'a BTreeMap<CellEligibilityKey, FeasibilityStatus>,
     blocking: &'a mut Vec<BlockingReason>,
     behind_competitors: &'a mut Vec<BehindCompetitorRow>,
     saw_insufficient: &'a mut bool,
@@ -1623,11 +1860,24 @@ fn compute_manifest_standings(
     let has_comparative_arms = prepared.has_previous
         || prepared.combined.iter().any(|r| {
             r.is_active()
-                && !r.is_descriptive_site_ledger()
+                && !r.is_descriptive()
                 && !input.required_products.iter().any(|p| p == &r.key.arm)
         });
 
     if let Some(manifest) = &input.claims_manifest {
+        if mode == ReleaseGateMode::Release
+            && let Err(error) =
+                validate_release_plan(manifest, &prepared.combined, sink.repo_root, sink.git)
+        {
+            *sink.saw_hard_failure = true;
+            sink.blocking.push(BlockingReason {
+                product: "all".to_owned(),
+                family_or_capability: "claims_manifest".to_owned(),
+                kind: "invalid_claims_manifest".to_owned(),
+                message: error.to_string(),
+            });
+            return Vec::new();
+        }
         for violation in audit_spider_http_claims_primary(manifest) {
             *sink.saw_hard_failure = true;
             sink.blocking.push(BlockingReason {
@@ -1769,9 +2019,12 @@ fn evaluate_previous_release_standing(
         StandingVerdict::Ahead | StandingVerdict::Equivalent | StandingVerdict::Inconclusive => {}
     }
 
-    if !st.publishable || st.blocks_total < st.confirmatory_block_floor {
+    let floor = st
+        .confirmatory_block_floor
+        .max(calibrated_block_floor(input));
+    if !st.publishable || st.blocks_total < floor {
         *sink.saw_insufficient = true;
-        let kind = if st.blocks_total < st.confirmatory_block_floor {
+        let kind = if st.blocks_total < floor {
             "insufficient_blocks"
         } else {
             "unpublishable_previous_standing"
@@ -1784,7 +2037,7 @@ fn evaluate_previous_release_standing(
                 "Standing vs previous release on `{}` is not publishable (B={}/{} confirmatory floor): {}",
                 st.primary_metric.label(),
                 st.blocks_total,
-                st.confirmatory_block_floor,
+                floor,
                 st.reason
             ),
         });
@@ -1832,30 +2085,131 @@ fn evaluate_previous_release_standing(
     }
 }
 
+fn record_rival_standing(
+    st: &StandingComparison,
+    floor: usize,
+    calibration_ok: bool,
+    sink: &mut RegressionEvalSink<'_>,
+) {
+    if st.blocks_total < floor {
+        *sink.saw_insufficient = true;
+        sink.blocking.push(BlockingReason {
+            product: st.candidate_arm.clone(),
+            family_or_capability: st.family.clone(),
+            kind: "insufficient_blocks".to_owned(),
+            message: format!(
+                "Standing vs {} used {} blocks, below the confirmatory floor of {floor}",
+                st.rival_arm, st.blocks_total
+            ),
+        });
+        return;
+    }
+
+    if !calibration_ok
+        || !st.publishable
+        || st.verdict != StandingVerdict::Behind
+        || st.guarantee_axis != crate::competitor::GuaranteeAxis::Matched
+    {
+        return;
+    }
+    let Some(claim_id) = &st.claim_id else {
+        return;
+    };
+    let Some(cell) = sink
+        .comparable_rivals
+        .keys()
+        .find(|cell| cell.matches_rival(st))
+    else {
+        return;
+    };
+    // ADR 0025 keeps the measured cause separate from the statistical verdict.
+    let effect = st
+        .effect_ratio_geomean
+        .map_or_else(|| "behind".to_owned(), |r| format!("{r:.3}x"));
+    // The release checklist renders this field, not the structured JSON.
+    let gap = format!(
+        "{effect} vs {} ({} / {}, {}, {}, n={}, c={}, {})",
+        cell.arm,
+        cell.compile_axis.label(),
+        cell.guarantee_axis.label(),
+        cell.lifecycle.label(),
+        cell.network_profile.proving_ground_arg(),
+        cell.workload_size
+            .map_or_else(|| "unspecified".to_owned(), |n| n.to_string()),
+        cell.concurrency,
+        cell.allocator.as_deref().unwrap_or("unspecified"),
+    );
+    sink.behind_competitors.push(BehindCompetitorRow {
+        claim_id: claim_id.clone(),
+        cell: cell.clone(),
+        candidate_allocator: st.candidate_allocator.clone(),
+        candidate_build: st.candidate_build.clone(),
+        rival_build: st.rival_build.clone(),
+        product: st.candidate_arm.clone(),
+        family: st.family.clone(),
+        competitor: st.rival_arm.clone(),
+        metric: st.primary_metric.label().to_owned(),
+        gap,
+        measured_cause: String::new(),
+        statistical_reason: Some(st.reason.clone()),
+        next_cut: "pending owner review".to_owned(),
+    });
+}
+
 fn evaluate_standings_and_regressions(
     input: &ReleaseGateInput,
     mode: ReleaseGateMode,
-    calibration_ok: bool,
+    confirmatory: bool,
     evaluated_on: CalendarDate,
-    excluded_tools: &[crate::types::ExcludedRecoveryTool],
+    prepared: &PreparedPreviousTrials,
     sink: &mut RegressionEvalSink<'_>,
 ) -> Vec<StandingComparison> {
-    let prepared = prepare_previous_trials(
-        input,
-        sink.blocking,
-        sink.saw_insufficient,
-        sink.saw_hard_failure,
-    );
-    let all_standings = compute_manifest_standings(input, mode, &prepared, sink);
+    if mode == ReleaseGateMode::Release
+        && prepared.has_previous
+        && let Err(message) =
+            validate_previous_builds(&prepared.combined, input.claims_manifest.as_ref())
+    {
+        *sink.saw_hard_failure = true;
+        sink.blocking.push(BlockingReason {
+            product: "all".to_owned(),
+            family_or_capability: "previous_release_trials".to_owned(),
+            kind: "invalid_previous_build".to_owned(),
+            message,
+        });
+        return Vec::new();
+    }
+    let all_standings = compute_manifest_standings(input, mode, prepared, sink);
+    // Keep the views and manifest diagnostics. Invalid provenance cannot
+    // establish a ratio or justify requesting a regression waiver.
+    if mode == ReleaseGateMode::Release && !prepared.provenance.claim_eligible {
+        return Vec::new();
+    }
     let is_excluded_rival = |st: &StandingComparison| {
-        excluded_tools
+        prepared
+            .provenance
+            .excluded_tools
             .iter()
             .any(|excl| excl.arm == st.rival_arm && excl.family == st.family)
     };
 
     let mut paired_previous_blocks: BTreeMap<PreviousCellKey, usize> = BTreeMap::new();
     let mut active_standings = Vec::with_capacity(all_standings.len());
-    for st in all_standings {
+    let calibrated_floor = calibrated_block_floor(input);
+    for mut st in all_standings {
+        let floor = st.confirmatory_block_floor.max(calibrated_floor);
+        if mode == ReleaseGateMode::Release && st.blocks_total < floor {
+            st.publishable = false;
+            if matches!(
+                st.verdict,
+                StandingVerdict::Behind | StandingVerdict::Ahead | StandingVerdict::Equivalent
+            ) {
+                st.verdict = StandingVerdict::Inconclusive;
+                st.reason = format!(
+                    "{} paired blocks, below the required floor of {floor}",
+                    st.blocks_total
+                );
+            }
+        }
         if let Some(prev_base) = st.rival_arm.strip_suffix("@previous") {
             if prev_base != st.candidate_arm {
                 continue;
@@ -1873,36 +2227,23 @@ fn evaluate_standings_and_regressions(
                 input,
                 &st,
                 mode,
-                calibration_ok,
+                confirmatory,
                 is_complete_cell,
                 evaluated_on,
                 sink,
             );
-            active_standings.push(st);
         } else if is_excluded_rival(&st) {
-            // Excluded recovery-lacking rivals are recorded in `rival_failures` and
-            // must never leak into comparative Standings or `behind_competitors`.
-        } else {
-            if st.verdict == StandingVerdict::Behind {
-                // ADR 0025: behind-competitor rows are surfaced for owner acceptance, never block release alone.
-                // Keep `measured_cause` strictly distinct from statistical decision prose (`st.reason`).
-                let gap = st.effect_ratio_geomean.map_or_else(
-                    || "behind".to_owned(),
-                    |r| format!("{r:.3}x vs {}", st.rival_arm),
-                );
-                sink.behind_competitors.push(BehindCompetitorRow {
-                    product: st.candidate_arm.clone(),
-                    family: st.family.clone(),
-                    competitor: st.rival_arm.clone(),
-                    metric: st.primary_metric.label().to_owned(),
-                    gap,
-                    measured_cause: String::new(),
-                    statistical_reason: Some(st.reason.clone()),
-                    next_cut: "pending owner review".to_owned(),
-                });
-            }
-            active_standings.push(st);
+            // Excluded recovery-lacking rivals are already in `rival_failures`.
+            continue;
+        } else if mode == ReleaseGateMode::Release {
+            record_rival_standing(&st, floor, confirmatory, sink);
         }
+        // Retain diagnostic comparisons and previous-release regression checks
+        // without certifying a contaminated or uncalibrated campaign.
+        if mode == ReleaseGateMode::Release && !confirmatory {
+            st.publishable = false;
+        }
+        active_standings.push(st);
     }
 
     if prepared.has_previous && mode == ReleaseGateMode::Release {
@@ -2232,7 +2573,7 @@ fn filter_comparative_records_for_manifest(
     let mut arms_by_cell: BTreeMap<CellId<'_>, BTreeSet<&str>> = BTreeMap::new();
     for rec in combined
         .iter()
-        .filter(|r| r.is_active() && !r.is_descriptive_site_ledger())
+        .filter(|r| r.is_active() && !r.is_descriptive())
     {
         arms_by_cell
             .entry(cell_of(rec))
@@ -2242,7 +2583,7 @@ fn filter_comparative_records_for_manifest(
     combined
         .iter()
         .filter(|rec| {
-            if !rec.is_active() || rec.is_descriptive_site_ledger() {
+            if !rec.is_active() || rec.is_descriptive() {
                 return false;
             }
             let cell_arms = arms_by_cell.get(&cell_of(rec));
@@ -2295,14 +2636,10 @@ fn fail_closed_insufficient(
 fn load_calibrated_relative(
     base_dir: &Path,
     rel: &Path,
+    copy: Option<&CalibrationConfig>,
     mode: ReleaseGateMode,
 ) -> Result<CalibrationConfig, Box<ReleaseGateDecision>> {
-    let full = if rel.is_absolute() {
-        rel.to_path_buf()
-    } else {
-        base_dir.join(rel)
-    };
-    load_calibrated_from_path(&full).map_err(|err| {
+    load_matching_calibration(&base_dir.join(rel), copy).map_err(|err| {
         let msg = err.to_string();
         Box::new(match err {
             CalibrationConfigError::Io { .. } => {
@@ -2354,7 +2691,12 @@ fn fail_closed_failed(mode: ReleaseGateMode, kind: &str, message: String) -> Rel
         mode,
         blocking_reasons: vec![BlockingReason {
             product: "all".to_owned(),
-            family_or_capability: "calibration".to_owned(),
+            family_or_capability: if kind == "invalid_calibration_config" {
+                "calibration"
+            } else {
+                "input"
+            }
+            .to_owned(),
             kind: kind.to_owned(),
             message,
         }],
@@ -2414,7 +2756,11 @@ struct SummaryGateInput {
     #[serde(default)]
     previous_release_rows: Vec<SummaryRow>,
     #[serde(default)]
-    behind_competitors: Vec<BehindCompetitorRow>,
+    previous_release_trials: Vec<serde::de::IgnoredAny>,
+    #[serde(default)]
+    previous_release_trials_path: Option<PathBuf>,
+    #[serde(default)]
+    behind_competitors: Vec<serde::de::IgnoredAny>,
     #[serde(default)]
     host: Option<SummaryHost>,
     #[serde(default)]
@@ -2446,6 +2792,30 @@ fn evaluate_summary_gate_value(
         }
     };
 
+    if mode == ReleaseGateMode::Release
+        && (!parsed.previous_release_trials.is_empty()
+            || parsed.previous_release_trials_path.is_some())
+    {
+        return fail_closed_insufficient(
+            mode,
+            "missing_candidate_trials",
+            "raw previous release evidence requires raw candidate trials".to_owned(),
+        );
+    }
+
+    if !parsed.behind_competitors.is_empty()
+        || raw.get("claims_manifest").is_some_and(|m| !m.is_null())
+        || raw
+            .get("claims_manifest_path")
+            .is_some_and(|p| !p.is_null())
+    {
+        return fail_closed_insufficient(
+            mode,
+            "unverified_competitor_claims",
+            "comparative claims require the predeclared plan and raw candidate trials".to_owned(),
+        );
+    }
+
     if parsed
         .host
         .as_ref()
@@ -2458,6 +2828,14 @@ fn evaluate_summary_gate_value(
         );
     }
 
+    evaluate_first_party_summary(&parsed, input_file, mode)
+}
+
+fn evaluate_first_party_summary(
+    parsed: &SummaryGateInput,
+    input_file: &Path,
+    mode: ReleaseGateMode,
+) -> ReleaseGateDecision {
     let first_party_rows: Vec<&SummaryRow> = parsed
         .candidate_rows
         .iter()
@@ -2483,7 +2861,7 @@ fn evaluate_summary_gate_value(
 
     if mode == ReleaseGateMode::Release {
         check_summary_calibration(
-            &parsed,
+            parsed,
             input_file,
             &mut blocking,
             &mut saw_insufficient,
@@ -2509,7 +2887,7 @@ fn evaluate_summary_gate_value(
             });
         } else {
             check_summary_regressions(
-                &parsed,
+                parsed,
                 &first_party_rows,
                 evaluated_on,
                 &mut blocking,
@@ -2531,7 +2909,7 @@ fn evaluate_summary_gate_value(
         decision,
         mode,
         blocking_reasons: blocking,
-        behind_competitors: parsed.behind_competitors,
+        behind_competitors: Vec::new(),
         rival_failures: Vec::new(),
         invalidated_cells: Vec::new(),
         views: Vec::new(),
@@ -2548,34 +2926,15 @@ fn check_summary_calibration(
     saw_insufficient: &mut bool,
     saw_hard_failure: &mut bool,
 ) {
-    if let Some(cfg) = &parsed.calibration {
-        record_calibration_error(
-            cfg.require_calibrated(),
-            blocking,
-            saw_insufficient,
-            saw_hard_failure,
-        );
-    } else if let Some(rel) = &parsed.calibration_path {
+    let result = if let Some(rel) = &parsed.calibration_path {
         let base_dir = input_file.parent().unwrap_or_else(|| Path::new("."));
-        let full = if rel.is_absolute() {
-            rel.clone()
-        } else {
-            base_dir.join(rel)
-        };
-        record_calibration_error(
-            load_calibrated_from_path(&full).map(|_| ()),
-            blocking,
-            saw_insufficient,
-            saw_hard_failure,
-        );
+        load_matching_calibration(&base_dir.join(rel), parsed.calibration.as_ref()).map(|_| ())
+    } else if let Some(config) = &parsed.calibration {
+        config.require_calibrated()
     } else {
-        record_calibration_error(
-            load_builtin_calibrated().map(|_| ()),
-            blocking,
-            saw_insufficient,
-            saw_hard_failure,
-        );
-    }
+        load_builtin_calibrated().map(|_| ())
+    };
+    record_calibration_error(result, blocking, saw_insufficient, saw_hard_failure);
 }
 
 fn check_summary_rows(

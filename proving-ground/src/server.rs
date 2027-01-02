@@ -614,10 +614,10 @@ async fn answer(
             .and_then(|value| value.to_str().ok())
     };
     let host = request_host(&parts.headers, &parts.uri);
-    let target = parts
-        .uri
-        .path_and_query()
-        .map_or("/", hyper::http::uri::PathAndQuery::as_str);
+    let target = request_target(&parts.uri);
+    let _active = benchmark_observations.and_then(|observations| {
+        observations.begin_benchmark_request(&host, parts.method.as_str(), target)
+    });
     // HTTP/2 may split the `Cookie` header into one field per cookie
     // (RFC 9113, section 8.2.3); they are joined back as HTTP/1.1 sends them.
     let cookies = parts
@@ -704,6 +704,11 @@ async fn answer(
     response
 }
 
+fn request_target(uri: &hyper::Uri) -> &str {
+    uri.path_and_query()
+        .map_or("/", hyper::http::uri::PathAndQuery::as_str)
+}
+
 fn answer_push(
     tunnels: &Tunnels,
     push: Push,
@@ -713,11 +718,7 @@ fn answer_push(
     let meta = benchmark_observations.map(|_| {
         let host = request_host(request.headers(), request.uri());
         let method = request.method().as_str().to_owned();
-        let target = request
-            .uri()
-            .path_and_query()
-            .map_or("/", hyper::http::uri::PathAndQuery::as_str)
-            .to_owned();
+        let target = request_target(request.uri()).to_owned();
         let received = encoded_request_bytes(request.method(), &target, request.headers(), 0);
         (host, method, target, received)
     });

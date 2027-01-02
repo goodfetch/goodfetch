@@ -144,6 +144,8 @@ pub(super) fn execute_collie_actions_trial(
     spec: &AdapterTrialSpec,
     pg_addr: SocketAddr,
     ablation_row: CollieRow,
+    budget: super::shutdown::Budget,
+    teardown: &mut Option<MicroError>,
 ) -> Result<AdapterTrialOutput, MicroError> {
     let label = "compare/collie/actions";
     let browsers_root = super::resolve_verified_first_party_browsers_path(spec, label)?;
@@ -181,7 +183,8 @@ pub(super) fn execute_collie_actions_trial(
         let ip = super::resolve_scenario_site_ip(spec, host, pg_addr)?;
         host_ips.insert(host.clone(), ip);
     }
-    let settings = build_collie_actions_settings(ablation_row, &host_ips, action_timeout_ms);
+    let mut settings = build_collie_actions_settings(ablation_row, &host_ips, action_timeout_ms);
+    super::trial_settings::apply_browser_timeouts(spec, &mut settings);
 
     let home_dir = TempDir::new().map_err(|source| MicroError::Io {
         context: "creating temp home for Collie actions trial".to_owned(),
@@ -195,12 +198,13 @@ pub(super) fn execute_collie_actions_trial(
 
     let (page_outcomes, cdp_commands) =
         if let Some(shipped_bin) = super::spec_shipped_bin(spec, label)? {
-            let outcomes = super::run_attached_engine(
+            let outcomes = super::run_attached_engine_with_identity(
                 &shipped_bin,
                 home_dir.path(),
                 Some(&browsers_root),
                 label,
-                |stdout, stdin| {
+                budget,
+                |stdout, stdin, _| {
                     drive_collie_actions_jsonrpc(
                         stdout,
                         stdin,
@@ -212,7 +216,7 @@ pub(super) fn execute_collie_actions_trial(
                     )
                 },
             )?;
-            (outcomes, None)
+            (outcomes.record(teardown)?.value, None)
         } else {
             let (engine, work, vfs) = super::build_linked_collie_engine(label)?;
             let deps = super::build_linked_engine_deps(
@@ -228,6 +232,7 @@ pub(super) fn execute_collie_actions_trial(
                 deps,
                 label,
                 "dialing linked Collie engine failed",
+                budget,
                 |reader, writer| {
                     drive_collie_actions_jsonrpc(
                         reader,
@@ -241,7 +246,10 @@ pub(super) fn execute_collie_actions_trial(
                 },
             )?;
             let cdp_count = work.read(Row::CdpEncodes);
-            (outcomes, (cdp_count > 0).then_some(cdp_count))
+            (
+                outcomes.record(teardown)?,
+                (cdp_count > 0).then_some(cdp_count),
+            )
         };
 
     let resolved_provenance = find_provenance_path(&provenance_path, home_dir.path());
@@ -291,7 +299,9 @@ pub(super) fn execute_collie_actions_trial(
         handler_calls: None,
         handled_mode: None,
         rendered_lifetime: None,
+        teardown_error: None,
         container_pod: None,
+        http_client: None,
     })
 }
 

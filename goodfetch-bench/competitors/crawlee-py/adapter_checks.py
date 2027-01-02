@@ -1,29 +1,35 @@
-"""Unit and integration tests for the Crawlee Python Layer 3 competitor adapter."""
+"""Crawlee Python adapter checks. Set GOODFETCH_TEST_TOOLS to include test_env."""
 
 from __future__ import annotations
 
 import asyncio
 import http.server
 import importlib.util
+import os
 import socketserver
-import stat
 import sys
 import tempfile
 import threading
 import unittest
 from pathlib import Path
+from runpy import run_path
 from typing import TYPE_CHECKING, ClassVar
 
 if TYPE_CHECKING:
     from types import ModuleType
 
 
+ADAPTER_PATH = Path(__file__).resolve().with_name("adapter.py")
+helpers = run_path(str(ADAPTER_PATH.parents[2] / "tests/_adapter_env.py"))
+adapter_env = helpers["adapter_env"]
+check_chrome = helpers["check_chrome"]
+
+
 def _load_adapter() -> ModuleType:
     """Load the sibling `adapter.py` regardless of working directory."""
-    adapter_path = Path(__file__).resolve().parent / "adapter.py"
-    spec = importlib.util.spec_from_file_location("adapter", adapter_path)
+    spec = importlib.util.spec_from_file_location("adapter", ADAPTER_PATH)
     if spec is None or spec.loader is None:
-        raise RuntimeError(f"failed to load adapter module from {adapter_path}")
+        raise RuntimeError(f"failed to load adapter module from {ADAPTER_PATH}")
     module = importlib.util.module_from_spec(spec)
     sys.modules["adapter"] = module
     spec.loader.exec_module(module)
@@ -83,6 +89,77 @@ class _ReuseThreadingServer(socketserver.ThreadingMixIn, http.server.HTTPServer)
 class CrawleePyAdapterTests(unittest.TestCase):
     """Verify crawlee-py fairness: in-memory storage, HTTP parity, Chrome parity."""
 
+    def test_budget_refusals_do_not_count_as_dispatches(self) -> None:
+        """Only one of the seed's two links fits in a two-attempt crawl."""
+
+        class BudgetSite(_FixtureHandler):
+            requests_log: ClassVar[list[str]] = []
+
+        with _ReuseThreadingServer(("127.0.0.1", 0), BudgetSite) as server:
+            peer = f"127.0.0.1:{server.server_port}"
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                result = asyncio.run(
+                    adapter.run_trial(
+                        {
+                            "scenario": "raw",
+                            "seed_url": f"http://{peer}/sites/5/1",
+                            "proving_ground_addr": peer,
+                            "concurrency": 1,
+                            "expected_pages": 2,
+                        }
+                    )
+                )
+            finally:
+                server.shutdown()
+                thread.join()
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(len(BudgetSite.requests_log), 2)
+        client = result["http_client"]
+        self.assertEqual(client["settings"]["page_budget"], 2)
+        self.assertEqual(client["page_attempts"], 2)
+        self.assertEqual(client["budget_rejections"], 1)
+
+    def test_http_transport_receives_logical_host_and_navigation_budget(self) -> None:
+        """A stalled page must time out after the rules hook without a retry."""
+        requests: list[tuple[str, str]] = []
+        release = threading.Event()
+
+        class StalledPage(_FixtureHandler):
+            def do_GET(self) -> None:
+                """Withhold only the page until the client abandons it."""
+                requests.append((self.path, self.headers["Host"]))
+                # If the timeout is missing, the watchdog serves a valid page
+                # so the test fails instead of blocking the runner.
+                if self.path == "/robots.txt" or not release.wait(timeout=10):
+                    super().do_GET()
+
+        with _ReuseThreadingServer(("127.0.0.1", 0), StalledPage) as server:
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            peer = f"127.0.0.1:{server.server_port}"
+            host = f"polite-1.localhost:{server.server_port}"
+            spec = {
+                "scenario": "polite",
+                "seed_url": f"http://{host}/sites/5/1",
+                "proving_ground_addr": peer,
+                "respect_robots": True,
+                "expected_pages": 1,
+                "timeout_ms": 1000,
+            }
+            try:
+                result = asyncio.run(adapter.run_trial(spec))
+            finally:
+                release.set()
+                server.shutdown()
+                thread.join()
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(result["pages_fetched"], 0)
+        self.assertEqual(requests, [("/robots.txt", host), ("/sites/5/1", host)])
+        self.assertEqual(result["http_client"]["page_attempts"], 1)
+        self.assertEqual(result["http_client"]["settings"]["request_timeout_ms"], 1000)
+
     def test_http_trials_create_no_temp_dirs_and_isolate_warm_runs(self) -> None:
         """Run two consecutive HTTP trials with read-only tempdir to forbid churn."""
         _FixtureHandler.requests_log.clear()
@@ -100,6 +177,7 @@ class CrawleePyAdapterTests(unittest.TestCase):
                     spec1 = {
                         "scenario": "raw",
                         "seed_url": f"http://127.0.0.1:{port}/sites/5/1",
+                        "proving_ground_addr": f"127.0.0.1:{port}",
                         "expected_pages": 5,
                         "concurrency": 4,
                         "respect_robots": False,
@@ -114,6 +192,7 @@ class CrawleePyAdapterTests(unittest.TestCase):
                     spec2 = {
                         "scenario": "raw",
                         "seed_url": f"http://127.0.0.1:{port}/sites/5/1",
+                        "proving_ground_addr": f"127.0.0.1:{port}",
                         "expected_pages": 5,
                         "concurrency": 4,
                         "respect_robots": True,
@@ -141,52 +220,27 @@ class CrawleePyAdapterTests(unittest.TestCase):
             server.server_close()
 
     def test_chrome_bin_version_parity_enforced(self) -> None:
-        """Fail closed when CHROME_BIN is missing or version mismatches expected."""
-        with tempfile.TemporaryDirectory(prefix="gf-fake-chrome-") as tmp:
-            fake_bin = Path(tmp) / "chrome"
-            fake_bin.write_text(
-                "#!/bin/sh\necho 'Google Chrome for Testing 156.0.8078.4'\n",
-                encoding="utf-8",
+        """Full and numeric pins select the same isolated executable."""
+        resolved = check_chrome(self.id(), os.environ, ADAPTER_PATH)
+        self.assertEqual(resolved["numeric_version"], "159.0.8154.6")
+
+    def test_chrome_rejects_another_build(self) -> None:
+        """A successful lookup cannot mask a later pin mismatch."""
+        check_chrome(
+            self.id(),
+            os.environ,
+            ADAPTER_PATH,
+            reject="Google Chrome for Testing 155.0.0.1",
+        )
+
+    def test_chrome_rejects_a_missing_executable(self) -> None:
+        """Missing binaries fail before version lookup."""
+        folder, _ = self.enterContext(adapter_env(self.id(), os.environ))
+        with self.assertRaises(RuntimeError) as failure:
+            adapter.resolve_canonical_chrome(
+                {}, env={"CHROME_BIN": str(folder / "missing-chrome")}
             )
-            fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IXUSR)
-
-            full_ver = "Google Chrome for Testing 156.0.8078.4"
-            info = adapter.resolve_canonical_chrome(
-                {},
-                env={
-                    "CHROME_BIN": str(fake_bin),
-                    "GOODFETCH_EXPECTED_CHROME_VERSION": full_ver,
-                },
-            )
-            self.assertEqual(info.executable_path, str(fake_bin))
-            self.assertEqual(info.numeric_version, "156.0.8078.4")
-
-            info_num = adapter.resolve_canonical_chrome(
-                {},
-                env={
-                    "CHROME_BIN": str(fake_bin),
-                    "GOODFETCH_EXPECTED_CHROME_VERSION": "156.0.8078.4",
-                },
-            )
-            self.assertEqual(info_num.numeric_version, "156.0.8078.4")
-
-            with self.assertRaisesRegex(RuntimeError, "CHROME_BIN version mismatch"):
-                adapter.resolve_canonical_chrome(
-                    {},
-                    env={
-                        "CHROME_BIN": str(fake_bin),
-                        "GOODFETCH_EXPECTED_CHROME_VERSION": (
-                            "Google Chrome for Testing 155.0.0.1"
-                        ),
-                    },
-                )
-
-            missing = str(Path(tmp) / "does-not-exist")
-            with self.assertRaisesRegex(
-                RuntimeError,
-                "injected CHROME_BIN does not exist",
-            ):
-                adapter.resolve_canonical_chrome({}, env={"CHROME_BIN": missing})
+        self.assertIsNone(failure.exception.__cause__)
 
     def test_extract_handled_fields_lxml_reads_all_twenty_fields(self) -> None:
         """Verify crawlee-py extracts all 20 handled fields from article HTML."""
@@ -215,7 +269,8 @@ class CrawleePyAdapterTests(unittest.TestCase):
 <footer><p>Tidewater Supply imprint and terms</p></footer>
 </body>
 </html>"""
-        fields = adapter.extract_handled_fields_lxml(html)
+        links, fields = adapter.parse_page(html, handled=True)
+        self.assertEqual(links, ["/sites/5/1", "/sites/5/2", "/sites/5/3"])
         self.assertEqual(len(fields), 20)
         self.assertEqual(fields["title"], "Oak Bench & Co.")
         self.assertEqual(fields["name"], "Oak Bench")

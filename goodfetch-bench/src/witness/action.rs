@@ -238,12 +238,28 @@ fn check_summary_structural_bounds(
             input.arm
         ));
     }
-    if summary.actionability_pages_ran < input.planned_tasks.len() as u64 {
+    let pages = &summary.actionability_results;
+    let totals = pages
+        .iter()
+        .try_fold((0_u64, 0_u64), |(attempted, succeeded), page| {
+            Some((
+                attempted.checked_add(page.actions_attempted)?,
+                succeeded.checked_add(page.actions_succeeded)?,
+            ))
+        });
+    if totals != Some((summary.actions_attempted, summary.actions_succeeded)) {
         structural_errors.push(format!(
-            "arm `{}` ran {}/{} planned actionability tasks",
-            input.arm,
-            summary.actionability_pages_ran,
-            input.planned_tasks.len()
+            "arm `{}` action totals disagree with its per-task dispatch counts",
+            input.arm
+        ));
+    }
+    if summary.actionability_pages_ran != input.planned_tasks.len() as u64
+        || summary.actionability_pages_ran != pages.len() as u64
+        || summary.actionability_pages_right != pages.iter().filter(|p| p.verified).count() as u64
+    {
+        structural_errors.push(format!(
+            "arm `{}` page totals disagree with the action plan or observations",
+            input.arm
         ));
     }
 }
@@ -399,6 +415,15 @@ fn validate_page_observation(
         return Some(format!(
             "invalid action count on `{}` for `{arm}`: actions_succeeded ({}) > actions_attempted ({})",
             planned.task, res.actions_succeeded, res.actions_attempted
+        ));
+    }
+    if res.verified
+        && (res.actions_attempted == 0
+            || res.tool_succeeded != (res.actions_succeeded == res.actions_attempted))
+    {
+        return Some(format!(
+            "verified observation on `{}` for `{arm}` disagrees with the dispatch counts",
+            planned.task
         ));
     }
     if res.oracle_outcome == "false_success" && !res.tool_succeeded {
@@ -1049,6 +1074,39 @@ mod tests {
             "expected UnguardedMark violation, got {:?}",
             v_mark.forced_violations
         );
+    }
+
+    #[test]
+    fn summary_attempt_count_must_match_the_total_dispatched_across_tasks() {
+        let mut input = valid_forced_input();
+        input.summary.as_mut().expect("summary").actions_attempted += 1;
+
+        let verdict = evaluate_action_trial(&input);
+
+        assert!(!verdict.same_work_ok);
+        assert!(!verdict.can_win);
+        assert_eq!(verdict.totals.total_verified(), 2);
+    }
+
+    #[rstest::rstest]
+    #[case::no_dispatch(0, 0, 0)]
+    #[case::partial_success(0, 2, 1)]
+    #[case::successful_dispatch_on_refusal(1, 1, 1)]
+    fn action_counts_must_agree_with_dispatch_evidence_before_a_task_is_credited(
+        #[case] page: usize,
+        #[case] attempted: u64,
+        #[case] succeeded: u64,
+    ) {
+        let mut input = valid_forced_input();
+        let summary = input.summary.as_mut().expect("summary");
+        summary.actionability_results[page].actions_attempted = attempted;
+        summary.actionability_results[page].actions_succeeded = succeeded;
+
+        let verdict = evaluate_action_trial(&input);
+
+        assert!(!verdict.can_win);
+        assert_eq!(verdict.totals.invalid_observation, 1);
+        assert_eq!(verdict.totals.total_verified(), 1);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Published benchmark artifact schemas, request options, and publication
 //! outcome records (ADRs 0025, 0032, 0094, 0097; #4674, #4787, #4791).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -14,8 +14,9 @@ use super::nutrition::{
 use super::pareto::ParetoScoringPolicy;
 use super::price_table::ComputePriceTable;
 use super::review::HoldStatus;
-use super::types::{IsoDate, product_display_name};
+use super::types::IsoDate;
 use crate::calibration::MarginConvention;
+use crate::compare::UnsupportedRivalRecord;
 use crate::competitor::{CompileAxis, GuaranteeAxis, LifecycleKind};
 use crate::identity::HostIdentity;
 use crate::stats::{
@@ -23,8 +24,9 @@ use crate::stats::{
     WilsonInterval,
 };
 use crate::trial_schema::{Layer3TrialRecord, RedoInvalidationReason};
-use crate::types::ExcludedRecoveryTool;
-use crate::views::CellThreePlusOneViews;
+pub use crate::types::ArmProductKind;
+use crate::types::{ExcludedRecoveryTool, NetworkLatencyProfile};
+use crate::views::{CellThreePlusOneViews, JobConstraints};
 
 /// Optional harness-only correction metadata attached when a version's run
 /// commit differs from the version's commit strictly in harness files (`#2452`).
@@ -61,7 +63,7 @@ pub enum DependentConclusionStatus {
         /// Human-readable deferral explanation.
         reason: String,
     },
-    /// Required price-table unit price or verified delivery count is absent; rank is unavailable.
+    /// An input such as a unit price, simultaneous PSS or verified delivery is unavailable.
     Unavailable {
         /// Human-readable unavailability explanation.
         reason: String,
@@ -137,7 +139,7 @@ define_conclusion_scope_struct! {
         /// Eligible non-held rival arms evaluated (`empty` when deferred).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub eligible_rivals: Vec<String>,
-        /// Rival arms excluded because completion fell below the 95% feasibility floor, recovery capability lacked, or invalidation.
+        /// Arms excluded for reliability, capability, correctness or missing measurements.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub ineligible_rivals: Vec<String>,
     }
@@ -193,36 +195,36 @@ impl ReleaseAssetKind {
     }
 }
 
-/// Typed Product/competitor classification for an arm (ADR 0094).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ArmProductKind {
-    /// First-party Goodfetch Collie Product.
-    Collie,
-    /// First-party Goodfetch Foxhound Product.
-    Foxhound,
-    /// External compared competitor.
-    Competitor,
+/// What the paired blocks establish, independently of the direction of the result.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ClaimInference {
+    /// The test ran, including when it could not distinguish the arms.
+    Evaluated,
+    /// The reliability threshold stopped inference before the ordinal test.
+    Unreliable {
+        /// Observed completion and the threshold that halted the test.
+        reason: String,
+    },
+    /// A required measurement or enough completed pairs were unavailable.
+    Unavailable {
+        /// The measurement or resolution missing from the paired comparison.
+        reason: String,
+    },
 }
 
-impl ArmProductKind {
-    /// Classifies an arm identifier into its canonical [`ArmProductKind`].
-    #[must_use]
-    pub fn from_arm(arm: &str) -> Self {
-        match product_display_name(arm) {
-            Some("Goodfetch Collie") => Self::Collie,
-            Some("Goodfetch Foxhound") => Self::Foxhound,
-            _ => Self::Competitor,
-        }
-    }
-
-    /// Human-readable Product display name or `"competitor"`.
-    #[must_use]
-    pub const fn display_name(self) -> &'static str {
-        match self {
-            Self::Collie => "Goodfetch Collie",
-            Self::Foxhound => "Goodfetch Foxhound",
-            Self::Competitor => "competitor",
+impl ClaimInference {
+    pub(super) fn from_standing(standing: &StandingComparison) -> Self {
+        if standing.verdict == StandingVerdict::Unreliable {
+            Self::Unreliable {
+                reason: standing.reason.clone(),
+            }
+        } else if !standing.publishable {
+            Self::Unavailable {
+                reason: standing.reason.clone(),
+            }
+        } else {
+            Self::Evaluated
         }
     }
 }
@@ -287,7 +289,10 @@ pub struct PublishedClaim {
     /// defaults to `legacy_symmetric_log_delta` when deserializing historical reports).
     #[serde(default = "MarginConvention::legacy")]
     pub margin_convention: MarginConvention,
-    /// Verdict (or `None` while competitor is held under 14-day review).
+    /// Inference status and any evidence gap. Omitted while held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inference: Option<ClaimInference>,
+    /// Statistical or reliability verdict. Omitted when held or unavailable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verdict: Option<StandingVerdict>,
     /// Hold status for the comparator row.
@@ -403,6 +408,14 @@ pub struct PublishedCellRow {
     pub allocator: Option<String>,
     /// Active worker concurrency.
     pub concurrency: u32,
+    /// Network shaping requested for this cell.
+    pub network_profile: NetworkLatencyProfile,
+    /// Exclusions determined before measurement, including for held arms.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub descriptive_reasons: BTreeSet<String>,
+    /// Public job inputs, excluding all measured values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_constraints: Option<JobConstraints>,
     /// Arm identifier.
     pub arm: String,
     /// Maintainer review hold status.
@@ -412,9 +425,21 @@ pub struct PublishedCellRow {
     /// Full ADR 0025 3+1 views (`None` while the competitor row is held).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub views: Option<CellThreePlusOneViews>,
-    /// Wilson 95% score confidence interval for unconditional completion rate (`None` while held).
+    /// Wilson 95% score interval for completion, withheld for held or invalidated cells.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completion_ci95: Option<WilsonInterval>,
+}
+
+impl PublishedCellRow {
+    /// Held cells retain their profile even while their numeric views are withheld.
+    pub(super) fn is_descriptive(&self) -> bool {
+        !self.descriptive_reasons.is_empty()
+            || self
+                .settings_profile
+                .as_deref()
+                .and_then(crate::types::descriptive_controls)
+                .is_some()
+    }
 }
 
 /// Published standing row: every verdict (including losses and inconclusive),
@@ -469,8 +494,7 @@ pub struct PublishedStandingRow {
     /// Full statistical Standing (`None` while `rival_arm` is held).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub standing: Option<StandingComparison>,
-    /// `Some(true)` when any paired block failed `same_work_ok` / qualification and
-    /// Lachin ordinal worst-rank / reliability accounting applied (`None` while held).
+    /// Whether a Lachin ordinal worst-rank test actually ran. Omitted while held.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ordinal_worst_rank_applied: Option<bool>,
 }
@@ -584,6 +608,9 @@ macro_rules! define_published_report_struct {
             )*
             /// Whole-run published cells (every cell, held rows named).
             pub cells: Vec<PublishedCellRow>,
+            /// Requested profiles that could not run, with their capability gaps.
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            pub unsupported_rivals: Vec<UnsupportedRivalRecord>,
             /// Whole-run published Standings (losses & inconclusive included, held rows named).
             pub standings: Vec<PublishedStandingRow>,
             $(
@@ -703,15 +730,14 @@ pub struct PublishRequest {
     pub correction_link: Option<String>,
     /// Minimum required paired blocks per matrix cell (defaults to [`MIN_EXPLORATORY_BLOCKS`]).
     pub min_blocks: usize,
-    /// Proving ground seed recorded for standalone reproduction (`story:2-26`).
-    pub proving_ground_seed: u64,
-    /// Optional explicit calibrated `calibration.toml` path (when omitted, checks
-    /// `<run_dir>/calibration.toml`, `<repo_root>/goodfetch-bench/calibration.toml`,
-    /// and the built-in config via [`crate::calibration::load_builtin_calibrated`]).
+    /// Optional cross-check against the recorded Proving ground seed (`story:2-26`).
+    pub proving_ground_seed: Option<u64>,
+    /// Optional explicit calibration. It must agree with `<run_dir>/calibration.toml`
+    /// when present. Without either file, use the repository or built-in config.
     pub calibration_config: Option<PathBuf>,
-    /// Optional inline predeclared [`ClaimsManifest`] shared with `release-gate` (`#4787`).
+    /// Optional external copy of the predeclared [`ClaimsManifest`]. Must match `trials.claims.json`.
     pub claims_manifest: Option<ClaimsManifest>,
-    /// Optional explicit path to `claims-manifest.json` (`#4787`).
+    /// Optional independently preserved plan. All copies must match `trials.claims.json`.
     pub claims_manifest_path: Option<PathBuf>,
     /// Optional explicit path to a versioned compute `price-table.toml` (`#4674`).
     pub price_table_path: Option<PathBuf>,
@@ -737,7 +763,7 @@ impl PublishRequest {
             assets_out_dir: None,
             correction_link: None,
             min_blocks: MIN_EXPLORATORY_BLOCKS,
-            proving_ground_seed: crate::compare::DEFAULT_COMPARE_SEED,
+            proving_ground_seed: None,
             calibration_config: None,
             claims_manifest: None,
             claims_manifest_path: None,

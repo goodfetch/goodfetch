@@ -33,8 +33,10 @@ baseline = [
     "stats",
     "trial_schema",
     "types",
+    "validate",
     "valgrind",
     "views",
+    "witness",
 ]
 bricks = ["schema", "telemetry", "types", "workloads"]
 calibrate = [
@@ -57,6 +59,7 @@ compare = [
     "adapter",
     "antibot_w8",
     "backend",
+    "calibration",
     "chrome",
     "collie_actions",
     "competitor",
@@ -66,6 +69,7 @@ compare = [
     "network",
     "pgo",
     "proving_ground",
+    "publication_inputs",
     "schema",
     "session",
     "stats",
@@ -74,6 +78,7 @@ compare = [
     "validate",
     "views",
     "witness",
+    "worker_freshness",
 ]
 competitor = []
 container_pod = ["competitor", "platform", "types"]
@@ -87,7 +92,7 @@ extraction = [
     "telemetry",
     "types",
 ]
-first_party = ["ablation", "adapter", "antibot_w8", "bricks", "chrome", "collie_actions", "competitor", "network", "proving_ground", "schema", "types", "witness"]
+first_party = ["ablation", "adapter", "antibot_w8", "bricks", "chrome", "collie_actions", "competitor", "network", "platform", "proving_ground", "schema", "types", "witness"]
 gate = ["identity", "types"]
 headroom = [
     "backend",
@@ -111,11 +116,28 @@ open_loop = [
     "types",
 ]
 pgo = ["competitor", "types", "workloads"]
-platform = ["backend", "identity", "network", "types"]
+platform = ["backend", "competitor", "identity", "network", "types"]
 profiler = ["schema", "types"]
 proving_ground = ["network", "platform", "schema", "types"]
-publish = ["antibot_w8", "calibration", "compare", "competitor", "identity", "stats", "trial_schema", "types", "views"]
-release_gate = ["calibration", "collie_actions", "competitor", "stats", "trial_schema", "types", "views"]
+publication_inputs = ["calibration", "competitor"]
+publish = [
+    "antibot_w8",
+    "bricks",
+    "calibration",
+    "chrome",
+    "compare",
+    "competitor",
+    "identity",
+    "open_loop",
+    "publication_inputs",
+    "stats",
+    "trial_schema",
+    "types",
+    "validate",
+    "views",
+    "witness",
+]
+release_gate = ["calibration", "collie_actions", "competitor", "publish", "stats", "trial_schema", "types", "views"]
 runner = [
     "backend",
     "bricks",
@@ -152,13 +174,14 @@ validate = [
     "witness",
 ]
 valgrind = ["schema", "types"]
-views = ["antibot_w8", "competitor", "open_loop", "schema", "trial_schema", "types"]
+views = ["antibot_w8", "competitor", "open_loop", "schema", "trial_schema", "types", "witness"]
 witness = ["adapter", "antibot_w8", "chrome", "collie_actions", "competitor", "extraction", "gate", "platform", "proving_ground", "schema", "types"]
 worker_freshness = ["schema"]
 workloads = ["schema"]
 
 [submodules."platform::linux"]
-containment = ["parse", "proc_metrics", "psi"]
+containment = ["memory", "parse", "proc_metrics", "psi"]
+memory = ["parse"]
 native = ["containment", "parse", "psi"]
 parse = ["proc_metrics"]
 proc_metrics = []

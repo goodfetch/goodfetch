@@ -13,21 +13,23 @@ default = []
 
 [run_cmd]
 default = ["{bench_bin}", "__competitor-foxhound"]
+# Pin the selected adapter even when a test script is set in the parent shell.
+env = { GOODFETCH_BENCH_HANDLED_SCRIPT = "{dir}/handled.ts" }
 
 [profiles.base_default]
-allocator = "system"
+allocator = "mimalloc"
 row_class = "supplementary"
 pgo = "none"
 symbol_ordering = false
-env = { GOODFETCH_PGO = "off", GOODFETCH_BENCH_ALLOCATOR = "system", GOODFETCH_BENCH_PROFILE = "base-default" }
+env = { GOODFETCH_PGO = "off", GOODFETCH_BENCH_ALLOCATOR = "mimalloc", GOODFETCH_BENCH_PROFILE = "base-default" }
 notes = "Opt-in Base x Default (zero PGO, zero symbol ordering, default shipped allocator)."
 
 [profiles.base_matched]
-allocator = "system"
+allocator = "mimalloc"
 row_class = "main"
 pgo = "none"
 symbol_ordering = false
-env = { GOODFETCH_PGO = "off", GOODFETCH_BENCH_ALLOCATOR = "system", GOODFETCH_BENCH_PROFILE = "base-matched" }
+env = { GOODFETCH_PGO = "off", GOODFETCH_BENCH_ALLOCATOR = "mimalloc", GOODFETCH_BENCH_PROFILE = "base-matched" }
 notes = "Base x Matched: zero PGO, zero symbol ordering, durability=off, A1-A5 fixed."
 
 [profiles.peak_default]
@@ -46,32 +48,41 @@ symbol_ordering = true
 env = { GOODFETCH_PGO = "held-out", GOODFETCH_BENCH_ALLOCATOR = "mimalloc", GOODFETCH_BENCH_PROFILE = "peak-matched" }
 notes = "Peak x Matched: strictly held-out PGO, durability=off, fetch.tier=http on handled (A3)."
 
+# These are worker ceilings, not promises of observed parallelism.
+# The Resource governor may reduce admissions under pressure.
 [scenarios.raw]
 supported = true
+max_concurrency = 200
 guarantees = ["no-browser-on-http"]
 
 [scenarios.polite]
 supported = true
+max_concurrency = 200
 guarantees = ["respects-robots-txt", "no-browser-on-http"]
 
 [scenarios.realistic]
 supported = true
+max_concurrency = 200
 guarantees = ["no-browser-on-http"]
 
 [scenarios.handled]
 supported = true
+max_concurrency = 200
 guarantees = ["no-browser-on-http"]
 
 [scenarios.auto]
 supported = true
+max_concurrency = 200
 guarantees = []
 
 [scenarios.extraction]
 supported = true
+max_concurrency = 200
 guarantees = ["no-browser-on-http", "extracts-main-content"]
 
 [scenarios.rendered]
 supported = true
+max_concurrency = 32
 guarantees = ["executes-java-script"]
 
 [scenarios.w8-antibot]

@@ -19,8 +19,10 @@ mod rendered;
 
 pub use provenance::{
     ComparisonVersionTrack, DefaultPacingOverride, DocumentCacheState, ExcludedRecoveryTool,
-    ExecutableCacheEvidence, ProvenanceAudit, ProvenanceViolation, ProvenanceViolationKind,
-    RecoveryCapability, SHIPPED_LINUX_MUSL_TARGET, TrialProvenance, UnavoidableCleanStopWork,
+    ExecutableCacheEvidence, HttpClientEvidence, HttpClientSettings, HttpScope, JobInputs,
+    ProvenanceAudit, ProvenanceViolation, ProvenanceViolationKind, RecoveryCapability,
+    SHIPPED_LINUX_MUSL_TARGET, ShippedBinaryBuildInfo, ShippedProductBuild, SiteTraffic,
+    TrialProvenance, TrialWorkload, UnavoidableCleanStopWork,
 };
 pub use rendered::{
     BrowserCacheVerifyMode, BrowserLifetimeScope, BrowserOpeningMetrics, LendingIsolationEvidence,
@@ -1078,6 +1080,10 @@ pub enum RunTermination {
 /// Observable result of running one workload through [`crate::HostBackend`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WorkloadRun {
+    /// Host UTC timestamp immediately before spawning the root process, in
+    /// microseconds since the Unix epoch. Absent without a usable host clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_unix_micros: Option<u64>,
     /// How the workload ended.
     pub termination: RunTermination,
     /// Externally collected resource usage across the entire process tree.
@@ -1167,6 +1173,15 @@ pub fn compute_steady_rate_per_sec(
     Some(((verified_results - 1) as f64) / span_secs)
 }
 
+/// Wire shape shared by visit counters, build profiles and executable digests.
+/// A zero value is valid syntax. Each reader decides what it means.
+pub(crate) fn is_lower_hex_256(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
 /// Witness eligibility status separating an unsupported witness from a passing
 /// or failing verified run (`#4776`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -1200,27 +1215,130 @@ impl WitnessEligibility {
     }
 }
 
-/// Returns `true` when `arm` names a first-party Goodfetch Product arm
-/// (excluding `@previous` baseline arms).
-#[must_use]
-pub fn is_first_party_arm_name(arm: &str) -> bool {
-    matches!(
-        arm.trim().to_ascii_lowercase().as_str(),
-        "foxhound"
-            | "foxhound-stealth-engine"
-            | "foxhound-stealth-basic"
-            | "foxhound-stealth-js"
-            | "foxhound-identified"
-            | "collie"
+/// Typed Product/competitor classification for an arm (ADR 0094).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArmProductKind {
+    /// First-party Goodfetch Collie Product.
+    Collie,
+    /// First-party Goodfetch Foxhound Product.
+    Foxhound,
+    /// External compared competitor.
+    Competitor,
+}
+
+impl ArmProductKind {
+    /// Classifies an arm identifier into its canonical [`ArmProductKind`].
+    #[must_use]
+    pub fn from_arm(arm: &str) -> Self {
+        match arm.trim().to_ascii_lowercase().as_str() {
+            "collie"
             | "collie-guard-off"
             | "collie-stealth-engine"
             | "collie-stealth-basic"
             | "collie-stealth-js"
             | "collie-identified"
-            | "goodfetch-foxhound"
             | "goodfetch-collie"
-            | "goodfetch-collie-guard-off"
-    )
+            | "goodfetch-collie-guard-off" => Self::Collie,
+            "foxhound"
+            | "foxhound-stealth-engine"
+            | "foxhound-stealth-basic"
+            | "foxhound-stealth-js"
+            | "foxhound-identified"
+            | "goodfetch-foxhound" => Self::Foxhound,
+            _ => Self::Competitor,
+        }
+    }
+
+    /// Human-readable Product display name or `"competitor"`.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Collie => "Goodfetch Collie",
+            Self::Foxhound => "Goodfetch Foxhound",
+            Self::Competitor => "competitor",
+        }
+    }
+}
+
+/// Returns `true` when `arm` names a first-party Goodfetch Product arm
+/// (excluding `@previous` baseline arms).
+#[must_use]
+pub fn is_first_party_arm_name(arm: &str) -> bool {
+    ArmProductKind::from_arm(arm) != ArmProductKind::Competitor
+}
+
+/// Layer 3 adapter scenarios shared by validation and trial replay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KnownScenario {
+    Raw,
+    Polite,
+    Realistic,
+    Handled,
+    Auto,
+    Rendered,
+    Extraction,
+    Browser,
+    Collie,
+    W8Antibot,
+}
+
+impl KnownScenario {
+    pub(crate) fn parse(name: &str) -> Option<Self> {
+        match name {
+            "raw" => Some(Self::Raw),
+            "polite" => Some(Self::Polite),
+            "realistic" => Some(Self::Realistic),
+            "handled" => Some(Self::Handled),
+            "auto" => Some(Self::Auto),
+            "rendered" => Some(Self::Rendered),
+            "extraction" => Some(Self::Extraction),
+            "browser" => Some(Self::Browser),
+            "collie" => Some(Self::Collie),
+            "w8-antibot" | "w8" => Some(Self::W8Antibot),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn is_known_scenario(name: &str) -> bool {
+    KnownScenario::parse(name).is_some()
+}
+
+pub(crate) const EXECUTABLE_PAGE_CACHE: &str = "executable_page_cache";
+pub(crate) const COLD_EXECUTABLE_CACHE_METHOD: &str = "posix_fadvise_dontneed";
+
+impl TrialProvenance {
+    /// An advisory establishes conditioning only if the request, applied
+    /// mode and Linux method agree with the launcher contract.
+    pub(crate) fn verified_cold_executable_cache(&self) -> bool {
+        self.requested_executable_cache == Some(PageCacheMode::Cold)
+            && matches!(
+                &self.executable_cache_evidence,
+                ExecutableCacheEvidence::Verified { applied: PageCacheMode::Cold, method }
+                    if method == COLD_EXECUTABLE_CACHE_METHOD
+            )
+    }
+}
+
+/// Scenarios governed by the raw-visit witness (`#4776`).
+pub(crate) fn is_raw_visit_scenario(scenario: &str) -> bool {
+    matches!(scenario, "raw" | "polite" | "realistic")
+}
+
+/// Page jobs with HTTP client controls, excluding the separate auto task.
+pub(crate) fn is_http_scenario(scenario: &str) -> bool {
+    is_raw_visit_scenario(scenario) || matches!(scenario, "handled" | "extraction")
+}
+
+const DESCRIPTIVE_PREFIX: &str = "descriptive/";
+
+pub(crate) fn descriptive_profile(label: &str) -> String {
+    format!("{DESCRIPTIVE_PREFIX}{label}")
+}
+
+pub(crate) fn descriptive_controls(profile: &str) -> Option<&str> {
+    profile.strip_prefix(DESCRIPTIVE_PREFIX)
 }
 
 /// Returns `true` when `family` names a descriptive Proving ground site-ledger

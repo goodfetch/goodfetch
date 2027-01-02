@@ -20,14 +20,14 @@ allocator = "system"
 row_class = "main"
 pgo = "none"
 symbol_ordering = false
-notes = "Unmodified upstream ghcr.io/0xmassi/webclaw:v0.7.7 container image running webclaw-server (AGPL-3.0) over loopback HTTP with default OSS extraction crates; JS rendering is hosted-only on api.webclaw.io in this upstream image."
+notes = "One HTML response from webclaw-server per page. The client extracts paragraphs from that HTML. For extraction it reads navigation links from the same origin response at the proxy, since the service removes navigation."
 
 [profiles.base_matched]
 allocator = "system"
 row_class = "main"
 pgo = "none"
 symbol_ordering = false
-notes = "Unmodified upstream ghcr.io/0xmassi/webclaw:v0.7.7 container image running webclaw-server (AGPL-3.0) with matched HTTP-only and robots.txt guarantees."
+notes = "One serial HTTP client enforces per-origin robots.txt and obtains the upstream status from the proxy."
 
 [profiles.peak_default]
 allocator = "system"
@@ -59,7 +59,7 @@ unavailable_hosted_features = [
 [container.effective_options]
 WEBCLAW_HOST = "127.0.0.1"
 api_mode = "open-loopback"
-format = "json"
+format = "html"
 
 [[container.services]]
 name = "webclaw-server"
@@ -75,14 +75,17 @@ api_mode = "open-loopback"
 
 [scenarios.raw]
 supported = true
+max_concurrency = 1
 guarantees = ["no-browser-on-http"]
 
 [scenarios.polite]
 supported = true
+max_concurrency = 1
 guarantees = ["respects-robots-txt", "no-browser-on-http"]
 
 [scenarios.extraction]
 supported = true
+max_concurrency = 1
 guarantees = ["no-browser-on-http", "extracts-main-content"]
 
 [scenarios.rendered]

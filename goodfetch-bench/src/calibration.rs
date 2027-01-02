@@ -30,6 +30,9 @@ pub const MAX_CALIBRATED_BLOCKS: u32 = 100;
 /// Default planned campaign hypothesis count `m` for confirmatory block sizing (`ceil(log2(2 * 100 / 0.05)) = 12`).
 pub const DEFAULT_PLANNED_HYPOTHESES: usize = 100;
 
+/// Two-sided family-wise error rate for 95% superiority and 90% TOST intervals.
+pub const CONFIRMATORY_ALPHA: f64 = 0.05;
+
 /// Fixed ADR 0025 (`D1`) practical equivalence margin (`±5%`) for verified throughput,
 /// peak `sum(PSS)`, and normalized cost.
 pub const ROPE_DELTA_THROUGHPUT_MEMORY_COST: f64 = 0.05;
@@ -205,25 +208,36 @@ impl RopeMarginClass {
     }
 }
 
-/// Computes the confirmatory paired-block floor `ceil(log2(2m / alpha))`.
-///
-/// Yields `6` for `m = 1, alpha = 0.05` (`2 / 2^6 = 0.03125 < 0.05`) and `12`
-/// for `m <= 100, alpha = 0.05`.
-#[must_use]
+/// Use the same allocation for paired-test resolution, practical decisions,
+/// power sizing and the detectable effect reported at the supported size.
 #[expect(
     clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "hypothesis counts are small and log2(2m/alpha) fits cleanly in usize"
+    reason = "campaign hypothesis counts are small and checked against the inference budget"
 )]
-pub fn confirmatory_block_floor(hypotheses: usize, alpha: f64) -> usize {
-    let m = hypotheses.max(1) as f64;
-    let a = if alpha.is_finite() && alpha > 0.0 && alpha < 1.0 {
+pub(crate) fn per_comparison_alpha(hypotheses: usize, alpha: f64) -> f64 {
+    let family_alpha = if 0.0 < alpha && alpha < 1.0 {
         alpha
     } else {
-        0.05
+        CONFIRMATORY_ALPHA
     };
-    ((2.0 * m) / a).log2().ceil().max(1.0) as usize
+    family_alpha / hypotheses.max(1) as f64
+}
+
+/// Computes the confirmatory paired-block floor `ceil(log2(2m / alpha))`.
+///
+/// At `alpha = 0.05` the resolution floor is `6` for one claim and `12` for
+/// 100 claims. A strict calibration plan also requires at least 12 blocks.
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the positive floor saturates for unrepresentable sample sizes"
+)]
+pub fn confirmatory_block_floor(hypotheses: usize, alpha: f64) -> usize {
+    (2.0 / per_comparison_alpha(hypotheses, alpha))
+        .log2()
+        .ceil()
+        .max(1.0) as usize
 }
 
 /// Errors produced when loading, validating, or saving [`CalibrationConfig`].
@@ -281,7 +295,7 @@ pub struct CalibrationConfig {
     /// Fixed `D1` Region of Practical Equivalence half-width `±Δ` (`±1%`) for
     /// deterministic `Counted work`.
     pub counted_work_rope_delta: f64,
-    /// Confirmatory family-wise significance level `α` in `(0, 1)`.
+    /// Family-wise significance level. Confirmatory reports require [`CONFIRMATORY_ALPHA`].
     pub alpha: f64,
     /// Calibrated `adblock` median-of-3 Callgrind tolerance percentage.
     pub adblock_callgrind_tolerance_pct: f64,
@@ -364,7 +378,46 @@ impl CalibrationConfig {
         Ok(())
     }
 
-    /// Validates every domain invariant and requires `self.calibrated == true`,
+    /// Fixed decision thresholds apply to publication and strict calibration.
+    /// Exploratory analyses can still use other valid settings.
+    pub(crate) fn require_confirmatory_parameters(&self) -> Result<(), CalibrationConfigError> {
+        for (name, value, required) in [
+            (
+                "rope_delta",
+                self.rope_delta,
+                ROPE_DELTA_THROUGHPUT_MEMORY_COST,
+            ),
+            (
+                "chromium_control_rope_delta",
+                self.chromium_control_rope_delta,
+                ROPE_DELTA_CHROMIUM_CONTROL,
+            ),
+            (
+                "counted_work_rope_delta",
+                self.counted_work_rope_delta,
+                ROPE_DELTA_COUNTED_WORK,
+            ),
+            ("alpha", self.alpha, CONFIRMATORY_ALPHA),
+        ] {
+            // These are predeclared settings, never rounded measurements.
+            if value.to_bits() != required.to_bits() {
+                return Err(CalibrationConfigError::Invalid(format!(
+                    "confirmatory {name} must be {required}, got {value}"
+                )));
+            }
+        }
+        if let Some(variance_blocks) = self.variance_blocks
+            && self.blocks < variance_blocks
+        {
+            return Err(CalibrationConfigError::Invalid(format!(
+                "calibrated blocks ({}) must be >= variance_blocks ({variance_blocks})",
+                self.blocks
+            )));
+        }
+        Ok(())
+    }
+
+    /// Validates fixed margins, alpha and variance floor, and requires `self.calibrated == true`,
     /// `self.blocks >= MIN_CONFIRMATORY_CALIBRATION_BLOCKS` (`12`), and strict
     /// `0/299` A/A calibration evidence (`#4456`, `#4791`).
     ///
@@ -383,6 +436,7 @@ impl CalibrationConfig {
                 provenance: self.source.clone(),
             });
         }
+        self.require_confirmatory_parameters()?;
         if self.blocks < MIN_CONFIRMATORY_CALIBRATION_BLOCKS {
             return Err(CalibrationConfigError::Invalid(format!(
                 "calibrated blocks ({}) must be >= {MIN_CONFIRMATORY_CALIBRATION_BLOCKS} confirmatory floor",
@@ -488,6 +542,21 @@ pub fn load_calibrated_from_path(path: &Path) -> Result<CalibrationConfig, Calib
     Ok(config)
 }
 
+/// Validate the calibration beside a run, including any independently supplied copy.
+pub(crate) fn load_matching_calibration(
+    path: &Path,
+    copy: Option<&CalibrationConfig>,
+) -> Result<CalibrationConfig, CalibrationConfigError> {
+    let config = load_calibrated_from_path(path)?;
+    if copy.is_some_and(|other| other != &config) {
+        return Err(CalibrationConfigError::Invalid(format!(
+            "conflicting calibration supplied for `{}`",
+            path.display()
+        )));
+    }
+    Ok(config)
+}
+
 /// Validates and writes a [`CalibrationConfig`] as TOML to `path`.
 ///
 /// # Errors
@@ -526,7 +595,7 @@ pub fn save_calibration_to_path(
 pub struct DerivedCalibrationParams {
     /// Required paired block count `B` sized from measured host variance and confirmatory floor.
     pub blocks: u32,
-    /// Fixed `D1` practical equivalence half-width `±Δ` on the log-ratio scale
+    /// Fixed `D1` practical equivalence margin relative to the reference
     /// (independent of measured host noise `sigma`).
     pub rope_delta: f64,
     /// Product margin class whose fixed `D1` `ROPE` was applied.
@@ -537,7 +606,8 @@ pub struct DerivedCalibrationParams {
     /// Confirmatory paired-block floor `ceil(log2(2m / alpha))` enforced for `hypotheses`.
     pub confirmatory_block_floor: u32,
     /// Minimum detectable effect (MDE) on the log-ratio scale at 80% power,
-    /// two-sided `alpha`, and derived `blocks`.
+    /// two-sided `alpha/m`, and the actual capped `blocks`. The achievable
+    /// MDE can exceed the fixed margin when variance is high.
     pub minimum_detectable_effect_log: f64,
     /// Minimum detectable effect as a relative percentage (`(exp(mde_log) - 1) * 100`).
     pub minimum_detectable_effect_pct: f64,
@@ -581,19 +651,14 @@ pub fn derive_calibration_params(
         .sqrt();
 
     let rope_delta = margin_class.rope_delta();
-    let clamped_alpha = if alpha.is_finite() && alpha > 0.0 && alpha < 1.0 {
-        alpha
-    } else {
-        0.05
-    };
-    let floor = confirmatory_block_floor(hypotheses, clamped_alpha)
+    let floor = confirmatory_block_floor(hypotheses, alpha)
         .max(MIN_CALIBRATED_BLOCKS as usize)
         .min(MAX_CALIBRATED_BLOCKS as usize) as u32;
 
     // Two-sided paired power sizing at 80% power (`z_0.80 = 0.841621...`):
-    // B = ceil(((z_{1 - alpha/2} + z_0.80) * sigma_pair / ln(1 + rope_delta))^2).
-    // Uses the tighter literal reference-relative log bound `ln(1 + m)`; variance never widens `rope_delta`.
-    let z_alpha = inverse_standard_normal(1.0 - clamped_alpha.clamp(1e-6, 0.999) / 2.0);
+    // B = ceil(((z_{1 - alpha/(2m)} + z_0.80) * sigma_pair / ln(1 + rope_delta))^2).
+    // Evaluate the lower tail by symmetry to avoid rounding 1 - p to 1.
+    let z_alpha = -inverse_standard_normal(per_comparison_alpha(hypotheses, alpha) / 2.0);
     let z_beta = 0.841_621_233_572_914_3;
     let sigma_pair = 2.0_f64.sqrt() * sigma_total.max(0.005);
     let tight_log_margin = (1.0 + rope_delta).ln();
@@ -680,6 +745,38 @@ mod tests {
     }
 
     #[test]
+    fn power_sizing_spends_the_campaign_alpha_across_all_planned_claims() {
+        // For m = 100 and alpha = .05, z(1 - alpha/(2m)) = 3.48076.
+        // At sigma = .05, the 80% power approximation requires 39.24 pairs.
+        let derived = derive_calibration_params(
+            0.05,
+            Some(0.0),
+            0.0,
+            0.05,
+            100,
+            RopeMarginClass::ThroughputMemoryCost,
+        );
+        assert_eq!(derived.blocks, 40);
+        assert_eq!(derived.confirmatory_block_floor, 12);
+        assert!((derived.minimum_detectable_effect_pct - 4.9512).abs() < 0.002);
+    }
+
+    #[test]
+    fn capped_campaign_reports_the_detectable_effect_at_the_supported_block_count() {
+        let derived = derive_calibration_params(
+            0.10,
+            Some(0.0),
+            0.0,
+            0.05,
+            100,
+            RopeMarginClass::ThroughputMemoryCost,
+        );
+        assert_eq!(derived.blocks, 100);
+        assert!((derived.minimum_detectable_effect_pct - 6.3035).abs() < 0.002);
+        assert!((derived.rope_delta - 0.05).abs() < f64::EPSILON);
+    }
+
+    #[test]
     fn derive_calibration_params_enforces_confirmatory_block_floor() {
         let m1 = derive_calibration_params(
             0.004,
@@ -712,8 +809,20 @@ mod tests {
         assert!((cfg.rope_delta_for(RopeMarginClass::CountedWork) - 0.01).abs() < 1e-12);
     }
 
+    fn calibrated_config() -> CalibrationConfig {
+        CalibrationConfig {
+            calibrated: true,
+            blocks: 12,
+            aa_replicates_tested: Some(299),
+            aa_false_positives: Some(0),
+            aa_zero_false_positives_met: Some(true),
+            source: "ccx53-baseline-0".to_owned(),
+            ..load_builtin_calibration()
+        }
+    }
+
     #[test]
-    fn calibrated_readers_reject_uncalibrated_and_accept_calibrated_configs() {
+    fn calibrated_readers_reject_uncalibrated_configs() {
         let err = load_builtin_calibrated()
             .expect_err("built-in pre-Baseline-0 calibration.toml must fail closed");
         assert!(
@@ -721,7 +830,7 @@ mod tests {
             "expected Uncalibrated for built-in default, got: {err:?}"
         );
 
-        let mut cfg = load_builtin_calibration();
+        let cfg = load_builtin_calibration();
         assert!(matches!(
             cfg.require_calibrated(),
             Err(CalibrationConfigError::Uncalibrated { .. })
@@ -733,12 +842,18 @@ mod tests {
             Err(CalibrationConfigError::Uncalibrated { .. })
         ));
 
-        cfg.calibrated = true;
-        cfg.blocks = MIN_CONFIRMATORY_CALIBRATION_BLOCKS;
-        cfg.aa_replicates_tested = Some(AA_CALIBRATION_REPLICATES);
-        cfg.aa_false_positives = Some(0);
-        cfg.aa_zero_false_positives_met = Some(true);
-        "ccx53-baseline-0".clone_into(&mut cfg.source);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("uncal.toml");
+        save_calibration_to_path(&path, &cfg).expect("write uncalibrated config");
+        assert!(matches!(
+            load_calibrated_from_path(&path),
+            Err(CalibrationConfigError::Uncalibrated { .. })
+        ));
+    }
+
+    #[test]
+    fn calibrated_readers_accept_calibrated_configs() {
+        let cfg = calibrated_config();
         cfg.require_calibrated()
             .expect("calibrated config must pass require_calibrated");
         let calibrated_toml = toml::to_string_pretty(&cfg).expect("serialize calibrated");
@@ -746,19 +861,38 @@ mod tests {
             .expect("calibrated TOML must pass parse_calibrated_toml");
         assert_eq!(parsed, cfg);
 
-        let mut uncal_cfg = load_builtin_calibration();
-        uncal_cfg.calibrated = false;
         let dir = tempfile::tempdir().expect("tempdir");
-        let uncal_path = dir.path().join("uncal.toml");
         let cal_path = dir.path().join("cal.toml");
-        save_calibration_to_path(&uncal_path, &uncal_cfg).expect("write uncal");
         save_calibration_to_path(&cal_path, &cfg).expect("write cal");
-
-        assert!(matches!(
-            load_calibrated_from_path(&uncal_path),
-            Err(CalibrationConfigError::Uncalibrated { .. })
-        ));
         let loaded = load_calibrated_from_path(&cal_path).expect("load calibrated file");
         assert_eq!(loaded, cfg);
+    }
+
+    #[rstest::rstest]
+    #[case::low_throughput_margin(|c: &mut CalibrationConfig| c.rope_delta = 0.001)]
+    #[case::high_throughput_margin(|c: &mut CalibrationConfig| c.rope_delta = 0.25)]
+    #[case::low_browser_margin(|c: &mut CalibrationConfig| c.chromium_control_rope_delta = 0.001)]
+    #[case::high_browser_margin(|c: &mut CalibrationConfig| c.chromium_control_rope_delta = 0.25)]
+    #[case::low_counted_work_margin(|c: &mut CalibrationConfig| c.counted_work_rope_delta = 0.001)]
+    #[case::high_counted_work_margin(|c: &mut CalibrationConfig| c.counted_work_rope_delta = 0.25)]
+    #[case::low_alpha(|c: &mut CalibrationConfig| c.alpha = 0.001)]
+    #[case::high_alpha(|c: &mut CalibrationConfig| c.alpha = 0.25)]
+    #[case::variance_exceeds_blocks(|c: &mut CalibrationConfig| c.variance_blocks = Some(13))]
+    fn calibrated_readers_reject_custom_parameters(#[case] change: fn(&mut CalibrationConfig)) {
+        let mut cfg = calibrated_config();
+        change(&mut cfg);
+        let raw = toml::to_string_pretty(&cfg).expect("serialize custom settings");
+        assert_eq!(
+            parse_calibration_toml(&raw).expect("exploratory settings"),
+            cfg
+        );
+        assert!(matches!(
+            cfg.require_calibrated(),
+            Err(CalibrationConfigError::Invalid(_))
+        ));
+        assert!(matches!(
+            parse_calibrated_toml(&raw),
+            Err(CalibrationConfigError::Invalid(_))
+        ));
     }
 }

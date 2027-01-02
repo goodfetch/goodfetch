@@ -145,6 +145,8 @@ pub enum RenderedIdentityProfile {
     /// `contexts_per_process = 8`, `page_reuse = true`, `spare_page = live`).
     #[default]
     ActualDefaults,
+    /// One public Session shared by all concurrent Pages in the requested trial.
+    SharedPublicIdentity,
     /// One intentional shared public identity serving sixteen concurrent Pages.
     SharedPublicIdentitySixteenPages,
     /// Sixteen separate isolated identities (one browser context per Session),
@@ -158,6 +160,7 @@ impl RenderedIdentityProfile {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::ActualDefaults => "actual_defaults",
+            Self::SharedPublicIdentity => "shared_public_identity",
             Self::SharedPublicIdentitySixteenPages => "shared_public_16_pages",
             Self::SixteenSeparateIdentities => "sixteen_separate_identities",
         }
@@ -168,6 +171,7 @@ impl RenderedIdentityProfile {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim() {
             "actual_defaults" => Some(Self::ActualDefaults),
+            "shared_public_identity" => Some(Self::SharedPublicIdentity),
             "shared_public_16_pages" | "shared_public_identity_sixteen_pages" => {
                 Some(Self::SharedPublicIdentitySixteenPages)
             }
@@ -322,6 +326,10 @@ pub struct RenderedPageEvidence {
     /// Browser context ID that isolated this page, when exposed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser_context_id: Option<String>,
+    /// Origin-local proof read from the public rendered fixture. The seed
+    /// creates it once and every descendant must observe the same value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_context_marker: Option<String>,
     /// Browser OS PID that rendered this page, when exposed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser_pid: Option<u32>,

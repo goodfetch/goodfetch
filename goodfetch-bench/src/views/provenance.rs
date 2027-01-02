@@ -59,9 +59,18 @@ pub fn is_spider_http_workload(family: &str) -> bool {
     SPIDER_PRIMARY_ALLOCATOR_MAP.contains_key(&normalized)
 }
 
-type CacheStatePair = (Option<PageCacheMode>, Option<DocumentCacheState>);
+#[derive(Debug, Default)]
+struct PairedCaches {
+    executables: BTreeSet<Option<PageCacheMode>>,
+    documents: BTreeSet<Option<DocumentCacheState>>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct SpiderGuaranteeScope<'a> {
+    campaign: &'a str,
+    version: &'a str,
+    commit: &'a str,
+    network_profile: crate::types::NetworkLatencyProfile,
     family: &'a str,
     guarantee_axis: GuaranteeAxis,
     lifecycle: LifecycleKind,
@@ -89,7 +98,7 @@ struct AuditAccumulator<'a> {
     binary_owners: BTreeMap<String, BinaryOwnerRecord<'a>>,
     pair_sandboxes: BTreeMap<PlannedBlockJoinKey, Vec<(&'a str, SandboxCondition)>>,
     pair_matched_guarantees: BTreeMap<PlannedBlockJoinKey, Vec<(&'a str, BTreeSet<String>)>>,
-    pair_cache_states: BTreeMap<PlannedBlockJoinKey, BTreeSet<CacheStatePair>>,
+    pair_cache_states: BTreeMap<PlannedBlockJoinKey, PairedCaches>,
     family_version_tracks: BTreeMap<VersionTrackScope<'a>, BTreeSet<ComparisonVersionTrack>>,
     spider_http_allocators: BTreeMap<SpiderGuaranteeScope<'a>, BTreeSet<String>>,
 }
@@ -156,6 +165,10 @@ impl<'a> AuditAccumulator<'a> {
             let entry = self
                 .spider_http_allocators
                 .entry(SpiderGuaranteeScope {
+                    campaign: &rec.key.campaign,
+                    version: &rec.key.product_version,
+                    commit: &rec.key.commit,
+                    network_profile: rec.network_profile,
                     family: rec.family.as_str(),
                     guarantee_axis: rec.key.guarantee_axis,
                     lifecycle: rec.lifecycle,
@@ -192,6 +205,17 @@ impl<'a> AuditAccumulator<'a> {
             return;
         };
 
+        if execution_class.publishable() && prov.execution_class != Some(execution_class) {
+            self.push_violation(
+                ProvenanceViolationKind::ExecutionClass,
+                rec.key.arm.clone(),
+                rec.family.clone(),
+                format!(
+                    "arm `{}` does not prove strict-exclusive acquisition",
+                    rec.key.arm
+                ),
+            );
+        }
         self.check_binary_identity(rec, base_arm, first_party, prov);
         self.check_executable_cache(rec, prov);
         let join_key = rec.planned_block_join_key();
@@ -418,6 +442,9 @@ impl<'a> AuditAccumulator<'a> {
         prov: &TrialProvenance,
         join_key: &PlannedBlockJoinKey,
     ) {
+        if rec.failed_before_browser_launch() {
+            return;
+        }
         let observed_sb = prov
             .observed_browser_sandbox
             .clone()
@@ -517,7 +544,8 @@ impl<'a> AuditAccumulator<'a> {
             } else if let Some(cpu) = rec
                 .usage
                 .cpu
-                .copied_value()
+                .measured_value()
+                .copied()
                 .map(crate::types::CpuUsage::total_seconds)
                 && cs.extra_cpu_seconds.is_finite()
                 && cs.extra_cpu_seconds > 0.0
@@ -599,10 +627,13 @@ impl<'a> AuditAccumulator<'a> {
         }
 
         if prov.requested_executable_cache.is_some() || prov.document_cache_state.is_some() {
-            self.pair_cache_states
-                .entry(join_key)
-                .or_default()
-                .insert((prov.requested_executable_cache, prov.document_cache_state));
+            let caches = self.pair_cache_states.entry(join_key).or_default();
+            caches.executables.insert(prov.requested_executable_cache);
+            // Launch conditioning still applies when an unanswered process
+            // never delivered a page or reported a response cache.
+            if !rec.unanswered_cold_failure() {
+                caches.documents.insert(prov.document_cache_state);
+            }
         }
     }
 
@@ -643,7 +674,7 @@ impl<'a> AuditAccumulator<'a> {
 
         let pair_cache_states = std::mem::take(&mut self.pair_cache_states);
         for (join_key, states) in pair_cache_states {
-            if states.len() > 1 {
+            if states.executables.len() > 1 || states.documents.len() > 1 {
                 self.push_violation(
                     ProvenanceViolationKind::MixedCacheStates,
                     "pair",
@@ -719,7 +750,7 @@ pub fn audit_trials_provenance(
 ) -> ProvenanceAudit {
     let active: Vec<&Layer3TrialRecord> = trials
         .iter()
-        .filter(|r| r.is_active() && !r.is_descriptive_site_ledger())
+        .filter(|r| r.is_active() && !r.is_descriptive())
         .collect();
 
     let mut acc = AuditAccumulator::new();
@@ -728,7 +759,8 @@ pub fn audit_trials_provenance(
     }
     acc.finalize_cross_arm_checks();
 
-    let claim_eligible = execution_class.publishable() && acc.violations.is_empty();
+    let claim_eligible =
+        !active.is_empty() && execution_class.publishable() && acc.violations.is_empty();
     let publishable = execution_class.publishable() && claim_eligible;
     let preserved_exploratory_trials = if execution_class == ExecutionClass::DevIsolated {
         active.len()

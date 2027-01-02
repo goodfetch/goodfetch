@@ -13,17 +13,20 @@
     reason = "first-party adapter entry points manage temp homes, stdin/stdout NDJSON, and wall clocks synchronously (STYLE.md)"
 )]
 
+mod browser_process;
 mod collie_actions;
+mod handled;
+mod shutdown;
 mod trial_settings;
 mod w8_antibot;
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, Write as _};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_engine::clock::Clock;
@@ -42,16 +45,15 @@ use goodfetch_test_support::CountingVfs;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::io::{
-    AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader,
-};
+use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, BufReader};
 use tokio::task::JoinSet;
 use url::Url;
 
-use self::trial_settings::{BrowserHomeSettings, TrialSettings};
+use self::browser_process::{BrowserObservation, browser_work, linked_browser_launched};
+use self::trial_settings::{BrowserHomeSettings, TrialSettings, requested_viewport_from_spec};
 use crate::ablation::collie::{
-    AD_HOSTS, ColliePage, CollieRow, PAGE_LOAD_HOST, drive_collie_jsonrpc,
-    run_collie_worker_with_site_ip,
+    AD_HOSTS, ColliePageDelivery, ColliePageRead, CollieRow, PAGE_LOAD_HOST, collie_navigation,
+    drive_collie_jsonrpc,
 };
 use crate::ablation::{check_rpc_ok, rpc_call};
 use crate::adapter::{
@@ -60,24 +62,24 @@ use crate::adapter::{
 };
 use crate::bricks::build_runtime;
 use crate::chrome::{
-    EXPECTED_CHROME_VERSION_SPEC_KEY, default_cache_fallback_roots,
-    resolve_pinned_chrome_cache_and_executable, verify_first_party_chrome_version,
+    ChromeVersionCache, EXPECTED_CHROME_VERSION_SPEC_KEY, default_cache_fallback_roots,
+    resolve_pinned_chrome_cache_and_executable,
 };
-use crate::competitor::GuaranteeAxis;
+use crate::competitor::{GuaranteeAxis, LifecycleKind};
 use crate::network::SharedFixtureDnsResolver;
 use crate::schema::MicroError;
 use crate::types::{
-    BrowserCacheVerifyMode, BrowserLifetimeScope, BrowserOpeningMetrics, LendingIsolationEvidence,
-    Metric, MissingReason, PageCacheMode, ProcessStartIdentity, RenderedIdentityEffectiveSettings,
-    RenderedIdentityProfile, RenderedLifetimeEvidence, RenderedPageEvidence, SandboxCondition,
-    SessionReuseScope,
+    BrowserCacheVerifyMode, BrowserLifetimeScope, BrowserOpeningMetrics, HttpClientEvidence,
+    LendingIsolationEvidence, PageCacheMode, ProcessStartIdentity,
+    RenderedIdentityEffectiveSettings, RenderedIdentityProfile, RenderedLifetimeEvidence,
+    RenderedPageEvidence, SandboxCondition, SessionReuseScope,
 };
-use crate::witness::raw_visit::RawOutcomesDrainState;
-use crate::witness::rendered::{
-    DEFAULT_RENDERED_ACCOUNT, read_process_bytes_read, read_process_cpu_seconds,
-    read_process_start_identity,
+use crate::witness::raw_visit::{RawOutcomesDrainError, RawOutcomesDrainState};
+use crate::witness::rendered::{DEFAULT_RENDERED_ACCOUNT, read_process_start_identity};
+use crate::witness::snapshot::{
+    DATASET_PAGE_MAX_LIMIT, ExtractionFormat, SnapshotDrainError, SnapshotDrainState,
+    SnapshotPayloadMode,
 };
-use crate::witness::snapshot::{DATASET_PAGE_MAX_LIMIT, ExtractionFormat, SnapshotDrainState};
 
 /// Returns the host core count used to size the Foxhound first-party adapter's
 /// Tokio worker and blocking thread pools, matching host parallelism instead of
@@ -97,13 +99,14 @@ fn run_host_sized_in_memory_engine<T, F, Fut>(
     deps: Dependencies,
     label: &str,
     dial_context: &str,
+    budget: shutdown::Budget,
     drive: F,
-) -> Result<T, MicroError>
+) -> Result<shutdown::Reply<T>, MicroError>
 where
     F: FnOnce(transport::ConnectionReader, transport::ConnectionWriter) -> Fut,
     Fut: std::future::Future<Output = Result<T, MicroError>>,
 {
-    build_foxhound_runtime(label)?.block_on(async move {
+    budget.drive(build_foxhound_runtime(label)?, async move {
         let (network, dialer) = transport::in_memory();
         let mut server = JoinSet::new();
         server.spawn(async move { engine.run_attached(Network::InMemory(network), deps).await });
@@ -117,8 +120,11 @@ where
         let (reader, writer) = conn.split();
         let outcome = drive(reader, writer).await;
         drop(dialer);
-        let _ = server.join_next().await;
-        outcome
+        let exit = budget.join(&mut server, label).await;
+        Ok(shutdown::Reply {
+            result: outcome,
+            exit,
+        })
     })
 }
 
@@ -262,6 +268,15 @@ pub enum EngineTransportMode {
     Attached,
 }
 
+impl EngineTransportMode {
+    fn from_spec(spec: &AdapterTrialSpec) -> Self {
+        match spec.extra.get("transport").and_then(Value::as_str) {
+            Some("attached") => Self::Attached,
+            _ => Self::Linked,
+        }
+    }
+}
+
 /// Resolved Foxhound scenario settings proving fixes `A1`-`A5`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FoxhoundScenarioSettings {
@@ -287,32 +302,6 @@ pub struct FoxhoundScenarioSettings {
     pub settings_json: Value,
 }
 
-fn foxhound_scenario_profile(
-    scenario: &str,
-    guarantee_axis: GuaranteeAxis,
-) -> (&'static str, &'static str, &'static str, bool, bool) {
-    match (scenario, guarantee_axis) {
-        // A4, #4723 & #4777: `auto` (both axes) and `handled` Default honor real
-        // `"auto"` fetch-tier selection; `auto` Matched uses `durability = "off"` + aligned TLS.
-        ("auto", GuaranteeAxis::Matched) => ("auto", "off", "run", true, false),
-        ("auto" | "handled", GuaranteeAxis::Default) => ("auto", "batch", "shared", false, false),
-        // A5 fix: `extraction` aligns storage (`durability = "off"` in Matched) and extracts content.
-        ("extraction", GuaranteeAxis::Matched) => ("http", "off", "run", false, true),
-        ("extraction", GuaranteeAxis::Default) => ("http", "batch", "shared", false, true),
-        // M1 #2183 & #4675: `rendered` and `w8-antibot` force the browser tier on both axes.
-        ("rendered" | "w8-antibot" | "w8", GuaranteeAxis::Matched) => {
-            ("browser", "off", "run", false, false)
-        }
-        ("rendered" | "w8-antibot" | "w8", GuaranteeAxis::Default) => {
-            ("browser", "batch", "shared", false, false)
-        }
-        // A1 (`raw`) & A3/#4777 (`handled` Matched): HTTP-only tier with `durability = "off"` and zero Chrome on static HTML.
-        (_, GuaranteeAxis::Matched) => ("http", "off", "run", false, false),
-        // General Default: `durability = "batch"` (never `full`) and default switches.
-        (_, GuaranteeAxis::Default) => ("http", "batch", "shared", false, false),
-    }
-}
-
 /// Builds canonical Foxhound settings for `(scenario, guarantee_axis)` fixing `A1`-`A5`.
 #[must_use]
 pub fn foxhound_settings_for_scenario(
@@ -325,8 +314,11 @@ pub fn foxhound_settings_for_scenario(
 ) -> FoxhoundScenarioSettings {
     let matched = guarantee_axis == GuaranteeAxis::Matched;
     let respect_robots_txt = guarantee_axis.foxhound_respects_robots_txt(scenario);
-    let (fetch_tier, durability, politeness_sharing, tls_aligned, extraction) =
-        foxhound_scenario_profile(scenario, guarantee_axis);
+    let fetch_tier = guarantee_axis.foxhound_fetch_tier(scenario);
+    let durability = if matched { "off" } else { "batch" };
+    let politeness_sharing = if matched { "run" } else { "shared" };
+    let tls_aligned = matched && scenario == "auto";
+    let extraction = scenario == "extraction";
 
     let mut resolve_map = serde_json::Map::new();
     for host in hosts {
@@ -346,7 +338,7 @@ pub fn foxhound_settings_for_scenario(
     let defaults_on = !matched;
     let filter_lists_on = defaults_on;
 
-    let crawl_obj = if scenario == "polite" {
+    let mut crawl_obj = if scenario == "polite" {
         json!({
             "handler": { "concurrency": u64::from(concurrency.max(1)) },
             "scope": { "strategy": "all" },
@@ -354,6 +346,10 @@ pub fn foxhound_settings_for_scenario(
     } else {
         json!({ "handler": { "concurrency": u64::from(concurrency.max(1)) } })
     };
+
+    if matched && !crate::antibot_w8::is_w8_scenario(scenario) {
+        crawl_obj["retry"] = json!({ "max": 0 });
+    }
 
     let mut settings_obj = serde_json::Map::new();
     settings_obj.insert("network".to_owned(), json!({ "resolve": resolve_map }));
@@ -442,6 +438,9 @@ pub fn validate_foxhound_default_settings_preserve_normal_work(
         ));
     }
 
+    if settings.pointer("/crawl/retry").is_some() {
+        violations.push("Default must preserve the shipped retry policy".to_owned());
+    }
     if settings
         .pointer("/run_state/durability")
         .and_then(Value::as_str)
@@ -559,7 +558,7 @@ pub fn collie_settings_for_axis(guarantee_axis: GuaranteeAxis) -> CollieScenario
 ///
 /// # Errors
 ///
-/// Returns [`MicroError`] on I/O or JSON framing failure.
+/// Returns [`MicroError`] on I/O, JSON framing or engine shutdown failure.
 pub fn run_foxhound_competitor_cli(
     spec_path: Option<&Path>,
     out_path: Option<&Path>,
@@ -567,9 +566,11 @@ pub fn run_foxhound_competitor_cli(
 ) -> Result<(), MicroError> {
     if warm {
         let mut runner = FoxhoundWarmRunner::new();
-        return run_competitor_loop(spec_path, out_path, true, |spec| runner.run_trial(spec));
+        let jobs = run_warm_loop(|spec| runner.run_trial(spec));
+        return jobs.and(runner.close());
     }
-    run_competitor_loop(spec_path, out_path, false, execute_foxhound_trial)
+    let (spec, output) = cold_request(spec_path, out_path)?;
+    execute_foxhound_trial(&spec, output)
 }
 
 /// Runs the first-party Collie competitive adapter (`--spec`/`--out` or `--warm`).
@@ -582,54 +583,73 @@ pub fn run_collie_competitor_cli(
     out_path: Option<&Path>,
     warm: bool,
 ) -> Result<(), MicroError> {
-    run_competitor_loop(spec_path, out_path, warm, execute_collie_trial)
+    let mut chrome = ChromeVersionCache::default();
+    if warm {
+        return run_warm_loop(|spec| Ok(execute_collie_trial(spec, &mut chrome)));
+    }
+    let (spec, output) = cold_request(spec_path, out_path)?;
+    write_cold_output(output, &execute_collie_trial(&spec, &mut chrome))
 }
 
-fn run_competitor_loop<F>(
-    spec_path: Option<&Path>,
-    out_path: Option<&Path>,
-    warm: bool,
-    mut executor: F,
-) -> Result<(), MicroError>
-where
-    F: FnMut(&AdapterTrialSpec) -> AdapterTrialOutput,
-{
-    if warm {
-        let ready = WarmMessageOut::Ready {
-            protocol: WARM_PROTOCOL_VERSION,
-            pid: Some(std::process::id()),
-        };
-        write_ndjson_stdout(&ready)?;
+fn run_warm_loop(
+    mut executor: impl FnMut(&AdapterTrialSpec) -> Result<AdapterTrialOutput, MicroError>,
+) -> Result<(), MicroError> {
+    let ready = WarmMessageOut::Ready {
+        protocol: WARM_PROTOCOL_VERSION,
+        pid: Some(std::process::id()),
+    };
+    write_ndjson_stdout(&ready)?;
 
-        let stdin = std::io::stdin();
-        for line in stdin.lock().lines() {
-            let raw = line.map_err(|source| MicroError::Io {
-                context: "reading warm stdin line".to_owned(),
+    let stdin = std::io::stdin();
+    let mut teardown_failed = false;
+    for line in stdin.lock().lines() {
+        let raw = line.map_err(|source| MicroError::Io {
+            context: "reading warm stdin line".to_owned(),
+            source,
+        })?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let msg: WarmMessageIn =
+            serde_json::from_str(trimmed).map_err(|source| MicroError::Json {
+                context: format!("parsing warm NDJSON request `{trimmed}`"),
                 source,
             })?;
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                continue;
+        match msg {
+            WarmMessageIn::Quit => break,
+            WarmMessageIn::Run { id, .. } if teardown_failed => {
+                return write_ndjson_stdout(&WarmMessageOut::Error {
+                    id: Some(id),
+                    message: "session ended after a failed job shutdown".to_owned(),
+                });
             }
-            let msg: WarmMessageIn =
-                serde_json::from_str(trimmed).map_err(|source| MicroError::Json {
-                    context: format!("parsing warm NDJSON request `{trimmed}`"),
-                    source,
+            WarmMessageIn::Run { id, spec } => {
+                let result = match executor(&spec) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        // Never replace a lost engine behind an already primed driver.
+                        return write_ndjson_stdout(&WarmMessageOut::Error {
+                            id: Some(id),
+                            message: error.to_string(),
+                        });
+                    }
+                };
+                teardown_failed = result.teardown_error.is_some();
+                write_ndjson_stdout(&WarmMessageOut::Done {
+                    id,
+                    result: Box::new(result),
                 })?;
-            match msg {
-                WarmMessageIn::Quit => break,
-                WarmMessageIn::Run { id, spec } => {
-                    let result = executor(&spec);
-                    write_ndjson_stdout(&WarmMessageOut::Done {
-                        id,
-                        result: Box::new(result),
-                    })?;
-                }
             }
         }
-        return Ok(());
     }
+    Ok(())
+}
 
+fn cold_request<'a>(
+    spec_path: Option<&Path>,
+    out_path: Option<&'a Path>,
+) -> Result<(AdapterTrialSpec, &'a Path), MicroError> {
     let (Some(spec_file), Some(out_file)) = (spec_path, out_path) else {
         return Err(MicroError::InvalidArgument(
             "expected `--spec <path> --out <path>` or `--warm`".to_owned(),
@@ -643,15 +663,23 @@ where
         context: "decoding AdapterTrialSpec".to_owned(),
         source,
     })?;
-    let result = executor(&spec);
-    let encoded = serde_json::to_vec_pretty(&result).map_err(|source| MicroError::Json {
+    Ok((spec, out_file))
+}
+
+fn write_cold_output(out_file: &Path, result: &AdapterTrialOutput) -> Result<(), MicroError> {
+    let encoded = serde_json::to_vec_pretty(result).map_err(|source| MicroError::Json {
         context: "encoding AdapterTrialOutput".to_owned(),
         source,
     })?;
-    std::fs::write(out_file, encoded).map_err(|source| MicroError::Io {
+    let fail = |source| MicroError::Io {
         context: format!("writing output `{}`", out_file.display()),
         source,
-    })
+    };
+    // A kill while adding a shutdown failure must leave the complete original reply.
+    let mut tmp = tempfile::NamedTempFile::new_in(out_file.parent().unwrap_or(Path::new(".")))
+        .map_err(fail)?;
+    tmp.write_all(&encoded).map_err(fail)?;
+    goodfetch_engine::durable::persist(tmp, out_file).map_err(fail)
 }
 
 fn write_ndjson_stdout(msg: &WarmMessageOut) -> Result<(), MicroError> {
@@ -684,32 +712,27 @@ impl From<MicroError> for FoxhoundTrialError {
     }
 }
 
-fn trial_output_from_result(
-    result: Result<AdapterTrialOutput, FoxhoundTrialError>,
-    elapsed_ms: f64,
-) -> AdapterTrialOutput {
-    match result {
-        Ok(mut out) => {
-            out.elapsed_ms = elapsed_ms;
-            if let Some(timing) = out.delivery_timing.as_mut() {
-                timing.close_completed_ms = elapsed_ms;
-            }
-            out
+enum WarmTrialError {
+    Job(FoxhoundTrialError),
+    Interrupted(MicroError),
+}
+
+impl From<MicroError> for WarmTrialError {
+    fn from(source: MicroError) -> Self {
+        Self::Job(source.into())
+    }
+}
+
+impl WarmTrialError {
+    // A JSON-RPC error reply, including a product deadline, is a completed exchange.
+    // Only the transport and framing failures prevent another job on this session.
+    fn rpc(error: impl Into<FoxhoundTrialError>) -> Self {
+        let error = error.into();
+        if shutdown::interrupted(&error.source) {
+            Self::Interrupted(error.source)
+        } else {
+            Self::Job(error)
         }
-        Err(err) => AdapterTrialOutput {
-            ok: false,
-            error: Some(err.source.to_string()),
-            pages_fetched: 0,
-            items: Vec::new(),
-            browser_launched: err.browser_launched,
-            elapsed_ms,
-            collie_actions: None,
-            delivery_timing: Some(DeliveryTiming::from_milestones(None, None, elapsed_ms, 0)),
-            handler_calls: None,
-            handled_mode: None,
-            rendered_lifetime: None,
-            container_pod: None,
-        },
     }
 }
 
@@ -735,16 +758,6 @@ fn current_driver_process_identity() -> ProcessStartIdentity {
     })
 }
 
-fn configured_rendered_account_from_spec(spec: &AdapterTrialSpec) -> String {
-    // Read ONLY the configured runtime `account` input, never `expected_account`,
-    // so mismatches against `expected_account` are caught fail-closed by the witness.
-    spec.extra
-        .get("account")
-        .and_then(Value::as_str)
-        .unwrap_or(DEFAULT_RENDERED_ACCOUNT)
-        .to_owned()
-}
-
 fn parse_page_cache_mode_value(value: Option<&Value>) -> PageCacheMode {
     match value.and_then(Value::as_str).map(str::trim) {
         Some("cold") => PageCacheMode::Cold,
@@ -753,51 +766,11 @@ fn parse_page_cache_mode_value(value: Option<&Value>) -> PageCacheMode {
     }
 }
 
-fn sandbox_condition_from_run_report(report: &Value) -> SandboxCondition {
-    let Some(weakened) = report.get("weakened") else {
-        return if report.is_object() {
-            SandboxCondition::Full
-        } else {
-            SandboxCondition::Unknown
-        };
-    };
-    let Some(entries) = weakened.as_array() else {
-        return SandboxCondition::Unknown;
-    };
-    let sandbox_disabled = entries.iter().any(|entry| {
-        entry.get("key").and_then(Value::as_str) == Some("security.browser_sandbox")
-            && entry.get("value").and_then(Value::as_bool) == Some(false)
-    });
-    if sandbox_disabled {
-        SandboxCondition::Disabled
-    } else {
-        SandboxCondition::Full
-    }
-}
-
-fn stamp_rendered_page_evidence(
-    items: &mut [AdapterItem],
-    spec: &AdapterTrialSpec,
-    observed_sandbox: &SandboxCondition,
-) {
-    let account = configured_rendered_account_from_spec(spec);
-    for item in items {
-        let entry = item
-            .rendered_page
-            .get_or_insert_with(RenderedPageEvidence::default);
-        if entry.account.is_none() {
-            entry.account = Some(account.clone());
-        }
-        // Never stamp viewport from `spec.extra`: preserve only the DOM-observed
-        // viewport extracted from `ul.pages[data-rendered-viewport]`.
-        entry.sandbox = Some(observed_sandbox.clone());
-    }
-}
-
 /// Persistent warm Foxhound engine runner keeping one live Linked, Attached,
 /// or TypeScript-handled engine alive across consecutive `--warm` jobs (`#4778`).
 pub struct FoxhoundWarmRunner {
     driver_process: ProcessStartIdentity,
+    chrome: ChromeVersionCache,
     run_seq: u64,
     linked: Option<PersistentLinkedFoxhound>,
     attached: Option<PersistentAttachedFoxhound>,
@@ -815,7 +788,7 @@ struct PersistentLinkedFoxhound {
     lines: tokio::io::Lines<BufReader<transport::ConnectionReader>>,
     writer: transport::ConnectionWriter,
     next_rpc_id: u64,
-    server: JoinSet<()>,
+    server: shutdown::LinkedServer,
 }
 
 impl PersistentLinkedFoxhound {
@@ -823,9 +796,7 @@ impl PersistentLinkedFoxhound {
         browsers_path: Option<&Path>,
         browser_settings: Option<BrowserHomeSettings>,
         label: &str,
-    ) -> Result<(Self, f64, Option<f64>), MicroError> {
-        let open_start = Instant::now();
-        let cpu_before = read_process_cpu_seconds(std::process::id());
+    ) -> Result<Self, MicroError> {
         let home = TempDir::new().map_err(|source| MicroError::Io {
             context: "creating persistent temp home for warm Foxhound engine".to_owned(),
             source,
@@ -860,9 +831,8 @@ impl PersistentLinkedFoxhound {
         let (lines, writer, next_rpc_id, server) = runtime.block_on(async move {
             let (network, dialer) = transport::in_memory();
             let mut server = JoinSet::new();
-            server.spawn(async move {
-                let _ = engine.run_attached(Network::InMemory(network), deps).await;
-            });
+            server
+                .spawn(async move { engine.run_attached(Network::InMemory(network), deps).await });
             let conn = dialer
                 .connect()
                 .await
@@ -874,42 +844,22 @@ impl PersistentLinkedFoxhound {
             let (reader, mut writer) = conn.split();
             let mut lines = BufReader::new(reader).lines();
             let mut next_rpc_id = 1_u64;
-            send_foxhound_hello(&mut lines, &mut writer, &mut next_rpc_id, label).await?;
+            foxhound_rpc::hello(&mut lines, &mut writer, &mut next_rpc_id, label).await?;
             Ok::<_, MicroError>((lines, writer, next_rpc_id, server))
         })?;
-        let open_elapsed_ms = open_start.elapsed().as_secs_f64() * 1000.0;
-        let open_cpu_secs = cpu_before
-            .zip(read_process_cpu_seconds(std::process::id()))
-            .map(|(b, a)| (a - b).max(0.0));
-        Ok((
-            Self {
-                browsers_path: browsers_path.map(Path::to_path_buf),
-                browser_settings,
-                _home: home,
-                _vfs: vfs,
-                work,
-                runtime,
-                engine_instance_id: next_engine_instance_id("foxhound-warm-linked"),
-                lines,
-                writer,
-                next_rpc_id,
-                server,
-            },
-            open_elapsed_ms,
-            open_cpu_secs,
-        ))
-    }
-}
-
-impl Drop for PersistentLinkedFoxhound {
-    fn drop(&mut self) {
-        let writer = &mut self.writer;
-        let server = &mut self.server;
-        self.runtime.block_on(async {
-            let _ = writer.shutdown().await;
-            let _ = tokio::time::timeout(Duration::from_secs(2), server.join_next()).await;
-            server.shutdown().await;
-        });
+        Ok(Self {
+            browsers_path: browsers_path.map(Path::to_path_buf),
+            browser_settings,
+            _home: home,
+            _vfs: vfs,
+            work,
+            runtime,
+            engine_instance_id: next_engine_instance_id("foxhound-warm-linked"),
+            lines,
+            writer,
+            next_rpc_id,
+            server,
+        })
     }
 }
 
@@ -925,7 +875,7 @@ struct PersistentAttachedFoxhound {
     lines: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
     writer: tokio::process::ChildStdin,
     next_rpc_id: u64,
-    stderr_tasks: JoinSet<Vec<u8>>,
+    stderr: shutdown::StderrTail,
 }
 
 impl PersistentAttachedFoxhound {
@@ -934,8 +884,7 @@ impl PersistentAttachedFoxhound {
         browsers_path: Option<&Path>,
         browser_settings: Option<BrowserHomeSettings>,
         label: &str,
-    ) -> Result<(Self, f64, Option<f64>), MicroError> {
-        let open_start = Instant::now();
+    ) -> Result<Self, MicroError> {
         let home = TempDir::new().map_err(|source| MicroError::Io {
             context: "creating persistent temp home for warm attached Foxhound".to_owned(),
             source,
@@ -945,7 +894,7 @@ impl PersistentAttachedFoxhound {
         }
         let effective_browsers = isolated_browsers_path(home.path(), browsers_path);
         let runtime = build_foxhound_runtime(label)?;
-        let (child, engine_process, lines, writer, next_rpc_id, stderr_tasks) =
+        let (child, engine_process, lines, writer, next_rpc_id, stderr) =
             runtime.block_on(async {
                 let mut spawned = spawn_attached_engine_child(
                     bin,
@@ -955,13 +904,11 @@ impl PersistentAttachedFoxhound {
                 )?;
                 let mut lines = BufReader::new(spawned.stdout).lines();
                 let mut next_rpc_id = 1_u64;
-                if let Err(err) =
-                    send_foxhound_hello(&mut lines, &mut spawned.stdin, &mut next_rpc_id, label)
-                        .await
-                {
+                let hello =
+                    foxhound_rpc::hello(&mut lines, &mut spawned.stdin, &mut next_rpc_id, label);
+                if let Err(err) = spawned.stderr.during(hello).await {
                     let _ = spawned.child.kill().await;
                     let _ = spawned.child.wait().await;
-                    spawned.stderr_tasks.shutdown().await;
                     return Err(err);
                 }
                 Ok::<_, MicroError>((
@@ -970,49 +917,33 @@ impl PersistentAttachedFoxhound {
                     lines,
                     spawned.stdin,
                     next_rpc_id,
-                    spawned.stderr_tasks,
+                    spawned.stderr,
                 ))
             })?;
-        let open_elapsed_ms = open_start.elapsed().as_secs_f64() * 1000.0;
-        let open_cpu_secs = read_process_cpu_seconds(engine_process.pid);
-        Ok((
-            Self {
-                bin_path: bin.to_path_buf(),
-                browsers_path: browsers_path.map(Path::to_path_buf),
-                browser_settings,
-                _home: home,
-                runtime,
-                child,
-                engine_process,
-                engine_instance_id: next_engine_instance_id("foxhound-warm-attached"),
-                lines,
-                writer,
-                next_rpc_id,
-                stderr_tasks,
-            },
-            open_elapsed_ms,
-            open_cpu_secs,
-        ))
+        Ok(Self {
+            bin_path: bin.to_path_buf(),
+            browsers_path: browsers_path.map(Path::to_path_buf),
+            browser_settings,
+            _home: home,
+            runtime,
+            child,
+            engine_process,
+            engine_instance_id: next_engine_instance_id("foxhound-warm-attached"),
+            lines,
+            writer,
+            next_rpc_id,
+            stderr,
+        })
     }
 }
 
-impl Drop for PersistentAttachedFoxhound {
-    fn drop(&mut self) {
-        let writer = &mut self.writer;
-        let child = &mut self.child;
-        let stderr_tasks = &mut self.stderr_tasks;
-        self.runtime.block_on(async {
-            let _ = writer.shutdown().await;
-            if tokio::time::timeout(Duration::from_secs(2), child.wait())
-                .await
-                .is_err()
-            {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-            }
-            stderr_tasks.shutdown().await;
-        });
-    }
+// Node can reject a job before the SDK submits crawl.start. Keep that
+// distinction private to the exchange with the handled client.
+#[derive(Deserialize)]
+struct HandledTrialOutput {
+    crawl_dispatched: bool,
+    #[serde(flatten)]
+    output: AdapterTrialOutput,
 }
 
 struct PersistentWarmHandledNode {
@@ -1020,58 +951,28 @@ struct PersistentWarmHandledNode {
     browsers_path: Option<PathBuf>,
     _home: TempDir,
     child: std::process::Child,
-    node_process: ProcessStartIdentity,
-    engine_instance_id: String,
-    stdin: Option<std::process::ChildStdin>,
+    stdin: std::process::ChildStdin,
     stdout: std::io::BufReader<std::process::ChildStdout>,
 }
 
 impl PersistentWarmHandledNode {
     fn open(
         foxhound_bin: &Path,
-        browsers_path: Option<&Path>,
-        label: &str,
-    ) -> Result<(Self, f64, Option<f64>), MicroError> {
-        let open_start = Instant::now();
+        prep: &PreparedFoxhoundTrial,
+        spec: &AdapterTrialSpec,
+    ) -> Result<Self, MicroError> {
+        let label = prep.label.as_str();
         let home = TempDir::new().map_err(|source| MicroError::Io {
             context: "creating persistent temp home for warm handled Node client".to_owned(),
             source,
         })?;
-        let script_path = resolve_handled_ts_script(label)?;
-        let node_bin = crate::competitor::resolve_executable_on_path("node")
-            .unwrap_or_else(|| PathBuf::from("node"));
-        let mut cmd = std::process::Command::new(&node_bin);
-        cmd.arg(&script_path)
-            .arg("--warm")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
+        let mut cmd = handled::command(foxhound_bin, home.path(), prep, spec, LifecycleKind::Warm)?;
+        cmd.stdin(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null());
-        let inherited_goodfetch: Vec<OsString> = std::env::vars_os()
-            .filter_map(|(k, _)| is_goodfetch_env_key(&k).then_some(k))
-            .collect();
-        for key in inherited_goodfetch {
-            cmd.env_remove(key);
-        }
-        cmd.env(HOME_VARIABLE, home.path());
-        cmd.env(FOXHOUND_ENGINE_PATH_ENV, foxhound_bin);
-        cmd.env(
-            BROWSERS_PATH_VARIABLE,
-            isolated_browsers_path(home.path(), browsers_path),
-        );
         let mut child = cmd.spawn().map_err(|source| MicroError::Io {
-            context: format!(
-                "spawning warm TypeScript handled client `{} {} --warm`",
-                node_bin.display(),
-                script_path.display()
-            ),
+            context: format!("spawning warm TypeScript handled client for {label}"),
             source,
         })?;
-        let pid = child.id();
-        let node_process = read_process_start_identity(pid).unwrap_or(ProcessStartIdentity {
-            pid,
-            start_time_ticks: None,
-            boot_id: None,
-        });
         let stdin = child.stdin.take().ok_or_else(|| MicroError::WorkerFailed {
             brick: label.to_owned(),
             detail: "warm handled Node stdin unavailable".to_owned(),
@@ -1083,22 +984,14 @@ impl PersistentWarmHandledNode {
                 brick: label.to_owned(),
                 detail: "warm handled Node stdout unavailable".to_owned(),
             })?;
-        let open_elapsed_ms = open_start.elapsed().as_secs_f64() * 1000.0;
-        let open_cpu_secs = read_process_cpu_seconds(pid);
-        Ok((
-            Self {
-                foxhound_bin: foxhound_bin.to_path_buf(),
-                browsers_path: browsers_path.map(Path::to_path_buf),
-                _home: home,
-                child,
-                node_process,
-                engine_instance_id: next_engine_instance_id("foxhound-warm-handled"),
-                stdin: Some(stdin),
-                stdout: std::io::BufReader::new(stdout),
-            },
-            open_elapsed_ms,
-            open_cpu_secs,
-        ))
+        Ok(Self {
+            foxhound_bin: foxhound_bin.to_path_buf(),
+            browsers_path: prep.browsers_path.clone(),
+            _home: home,
+            child,
+            stdin,
+            stdout: std::io::BufReader::new(stdout),
+        })
     }
 
     fn run_job(
@@ -1108,15 +1001,10 @@ impl PersistentWarmHandledNode {
         run_id: &str,
         dataset_name: &str,
         label: &str,
-    ) -> Result<AdapterTrialOutput, MicroError> {
-        use std::io::{BufRead as _, Write as _};
+    ) -> Result<HandledTrialOutput, MicroError> {
+        use std::io::Write as _;
 
-        let Some(stdin) = self.stdin.as_mut() else {
-            return Err(MicroError::WorkerFailed {
-                brick: label.to_owned(),
-                detail: "warm handled Node stdin already closed".to_owned(),
-            });
-        };
+        let stdin = &mut self.stdin;
         let job_line = serde_json::to_string(&json!({
             "url": url,
             "settings": settings,
@@ -1136,46 +1024,15 @@ impl PersistentWarmHandledNode {
             context: "flushing warm handled job to Node stdin".to_owned(),
             source,
         })?;
-        let mut reply = String::new();
-        let bytes = self
-            .stdout
-            .read_line(&mut reply)
-            .map_err(|source| MicroError::Io {
-                context: "reading warm handled reply from Node stdout".to_owned(),
+        let reply =
+            crate::adapter::read_warm_reply(&mut self.stdout).map_err(|source| MicroError::Io {
+                context: format!("{label}: reading warm handled reply from Node stdout"),
                 source,
             })?;
-        if bytes == 0 {
-            return Err(MicroError::WorkerFailed {
-                brick: label.to_owned(),
-                detail: "warm handled Node client closed stdout unexpectedly".to_owned(),
-            });
-        }
         serde_json::from_str(&reply).map_err(|source| MicroError::Json {
             context: "decoding warm handled JSON reply".to_owned(),
             source,
         })
-    }
-}
-
-impl Drop for PersistentWarmHandledNode {
-    fn drop(&mut self) {
-        use std::io::Write as _;
-
-        if let Some(mut stdin) = self.stdin.take() {
-            let _ = writeln!(stdin, r#"{{"type":"quit"}}"#);
-            let _ = stdin.flush();
-            drop(stdin);
-        }
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline {
-            match self.child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-                Err(_) => break,
-            }
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 
@@ -1189,11 +1046,61 @@ struct PreparedFoxhoundTrial {
     settings: TrialSettings,
     label: String,
     browsers_path: Option<PathBuf>,
+    chrome_version: Option<String>,
     shipped_bin: Option<PathBuf>,
     drain_mode: FoxhoundCrawlDrainMode,
 }
 
-fn prepare_foxhound_trial(spec: &AdapterTrialSpec) -> Result<PreparedFoxhoundTrial, MicroError> {
+// Keep disclosure on the job, outside the reusable engine and the transport
+// result. A failed RPC can still have applied the crawl's settings.
+struct FoxhoundTrial {
+    budget: shutdown::Budget,
+    engine_pid: u32,
+    teardown_error: Option<MicroError>,
+    http_client: Option<Box<HttpClientEvidence>>,
+}
+
+impl FoxhoundTrial {
+    fn start(scenario: &str, timeout_ms: u64) -> Self {
+        // Default handled jobs may escalate from HTTP. The auto workload is separate.
+        let native_http = crate::types::is_http_scenario(scenario);
+        Self {
+            budget: shutdown::Budget::new(Instant::now(), timeout_ms),
+            // A Linked engine runs in the driver. Attached transports replace
+            // this with the spawned engine's PID before the first RPC.
+            engine_pid: std::process::id(),
+            teardown_error: None,
+            http_client: native_http.then(|| {
+                Box::new(HttpClientEvidence {
+                    // Counts describe outcomes. Usage can charge an unsent
+                    // request before the robots check or the final lease.
+                    page_attempts: None,
+                    budget_rejections: None,
+                    settings: trial_settings::http_settings(None),
+                })
+            }),
+        }
+    }
+
+    fn submitted(&mut self, settings: &Value) {
+        if let Some(client) = &mut self.http_client {
+            client.settings = trial_settings::http_settings(Some(settings));
+        }
+    }
+
+    fn finish(self, result: Result<AdapterTrialOutput, FoxhoundTrialError>) -> AdapterTrialOutput {
+        let mut output =
+            foxhound_output::finish(result, self.budget.started.elapsed().as_secs_f64() * 1000.0);
+        output.http_client = self.http_client;
+        shutdown::annotate(&mut output, self.teardown_error);
+        output
+    }
+}
+
+fn prepare_foxhound_trial(
+    spec: &AdapterTrialSpec,
+    chrome: &mut ChromeVersionCache,
+) -> Result<PreparedFoxhoundTrial, MicroError> {
     let pg_addr: SocketAddr = spec.proving_ground_addr.parse().map_err(|err| {
         MicroError::InvalidArgument(format!("invalid proving_ground_addr: {err}"))
     })?;
@@ -1208,14 +1115,21 @@ fn prepare_foxhound_trial(spec: &AdapterTrialSpec) -> Result<PreparedFoxhoundTri
     // Non-browser tiers keep `None` here so warm runners reuse their engine
     // across trials; every engine boundary resolves `None` to an empty
     // `<home_dir>/no-browser` path via `isolated_browsers_path`.
-    let browsers_path = if foxhound_tier_needs_browser(settings.crawl.fetch_tier) {
-        Some(resolve_verified_first_party_browsers_path(spec, &label)?)
+    let (browsers_path, chrome_version) = if foxhound_tier_needs_browser(settings.crawl.fetch_tier)
+    {
+        let (root, version) = verified_first_party_browser(spec, &label, chrome)?;
+        (Some(root), Some(version))
     } else {
-        None
+        (None, None)
     };
     let shipped_bin = spec_shipped_bin(spec, &label)?;
     let drain_mode = if spec.scenario == "rendered" {
         FoxhoundCrawlDrainMode::RenderedMarker
+    } else if settings.crawl.extraction_enabled
+        && spec.guarantee_axis == GuaranteeAxis::Matched
+        && requested_format == ExtractionFormat::Text
+    {
+        FoxhoundCrawlDrainMode::ArticleParagraphs
     } else if settings.crawl.extraction_enabled {
         FoxhoundCrawlDrainMode::Extraction(requested_format)
     } else {
@@ -1225,6 +1139,7 @@ fn prepare_foxhound_trial(spec: &AdapterTrialSpec) -> Result<PreparedFoxhoundTri
         settings,
         label,
         browsers_path,
+        chrome_version,
         shipped_bin,
         drain_mode,
     })
@@ -1236,6 +1151,7 @@ impl FoxhoundWarmRunner {
     pub fn new() -> Self {
         Self {
             driver_process: current_driver_process_identity(),
+            chrome: ChromeVersionCache::default(),
             run_seq: 0,
             linked: None,
             attached: None,
@@ -1245,10 +1161,21 @@ impl FoxhoundWarmRunner {
 
     /// Executes one trial on the persistent warm Foxhound engine without spawning
     /// a new engine per job (`#4778`).
-    pub fn run_trial(&mut self, spec: &AdapterTrialSpec) -> AdapterTrialOutput {
-        let started = Instant::now();
-        let result = self.execute_inner(spec, started);
-        trial_output_from_result(result, started.elapsed().as_secs_f64() * 1000.0)
+    ///
+    /// # Errors
+    ///
+    /// A lost transport ends the session. A failed job still returns a trial output.
+    pub fn run_trial(&mut self, spec: &AdapterTrialSpec) -> Result<AdapterTrialOutput, MicroError> {
+        let mut trial = FoxhoundTrial::start(&spec.scenario, spec.timeout_ms);
+        let reply = trial_settings::with_job_deadline(spec, trial.budget.started, || {
+            self.execute_inner(spec, &mut trial)
+        });
+        let result = match reply {
+            Ok(output) => Ok(output),
+            Err(WarmTrialError::Job(error)) => Err(error),
+            Err(WarmTrialError::Interrupted(source)) => return Err(source),
+        };
+        Ok(trial.finish(result))
     }
 
     fn run_warm_attached(
@@ -1257,68 +1184,48 @@ impl FoxhoundWarmRunner {
         prep: &PreparedFoxhoundTrial,
         run_id: &str,
         seed_url: &str,
-        started: Instant,
-    ) -> Result<FoxhoundTransportRun, FoxhoundTrialError> {
+        trial: &mut FoxhoundTrial,
+    ) -> Result<FoxhoundTransportRun, WarmTrialError> {
         let browser_settings = prep.settings.browser_home();
         let needs_reopen = self.attached.as_ref().is_none_or(|a| {
             a.bin_path != bin
                 || a.browsers_path.as_deref() != prep.browsers_path.as_deref()
                 || a.browser_settings != browser_settings
         });
-        let (opening_elapsed_ms, opening_cpu_seconds, opened_fresh) = if needs_reopen {
-            self.attached = None;
-            let (opened, open_ms, open_cpu) = PersistentAttachedFoxhound::open(
+        if needs_reopen {
+            shutdown::retire(&mut self.attached).map_err(WarmTrialError::Interrupted)?;
+            let opened = PersistentAttachedFoxhound::open(
                 bin,
                 prep.browsers_path.as_deref(),
                 browser_settings,
                 &prep.label,
-            )?;
+            )
+            .map_err(WarmTrialError::Interrupted)?;
             self.attached = Some(opened);
-            (Some(open_ms), open_cpu, true)
-        } else {
-            (Some(0.0), Some(0.0), false)
-        };
+        }
         let attached = self.attached.as_mut().expect("invariant: opened above");
         let eng_proc = attached.engine_process.clone();
         let eng_id = attached.engine_instance_id.clone();
-        let bytes_before = if opened_fresh {
-            Some(0)
-        } else {
-            read_process_bytes_read(eng_proc.pid)
-        };
-        let res = attached.runtime.block_on(drive_foxhound_crawl_on_session(
+        trial.engine_pid = eng_proc.pid;
+        let job = foxhound_rpc::on_session(
             &mut attached.lines,
             &mut attached.writer,
             &mut attached.next_rpc_id,
+            LifecycleKind::Warm,
             run_id,
             seed_url,
             &prep.settings.crawl.settings_json,
             prep.drain_mode,
-            started,
+            trial,
             &prep.label,
-        ));
-        let bytes_after = read_process_bytes_read(eng_proc.pid);
-        let mut out = match res {
-            Ok(o) => o,
-            Err(err) => {
-                self.attached = None;
-                return Err(err.into());
-            }
-        };
-        out.browser_launched = attached_browser_launched(
-            prep.settings.crawl.fetch_tier,
-            out.succeeded,
-            out.report_browser_time_ms,
         );
+        let res = attached.runtime.block_on(attached.stderr.during(job));
+        let out = res.map_err(WarmTrialError::rpc)?;
         Ok(FoxhoundTransportRun {
             outcome: out,
             engine_process: eng_proc,
             engine_instance_id: eng_id,
             cache_digests: None,
-            bytes_before,
-            bytes_after,
-            opening_elapsed_ms,
-            opening_cpu_seconds,
         })
     }
 
@@ -1327,49 +1234,42 @@ impl FoxhoundWarmRunner {
         prep: &PreparedFoxhoundTrial,
         run_id: &str,
         seed_url: &str,
-        started: Instant,
-    ) -> Result<FoxhoundTransportRun, FoxhoundTrialError> {
+        trial: &mut FoxhoundTrial,
+    ) -> Result<FoxhoundTransportRun, WarmTrialError> {
         let browser_settings = prep.settings.browser_home();
         let needs_reopen = self.linked.as_ref().is_none_or(|l| {
             l.browsers_path.as_deref() != prep.browsers_path.as_deref()
                 || l.browser_settings != browser_settings
         });
-        let (opening_elapsed_ms, opening_cpu_seconds) = if needs_reopen {
-            self.linked = None;
-            let (opened, open_ms, open_cpu) = PersistentLinkedFoxhound::open(
+        if needs_reopen {
+            shutdown::retire(&mut self.linked).map_err(WarmTrialError::Interrupted)?;
+            let opened = PersistentLinkedFoxhound::open(
                 prep.browsers_path.as_deref(),
                 browser_settings,
                 &prep.label,
-            )?;
+            )
+            .map_err(WarmTrialError::Interrupted)?;
             self.linked = Some(opened);
-            (Some(open_ms), open_cpu)
-        } else {
-            (Some(0.0), Some(0.0))
-        };
+        }
         let linked = self.linked.as_mut().expect("invariant: opened above");
-        let bytes_before = read_process_bytes_read(self.driver_process.pid);
         let digests_before = linked.work.read(Row::CacheDigests);
+        let browser_work_before = browser_work(&linked.work);
         let eng_id = linked.engine_instance_id.clone();
-        let res = linked.runtime.block_on(drive_foxhound_crawl_on_session(
+        let res = linked.runtime.block_on(foxhound_rpc::on_session(
             &mut linked.lines,
             &mut linked.writer,
             &mut linked.next_rpc_id,
+            LifecycleKind::Warm,
             run_id,
             seed_url,
             &prep.settings.crawl.settings_json,
             prep.drain_mode,
-            started,
+            trial,
             &prep.label,
         ));
-        let bytes_after = read_process_bytes_read(self.driver_process.pid);
         let work_ref = linked.work.clone();
-        let out = match finalize_linked_crawl_result(res, &work_ref) {
-            Ok(o) => o,
-            Err(err) => {
-                self.linked = None;
-                return Err(err);
-            }
-        };
+        let out = foxhound_output::linked(res, &work_ref, browser_work_before)
+            .map_err(WarmTrialError::rpc)?;
         let digests_delta = work_ref
             .read(Row::CacheDigests)
             .saturating_sub(digests_before);
@@ -1378,10 +1278,6 @@ impl FoxhoundWarmRunner {
             engine_process: self.driver_process.clone(),
             engine_instance_id: eng_id,
             cache_digests: Some(digests_delta),
-            bytes_before,
-            bytes_after,
-            opening_elapsed_ms,
-            opening_cpu_seconds,
         })
     }
 
@@ -1390,176 +1286,86 @@ impl FoxhoundWarmRunner {
         spec: &AdapterTrialSpec,
         prep: &PreparedFoxhoundTrial,
         run_id: &str,
-        started: Instant,
-    ) -> Result<AdapterTrialOutput, FoxhoundTrialError> {
+    ) -> Result<HandledTrialOutput, WarmTrialError> {
         let foxhound_bin = resolve_foxhound_engine_bin(prep.shipped_bin.as_deref(), &prep.label)?;
         let needs_reopen = self.handled.as_ref().is_none_or(|h| {
             h.foxhound_bin != foxhound_bin
                 || h.browsers_path.as_deref() != prep.browsers_path.as_deref()
         });
-        let (opening_elapsed_ms, opening_cpu_seconds, opened_fresh) = if needs_reopen {
-            self.handled = None;
-            let (opened, open_ms, open_cpu) = PersistentWarmHandledNode::open(
-                &foxhound_bin,
-                prep.browsers_path.as_deref(),
-                &prep.label,
-            )?;
-            self.handled = Some(opened);
-            (Some(open_ms), open_cpu, true)
-        } else {
-            (Some(0.0), Some(0.0), false)
-        };
+        if needs_reopen {
+            shutdown::retire(&mut self.handled).map_err(WarmTrialError::Interrupted)?;
+            self.handled = Some(
+                PersistentWarmHandledNode::open(&foxhound_bin, prep, spec)
+                    .map_err(WarmTrialError::Interrupted)?,
+            );
+        }
         let handled = self.handled.as_mut().expect("invariant: opened above");
-        let node_proc = handled.node_process.clone();
-        let eng_id = handled.engine_instance_id.clone();
-        let bytes_before = if opened_fresh {
-            Some(0)
-        } else {
-            read_process_bytes_read(node_proc.pid)
-        };
-        let mut parsed = match handled.run_job(
-            &spec.seed_url,
-            &prep.settings.crawl.settings_json,
-            run_id,
-            "pages",
-            &prep.label,
-        ) {
-            Ok(out) => out,
-            Err(err) => {
-                self.handled = None;
-                return Err(err.into());
-            }
-        };
-        let bytes_after = read_process_bytes_read(node_proc.pid);
-        let delivered = parsed.items.len() as u64;
-        let calls = parsed.handler_calls.unwrap_or(0);
-        if parsed.ok && (delivered != spec.expected_pages || calls < spec.expected_pages) {
-            parsed.ok = false;
-            parsed.error = Some(format!(
-                "Foxhound TypeScript handler delivered {delivered}/{} records ({calls} handler calls)",
-                spec.expected_pages
-            ));
-        }
-        let close_completed_ms = started.elapsed().as_secs_f64() * 1000.0;
-        parsed.elapsed_ms = close_completed_ms;
-        if let Some(timing) = parsed.delivery_timing.as_mut() {
-            timing.close_completed_ms = close_completed_ms;
-        }
-        let bytes_read = match (bytes_before, bytes_after) {
-            (Some(before), Some(after)) => Metric::Measured(after.saturating_sub(before)),
-            _ => Metric::Missing(MissingReason::NoSamplesCollected {}),
-        };
-        parsed.rendered_lifetime = Some(RenderedLifetimeEvidence {
-            driver_process: self.driver_process.clone(),
-            engine_process: Some(node_proc),
-            engine_instance_id: eng_id,
-            browser_processes: Vec::new(),
-            browser_instance_ids: Vec::new(),
-            browser_lifetime: if parsed.browser_launched {
-                BrowserLifetimeScope::FreshPerJob
-            } else {
-                BrowserLifetimeScope::None
-            },
-            session_reuse: SessionReuseScope::None,
-            requested_page_cache: parse_page_cache_mode_value(spec.extra.get("page_cache")),
-            applied_page_cache: parse_page_cache_mode_value(spec.extra.get("applied_page_cache")),
-            requested_browser_cache_verify: BrowserCacheVerifyMode::Changed,
-            applied_browser_cache_verify: BrowserCacheVerifyMode::Changed,
-            opening_metrics: BrowserOpeningMetrics {
-                cpu_seconds: opening_cpu_seconds.map_or(
-                    Metric::Missing(MissingReason::NoSamplesCollected {}),
-                    Metric::Measured,
-                ),
-                bytes_read,
-                elapsed_opening_ms: opening_elapsed_ms.map_or(
-                    Metric::Missing(MissingReason::NoSamplesCollected {}),
-                    Metric::Measured,
-                ),
-                cache_verify_mode: BrowserCacheVerifyMode::Changed,
-                cache_digests: None,
-            },
-            identity_settings: None,
-            lending_isolation: LendingIsolationEvidence::all_preserved(),
-            sandbox: SandboxCondition::Full,
-            chrome_version: None,
-        });
-        Ok(parsed)
+        handled
+            .run_job(
+                &spec.seed_url,
+                &prep.settings.crawl.settings_json,
+                run_id,
+                "pages",
+                &prep.label,
+            )
+            .map_err(WarmTrialError::Interrupted)
     }
 
     fn execute_inner(
         &mut self,
         spec: &AdapterTrialSpec,
-        started: Instant,
-    ) -> Result<AdapterTrialOutput, FoxhoundTrialError> {
+        trial: &mut FoxhoundTrial,
+    ) -> Result<AdapterTrialOutput, WarmTrialError> {
+        let started = trial.budget.started;
         if crate::antibot_w8::is_w8_scenario(&spec.scenario) {
             return self.run_warm_w8(spec, started);
         }
-        let prep = prepare_foxhound_trial(spec)?;
+        let prep = prepare_foxhound_trial(spec, &mut self.chrome)?;
         self.run_seq = self.run_seq.saturating_add(1);
         let run_id = format!("compare-layer3-warm-{}", self.run_seq);
         if spec.scenario == "handled" {
-            return self.run_warm_handled(spec, &prep, &run_id, started);
+            let reply = self.run_warm_handled(spec, &prep, &run_id)?;
+            return Ok(verify_handled_delivery(
+                reply,
+                spec.expected_pages,
+                &prep.settings.crawl.settings_json,
+                trial,
+            ));
         }
 
-        let mut run = match (prep.shipped_bin.as_deref(), prep.settings.crawl.transport) {
-            (Some(bin), _) => {
-                self.run_warm_attached(bin, &prep, &run_id, &spec.seed_url, started)?
-            }
+        let run = match (prep.shipped_bin.as_deref(), prep.settings.crawl.transport) {
+            (Some(bin), _) => self.run_warm_attached(bin, &prep, &run_id, &spec.seed_url, trial)?,
             (None, EngineTransportMode::Attached) => {
                 let bin = resolve_foxhound_engine_bin(None, &prep.label)?;
-                self.run_warm_attached(&bin, &prep, &run_id, &spec.seed_url, started)?
+                self.run_warm_attached(&bin, &prep, &run_id, &spec.seed_url, trial)?
             }
             (None, EngineTransportMode::Linked) => {
-                self.run_warm_linked(&prep, &run_id, &spec.seed_url, started)?
+                self.run_warm_linked(&prep, &run_id, &spec.seed_url, trial)?
             }
         };
 
-        if spec.scenario == "rendered" {
-            stamp_rendered_page_evidence(
-                &mut run.outcome.items,
-                spec,
-                &run.outcome.observed_sandbox,
-            );
-        }
-        let close_completed_ms = started.elapsed().as_secs_f64() * 1000.0;
-        let lifetime = build_foxhound_lifetime_evidence(
+        Ok(foxhound_output::crawl(
             spec,
-            self.driver_process.clone(),
-            run.engine_process,
-            run.engine_instance_id,
-            prep.settings.rendered_identity,
-            &run.outcome,
-            run.bytes_before,
-            run.bytes_after,
-            run.opening_elapsed_ms,
-            run.opening_cpu_seconds,
-            run.cache_digests,
-        );
-        let mut out = build_foxhound_trial_output(
-            spec,
-            prep.settings.crawl.extraction_enabled,
-            run.outcome,
-            close_completed_ms,
-        );
-        out.rendered_lifetime = Some(lifetime);
-        Ok(out)
+            &self.driver_process,
+            prep.settings,
+            prep.chrome_version,
+            run,
+            started,
+        ))
     }
 
     fn run_warm_w8(
         &mut self,
         spec: &AdapterTrialSpec,
         started: Instant,
-    ) -> Result<AdapterTrialOutput, FoxhoundTrialError> {
+    ) -> Result<AdapterTrialOutput, WarmTrialError> {
         let pg_addr: SocketAddr = spec.proving_ground_addr.parse().map_err(|err| {
             MicroError::InvalidArgument(format!("invalid proving_ground_addr: {err}"))
         })?;
         let label = "compare/foxhound/w8-antibot";
         let browsers_path = Some(resolve_verified_first_party_browsers_path(spec, label)?);
         let shipped_bin = spec_shipped_bin(spec, label)?;
-        let transport = match spec.extra.get("transport").and_then(Value::as_str) {
-            Some("attached") => EngineTransportMode::Attached,
-            _ => EngineTransportMode::Linked,
-        };
+        let transport = EngineTransportMode::from_spec(spec);
         let ablation_row = match spec.guarantee_axis {
             GuaranteeAxis::Matched => CollieRow::Row0,
             GuaranteeAxis::Default => CollieRow::Default,
@@ -1583,13 +1389,14 @@ impl FoxhoundWarmRunner {
                     || a.browser_settings.is_some()
             });
             if needs_reopen {
-                self.attached = None;
-                let (opened, _, _) =
-                    PersistentAttachedFoxhound::open(&bin, browsers_path.as_deref(), None, label)?;
+                shutdown::retire(&mut self.attached).map_err(WarmTrialError::Interrupted)?;
+                let opened =
+                    PersistentAttachedFoxhound::open(&bin, browsers_path.as_deref(), None, label)
+                        .map_err(WarmTrialError::Interrupted)?;
                 self.attached = Some(opened);
             }
             let attached = self.attached.as_mut().expect("invariant: opened above");
-            let res = attached.runtime.block_on(w8_antibot::drive_w8_on_session(
+            let job = w8_antibot::drive_w8_on_session(
                 &mut attached.lines,
                 &mut attached.writer,
                 &mut attached.next_rpc_id,
@@ -1597,26 +1404,20 @@ impl FoxhoundWarmRunner {
                 &prepared,
                 started,
                 label,
-            ));
-            match res {
-                Ok((items, first_ms, last_ms)) => {
-                    let launched = !items.is_empty();
-                    (items, first_ms, last_ms, launched)
-                }
-                Err(err) => {
-                    self.attached = None;
-                    return Err(err.into());
-                }
-            }
+            );
+            let res = attached.runtime.block_on(attached.stderr.during(job));
+            let (items, first_ms, last_ms) = res.map_err(WarmTrialError::rpc)?;
+            let launched = !items.is_empty();
+            (items, first_ms, last_ms, launched)
         } else {
             let needs_reopen = self.linked.as_ref().is_none_or(|l| {
                 l.browsers_path.as_deref() != browsers_path.as_deref()
                     || l.browser_settings.is_some()
             });
             if needs_reopen {
-                self.linked = None;
-                let (opened, _, _) =
-                    PersistentLinkedFoxhound::open(browsers_path.as_deref(), None, label)?;
+                shutdown::retire(&mut self.linked).map_err(WarmTrialError::Interrupted)?;
+                let opened = PersistentLinkedFoxhound::open(browsers_path.as_deref(), None, label)
+                    .map_err(WarmTrialError::Interrupted)?;
                 self.linked = Some(opened);
             }
             let linked = self.linked.as_mut().expect("invariant: opened above");
@@ -1630,16 +1431,9 @@ impl FoxhoundWarmRunner {
                 started,
                 label,
             ));
-            match res {
-                Ok((items, first_ms, last_ms)) => {
-                    let launched = linked_browser_launched(&work_ref, 0) || !items.is_empty();
-                    (items, first_ms, last_ms, launched)
-                }
-                Err(err) => {
-                    self.linked = None;
-                    return Err(err.into());
-                }
-            }
+            let (items, first_ms, last_ms) = res.map_err(WarmTrialError::rpc)?;
+            let launched = linked_browser_launched(&work_ref, 0) || !items.is_empty();
+            (items, first_ms, last_ms, launched)
         };
 
         Ok(w8_antibot::finalize_w8_trial_output(
@@ -1659,15 +1453,11 @@ struct FoxhoundTransportRun {
     engine_process: ProcessStartIdentity,
     engine_instance_id: String,
     cache_digests: Option<u64>,
-    bytes_before: Option<u64>,
-    bytes_after: Option<u64>,
-    opening_elapsed_ms: Option<f64>,
-    opening_cpu_seconds: Option<f64>,
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "lifetime evidence builder collects separated CPU, read bytes, opening elapsed ms, and identity settings"
+    reason = "lifetime evidence binds the observed driver, engine and browser to this trial's identity and cache conditions"
 )]
 fn build_foxhound_lifetime_evidence(
     spec: &AdapterTrialSpec,
@@ -1675,40 +1465,21 @@ fn build_foxhound_lifetime_evidence(
     engine_process: ProcessStartIdentity,
     engine_instance_id: String,
     identity_settings: Option<RenderedIdentityEffectiveSettings>,
+    chrome_version: Option<String>,
     crawl_result: &FoxhoundCrawlOutcome,
-    bytes_before: Option<u64>,
-    bytes_after: Option<u64>,
-    opening_elapsed_ms: Option<f64>,
-    opening_cpu_seconds: Option<f64>,
     cache_digests: Option<u64>,
 ) -> RenderedLifetimeEvidence {
     let cache_verify = identity_settings
         .as_ref()
         .map_or(BrowserCacheVerifyMode::Changed, |s| s.browser_cache_verify);
     let session_reuse = match identity_settings.as_ref().map(|s| s.profile) {
-        Some(RenderedIdentityProfile::SharedPublicIdentitySixteenPages) => {
-            SessionReuseScope::SharedWithinJob
-        }
+        Some(
+            RenderedIdentityProfile::SharedPublicIdentity
+            | RenderedIdentityProfile::SharedPublicIdentitySixteenPages,
+        ) => SessionReuseScope::SharedWithinJob,
         Some(_) => SessionReuseScope::FreshPerJob,
         None => SessionReuseScope::None,
     };
-    let bytes_read = match (bytes_before, bytes_after) {
-        (Some(before), Some(after)) => Metric::Measured(after.saturating_sub(before)),
-        _ => Metric::Missing(MissingReason::NoSamplesCollected {}),
-    };
-    let cpu_seconds = opening_cpu_seconds.map_or(
-        Metric::Missing(MissingReason::NoSamplesCollected {}),
-        Metric::Measured,
-    );
-    let elapsed_opening_ms = opening_elapsed_ms.map_or(
-        Metric::Missing(MissingReason::NoSamplesCollected {}),
-        Metric::Measured,
-    );
-    let chrome_version = spec
-        .extra
-        .get(EXPECTED_CHROME_VERSION_SPEC_KEY)
-        .and_then(Value::as_str)
-        .map(str::to_owned);
     let requested_page_cache = parse_page_cache_mode_value(spec.extra.get("page_cache"));
     let applied_page_cache = parse_page_cache_mode_value(spec.extra.get("applied_page_cache"));
     let lending_isolation = match identity_settings.as_ref() {
@@ -1722,7 +1493,7 @@ fn build_foxhound_lifetime_evidence(
         driver_process,
         engine_process: Some(engine_process),
         engine_instance_id,
-        browser_processes: Vec::new(),
+        browser_processes: crawl_result.browser_processes.clone(),
         browser_instance_ids: Vec::new(),
         browser_lifetime: if crawl_result.browser_launched {
             BrowserLifetimeScope::FreshPerJob
@@ -1735,11 +1506,10 @@ fn build_foxhound_lifetime_evidence(
         requested_browser_cache_verify: cache_verify,
         applied_browser_cache_verify: cache_verify,
         opening_metrics: BrowserOpeningMetrics {
-            cpu_seconds,
-            bytes_read,
-            elapsed_opening_ms,
             cache_verify_mode: cache_verify,
             cache_digests,
+            // Neither process startup nor the entire crawl isolates browser opening.
+            ..BrowserOpeningMetrics::default()
         },
         identity_settings,
         lending_isolation,
@@ -1749,10 +1519,15 @@ fn build_foxhound_lifetime_evidence(
 }
 
 /// Executes one real `goodfetch-foxhound` crawl trial against the local Proving ground.
-fn execute_foxhound_trial(spec: &AdapterTrialSpec) -> AdapterTrialOutput {
-    let started = Instant::now();
-    let result = execute_foxhound_inner(spec, started);
-    trial_output_from_result(result, started.elapsed().as_secs_f64() * 1000.0)
+fn execute_foxhound_trial(spec: &AdapterTrialSpec, output: &Path) -> Result<(), MicroError> {
+    let mut trial = FoxhoundTrial::start(&spec.scenario, spec.timeout_ms);
+    if spec.scenario == "handled" {
+        return handled::run_cold(spec, trial, output);
+    }
+    let result = trial_settings::with_job_deadline(spec, trial.budget.started, || {
+        execute_foxhound_inner(spec, &mut trial)
+    });
+    write_cold_output(output, &trial.finish(result))
 }
 
 fn run_foxhound_cold_transport(
@@ -1760,7 +1535,7 @@ fn run_foxhound_cold_transport(
     home_dir: &Path,
     seed_url: &str,
     driver_process: &ProcessStartIdentity,
-    started: Instant,
+    trial: &mut FoxhoundTrial,
 ) -> Result<FoxhoundTransportRun, FoxhoundTrialError> {
     if let Some(settings) = prep.settings.browser_home() {
         settings.write_to(home_dir)?;
@@ -1773,11 +1548,10 @@ fn run_foxhound_cold_transport(
                 explicit_bin,
                 home_dir,
                 Some(effective_browsers.as_path()),
-                prep.settings.crawl.fetch_tier,
                 seed_url,
                 &prep.settings.crawl.settings_json,
                 prep.drain_mode,
-                started,
+                trial,
                 &prep.label,
             )?;
             Ok(FoxhoundTransportRun {
@@ -1785,18 +1559,13 @@ fn run_foxhound_cold_transport(
                 engine_process: run.identity,
                 engine_instance_id: next_engine_instance_id("foxhound-cold-attached"),
                 cache_digests: None,
-                bytes_before: run.bytes_read.map(|_| 0),
-                bytes_after: run.bytes_read,
-                opening_elapsed_ms: run.open_elapsed_ms,
-                opening_cpu_seconds: run.open_cpu_seconds,
             })
         }
         (None, EngineTransportMode::Linked) => {
-            let bytes_before = read_process_bytes_read(driver_process.pid);
             let metrics = Metrics::default();
             let work = metrics.counted_work().clone();
             let vfs = CountingVfs::register();
-            let (out, open_ms, open_cpu) = run_foxhound_linked_crawl_with_mode(
+            let out = run_foxhound_linked_crawl_with_mode(
                 home_dir,
                 Some(effective_browsers.as_path()),
                 &vfs,
@@ -1804,20 +1573,15 @@ fn run_foxhound_cold_transport(
                 seed_url,
                 &prep.settings.crawl.settings_json,
                 prep.drain_mode,
-                started,
+                trial,
                 &prep.label,
             )?;
-            let bytes_after = read_process_bytes_read(driver_process.pid);
             let digests = work.read(Row::CacheDigests);
             Ok(FoxhoundTransportRun {
                 outcome: out,
                 engine_process: driver_process.clone(),
                 engine_instance_id: next_engine_instance_id("foxhound-cold-linked"),
                 cache_digests: Some(digests),
-                bytes_before,
-                bytes_after,
-                opening_elapsed_ms: open_ms,
-                opening_cpu_seconds: open_cpu,
             })
         }
     }
@@ -1825,68 +1589,154 @@ fn run_foxhound_cold_transport(
 
 fn execute_foxhound_inner(
     spec: &AdapterTrialSpec,
-    started: Instant,
+    trial: &mut FoxhoundTrial,
 ) -> Result<AdapterTrialOutput, FoxhoundTrialError> {
+    let started = trial.budget.started;
     if crate::antibot_w8::is_w8_scenario(&spec.scenario) {
         let pg_addr: SocketAddr = spec.proving_ground_addr.parse().map_err(|err| {
             MicroError::InvalidArgument(format!("invalid proving_ground_addr: {err}"))
         })?;
-        return w8_antibot::execute_foxhound_w8_cold(spec, pg_addr, started);
+        return w8_antibot::execute_foxhound_w8_cold(
+            spec,
+            pg_addr,
+            started,
+            &mut trial.teardown_error,
+        );
     }
-    let prep = prepare_foxhound_trial(spec)?;
+    let prep = prepare_foxhound_trial(spec, &mut ChromeVersionCache::default())?;
     let home = TempDir::new().map_err(|source| MicroError::Io {
         context: "creating temp home for Foxhound competitive trial".to_owned(),
         source,
     })?;
-    if spec.scenario == "handled" {
-        let mut out = run_foxhound_ts_handled_crawl(
-            prep.shipped_bin.as_deref(),
-            home.path(),
-            prep.browsers_path.as_deref(),
-            &spec.seed_url,
-            &prep.settings.crawl.settings_json,
-            spec.expected_pages,
-            started,
-            &prep.label,
-        )?;
-        let close_completed_ms = started.elapsed().as_secs_f64() * 1000.0;
-        out.elapsed_ms = close_completed_ms;
-        if let Some(timing) = out.delivery_timing.as_mut() {
-            timing.close_completed_ms = close_completed_ms;
-        }
-        return Ok(out);
-    }
     let driver_process = current_driver_process_identity();
-    let mut run =
-        run_foxhound_cold_transport(&prep, home.path(), &spec.seed_url, &driver_process, started)?;
+    let run =
+        run_foxhound_cold_transport(&prep, home.path(), &spec.seed_url, &driver_process, trial)?;
 
-    if spec.scenario == "rendered" {
-        stamp_rendered_page_evidence(&mut run.outcome.items, spec, &run.outcome.observed_sandbox);
-    }
-    let close_completed_ms = started.elapsed().as_secs_f64() * 1000.0;
-    let lifetime = (spec.scenario == "rendered").then(|| {
-        build_foxhound_lifetime_evidence(
-            spec,
-            driver_process,
-            run.engine_process,
-            run.engine_instance_id,
-            prep.settings.rendered_identity,
-            &run.outcome,
-            run.bytes_before,
-            run.bytes_after,
-            run.opening_elapsed_ms,
-            run.opening_cpu_seconds,
-            run.cache_digests,
-        )
-    });
-    let mut out = build_foxhound_trial_output(
+    Ok(foxhound_output::crawl(
         spec,
-        prep.settings.crawl.extraction_enabled,
-        run.outcome,
-        close_completed_ms,
-    );
-    out.rendered_lifetime = lifetime;
-    Ok(out)
+        &driver_process,
+        prep.settings,
+        prep.chrome_version,
+        run,
+        started,
+    ))
+}
+
+mod foxhound_output {
+    //! Convert the completed transport run into the same trial evidence for both lifecycles.
+
+    use std::time::Instant;
+
+    use super::{
+        AdapterItem, AdapterTrialOutput, AdapterTrialSpec, CountedWork, DEFAULT_RENDERED_ACCOUNT,
+        DeliveryTiming, FoxhoundCrawlOutcome, FoxhoundTransportRun, FoxhoundTrialError, MicroError,
+        ProcessStartIdentity, RenderedPageEvidence, SandboxCondition, TrialSettings, browser_work,
+        build_foxhound_lifetime_evidence, build_foxhound_trial_output,
+    };
+
+    pub(super) fn linked(
+        result: Result<FoxhoundCrawlOutcome, MicroError>,
+        work: &CountedWork,
+        browser_work_before: u64,
+    ) -> Result<FoxhoundCrawlOutcome, FoxhoundTrialError> {
+        let launched_this_job = browser_work(work) > browser_work_before;
+        match result {
+            Ok(mut outcome) => {
+                outcome.browser_launched |= launched_this_job;
+                Ok(outcome)
+            }
+            Err(source) => Err(FoxhoundTrialError {
+                source,
+                browser_launched: launched_this_job,
+            }),
+        }
+    }
+
+    pub(super) fn crawl(
+        spec: &AdapterTrialSpec,
+        driver: &ProcessStartIdentity,
+        settings: TrialSettings,
+        chrome_version: Option<String>,
+        mut run: FoxhoundTransportRun,
+        started: Instant,
+    ) -> AdapterTrialOutput {
+        if spec.scenario == "rendered" {
+            stamp_rendered_page_evidence(&mut run.outcome.items, &run.outcome.observed_sandbox);
+        }
+        let close_completed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let lifetime = (spec.scenario == "rendered").then(|| {
+            build_foxhound_lifetime_evidence(
+                spec,
+                driver.clone(),
+                run.engine_process,
+                run.engine_instance_id,
+                settings.rendered_identity,
+                chrome_version,
+                &run.outcome,
+                run.cache_digests,
+            )
+        });
+        let mut out = build_foxhound_trial_output(
+            spec,
+            settings.crawl.extraction_enabled,
+            run.outcome,
+            close_completed_ms,
+        );
+        out.rendered_lifetime = lifetime;
+        out
+    }
+
+    fn stamp_rendered_page_evidence(
+        items: &mut [AdapterItem],
+        observed_sandbox: &SandboxCondition,
+    ) {
+        for item in items {
+            let entry = item
+                .rendered_page
+                .get_or_insert_with(RenderedPageEvidence::default);
+            if entry.account.is_none() {
+                // These trial homes have no configured credentials.
+                entry.account = Some(DEFAULT_RENDERED_ACCOUNT.to_owned());
+            }
+            // Never stamp viewport from `spec.extra`: preserve only the DOM-observed
+            // viewport extracted from `ul.pages[data-rendered-viewport]`.
+            entry.sandbox = Some(observed_sandbox.clone());
+        }
+    }
+
+    pub(super) fn finish(
+        result: Result<AdapterTrialOutput, FoxhoundTrialError>,
+        elapsed_ms: f64,
+    ) -> AdapterTrialOutput {
+        match result {
+            // Node owns all three handled milestones. Its clock includes the cold
+            // connection and close. The outer harness separately measures process time.
+            Ok(out) if out.handled_mode.is_some() => out,
+            Ok(mut out) => {
+                out.elapsed_ms = elapsed_ms;
+                if let Some(timing) = out.delivery_timing.as_mut() {
+                    timing.close_completed_ms = elapsed_ms;
+                }
+                out
+            }
+            Err(err) => AdapterTrialOutput {
+                ok: false,
+                error: Some(err.source.to_string()),
+                pages_fetched: 0,
+                items: Vec::new(),
+                browser_launched: err.browser_launched,
+                elapsed_ms,
+                collie_actions: None,
+                delivery_timing: Some(DeliveryTiming::from_milestones(None, None, elapsed_ms, 0)),
+                handler_calls: None,
+                handled_mode: None,
+                rendered_lifetime: None,
+                teardown_error: None,
+                container_pod: None,
+                http_client: None,
+            },
+        }
+    }
 }
 
 fn build_foxhound_trial_output(
@@ -1906,7 +1756,7 @@ fn build_foxhound_trial_output(
     if let Some(delivery_err) = crawl_result.delivery_error {
         return AdapterTrialOutput {
             ok: false,
-            error: Some(delivery_err),
+            error: Some(delivery_err.to_string()),
             pages_fetched: crawl_result.succeeded,
             items: crawl_result.items,
             browser_launched: crawl_result.browser_launched,
@@ -1916,7 +1766,9 @@ fn build_foxhound_trial_output(
             handler_calls: None,
             handled_mode: None,
             rendered_lifetime: None,
+            teardown_error: None,
             container_pod: None,
+            http_client: None,
         };
     }
 
@@ -1945,7 +1797,9 @@ fn build_foxhound_trial_output(
             handler_calls: None,
             handled_mode: None,
             rendered_lifetime: None,
+            teardown_error: None,
             container_pod: None,
+            http_client: None,
         };
     }
 
@@ -1969,7 +1823,9 @@ fn build_foxhound_trial_output(
         handler_calls: None,
         handled_mode: None,
         rendered_lifetime: None,
+        teardown_error: None,
         container_pod: None,
+        http_client: None,
     }
 }
 
@@ -2029,22 +1885,32 @@ pub(super) fn resolve_verified_first_party_browsers_path(
     spec: &AdapterTrialSpec,
     label: &str,
 ) -> Result<PathBuf, MicroError> {
+    verified_first_party_browser(spec, label, &mut ChromeVersionCache::default())
+        .map(|(root, _)| root)
+}
+
+fn verified_first_party_browser(
+    spec: &AdapterTrialSpec,
+    label: &str,
+    chrome: &mut ChromeVersionCache,
+) -> Result<(PathBuf, String), MicroError> {
     let root =
         resolve_host_foxhound_browsers_path().map_err(|detail| MicroError::WorkerFailed {
             brick: label.to_owned(),
             detail,
         })?;
-    verify_first_party_chrome_version(
-        &root,
-        spec.extra
-            .get(EXPECTED_CHROME_VERSION_SPEC_KEY)
-            .and_then(Value::as_str),
-    )
-    .map_err(|detail| MicroError::WorkerFailed {
-        brick: label.to_owned(),
-        detail,
-    })?;
-    Ok(root)
+    let version = chrome
+        .verify(
+            &root,
+            spec.extra
+                .get(EXPECTED_CHROME_VERSION_SPEC_KEY)
+                .and_then(Value::as_str),
+        )
+        .map_err(|detail| MicroError::WorkerFailed {
+            brick: label.to_owned(),
+            detail,
+        })?;
+    Ok((root, version))
 }
 
 fn resolve_host_foxhound_browsers_path() -> Result<PathBuf, String> {
@@ -2076,55 +1942,72 @@ fn collect_scenario_hosts(scenario: &str, seed_host: &str, expected_pages: u64) 
 struct FoxhoundCrawlOutcome {
     succeeded: u64,
     items: Vec<AdapterItem>,
-    report_browser_time_ms: u64,
     browser_launched: bool,
+    browser_processes: Vec<ProcessStartIdentity>,
     observed_sandbox: SandboxCondition,
-    delivery_error: Option<String>,
+    delivery_error: Option<DeliveryError>,
     first_result_ms: Option<f64>,
     last_consumed_ms: Option<f64>,
-}
-
-fn linked_browser_launched(work: &CountedWork, report_browser_time_ms: u64) -> bool {
-    work.read(Row::ContextsCreated) > 0
-        || work.read(Row::PageOpeningCommands) > 0
-        || report_browser_time_ms > 0
-}
-
-fn attached_browser_launched(
-    fetch_tier: &str,
-    succeeded: u64,
-    report_browser_time_ms: u64,
-) -> bool {
-    report_browser_time_ms > 0 || (fetch_tier == "browser" && succeeded > 0)
-}
-
-fn finalize_linked_crawl_result(
-    result: Result<FoxhoundCrawlOutcome, MicroError>,
-    work: &CountedWork,
-) -> Result<FoxhoundCrawlOutcome, FoxhoundTrialError> {
-    match result {
-        Ok(mut outcome) => {
-            outcome.browser_launched =
-                linked_browser_launched(work, outcome.report_browser_time_ms);
-            Ok(outcome)
-        }
-        Err(source) => Err(FoxhoundTrialError {
-            source,
-            browser_launched: linked_browser_launched(work, 0),
-        }),
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FoxhoundCrawlDrainMode {
     RawOutcomes,
     Extraction(ExtractionFormat),
+    ArticleParagraphs,
     RenderedMarker,
+}
+
+impl FoxhoundCrawlDrainMode {
+    fn extraction(self) -> Value {
+        match self {
+            Self::Extraction(fmt) => json!({
+                "formats": fmt.crawl_formats_json(),
+                "follow": "scope",
+            }),
+            Self::ArticleParagraphs => json!({
+                "formats": {},
+                "follow": "scope",
+                "fields": article_selector_fields(),
+            }),
+            Self::RenderedMarker => json!({
+                "formats": {},
+                "follow": "scope",
+                "fields": {
+                    "script_marker": {
+                        "locator": { "kind": "css", "selector": "ul.pages" },
+                        "attribute": "data-rendered-marker",
+                    },
+                    "rendered_viewport": {
+                        "locator": { "kind": "css", "selector": "ul.pages" },
+                        "attribute": "data-rendered-viewport",
+                    },
+                    "rendered_context": {
+                        "locator": { "kind": "css", "selector": "ul.pages" },
+                        "attribute": "data-rendered-context",
+                    },
+                },
+            }),
+            Self::RawOutcomes => json!({
+                "formats": {},
+                "follow": "scope",
+            }),
+        }
+    }
+
+    fn snapshot(self) -> Option<SnapshotPayloadMode> {
+        match self {
+            Self::RawOutcomes => None,
+            Self::ArticleParagraphs => Some(SnapshotPayloadMode::ArticleParagraphs),
+            Self::Extraction(format) => Some(SnapshotPayloadMode::Extraction(format)),
+            Self::RenderedMarker => Some(SnapshotPayloadMode::RenderedMarker),
+        }
+    }
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "linked Foxhound crawl threads temp home, browsers path, VFS, metrics, seed, settings, drain mode, start clock, and label"
+    reason = "linked Foxhound crawl threads temp home, browsers path, VFS, metrics, seed, settings, drain mode, trial, and label"
 )]
 fn run_foxhound_linked_crawl_with_mode(
     home_dir: &Path,
@@ -2134,11 +2017,9 @@ fn run_foxhound_linked_crawl_with_mode(
     start_url: &str,
     settings: &Value,
     drain_mode: FoxhoundCrawlDrainMode,
-    started: Instant,
+    trial: &mut FoxhoundTrial,
     label: &str,
-) -> Result<(FoxhoundCrawlOutcome, Option<f64>, Option<f64>), FoxhoundTrialError> {
-    let open_start = Instant::now();
-    let cpu_before = read_process_cpu_seconds(std::process::id());
+) -> Result<FoxhoundCrawlOutcome, FoxhoundTrialError> {
     let work = metrics.counted_work().clone();
     let identity = Identity {
         product: Product::Foxhound,
@@ -2153,24 +2034,21 @@ fn run_foxhound_linked_crawl_with_mode(
             detail: format!("Foxhound Engine::new failed: {err}"),
         })?;
     let deps = build_linked_engine_deps(home_dir, browsers_path, vfs, &work, 4174);
-    let open_elapsed_ms = open_start.elapsed().as_secs_f64() * 1000.0;
-    let open_cpu_secs = cpu_before
-        .zip(read_process_cpu_seconds(std::process::id()))
-        .map(|(b, a)| (a - b).max(0.0));
 
     let crawl_res = run_host_sized_in_memory_engine(
         engine,
         deps,
         label,
         "dialing Foxhound engine failed",
+        trial.budget,
         |reader, writer| {
-            drive_foxhound_crawl_with_mode(
-                reader, writer, start_url, settings, drain_mode, started, label,
+            foxhound_rpc::cold(
+                reader, writer, start_url, settings, drain_mode, trial, label,
             )
         },
     );
-    let outcome = finalize_linked_crawl_result(crawl_res, &work)?;
-    Ok((outcome, Some(open_elapsed_ms), open_cpu_secs))
+    let outcome = crawl_res.and_then(|reply| reply.record(&mut trial.teardown_error));
+    foxhound_output::linked(outcome, &work, 0)
 }
 
 pub(super) fn spec_shipped_bin(
@@ -2199,9 +2077,6 @@ pub(super) fn spec_shipped_bin(
     Ok(Some(path))
 }
 
-const MAX_ATTACHED_STDERR_BYTES: usize = 4 * 1024;
-const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
-
 fn is_goodfetch_env_key(key: &OsStr) -> bool {
     let bytes = key.as_encoded_bytes();
     let prefix = DEPLOYMENT_PREFIX.as_bytes();
@@ -2213,32 +2088,6 @@ fn is_goodfetch_env_key(key: &OsStr) -> bool {
     } else {
         head == prefix
     }
-}
-
-async fn read_bounded_tail<R: AsyncRead + Unpin>(mut reader: R, max_bytes: usize) -> Vec<u8> {
-    if max_bytes == 0 {
-        return Vec::new();
-    }
-    let mut tail = VecDeque::with_capacity(max_bytes);
-    let mut buf = [0u8; 1024];
-    loop {
-        match reader.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                if n >= max_bytes {
-                    tail.clear();
-                    tail.extend(&buf[n - max_bytes..n]);
-                } else {
-                    let overflow = (tail.len() + n).saturating_sub(max_bytes);
-                    if overflow > 0 {
-                        tail.drain(..overflow);
-                    }
-                    tail.extend(&buf[..n]);
-                }
-            }
-        }
-    }
-    Vec::from(tail)
 }
 
 fn append_attached_stderr(err: MicroError, label: &str, stderr_tail: &str) -> MicroError {
@@ -2257,19 +2106,29 @@ fn append_attached_stderr(err: MicroError, label: &str, stderr_tail: &str) -> Mi
     }
 }
 
-pub(super) fn run_attached_engine<T, F, Fut>(
+fn run_attached_engine<T, F, Fut>(
     bin: &Path,
     home_dir: &Path,
     browsers_path: Option<&Path>,
     label: &str,
+    budget: shutdown::Budget,
+    teardown: &mut Option<MicroError>,
     drive: F,
 ) -> Result<T, MicroError>
 where
     F: FnOnce(tokio::process::ChildStdout, tokio::process::ChildStdin) -> Fut,
     Fut: std::future::Future<Output = Result<T, MicroError>>,
 {
-    run_attached_engine_with_identity(bin, home_dir, browsers_path, label, drive)
-        .map(|run| run.value)
+    run_attached_engine_with_identity(
+        bin,
+        home_dir,
+        browsers_path,
+        label,
+        budget,
+        |stdout, stdin, _| drive(stdout, stdin),
+    )
+    .and_then(|reply| reply.record(teardown))
+    .map(|run| run.value)
 }
 
 struct SpawnedAttachedEngine {
@@ -2277,7 +2136,7 @@ struct SpawnedAttachedEngine {
     identity: ProcessStartIdentity,
     stdin: tokio::process::ChildStdin,
     stdout: tokio::process::ChildStdout,
-    stderr_tasks: JoinSet<Vec<u8>>,
+    stderr: shutdown::StderrTail,
 }
 
 fn spawn_attached_engine_child(
@@ -2287,7 +2146,8 @@ fn spawn_attached_engine_child(
     label: &str,
 ) -> Result<SpawnedAttachedEngine, MicroError> {
     let mut cmd = tokio::process::Command::new(bin);
-    cmd.arg("attached-engine")
+    cmd.kill_on_drop(true)
+        .arg("attached-engine")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -2337,23 +2197,19 @@ fn spawn_attached_engine_child(
             brick: label.to_owned(),
             detail: format!("attached `{}` stderr unavailable", bin.display()),
         })?;
-    let mut stderr_tasks = JoinSet::new();
-    stderr_tasks.spawn(read_bounded_tail(stderr, MAX_ATTACHED_STDERR_BYTES));
+    let stderr = shutdown::StderrTail::new(stderr);
     Ok(SpawnedAttachedEngine {
         child,
         identity,
         stdin,
         stdout,
-        stderr_tasks,
+        stderr,
     })
 }
 
 struct AttachedEngineOutcome<T> {
     value: T,
     identity: ProcessStartIdentity,
-    bytes_read: Option<u64>,
-    open_elapsed_ms: Option<f64>,
-    open_cpu_seconds: Option<f64>,
 }
 
 fn run_attached_engine_with_identity<T, F, Fut>(
@@ -2361,52 +2217,50 @@ fn run_attached_engine_with_identity<T, F, Fut>(
     home_dir: &Path,
     browsers_path: Option<&Path>,
     label: &str,
+    budget: shutdown::Budget,
     drive: F,
-) -> Result<AttachedEngineOutcome<T>, MicroError>
+) -> Result<shutdown::Reply<AttachedEngineOutcome<T>>, MicroError>
 where
-    F: FnOnce(tokio::process::ChildStdout, tokio::process::ChildStdin) -> Fut,
+    F: FnOnce(tokio::process::ChildStdout, tokio::process::ChildStdin, u32) -> Fut,
     Fut: std::future::Future<Output = Result<T, MicroError>>,
 {
-    let runtime = build_foxhound_runtime(label)?;
-    runtime.block_on(async {
-        let open_start = Instant::now();
+    budget.drive(build_foxhound_runtime(label)?, async {
         let mut spawned = spawn_attached_engine_child(bin, home_dir, browsers_path, label)?;
-        let open_elapsed_ms = open_start.elapsed().as_secs_f64() * 1000.0;
-        let open_cpu_secs = read_process_cpu_seconds(spawned.identity.pid);
-        let outcome = drive(spawned.stdout, spawned.stdin).await;
-        // Sample child /proc/<pid>/io before reaping (stdin was dropped inside `drive`
-        // or right before wait, so the child may still be exiting; if already exited,
-        // `read_process_bytes_read` returns `None` and the caller emits Metric::Missing).
-        let child_bytes_read = read_process_bytes_read(spawned.identity.pid);
-        if outcome.is_err() {
-            let _ = spawned.child.kill().await;
-        }
-        let _ = spawned.child.wait().await;
-        match outcome {
-            Ok(value) => {
-                spawned.stderr_tasks.shutdown().await;
-                Ok(AttachedEngineOutcome {
+        let job = drive(spawned.stdout, spawned.stdin, spawned.identity.pid);
+        let outcome = spawned.stderr.during(job).await;
+        let interrupted = outcome.as_ref().is_err_and(shutdown::interrupted);
+        let exit = if interrupted {
+            // A lost frame can force us to kill the worker. That induced
+            // exit is not an independent shutdown failure.
+            budget.terminate(&mut spawned.child).await;
+            Ok(())
+        } else {
+            spawned
+                .stderr
+                .during(budget.wait(&mut spawned.child, label))
+                .await
+        };
+        let stderr_bytes = if outcome.is_err() || exit.is_err() {
+            spawned.stderr.finish(budget).await
+        } else {
+            Vec::new()
+        };
+        let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+        let diagnostic = |error| append_attached_stderr(error, label, stderr_text.trim());
+        let exit = if outcome.is_ok() {
+            exit.map_err(diagnostic)
+        } else {
+            exit
+        };
+        Ok(shutdown::Reply {
+            result: outcome
+                .map_err(diagnostic)
+                .map(|value| AttachedEngineOutcome {
                     value,
                     identity: spawned.identity,
-                    bytes_read: child_bytes_read,
-                    open_elapsed_ms: Some(open_elapsed_ms),
-                    open_cpu_seconds: open_cpu_secs,
-                })
-            }
-            Err(err) => {
-                let stderr_bytes = if let Ok(Some(Ok(bytes))) =
-                    tokio::time::timeout(STDERR_DRAIN_TIMEOUT, spawned.stderr_tasks.join_next())
-                        .await
-                {
-                    bytes
-                } else {
-                    spawned.stderr_tasks.shutdown().await;
-                    Vec::new()
-                };
-                let stderr_text = String::from_utf8_lossy(&stderr_bytes);
-                Err(append_attached_stderr(err, label, stderr_text.trim()))
-            }
-        }
+                }),
+            exit,
+        })
     })
 }
 
@@ -2489,365 +2343,256 @@ fn resolve_handled_ts_script(label: &str) -> Result<PathBuf, MicroError> {
     })
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "TypeScript handled crawl threads optional shipped bin, temp home, browsers path, seed, settings, expected pages, start clock, and label"
-)]
-fn run_foxhound_ts_handled_crawl(
-    explicit_bin: Option<&Path>,
-    home_dir: &Path,
-    browsers_path: Option<&Path>,
-    start_url: &str,
-    settings: &Value,
+fn verify_handled_delivery(
+    reply: HandledTrialOutput,
     expected_pages: u64,
-    started: Instant,
-    label: &str,
-) -> Result<AdapterTrialOutput, MicroError> {
-    let foxhound_bin = resolve_foxhound_engine_bin(explicit_bin, label)?;
-    let script_path = resolve_handled_ts_script(label)?;
-    let node_bin = crate::competitor::resolve_executable_on_path("node")
-        .unwrap_or_else(|| PathBuf::from("node"));
-    let settings_text = serde_json::to_string(settings).map_err(|source| MicroError::Json {
-        context: "serializing Foxhound handled settings".to_owned(),
-        source,
-    })?;
-    let out_path = home_dir.join("handled-output.json");
-
-    let mut cmd = std::process::Command::new(&node_bin);
-    cmd.arg(&script_path)
-        .arg("--url")
-        .arg(start_url)
-        .arg("--settings")
-        .arg(&settings_text)
-        .arg("--run")
-        .arg("compare-handled")
-        .arg("--dataset")
-        .arg("pages")
-        .arg("--out")
-        .arg(&out_path)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-
-    let inherited_goodfetch: Vec<OsString> = std::env::vars_os()
-        .filter_map(|(k, _)| is_goodfetch_env_key(&k).then_some(k))
-        .collect();
-    for key in inherited_goodfetch {
-        cmd.env_remove(key);
+    settings: &Value,
+    trial: &mut FoxhoundTrial,
+) -> AdapterTrialOutput {
+    if reply.crawl_dispatched {
+        trial.submitted(settings);
     }
-    cmd.env(HOME_VARIABLE, home_dir);
-    cmd.env(FOXHOUND_ENGINE_PATH_ENV, &foxhound_bin);
-    cmd.env(
-        BROWSERS_PATH_VARIABLE,
-        isolated_browsers_path(home_dir, browsers_path),
-    );
-
-    let output = cmd.output().map_err(|source| MicroError::Io {
-        context: format!(
-            "spawning TypeScript handled program `{} {}`",
-            node_bin.display(),
-            script_path.display()
-        ),
-        source,
-    })?;
-
-    if !output.status.success() {
-        let stderr_tail = String::from_utf8_lossy(&output.stderr);
-        let detail = format!(
-            "TypeScript handled program exited with {}: {}",
-            output.status,
-            stderr_tail.trim()
-        );
-        return Err(MicroError::WorkerFailed {
-            brick: label.to_owned(),
-            detail,
-        });
-    }
-
-    let raw_json = std::fs::read_to_string(&out_path).map_err(|source| MicroError::Io {
-        context: format!("reading handled output `{}`", out_path.display()),
-        source,
-    })?;
-    let mut parsed: AdapterTrialOutput =
-        serde_json::from_str(&raw_json).map_err(|source| MicroError::Json {
-            context: format!("decoding handled output `{}`", out_path.display()),
-            source,
-        })?;
+    let mut parsed = reply.output;
+    // The handler protocol has no browser process evidence.
+    parsed.rendered_lifetime = None;
     let delivered = parsed.items.len() as u64;
-    let calls = parsed.handler_calls.unwrap_or(0);
-    if parsed.ok && (delivered != expected_pages || calls < expected_pages) {
+    if parsed.ok
+        && (delivered != expected_pages
+            || parsed.handler_calls != Some(expected_pages)
+            || parsed.pages_fetched != expected_pages)
+    {
         parsed.ok = false;
         parsed.error = Some(format!(
-            "Foxhound TypeScript handler delivered {delivered}/{expected_pages} records ({calls} handler calls)"
+            "Foxhound TypeScript handler delivered {delivered}/{expected_pages} records ({} pages fetched, {:?} handler calls)",
+            parsed.pages_fetched, parsed.handler_calls
         ));
     }
-    let close_ms = started.elapsed().as_secs_f64() * 1000.0;
-    parsed.elapsed_ms = close_ms;
-    if let Some(timing) = parsed.delivery_timing.as_mut() {
-        timing.close_completed_ms = close_ms;
-    }
-    Ok(parsed)
+    parsed
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "attached Foxhound crawl threads optional shipped bin, temp home, browsers path, fetch tier, seed, settings, drain mode, start clock, and label"
+    reason = "attached Foxhound crawl threads optional shipped bin, temp home, browsers path, seed, settings, drain mode, trial, and label"
 )]
 fn run_foxhound_attached_crawl_with_mode(
     explicit_bin: Option<&Path>,
     home_dir: &Path,
     browsers_path: Option<&Path>,
-    fetch_tier: &str,
     start_url: &str,
     settings: &Value,
     drain_mode: FoxhoundCrawlDrainMode,
-    started: Instant,
+    trial: &mut FoxhoundTrial,
     label: &str,
 ) -> Result<AttachedEngineOutcome<FoxhoundCrawlOutcome>, MicroError> {
     let foxhound_bin = resolve_foxhound_engine_bin(explicit_bin, label)?;
 
-    let mut run = run_attached_engine_with_identity(
+    run_attached_engine_with_identity(
         &foxhound_bin,
         home_dir,
         browsers_path,
         label,
-        |stdout, stdin| {
-            drive_foxhound_crawl_with_mode(
-                stdout, stdin, start_url, settings, drain_mode, started, label,
-            )
+        trial.budget,
+        |stdout, stdin, engine_pid| {
+            trial.engine_pid = engine_pid;
+            foxhound_rpc::cold(stdout, stdin, start_url, settings, drain_mode, trial, label)
         },
-    )?;
-    run.value.browser_launched = attached_browser_launched(
-        fetch_tier,
-        run.value.succeeded,
-        run.value.report_browser_time_ms,
-    );
-    Ok(run)
-}
-
-async fn send_foxhound_hello<R, W>(
-    lines: &mut tokio::io::Lines<BufReader<R>>,
-    writer: &mut W,
-    next_rpc_id: &mut u64,
-    label: &str,
-) -> Result<(), MicroError>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    let id = *next_rpc_id;
-    *next_rpc_id = next_rpc_id.saturating_add(1);
-    let hello = rpc_call(
-        lines,
-        writer,
-        id,
-        "hello",
-        &json!({
-            "protocol_version": PROTOCOL_VERSION.to_string(),
-            "surface": "rust",
-            "needs": "foxhound",
-            "product_version": "0.0.0",
-        }),
-        label,
     )
-    .await?;
-    check_rpc_ok(&hello, "hello", label)
+    .and_then(|reply| reply.record(&mut trial.teardown_error))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "persistent JSON-RPC session crawl driver takes reader lines, writer, RPC id cursor, run_id, seed, settings, drain mode, start clock, and label"
-)]
-async fn drive_foxhound_crawl_on_session<R, W>(
-    lines: &mut tokio::io::Lines<BufReader<R>>,
-    writer: &mut W,
-    next_rpc_id: &mut u64,
-    run_id: &str,
-    start_url: &str,
-    settings: &Value,
-    drain_mode: FoxhoundCrawlDrainMode,
-    started: Instant,
-    label: &str,
-) -> Result<FoxhoundCrawlOutcome, MicroError>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    let extraction = match drain_mode {
-        FoxhoundCrawlDrainMode::Extraction(fmt) => json!({
-            "formats": fmt.crawl_formats_json(),
-            "follow": "scope",
-        }),
-        FoxhoundCrawlDrainMode::RenderedMarker => json!({
-            "formats": {},
-            "follow": "scope",
-            "fields": {
-                "script_marker": {
-                    "locator": { "kind": "css", "selector": "ul.pages" },
-                    "attribute": "data-rendered-marker",
-                },
-                "rendered_viewport": {
-                    "locator": { "kind": "css", "selector": "ul.pages" },
-                    "attribute": "data-rendered-viewport",
-                },
-            },
-        }),
-        FoxhoundCrawlDrainMode::RawOutcomes => json!({
-            "formats": {},
-            "follow": "scope",
-        }),
+mod foxhound_rpc {
+    //! Drive a crawl on a persistent session or a single cold engine connection.
+
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
+
+    use super::{
+        BrowserObservation, DATASET_PAGE_MAX_LIMIT, FoxhoundCrawlDrainMode, FoxhoundCrawlOutcome,
+        FoxhoundTrial, LifecycleKind, MicroError, PROTOCOL_VERSION, SnapshotDrainState,
+        check_rpc_ok, drain_foxhound_raw_outcomes, drain_snapshot_state, rpc_call,
     };
 
-    let start_id = *next_rpc_id;
-    *next_rpc_id = next_rpc_id.saturating_add(1);
-    let start = rpc_call(
-        lines,
-        writer,
-        start_id,
-        "crawl.start",
-        &json!({
-            "run_id": run_id,
-            "seeds": [{ "url": start_url, "label": "page" }],
-            "datasets": [],
-            "extraction": extraction,
-            "settings": settings,
-        }),
-        label,
-    )
-    .await?;
-    check_rpc_ok(&start, "crawl.start", label)?;
-
-    let finish_id = *next_rpc_id;
-    *next_rpc_id = next_rpc_id.saturating_add(1);
-    let finish = rpc_call(
-        lines,
-        writer,
-        finish_id,
-        "run.finish",
-        &json!({ "run_id": run_id }),
-        label,
-    )
-    .await?;
-    check_rpc_ok(&finish, "run.finish", label)?;
-
-    let report = &finish["result"];
-    if report["lifecycle"].as_str() != Some("finished") {
-        return Err(MicroError::WorkerFailed {
-            brick: label.to_owned(),
-            detail: format!("Foxhound crawl did not finish cleanly: {report}"),
-        });
+    pub(super) async fn hello<R, W>(
+        lines: &mut tokio::io::Lines<BufReader<R>>,
+        writer: &mut W,
+        next_rpc_id: &mut u64,
+        label: &str,
+    ) -> Result<(), MicroError>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let id = *next_rpc_id;
+        *next_rpc_id = next_rpc_id.saturating_add(1);
+        let hello = rpc_call(
+            lines,
+            writer,
+            id,
+            "hello",
+            &json!({
+                "protocol_version": PROTOCOL_VERSION.to_string(),
+                "surface": "rust",
+                "needs": "foxhound",
+                "product_version": "0.0.0",
+            }),
+            label,
+        )
+        .await?;
+        check_rpc_ok(&hello, "hello", label)
     }
 
-    let succeeded = report["requests"]["succeeded"]
-        .as_u64()
-        .or_else(|| report["pages"]["succeeded"].as_u64())
-        .or_else(|| report["counts"]["succeeded"].as_u64())
-        .unwrap_or(0);
-    let report_browser_time_ms = report["usage"]["browser_time"].as_u64().unwrap_or(0);
-    let observed_sandbox = sandbox_condition_from_run_report(report);
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "JSON-RPC crawl driver needs session handles, lifecycle, run_id, seed, settings, drain mode, trial, and label"
+    )]
+    pub(super) async fn on_session<R, W>(
+        lines: &mut tokio::io::Lines<BufReader<R>>,
+        writer: &mut W,
+        next_rpc_id: &mut u64,
+        lifecycle: LifecycleKind,
+        run_id: &str,
+        start_url: &str,
+        settings: &Value,
+        drain_mode: FoxhoundCrawlDrainMode,
+        trial: &mut FoxhoundTrial,
+        label: &str,
+    ) -> Result<FoxhoundCrawlOutcome, MicroError>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let start_id = *next_rpc_id;
+        *next_rpc_id = next_rpc_id.saturating_add(1);
+        let start = rpc_call(
+            lines,
+            writer,
+            start_id,
+            "crawl.start",
+            &json!({
+                "run_id": run_id,
+                "seeds": [{ "url": start_url, "label": "page" }],
+                "datasets": [],
+                "extraction": drain_mode.extraction(),
+                "settings": settings,
+            }),
+            label,
+        )
+        .await?;
+        // Even a rejection confirms receipt of this job's settings.
+        trial.submitted(settings);
+        check_rpc_ok(&start, "crawl.start", label)?;
 
-    let (items, delivery_error, first_result_ms, last_consumed_ms) = match drain_mode {
-        FoxhoundCrawlDrainMode::Extraction(requested_format) => {
-            drain_foxhound_dataset_pages(
-                lines,
-                writer,
-                next_rpc_id,
-                run_id,
-                requested_format,
-                started,
-                label,
-            )
+        let finish_id = *next_rpc_id;
+        *next_rpc_id = next_rpc_id.saturating_add(1);
+        let params = json!({ "run_id": run_id });
+        let finish = rpc_call(lines, writer, finish_id, "run.finish", &params, label);
+        let (finish, browser) = if drain_mode == FoxhoundCrawlDrainMode::RenderedMarker {
+            let engine_pid = trial.engine_pid;
+            BrowserObservation::during(finish, move |owner| {
+                BrowserObservation::capture(owner, engine_pid)
+            })
             .await
+        } else {
+            (finish.await, BrowserObservation::default())
+        };
+        let finish = finish?;
+        check_rpc_ok(&finish, "run.finish", label)?;
+
+        let report = &finish["result"];
+        if report["lifecycle"].as_str() != Some("finished") {
+            return Err(MicroError::WorkerFailed {
+                brick: label.to_owned(),
+                detail: format!("Foxhound crawl did not finish cleanly: {report}"),
+            });
         }
-        FoxhoundCrawlDrainMode::RenderedMarker => {
-            drain_foxhound_rendered_pages(lines, writer, next_rpc_id, run_id, started, label).await
-        }
-        FoxhoundCrawlDrainMode::RawOutcomes => {
+
+        let succeeded = report["requests"]["succeeded"]
+            .as_u64()
+            .or_else(|| report["pages"]["succeeded"].as_u64())
+            .or_else(|| report["counts"]["succeeded"].as_u64())
+            .unwrap_or(0);
+        let report_browser_time_ms = report["usage"]["browser_time"].as_u64().unwrap_or(0);
+        let observed_sandbox = browser.sandbox_for_report(report);
+
+        let started = trial.budget.started;
+        let delivery = if let Some(mode) = drain_mode.snapshot() {
+            let mut state = SnapshotDrainState::with_mode(DATASET_PAGE_MAX_LIMIT, mode, started);
+            drain_snapshot_state(lines, writer, next_rpc_id, run_id, label, &mut state).await
+        } else {
             drain_foxhound_raw_outcomes(lines, writer, next_rpc_id, run_id, started, label).await
-        }
-    };
+        };
+        let (items, delivery_error, first_result_ms, last_consumed_ms) = match delivery {
+            Ok(delivery) => delivery,
+            Err(source) if lifecycle == LifecycleKind::Warm => return Err(source),
+            // A single-shot trial still reports the fetch count observed before delivery failed.
+            Err(source) => (Vec::new(), Some(source.into()), None, None),
+        };
 
-    Ok(FoxhoundCrawlOutcome {
-        succeeded,
-        items,
-        report_browser_time_ms,
-        browser_launched: false,
-        observed_sandbox,
-        delivery_error,
-        first_result_ms,
-        last_consumed_ms,
-    })
+        Ok(FoxhoundCrawlOutcome {
+            succeeded,
+            items,
+            browser_launched: browser.launched(report_browser_time_ms),
+            browser_processes: browser.processes,
+            observed_sandbox,
+            delivery_error,
+            first_result_ms,
+            last_consumed_ms,
+        })
+    }
+
+    pub(super) async fn cold<R, W>(
+        reader: R,
+        mut writer: W,
+        start_url: &str,
+        settings: &Value,
+        drain_mode: FoxhoundCrawlDrainMode,
+        trial: &mut FoxhoundTrial,
+        label: &str,
+    ) -> Result<FoxhoundCrawlOutcome, MicroError>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let mut lines = BufReader::new(reader).lines();
+        let mut next_rpc_id = 1_u64;
+        hello(&mut lines, &mut writer, &mut next_rpc_id, label).await?;
+        let outcome = on_session(
+            &mut lines,
+            &mut writer,
+            &mut next_rpc_id,
+            LifecycleKind::Cold,
+            "compare-layer3",
+            start_url,
+            settings,
+            drain_mode,
+            trial,
+            label,
+        )
+        .await;
+        let _ = writer.shutdown().await;
+        outcome
+    }
 }
 
-async fn drive_foxhound_crawl_with_mode<R, W>(
-    reader: R,
-    mut writer: W,
-    start_url: &str,
-    settings: &Value,
-    drain_mode: FoxhoundCrawlDrainMode,
-    started: Instant,
-    label: &str,
-) -> Result<FoxhoundCrawlOutcome, MicroError>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    let mut lines = BufReader::new(reader).lines();
-    let mut next_rpc_id = 1_u64;
-    send_foxhound_hello(&mut lines, &mut writer, &mut next_rpc_id, label).await?;
-    let outcome = drive_foxhound_crawl_on_session(
-        &mut lines,
-        &mut writer,
-        &mut next_rpc_id,
-        "compare-layer3",
-        start_url,
-        settings,
-        drain_mode,
-        started,
-        label,
-    )
-    .await;
-    let _ = writer.shutdown().await;
-    outcome
+#[derive(Debug, thiserror::Error)]
+enum DeliveryError {
+    #[error(transparent)]
+    Snapshot(#[from] SnapshotDrainError),
+    #[error(transparent)]
+    Outcomes(#[from] RawOutcomesDrainError),
+    #[error(transparent)]
+    Rpc(#[from] MicroError),
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "preserved helper used by unit tests covering single-shot extraction/raw JSON-RPC drains"
-    )
-)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "JSON-RPC crawl driver takes reader, writer, seed, settings, dataset drain toggle, extraction format, start clock, and diagnostic label"
-)]
-async fn drive_foxhound_crawl<R, W>(
-    reader: R,
-    writer: W,
-    start_url: &str,
-    settings: &Value,
-    read_dataset: bool,
-    requested_format: ExtractionFormat,
-    started: Instant,
-    label: &str,
-) -> Result<FoxhoundCrawlOutcome, MicroError>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    let drain_mode = if read_dataset {
-        FoxhoundCrawlDrainMode::Extraction(requested_format)
-    } else {
-        FoxhoundCrawlDrainMode::RawOutcomes
-    };
-    drive_foxhound_crawl_with_mode(
-        reader, writer, start_url, settings, drain_mode, started, label,
-    )
-    .await
-}
-
-type DrainResult = (Vec<AdapterItem>, Option<String>, Option<f64>, Option<f64>);
+type DrainResult = Result<
+    (
+        Vec<AdapterItem>,
+        Option<DeliveryError>,
+        Option<f64>,
+        Option<f64>,
+    ),
+    MicroError,
+>;
 
 #[expect(
     clippy::too_many_arguments,
@@ -2866,65 +2611,30 @@ async fn drain_rpc_pages<R, W, S, FReq, FAccept>(
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
-    FReq: FnMut(&S) -> Result<Value, String>,
+    FReq: FnMut(&S) -> Result<Value, DeliveryError>,
     FAccept: FnMut(
         &mut S,
         &Value,
-    ) -> Result<Option<(Vec<AdapterItem>, Option<f64>, Option<f64>)>, String>,
+    )
+        -> Result<Option<(Vec<AdapterItem>, Option<f64>, Option<f64>)>, DeliveryError>,
 {
     loop {
         let params = match next_params(state) {
             Ok(p) => p,
-            Err(err) => return (Vec::new(), Some(err), None, None),
+            Err(err) => return Ok((Vec::new(), Some(err), None, None)),
         };
         let rpc_id = *next_rpc_id;
         *next_rpc_id = next_rpc_id.saturating_add(1);
-        let page_resp = match rpc_call(lines, writer, rpc_id, method, &params, label).await {
-            Ok(resp) => resp,
-            Err(err) => return (Vec::new(), Some(err.to_string()), None, None),
-        };
+        let page_resp = rpc_call(lines, writer, rpc_id, method, &params, label).await?;
         if let Err(err) = check_rpc_ok(&page_resp, method, label) {
-            return (Vec::new(), Some(err.to_string()), None, None);
+            return Ok((Vec::new(), Some(err.into()), None, None));
         }
         match accept(state, &page_resp) {
-            Ok(Some((items, first, last))) => return (items, None, first, last),
+            Ok(Some((items, first, last))) => return Ok((items, None, first, last)),
             Ok(None) => {}
-            Err(err) => return (Vec::new(), Some(err), None, None),
+            Err(err) => return Ok((Vec::new(), Some(err), None, None)),
         }
     }
-}
-
-async fn drain_foxhound_dataset_pages<R, W>(
-    lines: &mut tokio::io::Lines<BufReader<R>>,
-    writer: &mut W,
-    next_rpc_id: &mut u64,
-    run_id: &str,
-    requested_format: ExtractionFormat,
-    started: Instant,
-    label: &str,
-) -> DrainResult
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    let mut state = SnapshotDrainState::new(DATASET_PAGE_MAX_LIMIT, requested_format, started);
-    drain_snapshot_state(lines, writer, next_rpc_id, run_id, label, &mut state).await
-}
-
-async fn drain_foxhound_rendered_pages<R, W>(
-    lines: &mut tokio::io::Lines<BufReader<R>>,
-    writer: &mut W,
-    next_rpc_id: &mut u64,
-    run_id: &str,
-    started: Instant,
-    label: &str,
-) -> DrainResult
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    let mut state = SnapshotDrainState::new_rendered(DATASET_PAGE_MAX_LIMIT, started);
-    drain_snapshot_state(lines, writer, next_rpc_id, run_id, label, &mut state).await
 }
 
 async fn drain_snapshot_state<R, W>(
@@ -2947,7 +2657,7 @@ where
         label,
         state,
         |s| {
-            let page_req = s.next_request().map_err(|e| e.to_string())?;
+            let page_req = s.next_request()?;
             let mut params = serde_json::Map::new();
             params.insert("run_id".to_owned(), json!(run_id));
             params.insert("dataset".to_owned(), json!("pages"));
@@ -2963,7 +2673,7 @@ where
         |s, reply| {
             s.accept_page(reply)
                 .map(|done| done.map(|o| (o.items, o.first_result_ms, o.last_consumed_ms)))
-                .map_err(|e| e.to_string())
+                .map_err(DeliveryError::from)
         },
     )
     .await
@@ -3000,7 +2710,7 @@ where
         |s, reply| {
             s.accept_page(reply)
                 .map(|done| done.map(|o| (o.items, o.first_result_ms, o.last_consumed_ms)))
-                .map_err(|e| e.to_string())
+                .map_err(DeliveryError::from)
         },
     )
     .await
@@ -3008,11 +2718,21 @@ where
 
 /// Executes one real `goodfetch-collie` competitive trial (single-page extraction
 /// or pinned-Chrome browser page-load with `A6`/`A7` settings).
-fn execute_collie_trial(spec: &AdapterTrialSpec) -> AdapterTrialOutput {
+fn execute_collie_trial(
+    spec: &AdapterTrialSpec,
+    chrome: &mut ChromeVersionCache,
+) -> AdapterTrialOutput {
     let started = Instant::now();
-    match execute_collie_inner(spec) {
+    let mut teardown = None;
+    let reply = trial_settings::with_job_deadline(spec, started, || {
+        execute_collie_inner(spec, started, chrome, &mut teardown)
+    });
+    let mut output = match reply {
         Ok(mut out) => {
             out.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+            if let Some(timing) = out.delivery_timing.as_mut() {
+                timing.close_completed_ms = out.elapsed_ms;
+            }
             out
         }
         Err(err) => AdapterTrialOutput {
@@ -3020,122 +2740,220 @@ fn execute_collie_trial(spec: &AdapterTrialSpec) -> AdapterTrialOutput {
             error: Some(err.to_string()),
             pages_fetched: 0,
             items: Vec::new(),
-            browser_launched: spec.render_js,
+            browser_launched: false,
             elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
             collie_actions: None,
             delivery_timing: None,
             handler_calls: None,
             handled_mode: None,
             rendered_lifetime: None,
+            teardown_error: None,
             container_pod: None,
+            http_client: None,
         },
-    }
+    };
+    shutdown::annotate(&mut output, teardown);
+    output
 }
 
-fn execute_collie_inner(spec: &AdapterTrialSpec) -> Result<AdapterTrialOutput, MicroError> {
+fn execute_collie_inner(
+    spec: &AdapterTrialSpec,
+    started: Instant,
+    chrome: &mut ChromeVersionCache,
+    teardown: &mut Option<MicroError>,
+) -> Result<AdapterTrialOutput, MicroError> {
     let pg_addr: SocketAddr = spec.proving_ground_addr.parse().map_err(|err| {
         MicroError::InvalidArgument(format!("invalid proving_ground_addr: {err}"))
     })?;
     let cfg = collie_settings_for_axis(spec.guarantee_axis);
 
     if spec.scenario == "collie" {
-        return collie_actions::execute_collie_actions_trial(spec, pg_addr, cfg.ablation_row);
+        return collie_actions::execute_collie_actions_trial(
+            spec,
+            pg_addr,
+            cfg.ablation_row,
+            shutdown::Budget::new(started, spec.timeout_ms),
+            teardown,
+        );
     }
 
     if crate::antibot_w8::is_w8_scenario(&spec.scenario) {
-        return w8_antibot::execute_collie_w8_trial(spec, pg_addr, cfg.ablation_row);
+        return w8_antibot::execute_collie_w8_trial(spec, pg_addr, cfg.ablation_row, teardown);
     }
 
     if spec.scenario == "browser" {
-        let label = "compare/collie/browser";
-        let browsers_root = resolve_verified_first_party_browsers_path(spec, label)?;
-        let page = if spec.seed_url.ends_with("/ads") {
-            ColliePage::Ads
-        } else {
-            ColliePage::Plain
-        };
-        let site_ip = resolve_scenario_site_ip(spec, PAGE_LOAD_HOST, pg_addr)?;
-        if let Some(shipped_bin) = spec_shipped_bin(spec, label)? {
-            let home_dir = TempDir::new().map_err(|source| MicroError::Io {
-                context: "creating temp home for Collie shipped browser trial".to_owned(),
-                source,
-            })?;
-            let target_url = format!("http://{PAGE_LOAD_HOST}:{}{}", pg_addr.port(), page.path());
-            let settings = cfg.ablation_row.run_settings_json(&site_ip);
-            let wall_start = Instant::now();
-            run_attached_engine(
-                &shipped_bin,
-                home_dir.path(),
-                Some(&browsers_root),
-                label,
-                |stdout, stdin| drive_collie_jsonrpc(stdout, stdin, &target_url, &settings, label),
-            )?;
-            let elapsed_ms = wall_start.elapsed().as_secs_f64() * 1000.0;
-            return Ok(AdapterTrialOutput {
-                ok: true,
-                error: None,
-                pages_fetched: 1,
-                items: vec![AdapterItem {
-                    url: target_url,
-                    status: 200,
-                    title: None,
-                    main_text: None,
-                    format: None,
-                    fields: None,
-                    script_marker: None,
-                    rendered_page: None,
-                    bytes: 0,
-                }],
-                browser_launched: true,
-                elapsed_ms,
-                collie_actions: None,
-                delivery_timing: None,
-                handler_calls: None,
-                handled_mode: None,
-                rendered_lifetime: None,
-                container_pod: None,
-            });
-        }
-        let worker = run_collie_worker_with_site_ip(
-            cfg.ablation_row,
-            page,
-            pg_addr,
-            &site_ip,
-            &browsers_root,
-        )?;
-        return Ok(AdapterTrialOutput {
-            ok: worker.verified_results >= 1,
-            error: None,
-            pages_fetched: worker.verified_results,
-            items: vec![AdapterItem {
-                url: format!("http://{PAGE_LOAD_HOST}:{}{}", pg_addr.port(), page.path()),
-                status: 200,
-                title: None,
-                main_text: None,
-                format: None,
-                fields: None,
-                script_marker: None,
-                rendered_page: None,
-                bytes: worker.bytes_transferred,
-            }],
-            browser_launched: true,
-            elapsed_ms: worker.wall_ms,
-            collie_actions: None,
-            delivery_timing: None,
-            handler_calls: None,
-            handled_mode: None,
-            rendered_lifetime: None,
-            container_pod: None,
-        });
+        return execute_collie_browser(spec, pg_addr, cfg.ablation_row, started, chrome, teardown);
     }
 
-    execute_collie_extraction(spec, pg_addr, cfg.ablation_row)
+    execute_collie_extraction(spec, pg_addr, cfg.ablation_row, started, chrome, teardown)
 }
 
-const COLLIE_EXTRACTION_RUN_ID: &str = "collie-extraction";
+fn collie_browser_item(delivery: ColliePageDelivery, browser: &BrowserObservation) -> AdapterItem {
+    AdapterItem {
+        url: delivery.url,
+        status: delivery.status,
+        title: None,
+        bytes: delivery.text.len() as u64,
+        main_text: Some(delivery.text),
+        format: Some("text".to_owned()),
+        fields: None,
+        script_marker: delivery.marker,
+        rendered_page: Some(RenderedPageEvidence {
+            account: Some(DEFAULT_RENDERED_ACCOUNT.to_owned()),
+            viewport: delivery.viewport,
+            sandbox: Some(browser.sandbox.clone()),
+            browser_pid: browser.processes.first().map(|process| process.pid),
+            ..RenderedPageEvidence::default()
+        }),
+    }
+}
 
-fn build_collie_extraction_settings(ablation_row: CollieRow, site_ip: &str, host: &str) -> Value {
-    ablation_row.run_settings_for_hosts([(host, site_ip)])
+fn execute_collie_browser(
+    spec: &AdapterTrialSpec,
+    pg_addr: SocketAddr,
+    row: CollieRow,
+    started: Instant,
+    chrome: &mut ChromeVersionCache,
+    teardown: &mut Option<MicroError>,
+) -> Result<AdapterTrialOutput, MicroError> {
+    let label = "compare/collie/browser";
+    let (browsers_root, version) = verified_first_party_browser(spec, label, chrome)?;
+    let site_ip = resolve_scenario_site_ip(spec, PAGE_LOAD_HOST, pg_addr)?;
+    let home = TempDir::new().map_err(|source| MicroError::Io {
+        context: "creating temp home for Collie browser trial".to_owned(),
+        source,
+    })?;
+    let policy = BrowserHomeSettings::from_spec(spec)?;
+    policy.write_to(home.path())?;
+    let mut settings = row.run_settings_json(&site_ip);
+    trial_settings::apply_browser_timeouts(spec, &mut settings);
+    settings["browser"]["viewport"] = json!(requested_viewport_from_spec(spec)?);
+    let driver = current_driver_process_identity();
+    let consume = |engine_pid| {
+        async move |delivery| {
+            let browser = BrowserObservation::snapshot(engine_pid).await;
+            let item = collie_browser_item(delivery, &browser);
+            let first = started.elapsed().as_secs_f64() * 1000.0;
+            (item, first, browser)
+        }
+    };
+    let ((item, first, browser), engine_process, digests) = if let Some(shipped_bin) =
+        spec_shipped_bin(spec, label)?
+    {
+        let run = run_attached_engine_with_identity(
+            &shipped_bin,
+            home.path(),
+            Some(&browsers_root),
+            label,
+            shutdown::Budget::new(started, spec.timeout_ms),
+            |stdout, stdin, engine_pid| {
+                drive_collie_jsonrpc(
+                    stdout,
+                    stdin,
+                    &spec.seed_url,
+                    &settings,
+                    label,
+                    ColliePageRead::BrowserDom,
+                    consume(engine_pid),
+                )
+            },
+        )?;
+        let run = run.record(teardown)?;
+        (run.value, run.identity, None)
+    } else {
+        let (engine, work, vfs) = build_linked_collie_engine(label)?;
+        let deps = build_linked_engine_deps(home.path(), Some(&browsers_root), &vfs, &work, 4171);
+        let value = run_host_sized_in_memory_engine(
+            engine,
+            deps,
+            label,
+            "dialing linked Collie engine failed",
+            shutdown::Budget::new(started, spec.timeout_ms),
+            |reader, writer| {
+                drive_collie_jsonrpc(
+                    reader,
+                    writer,
+                    &spec.seed_url,
+                    &settings,
+                    label,
+                    ColliePageRead::BrowserDom,
+                    consume(driver.pid),
+                )
+            },
+        )?;
+        (
+            value.record(teardown)?,
+            driver.clone(),
+            Some(work.read(Row::CacheDigests)),
+        )
+    };
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let cache_verify = policy.cache_verify();
+    let lifetime = RenderedLifetimeEvidence {
+        driver_process: driver,
+        engine_process: Some(engine_process),
+        engine_instance_id: next_engine_instance_id("collie"),
+        browser_processes: browser.processes,
+        browser_instance_ids: Vec::new(),
+        browser_lifetime: BrowserLifetimeScope::FreshPerJob,
+        session_reuse: SessionReuseScope::FreshPerJob,
+        requested_page_cache: parse_page_cache_mode_value(spec.extra.get("page_cache")),
+        applied_page_cache: parse_page_cache_mode_value(spec.extra.get("applied_page_cache")),
+        requested_browser_cache_verify: cache_verify,
+        applied_browser_cache_verify: cache_verify,
+        opening_metrics: BrowserOpeningMetrics {
+            cache_verify_mode: cache_verify,
+            cache_digests: digests,
+            ..BrowserOpeningMetrics::default()
+        },
+        identity_settings: None,
+        lending_isolation: LendingIsolationEvidence::all_preserved(),
+        sandbox: browser.sandbox,
+        chrome_version: Some(version),
+    };
+    Ok(collie_browser_output(item, first, elapsed_ms, lifetime))
+}
+
+fn collie_browser_output(
+    item: AdapterItem,
+    first: f64,
+    elapsed_ms: f64,
+    lifetime: RenderedLifetimeEvidence,
+) -> AdapterTrialOutput {
+    AdapterTrialOutput {
+        ok: item.status == 200,
+        error: (item.status != 200).then(|| format!("HTTP {}", item.status)),
+        pages_fetched: 1,
+        items: vec![item],
+        browser_launched: true,
+        elapsed_ms,
+        collie_actions: None,
+        delivery_timing: Some(DeliveryTiming::from_milestones(
+            Some(first),
+            Some(first),
+            elapsed_ms,
+            1,
+        )),
+        handler_calls: None,
+        handled_mode: None,
+        rendered_lifetime: Some(lifetime),
+        teardown_error: None,
+        container_pod: None,
+        http_client: None,
+    }
+}
+
+fn article_selector_fields() -> Value {
+    json!({
+        "title": { "locator": { "kind": "css", "selector": "title" } },
+        "paragraphs": { "list": { "locator": { "kind": "css", "selector": "article.item > p" } } },
+    })
+}
+
+#[derive(Clone, Copy)]
+enum CollieArticleRead {
+    SelectedParagraphs,
+    Formats(ExtractionFormat),
 }
 
 fn collie_extraction_urls(
@@ -3164,50 +2982,65 @@ fn execute_collie_extraction(
     spec: &AdapterTrialSpec,
     pg_addr: SocketAddr,
     ablation_row: CollieRow,
+    started: Instant,
+    chrome: &mut ChromeVersionCache,
+    teardown: &mut Option<MicroError>,
 ) -> Result<AdapterTrialOutput, MicroError> {
     let label = "compare/collie/extraction";
-    let browsers_root = resolve_verified_first_party_browsers_path(spec, label)?;
+    let read = match (spec.guarantee_axis, ExtractionFormat::from_spec(spec)?) {
+        (GuaranteeAxis::Matched, ExtractionFormat::Text) => CollieArticleRead::SelectedParagraphs,
+        (_, format) => CollieArticleRead::Formats(format),
+    };
+    let (browsers_root, _) = verified_first_party_browser(spec, label, chrome)?;
     let (host, urls) = collie_extraction_urls(spec, pg_addr)?;
     let site_ip = resolve_scenario_site_ip(spec, &host, pg_addr)?;
-    let settings = build_collie_extraction_settings(ablation_row, &site_ip, &host);
+    let mut settings = ablation_row.run_settings_for_hosts([(host.as_str(), site_ip.as_str())]);
+    trial_settings::apply_browser_timeouts(spec, &mut settings);
 
     let home_dir = TempDir::new().map_err(|source| MicroError::Io {
         context: "creating temp home for Collie extraction trial".to_owned(),
         source,
     })?;
-    let (items, browser_launched) = if let Some(shipped_bin) = spec_shipped_bin(spec, label)? {
-        let items = run_attached_engine(
-            &shipped_bin,
-            home_dir.path(),
-            Some(&browsers_root),
-            label,
-            |stdout, stdin| drive_collie_extraction_jsonrpc(stdout, stdin, &urls, &settings, label),
-        )?;
-        let launched = !items.is_empty();
-        (items, launched)
-    } else {
-        let (engine, work, vfs) = build_linked_collie_engine(label)?;
+    BrowserHomeSettings::from_spec(spec)?.write_to(home_dir.path())?;
+    let ((items, timing), browser_launched) =
+        if let Some(shipped_bin) = spec_shipped_bin(spec, label)? {
+            let items = run_attached_engine_with_identity(
+                &shipped_bin,
+                home_dir.path(),
+                Some(&browsers_root),
+                label,
+                shutdown::Budget::new(started, spec.timeout_ms),
+                |stdout, stdin, _| {
+                    collie_extraction::drive(stdout, stdin, &urls, &settings, read, started, label)
+                },
+            )?;
+            let items = items.record(teardown)?.value;
+            let launched = !items.0.is_empty();
+            (items, launched)
+        } else {
+            let (engine, work, vfs) = build_linked_collie_engine(label)?;
 
-        let deps =
-            build_linked_engine_deps(home_dir.path(), Some(&browsers_root), &vfs, &work, 4174);
+            let deps =
+                build_linked_engine_deps(home_dir.path(), Some(&browsers_root), &vfs, &work, 4174);
 
-        let items = run_host_sized_in_memory_engine(
-            engine,
-            deps,
-            label,
-            "dialing linked Collie engine failed",
-            |reader, writer| {
-                drive_collie_extraction_jsonrpc(reader, writer, &urls, &settings, label)
-            },
-        )?;
-        let launched = linked_browser_launched(&work, 0);
-        (items, launched)
-    };
-    let pages_fetched = items.len() as u64;
-
+            let items = run_host_sized_in_memory_engine(
+                engine,
+                deps,
+                label,
+                "dialing linked Collie engine failed",
+                shutdown::Budget::new(started, spec.timeout_ms),
+                |reader, writer| {
+                    collie_extraction::drive(reader, writer, &urls, &settings, read, started, label)
+                },
+            )?;
+            let launched = linked_browser_launched(&work, 0);
+            (items.record(teardown)?, launched)
+        };
+    let pages_fetched = items.iter().filter(|item| item.status == 200).count() as u64;
+    let ok = pages_fetched == spec.expected_pages && items.len() as u64 == spec.expected_pages;
     Ok(AdapterTrialOutput {
-        ok: pages_fetched >= spec.expected_pages,
-        error: if pages_fetched >= spec.expected_pages {
+        ok,
+        error: if ok {
             None
         } else {
             Some(format!(
@@ -3220,131 +3053,194 @@ fn execute_collie_extraction(
         browser_launched,
         elapsed_ms: 0.0,
         collie_actions: None,
-        delivery_timing: None,
+        delivery_timing: Some(timing),
         handler_calls: None,
         handled_mode: None,
         rendered_lifetime: None,
+        teardown_error: None,
         container_pod: None,
+        http_client: None,
     })
 }
 
-async fn drive_collie_extraction_jsonrpc<R, W>(
-    reader: R,
-    mut writer: W,
-    urls: &[String],
-    settings: &Value,
-    label: &str,
-) -> Result<Vec<AdapterItem>, MicroError>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    let (mut lines, mut next_id, page_id) = open_collie_run_page(
-        reader,
-        &mut writer,
-        COLLIE_EXTRACTION_RUN_ID,
-        settings,
-        label,
-    )
-    .await?;
+mod collie_extraction {
+    //! Drive one Collie article run over either the linked or attached connection.
 
-    let mut items = Vec::with_capacity(urls.len());
-    for url in urls {
-        if let Some(item) =
-            extract_single_collie_page(&mut lines, &mut writer, &mut next_id, &page_id, url, label)
-                .await?
-        {
-            items.push(item);
+    use std::time::Instant;
+
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
+
+    use super::{
+        AdapterItem, CollieArticleRead, DeliveryTiming, ExtractionFormat, MicroError,
+        article_selector_fields, check_rpc_ok, collie_navigation, open_collie_run_page, rpc_call,
+    };
+
+    const COLLIE_EXTRACTION_RUN_ID: &str = "collie-extraction";
+
+    pub(super) async fn drive<R, W>(
+        reader: R,
+        mut writer: W,
+        urls: &[String],
+        settings: &Value,
+        read: CollieArticleRead,
+        started: Instant,
+        label: &str,
+    ) -> Result<(Vec<AdapterItem>, DeliveryTiming), MicroError>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let (mut lines, mut next_id, page_id) = open_collie_run_page(
+            reader,
+            &mut writer,
+            COLLIE_EXTRACTION_RUN_ID,
+            settings,
+            label,
+        )
+        .await?;
+
+        let mut items = Vec::with_capacity(urls.len());
+        let mut first = None;
+        let mut last = None;
+        for url in urls {
+            items.push(
+                extract_single_collie_page(
+                    &mut lines,
+                    &mut writer,
+                    &mut next_id,
+                    &page_id,
+                    url,
+                    read,
+                    label,
+                )
+                .await?,
+            );
+            let delivered = started.elapsed().as_secs_f64() * 1000.0;
+            first.get_or_insert(delivered);
+            last = Some(delivered);
         }
+
+        let finished = rpc_call(
+            &mut lines,
+            &mut writer,
+            next_id,
+            "run.finish",
+            &json!({ "run_id": COLLIE_EXTRACTION_RUN_ID }),
+            label,
+        )
+        .await?;
+        check_rpc_ok(&finished, "run.finish", label)?;
+
+        let _ = writer.shutdown().await;
+        let timing = DeliveryTiming::from_milestones(
+            first,
+            last,
+            started.elapsed().as_secs_f64() * 1000.0,
+            items.len() as u64,
+        );
+        Ok((items, timing))
     }
 
-    let finished = rpc_call(
-        &mut lines,
-        &mut writer,
-        next_id,
-        "run.finish",
-        &json!({ "run_id": COLLIE_EXTRACTION_RUN_ID }),
-        label,
-    )
-    .await?;
-    check_rpc_ok(&finished, "run.finish", label)?;
+    async fn extract_single_collie_page<R, W>(
+        lines: &mut tokio::io::Lines<BufReader<R>>,
+        writer: &mut W,
+        next_id: &mut u64,
+        page_id: &str,
+        url: &str,
+        read: CollieArticleRead,
+        label: &str,
+    ) -> Result<AdapterItem, MicroError>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let navigated = rpc_call(
+            lines,
+            writer,
+            *next_id,
+            "page.goto",
+            &json!({
+                "page_id": page_id,
+                "url": url,
+                "wait_until": "load",
+            }),
+            label,
+        )
+        .await?;
+        *next_id += 1;
+        check_rpc_ok(&navigated, "page.goto", label)?;
 
-    let _ = writer.shutdown().await;
-    Ok(items)
-}
+        let (final_url, status) = collie_navigation(&navigated, label)?;
+        if status != 200 {
+            return Ok(AdapterItem {
+                url: final_url,
+                status,
+                title: None,
+                main_text: None,
+                format: None,
+                fields: None,
+                script_marker: None,
+                rendered_page: None,
+                bytes: 0,
+            });
+        }
 
-async fn extract_single_collie_page<R, W>(
-    lines: &mut tokio::io::Lines<BufReader<R>>,
-    writer: &mut W,
-    next_id: &mut u64,
-    page_id: &str,
-    url: &str,
-    label: &str,
-) -> Result<Option<AdapterItem>, MicroError>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    let navigated = rpc_call(
-        lines,
-        writer,
-        *next_id,
-        "page.goto",
-        &json!({
-            "page_id": page_id,
-            "url": url,
-            "wait_until": "load",
-        }),
-        label,
-    )
-    .await?;
-    *next_id += 1;
-    check_rpc_ok(&navigated, "page.goto", label)?;
-
-    let status = navigated["result"]["response"]["status"]
-        .as_u64()
-        .and_then(|code| u16::try_from(code).ok())
-        .unwrap_or(200);
-    if status != 200 {
-        return Ok(None);
+        let (method, params) = match read {
+            CollieArticleRead::SelectedParagraphs => (
+                "page.read",
+                json!({
+                    "page_id": page_id, "fields": article_selector_fields()
+                }),
+            ),
+            CollieArticleRead::Formats(format) => (
+                "page.formats",
+                json!({
+                    "page_id": page_id, "formats": format.crawl_formats_json(),
+                }),
+            ),
+        };
+        let reply = rpc_call(lines, writer, *next_id, method, &params, label).await?;
+        *next_id += 1;
+        check_rpc_ok(&reply, method, label)?;
+        let document = &reply["result"];
+        if let Some(document_url) = document["url"].as_str()
+            && document_url != final_url
+        {
+            return Err(MicroError::WorkerFailed {
+                brick: label.to_owned(),
+                detail: format!("Collie read {document_url} after navigating to {final_url}"),
+            });
+        }
+        let (title, main_text, format) = match read {
+            CollieArticleRead::SelectedParagraphs => {
+                let fields = &document["values"];
+                (
+                    fields["title"].as_str(),
+                    crate::witness::snapshot::selected_article_text(fields),
+                    ExtractionFormat::Text,
+                )
+            }
+            CollieArticleRead::Formats(format) => (
+                document["metadata"]["title"].as_str(),
+                document[format.label()].as_str().map(str::to_owned),
+                format,
+            ),
+        };
+        let title = title.map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "));
+        let bytes = main_text.as_deref().map_or(0, str::len) as u64;
+        Ok(AdapterItem {
+            url: final_url,
+            status,
+            title,
+            main_text,
+            format: Some(format.label().to_owned()),
+            fields: None,
+            script_marker: None,
+            rendered_page: None,
+            bytes,
+        })
     }
-
-    let formats_reply = rpc_call(
-        lines,
-        writer,
-        *next_id,
-        "page.formats",
-        &json!({
-            "page_id": page_id,
-            "formats": { "text": true, "metadata": true },
-        }),
-        label,
-    )
-    .await?;
-    *next_id += 1;
-    check_rpc_ok(&formats_reply, "page.formats", label)?;
-
-    let final_url = formats_reply["result"]["url"]
-        .as_str()
-        .filter(|u| !u.is_empty())
-        .unwrap_or(url)
-        .to_owned();
-    let title = formats_reply["result"]["metadata"]["title"]
-        .as_str()
-        .map(str::to_owned);
-    let main_text = formats_reply["result"]["text"].as_str().map(str::to_owned);
-    let bytes = main_text.as_deref().map_or(0, str::len) as u64;
-    Ok(Some(AdapterItem {
-        url: final_url,
-        status,
-        title,
-        main_text,
-        format: Some("text".to_owned()),
-        fields: None,
-        script_marker: None,
-        rendered_page: None,
-        bytes,
-    }))
 }
 
 /// Ensures `AD_HOSTS` stays referenced by Collie page-load checks.
@@ -3355,8 +3251,12 @@ pub const fn collie_ad_hosts() -> &'static [&'static str; 6] {
 
 #[cfg(test)]
 mod tests {
+    mod rpc_budget;
+
+    use tokio::io::AsyncWriteExt as _;
+
     use super::*;
-    use crate::types::ViewportSize;
+    use crate::types::{Metric, ViewportSize};
 
     #[test]
     fn drive_foxhound_crawl_omits_extraction_formats_when_not_reading_dataset() {
@@ -3407,20 +3307,19 @@ mod tests {
             });
 
             let (cli_r, cli_w) = tokio::io::split(client_io);
-            let outcome = drive_foxhound_crawl(
+            let outcome = foxhound_rpc::cold(
                 cli_r,
                 cli_w,
                 "http://rendered.localhost:8080/sites/5/1",
                 &json!({}),
-                false,
-                ExtractionFormat::Text,
-                Instant::now(),
+                FoxhoundCrawlDrainMode::RawOutcomes,
+                &mut FoxhoundTrial::start("rendered", 41_500),
                 "test/foxhound-rpc",
             )
             .await
             .expect("drive_foxhound_crawl succeeds");
             assert_eq!(outcome.succeeded, 5);
-            assert_eq!(outcome.report_browser_time_ms, 420);
+            assert!(outcome.browser_launched);
 
             let seen_formats = srv_set
                 .join_next()
@@ -3468,26 +3367,20 @@ mod tests {
             });
 
             let (cli_r, cli_w) = tokio::io::split(client_io);
-            let outcome = drive_foxhound_crawl(
+            let outcome = foxhound_rpc::cold(
                 cli_r,
                 cli_w,
                 "http://rendered.localhost:8080/sites/5/1",
                 &json!({}),
-                false,
-                ExtractionFormat::Text,
-                Instant::now(),
+                FoxhoundCrawlDrainMode::RawOutcomes,
+                &mut FoxhoundTrial::start("rendered", 41_500),
                 "test/foxhound-rpc-absent",
             )
             .await
             .expect("drive_foxhound_crawl succeeds");
             assert_eq!(outcome.succeeded, 0);
-            assert_eq!(outcome.report_browser_time_ms, 0);
             assert!(
-                !attached_browser_launched(
-                    "browser",
-                    outcome.succeeded,
-                    outcome.report_browser_time_ms
-                ),
+                !outcome.browser_launched,
                 "finished crawl with absent requests must never report browser_launched = true"
             );
 
@@ -3599,93 +3492,133 @@ mod tests {
         assert!(resolve_foxhound_browsers_path(Some(&empty), None, &[]).is_err());
     }
 
-    #[test]
-    fn browser_launched_telemetry_matches_linked_and_attached_contracts() {
-        let empty = CountedWork::default();
-        assert!(!linked_browser_launched(&empty, 0));
-        assert!(linked_browser_launched(&empty, 15));
-
-        let with_ctx = CountedWork::default();
-        with_ctx.count(Row::ContextsCreated);
-        assert!(linked_browser_launched(&with_ctx, 0));
-
-        let with_open = CountedWork::default();
-        with_open.count(Row::PageOpeningCommands);
-        assert!(linked_browser_launched(&with_open, 0));
-
-        assert!(!attached_browser_launched("http", 5, 0));
-        assert!(attached_browser_launched("http", 5, 10));
-        assert!(attached_browser_launched("browser", 5, 0));
-        assert!(!attached_browser_launched("browser", 0, 0));
+    #[rstest::rstest]
+    #[case::no_evidence(None, 0, false)]
+    #[case::reported_browser_time(None, 15, true)]
+    #[case::created_context(Some(Row::ContextsCreated), 0, true)]
+    #[case::opened_page(Some(Row::PageOpeningCommands), 0, true)]
+    fn linked_browser_launch_uses_counted_work_or_reported_time(
+        #[case] row: Option<Row>,
+        #[case] browser_time_ms: u64,
+        #[case] expected: bool,
+    ) {
+        let work = CountedWork::default();
+        if let Some(row) = row {
+            work.count(row);
+        }
+        assert_eq!(
+            browser_process::linked_browser_launched(&work, browser_time_ms),
+            expected
+        );
     }
 
-    #[test]
-    fn linked_error_path_preserves_browser_launched_from_counted_work() {
-        let runtime = build_runtime("foxhound-linked-err-test", 2, 1).expect("runtime");
-        runtime.block_on(async {
-            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-            let (srv_r, mut srv_w) = tokio::io::split(server_io);
-            let mut srv_set = JoinSet::new();
-            srv_set.spawn(async move {
-                let mut lines = BufReader::new(srv_r).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let msg: Value = serde_json::from_str(&line).expect("valid JSON-RPC");
-                    let id = msg["id"].clone();
-                    let method = msg["method"].as_str().expect("method");
-                    let result = match method {
-                        "run.finish" => json!({ "lifecycle": "failed" }),
-                        _ => json!({}),
-                    };
-                    let reply = json!({ "jsonrpc": "2.0", "id": id, "result": result });
-                    srv_w
-                        .write_all(format!("{reply}\n").as_bytes())
-                        .await
-                        .expect("write reply");
-                    srv_w.flush().await.expect("flush reply");
-                }
-            });
+    #[rstest::rstest]
+    #[case::no_evidence(Vec::new(), 0, false)]
+    #[case::reported_browser_time(Vec::new(), 10, true)]
+    #[case::observed_root(
+        vec![ProcessStartIdentity {pid: 123, start_time_ticks: Some(456), boot_id: None}],
+        0,
+        true
+    )]
+    fn attached_browser_launch_uses_observed_roots_or_reported_time(
+        #[case] processes: Vec<ProcessStartIdentity>,
+        #[case] browser_time_ms: u64,
+        #[case] expected: bool,
+    ) {
+        let observation = BrowserObservation {
+            processes,
+            ..BrowserObservation::default()
+        };
+        assert_eq!(observation.launched(browser_time_ms), expected);
+    }
 
-            let (cli_r, cli_w) = tokio::io::split(client_io);
-            let err_res = drive_foxhound_crawl(
-                cli_r,
-                cli_w,
-                "http://rendered.localhost:8080/sites/5/1",
-                &json!({}),
-                false,
-                ExtractionFormat::Text,
-                Instant::now(),
-                "test/foxhound-linked-err",
-            )
-            .await;
-            assert!(err_res.is_err());
+    #[rstest::rstest]
+    #[case::absent(json!({}), SandboxCondition::Unknown, SandboxCondition::Unknown)]
+    #[case::unreported(json!({"weakened":[]}), SandboxCondition::Reduced, SandboxCondition::Reduced)]
+    #[case::weakened(
+        json!({"weakened":[{"key":"security.browser_sandbox","value":false}]}),
+        SandboxCondition::Full,
+        SandboxCondition::Disabled
+    )]
+    fn reported_weakening_takes_precedence_over_the_observed_sandbox(
+        #[case] report: Value,
+        #[case] sandbox: SandboxCondition,
+        #[case] expected: SandboxCondition,
+    ) {
+        let observation = BrowserObservation {
+            sandbox,
+            ..BrowserObservation::default()
+        };
+        assert_eq!(observation.sandbox_for_report(&report), expected);
+    }
 
-            let launched_work = CountedWork::default();
-            launched_work.count(Row::ContextsCreated);
-            let failed_with_browser = finalize_linked_crawl_result(err_res, &launched_work)
-                .map(|_| unreachable!("error expected"));
-            let out = trial_output_from_result(failed_with_browser, 12.5);
-            assert!(!out.ok);
-            assert!(out.error.is_some());
-            assert!(
-                out.browser_launched,
-                "linked error path must preserve browser_launched when browser contexts were created before failure"
-            );
-
-            let empty_work = CountedWork::default();
-            let failed_without_browser = finalize_linked_crawl_result(
-                Err(MicroError::WorkerFailed {
-                    brick: "test/no-browser".to_owned(),
-                    detail: "failed before launch".to_owned(),
-                }),
-                &empty_work,
-            )
-            .map(|_| unreachable!("error expected"));
-            let out_no_browser = trial_output_from_result(failed_without_browser, 3.0);
-            assert!(!out_no_browser.ok);
-            assert!(!out_no_browser.browser_launched);
-
-            let _ = srv_set.join_next().await;
+    #[rstest::rstest]
+    #[case::context_created(Some(Row::ContextsCreated), 0, true)]
+    #[case::empty(None, 0, false)]
+    #[case::previous_job_only(Some(Row::ContextsCreated), 1, false)]
+    #[tokio::test]
+    async fn linked_error_path_preserves_browser_launched_from_counted_work(
+        #[case] row: Option<Row>,
+        #[case] before: u64,
+        #[case] expected: bool,
+    ) {
+        let work = CountedWork::default();
+        if let Some(row) = row {
+            work.count(row);
+        }
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (srv_r, mut srv_w) = tokio::io::split(server_io);
+        let mut srv_set = JoinSet::new();
+        srv_set.spawn(async move {
+            let mut lines = BufReader::new(srv_r).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let msg: Value = serde_json::from_str(&line).expect("valid JSON-RPC");
+                let id = msg["id"].clone();
+                let method = msg["method"].as_str().expect("method");
+                let result = match method {
+                    "run.finish" => json!({ "lifecycle": "failed" }),
+                    "hello" => json!({
+                        "product": "foxhound", "product_version": "0.0.0",
+                        "protocol_version": PROTOCOL_VERSION.to_string(), "engine_instance": "linked",
+                    }),
+                    "crawl.start" => json!({
+                        "run_id": "compare-layer3", "started_as": "new",
+                        "lifecycle": "running", "needs": "foxhound",
+                    }),
+                    other => panic!("unexpected RPC {other}"),
+                };
+                let reply = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+                srv_w
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .expect("write reply");
+                srv_w.flush().await.expect("flush reply");
+            }
         });
+
+        let (cli_r, cli_w) = tokio::io::split(client_io);
+        let result = foxhound_rpc::cold(
+            cli_r,
+            cli_w,
+            "http://rendered.localhost:8080/sites/5/1",
+            &json!({}),
+            FoxhoundCrawlDrainMode::RawOutcomes,
+            &mut FoxhoundTrial::start("rendered", 41_500),
+            "test/foxhound-linked-err",
+        )
+        .await;
+        srv_set.join_next().await.unwrap().unwrap();
+        assert!(matches!(result, Err(MicroError::WorkerFailed { .. })));
+
+        let Err(failure) = foxhound_output::linked(result, &work, before) else {
+            panic!("a failed run must produce a trial failure");
+        };
+        let out = foxhound_output::finish(Err(failure), 12.5);
+
+        assert!(!out.ok);
+        assert!(out.error.is_some());
+        assert_eq!(out.browser_launched, expected);
+        assert_eq!(out.items, Vec::<AdapterItem>::new());
     }
 
     #[test]
@@ -3770,9 +3703,8 @@ mod tests {
     }
 
     #[test]
-    fn collie_extraction_settings_respect_matched_and_default_axes() {
-        let matched =
-            build_collie_extraction_settings(CollieRow::Row0, "127.0.0.1", "article.localhost");
+    fn matched_collie_extraction_resolves_the_article_host_and_disables_filter_lists() {
+        let matched = CollieRow::Row0.run_settings_for_hosts([("article.localhost", "127.0.0.1")]);
         assert_eq!(
             matched["network"]["resolve"]["article.localhost"],
             json!(["127.0.0.1"])
@@ -3787,9 +3719,12 @@ mod tests {
         );
         assert_eq!(matched["consent"]["handling"], "off");
         assert_eq!(matched["action"]["force"], true);
+    }
 
+    #[test]
+    fn default_collie_extraction_keeps_filter_lists_and_action_checks() {
         let default_settings =
-            build_collie_extraction_settings(CollieRow::Default, "127.0.0.1", "article.localhost");
+            CollieRow::Default.run_settings_for_hosts([("article.localhost", "127.0.0.1")]);
         assert_eq!(
             default_settings["filter_lists"],
             json!({ "ads": true, "trackers": true, "annoyances": true })
@@ -3797,105 +3732,171 @@ mod tests {
         assert_eq!(default_settings["action"]["force"], false);
     }
 
-    #[test]
-    fn drive_collie_extraction_jsonrpc_uses_collie_page_goto_and_formats() {
-        let matched =
-            build_collie_extraction_settings(CollieRow::Row0, "127.0.0.1", "article.localhost");
-        let runtime = build_runtime("collie-extract-rpc-test", 2, 1).expect("runtime");
-        runtime.block_on(async {
-            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-            let (srv_r, mut srv_w) = tokio::io::split(server_io);
-            let mut srv_set = JoinSet::new();
-            srv_set.spawn(async move {
-                let mut lines = BufReader::new(srv_r).lines();
-                let mut methods = Vec::new();
-                let mut last_url = String::new();
-                let mut formats_requests = Vec::new();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let msg: Value = serde_json::from_str(&line).expect("valid JSON-RPC");
-                    let id = msg["id"].clone();
-                    let method = msg["method"].as_str().expect("method").to_owned();
-                    methods.push(method.clone());
-                    let result = match method.as_str() {
-                        "hello" => {
-                            assert_eq!(msg["params"]["needs"], "collie");
-                            json!({})
-                        }
-                        "run.new_page" => json!({ "page_id": "page-1" }),
-                        "page.goto" => {
-                            last_url = msg["params"]["url"]
-                                .as_str()
-                                .expect("page.goto url")
-                                .to_owned();
-                            json!({ "response": { "url": last_url, "status": 200, "status_text": "OK" } })
-                        }
-                        "page.formats" => {
-                            formats_requests.push(msg["params"]["formats"].clone());
-                            let idx = if last_url.ends_with("/1") { "1" } else { "2" };
-                            json!({
-                                "url": last_url,
-                                "base_url": last_url,
-                                "main_content": "found",
-                                "text": format!("Full body paragraph for article {idx}."),
-                                "metadata": { "title": format!("Article Title {idx}") }
-                            })
-                        }
-                        _ => json!({}),
-                    };
-                    let reply = json!({ "jsonrpc": "2.0", "id": id, "result": result });
-                    srv_w
-                        .write_all(format!("{reply}\n").as_bytes())
-                        .await
-                        .expect("write reply");
-                    srv_w.flush().await.expect("flush reply");
-                }
-                (methods, formats_requests)
-            });
+    const REQUESTED: &str = "http://article.localhost:8080/sites/2/1";
+    const REDIRECTED: &str = "http://article.localhost:8080/sites/2/2";
 
-            let urls = vec![
-                "http://article.localhost:8080/sites/2/1".to_owned(),
-                "http://article.localhost:8080/sites/2/2".to_owned(),
-            ];
-            let (cli_r, cli_w) = tokio::io::split(client_io);
-            let items =
-                drive_collie_extraction_jsonrpc(cli_r, cli_w, &urls, &matched, "test/collie-extract")
+    async fn collie_articles(
+        urls: &[String],
+        responses: &[Value],
+    ) -> (
+        Result<(Vec<AdapterItem>, DeliveryTiming), MicroError>,
+        Vec<String>,
+        Vec<Value>,
+    ) {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (reader, mut writer) = tokio::io::split(server);
+        let serve = async {
+            let mut lines = BufReader::new(reader).lines();
+            let mut methods = Vec::new();
+            let mut formats = Vec::new();
+            let mut pages = urls.iter().zip(responses);
+            let mut current = &Value::Null;
+            while let Some(line) = lines.next_line().await.unwrap() {
+                let request: Value = serde_json::from_str(&line).unwrap();
+                let method = request["method"].as_str().unwrap();
+                methods.push(method.to_owned());
+                let result = match method {
+                    "hello" => {
+                        assert_eq!(request["params"]["needs"], "collie");
+                        json!({
+                            "protocol_version": PROTOCOL_VERSION.to_string(), "product": "collie",
+                            "product_version": "0.0.0", "engine_instance": "articles",
+                        })
+                    }
+                    "run.start" => json!({
+                        "run_id": "collie-extraction", "started_as": "new",
+                        "lifecycle": "running", "needs": "collie",
+                    }),
+                    "run.new_page" => json!({"page_id": "page-1"}),
+                    "page.goto" => {
+                        let (requested, response) =
+                            pages.next().expect("one navigation per article");
+                        assert_eq!(request["params"]["url"], requested.as_str());
+                        current = response;
+                        json!({"response": current})
+                    }
+                    "page.formats" => {
+                        formats.push(request["params"]["formats"].clone());
+                        let index = formats.len();
+                        json!({
+                            "url": current["url"],
+                            "base_url": current["url"],
+                            "main_content": "found",
+                            "text": format!("Full body paragraph for article {index}."),
+                            "metadata": {"title": format!("Article Title {index}")},
+                        })
+                    }
+                    "run.finish" => json!({"run_id":"collie-extraction","lifecycle":"finished"}),
+                    other => panic!("unexpected RPC {other}"),
+                };
+                let reply = json!({"jsonrpc":"2.0","id":request["id"],"result":result});
+                writer
+                    .write_all(format!("{reply}\n").as_bytes())
                     .await
-                    .expect("drive_collie_extraction_jsonrpc succeeds");
+                    .unwrap();
+            }
+            (methods, formats)
+        };
+        let settings = CollieRow::Row0.run_settings_for_hosts([("article.localhost", "127.0.0.1")]);
+        let (reader, writer) = tokio::io::split(client);
+        let drive = collie_extraction::drive(
+            reader,
+            writer,
+            urls,
+            &settings,
+            CollieArticleRead::Formats(ExtractionFormat::Text),
+            Instant::now(),
+            "test/collie-extract",
+        );
+        let (delivery, (methods, formats)) = tokio::join!(drive, serve);
+        (delivery, methods, formats)
+    }
 
-            assert_eq!(items.len(), 2);
-            assert_eq!(items[0].url, urls[0]);
-            assert_eq!(items[0].status, 200);
-            assert_eq!(items[0].title.as_deref(), Some("Article Title 1"));
-            assert_eq!(
-                items[0].main_text.as_deref(),
-                Some("Full body paragraph for article 1.")
-            );
-            assert_eq!(items[0].bytes, "Full body paragraph for article 1.".len() as u64);
-            assert_eq!(items[1].url, urls[1]);
-            assert_eq!(items[1].title.as_deref(), Some("Article Title 2"));
+    #[rstest::rstest]
+    #[case::missing_status(json!({"url": REDIRECTED}))]
+    #[case::missing_final_url(json!({"status": 200}))]
+    #[tokio::test]
+    async fn collie_extraction_never_substitutes_a_requested_url_or_a_success_status(
+        #[case] response: Value,
+    ) {
+        let (result, methods, formats) =
+            collie_articles(&[REQUESTED.to_owned()], &[response]).await;
 
-            let (methods, formats_requests) = srv_set
-                .join_next()
-                .await
-                .expect("server joined")
-                .expect("server task ok");
-            assert_eq!(
-                methods,
-                vec![
-                    "hello", "run.start", "run.new_page",
-                    "page.goto", "page.formats",
-                    "page.goto", "page.formats",
-                    "run.finish",
-                ]
-            );
-            assert_eq!(
-                formats_requests,
-                vec![
-                    json!({ "text": true, "metadata": true }),
-                    json!({ "text": true, "metadata": true }),
-                ]
-            );
-        });
+        assert!(matches!(result, Err(MicroError::WorkerFailed { .. })));
+        assert_eq!(methods, ["hello", "run.start", "run.new_page", "page.goto"]);
+        assert_eq!(formats, Vec::<Value>::new());
+    }
+
+    #[rstest::rstest]
+    #[case::failed_navigation(
+        json!({"url": REDIRECTED, "status": 503}), 503,
+        &["hello", "run.start", "run.new_page", "page.goto", "run.finish"], None
+    )]
+    #[case::success(
+        json!({"url": REDIRECTED, "status": 200}), 200,
+        &["hello", "run.start", "run.new_page", "page.goto", "page.formats", "run.finish"],
+        Some("Full body paragraph for article 1.")
+    )]
+    #[tokio::test]
+    async fn collie_extraction_keeps_the_final_navigation_url_and_status(
+        #[case] response: Value,
+        #[case] status: u16,
+        #[case] expected_methods: &[&str],
+        #[case] text: Option<&str>,
+    ) {
+        let (result, methods, _) = collie_articles(&[REQUESTED.to_owned()], &[response]).await;
+
+        let (items, _) = result.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].url, REDIRECTED);
+        assert_eq!(items[0].status, status);
+        assert_eq!(items[0].main_text.as_deref(), text);
+        assert_eq!(methods, expected_methods);
+    }
+
+    #[tokio::test]
+    async fn drive_collie_extraction_jsonrpc_uses_collie_page_goto_and_formats() {
+        let urls = [REQUESTED.to_owned(), REDIRECTED.to_owned()];
+        let responses = [
+            json!({"url": REQUESTED, "status": 200, "status_text": "OK"}),
+            json!({"url": REDIRECTED, "status": 200, "status_text": "OK"}),
+        ];
+
+        let (delivery, methods, formats) = collie_articles(&urls, &responses).await;
+
+        let (items, timing) = delivery.unwrap();
+        assert!(timing.first_result_ms.is_some());
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].url, REQUESTED);
+        assert_eq!(items[0].status, 200);
+        assert_eq!(items[0].title.as_deref(), Some("Article Title 1"));
+        assert_eq!(
+            items[0].main_text.as_deref(),
+            Some("Full body paragraph for article 1.")
+        );
+        assert_eq!(items[0].bytes, 34);
+        assert_eq!(items[1].url, REDIRECTED);
+        assert_eq!(items[1].title.as_deref(), Some("Article Title 2"));
+        assert_eq!(
+            methods,
+            [
+                "hello",
+                "run.start",
+                "run.new_page",
+                "page.goto",
+                "page.formats",
+                "page.goto",
+                "page.formats",
+                "run.finish",
+            ]
+        );
+        assert_eq!(
+            formats,
+            [
+                json!({"text":true,"metadata":true}),
+                json!({"text":true,"metadata":true}),
+            ]
+        );
     }
 
     #[cfg(unix)]
@@ -3997,6 +3998,8 @@ mod tests {
             &home_dir,
             Some(&browsers_dir),
             "test-env-with-browsers",
+            shutdown::Budget::new(Instant::now(), 10_000),
+            &mut None,
             read_stdout_lines,
         )
         .expect("run_attached_engine with browsers_path succeeds");
@@ -4015,6 +4018,8 @@ mod tests {
             &home_dir,
             None,
             "test-env-without-browsers",
+            shutdown::Budget::new(Instant::now(), 10_000),
+            &mut None,
             read_stdout_lines,
         )
         .expect("run_attached_engine without browsers_path succeeds");
@@ -4043,6 +4048,8 @@ mod tests {
             &home_dir,
             None,
             "test-stderr-early-exit",
+            shutdown::Budget::new(Instant::now(), 10_000),
+            &mut None,
             |stdout, _stdin| async move {
                 let mut lines = BufReader::new(stdout).lines();
                 if lines
@@ -4084,6 +4091,8 @@ mod tests {
             &home_dir,
             None,
             "test-stderr-bounded",
+            shutdown::Budget::new(Instant::now(), 10_000),
+            &mut None,
             |stdout, _stdin| async move {
                 let mut lines = BufReader::new(stdout).lines();
                 let _ = lines.next_line().await;
@@ -4170,15 +4179,13 @@ mod tests {
                 saw_page2_through
             });
 
-            let started = Instant::now();
-            let outcome = drive_foxhound_crawl(
+            let outcome = foxhound_rpc::cold(
                 client_r,
                 client_w,
                 "http://article.localhost:8080/sites/1002/1",
                 &json!({}),
-                true,
-                ExtractionFormat::Text,
-                started,
+                FoxhoundCrawlDrainMode::Extraction(ExtractionFormat::Text),
+                &mut FoxhoundTrial::start("extraction", 41_500),
                 "test-1002",
             )
             .await
@@ -4194,7 +4201,7 @@ mod tests {
         assert_eq!(outcome.1, Some(1002), "page 2 must pin through=1002");
         assert_eq!(outcome.0.succeeded, 1002);
         assert_eq!(outcome.0.items.len(), 1002);
-        assert_eq!(outcome.0.delivery_error, None);
+        assert!(outcome.0.delivery_error.is_none());
         assert!(outcome.0.first_result_ms.is_some());
         assert!(outcome.0.last_consumed_ms.is_some());
     }
@@ -4251,19 +4258,18 @@ mod tests {
                 }
             });
 
-            let outcome = drive_foxhound_crawl(
+            let outcome = foxhound_rpc::cold(
                 client_r,
                 client_w,
                 "http://article.localhost:8080/sites/1001/1",
                 &json!({}),
-                true,
-                ExtractionFormat::Text,
-                Instant::now(),
+                FoxhoundCrawlDrainMode::Extraction(ExtractionFormat::Text),
+                &mut FoxhoundTrial::start("extraction", 41_500),
                 "test-1001-broken",
             )
             .await
             .expect("drive returns outcome preserving fetch count");
-            let _ = srv_set.join_next().await;
+            srv_set.join_next().await.unwrap().unwrap();
             outcome
         });
 
@@ -4271,21 +4277,21 @@ mod tests {
             failed.succeeded, 1001,
             "observed fetch count must be preserved when delivery fails"
         );
-        assert!(
-            failed
-                .delivery_error
-                .as_deref()
-                .is_some_and(|e| e.contains("omitted continuation")),
-            "expected missing continuation error, got {:?}",
-            failed.delivery_error
-        );
+        assert!(matches!(
+            failed.delivery_error,
+            Some(DeliveryError::Snapshot(
+                SnapshotDrainError::MissingContinuation {
+                    last_seen: 1000,
+                    fixed_through: 1001,
+                }
+            ))
+        ));
+        assert_eq!(failed.items, Vec::<AdapterItem>::new());
+        assert_eq!(failed.first_result_ms, None);
+        assert_eq!(failed.last_consumed_ms, None);
     }
 
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "in-memory JSON-RPC mock server drives hello, crawl.start, run.finish, and 4 pages of run.outcomes"
-    )]
     fn drive_foxhound_crawl_drains_1001_raw_outcomes_without_dataset_records() {
         let rt = build_foxhound_runtime("test-drive-raw-1001").expect("rt");
         let (outcome, saw_dataset_page) = rt.block_on(async {
@@ -4356,14 +4362,13 @@ mod tests {
                 saw_dataset_page
             });
 
-            let outcome = drive_foxhound_crawl(
+            let outcome = foxhound_rpc::cold(
                 client_r,
                 client_w,
                 "http://realistic.localhost:8080/sites/1001/1",
                 &json!({}),
-                false,
-                ExtractionFormat::Text,
-                Instant::now(),
+                FoxhoundCrawlDrainMode::RawOutcomes,
+                &mut FoxhoundTrial::start("raw", 41_500),
                 "test-raw-1001",
             )
             .await
@@ -4388,9 +4393,62 @@ mod tests {
                 .iter()
                 .all(|i| i.title.is_none() && i.main_text.is_none())
         );
-        assert_eq!(outcome.delivery_error, None);
+        assert!(outcome.delivery_error.is_none());
         assert!(outcome.first_result_ms.is_some());
         assert!(outcome.last_consumed_ms.is_some());
+    }
+
+    #[rstest::rstest]
+    #[case::raw_matched("raw", GuaranteeAxis::Matched, Some(json!(0)))]
+    #[case::raw_default("raw", GuaranteeAxis::Default, None)]
+    #[case::realistic_matched("realistic", GuaranteeAxis::Matched, Some(json!(0)))]
+    #[case::realistic_default("realistic", GuaranteeAxis::Default, None)]
+    #[case::polite_matched("polite", GuaranteeAxis::Matched, Some(json!(0)))]
+    #[case::polite_default("polite", GuaranteeAxis::Default, None)]
+    #[case::handled_matched("handled", GuaranteeAxis::Matched, Some(json!(0)))]
+    #[case::handled_default("handled", GuaranteeAxis::Default, None)]
+    #[case::extraction_matched("extraction", GuaranteeAxis::Matched, Some(json!(0)))]
+    #[case::extraction_default("extraction", GuaranteeAxis::Default, None)]
+    #[case::rendered_matched("rendered", GuaranteeAxis::Matched, Some(json!(0)))]
+    #[case::rendered_default("rendered", GuaranteeAxis::Default, None)]
+    #[case::auto_matched("auto", GuaranteeAxis::Matched, Some(json!(0)))]
+    #[case::auto_default("auto", GuaranteeAxis::Default, None)]
+    fn matched_foxhound_disables_retries_without_changing_default_attempts(
+        #[case] scenario: &str,
+        #[case] axis: GuaranteeAxis,
+        #[case] expected: Option<Value>,
+    ) {
+        let config = foxhound_settings_for_scenario(
+            scenario,
+            axis,
+            "127.0.0.1",
+            &["article.localhost".to_owned()],
+            7,
+            EngineTransportMode::Linked,
+        );
+        assert_eq!(
+            config.settings_json.pointer("/crawl/retry/max"),
+            expected.as_ref()
+        );
+    }
+
+    #[test]
+    fn handled_delivery_uses_one_consumer_clock_through_close() {
+        let output: AdapterTrialOutput = serde_json::from_value(json!({
+            "ok": true,
+            "browser_launched": false,
+            "handled_mode": "read",
+            "elapsed_ms": 8.0,
+            "delivery_timing": {
+                "first_result_ms": 3.0,
+                "last_consumed_ms": 6.0,
+                "close_completed_ms": 8.0,
+                "steady_rate_per_sec": null
+            }
+        }))
+        .expect("Node delivery");
+        let wrapped = foxhound_output::finish(Ok(output.clone()), 500.0);
+        assert_eq!(wrapped, output, "outer harness time must stay external");
     }
 
     #[test]
@@ -4478,7 +4536,11 @@ mod tests {
                                 && req["params"]["extraction"]["fields"]["rendered_viewport"]
                                     ["attribute"]
                                     .as_str()
-                                    == Some("data-rendered-viewport");
+                                    == Some("data-rendered-viewport")
+                                && req["params"]["extraction"]["fields"]["rendered_context"]
+                                    ["attribute"]
+                                    .as_str()
+                                    == Some("data-rendered-context");
                             json!({ "jsonrpc": "2.0", "id": id, "result": {} })
                         }
                         "run.finish" => json!({
@@ -4500,6 +4562,7 @@ mod tests {
                                         "value": {
                                             "script_marker": crate::witness::rendered::expected_rendered_script_marker(5, p),
                                             "rendered_viewport": "1280x720",
+                                            "rendered_context": "fixture-origin",
                                         }
                                     })
                                 })
@@ -4520,13 +4583,13 @@ mod tests {
                 saw_marker_field
             });
 
-            let outcome = drive_foxhound_crawl_with_mode(
+            let outcome = foxhound_rpc::cold(
                 client_r,
                 client_w,
                 "http://rendered.localhost:8080/sites/5/1",
                 &json!({}),
                 FoxhoundCrawlDrainMode::RenderedMarker,
-                Instant::now(),
+                &mut FoxhoundTrial::start("rendered", 41_500),
                 "test/rendered-marker",
             )
             .await
@@ -4555,7 +4618,14 @@ mod tests {
             }),
             "leaf page 5 must carry DOM-observed viewport"
         );
-        assert_eq!(outcome.observed_sandbox, SandboxCondition::Full);
+        assert_eq!(
+            outcome.items[4]
+                .rendered_page
+                .as_ref()
+                .and_then(|p| p.public_context_marker.as_deref()),
+            Some("fixture-origin"),
+        );
+        assert_eq!(outcome.observed_sandbox, SandboxCondition::Unknown);
     }
 
     fn rendered_spec_with_mismatched_expectations() -> AdapterTrialSpec {
@@ -4582,6 +4652,97 @@ mod tests {
             timeout_ms: 10_000,
             extra,
         }
+    }
+
+    fn rendered_settings(spec: &AdapterTrialSpec) -> Result<TrialSettings, MicroError> {
+        TrialSettings::from_spec(spec, "127.0.0.1", &["rendered.localhost".to_owned()])
+    }
+
+    #[test]
+    fn matched_rendered_keeps_one_public_session_at_the_requested_concurrency() {
+        let mut spec = rendered_spec_with_mismatched_expectations();
+        spec.expected_pages = 500;
+        spec.concurrency = 7;
+        let matched = rendered_settings(&spec).unwrap();
+        let identity = matched.rendered_identity.unwrap();
+        assert_eq!(identity.profile.as_str(), "shared_public_identity");
+        assert_eq!(identity.concurrent_pages, 7);
+        assert_eq!(identity.session_pool_concurrency, None);
+        assert!(identity.rotation.max_uses >= spec.expected_pages);
+        let effective = &identity.resolved_settings;
+        assert_eq!(effective["crawl"]["retry"]["max"], 0);
+        assert_eq!(effective["timeout"]["launch"], spec.timeout_ms);
+        assert_eq!(effective["timeout"]["navigation"], spec.timeout_ms);
+        assert_eq!(matched.crawl.settings_json["timeout"], effective["timeout"]);
+        assert_eq!(effective["browser"]["viewport"]["width"], 1280);
+        assert_eq!(effective["security"]["browser_sandbox"], true);
+        assert_eq!(effective["browser_cache"]["verify"], "changed");
+        assert_eq!(matched.crawl.settings_json["crawl"], effective["crawl"]);
+        assert_eq!(matched.crawl.settings_json["session"], effective["session"]);
+    }
+
+    #[rstest::rstest]
+    #[case::single_page(1, 2)]
+    #[case::many_pages(500, 7)]
+    fn default_rendered_uses_the_shipped_session_pool_and_rotation(
+        #[case] pages: u64,
+        #[case] concurrency: u32,
+    ) {
+        let mut spec = rendered_spec_with_mismatched_expectations();
+        spec.expected_pages = pages;
+        spec.concurrency = concurrency;
+        spec.guarantee_axis = GuaranteeAxis::Default;
+
+        let default = rendered_settings(&spec).unwrap().rendered_identity.unwrap();
+
+        assert_eq!(default.profile.as_str(), "actual_defaults");
+        assert_eq!(default.session_pool_concurrency, Some(1));
+        assert_eq!(default.rotation.max_uses, 50);
+    }
+
+    #[rstest::rstest]
+    #[case::unknown_profile("identity_profile", json!("bad-label"))]
+    #[case::page_reuse_override("page_reuse", json!(false))]
+    #[case::page_reuse_string("page_reuse", json!("false"))]
+    #[case::different_spare_page("spare_page", json!("blank"))]
+    #[case::contexts_override("contexts_per_process", json!(1))]
+    #[case::contexts_overflow("contexts_per_process", json!(u64::MAX))]
+    #[case::session_age_override("session_max_age_ms", json!(5))]
+    #[case::uses_string("session_max_uses", json!("600"))]
+    #[case::negative_error_score("session_max_error_score", json!(-1))]
+    #[case::zero_height("viewport", json!({ "width": 1280, "height": 0 }))]
+    #[case::missing_height("viewport", json!({ "width": 1280 }))]
+    #[case::unknown_cache_verification("browser_cache_verify", json!("invalid"))]
+    #[case::sandbox_string("require_sandbox", json!("true"))]
+    fn invalid_or_mislabeled_browser_controls_never_turn_into_defaults(
+        #[case] name: &str,
+        #[case] value: Value,
+    ) {
+        let mut spec = rendered_spec_with_mismatched_expectations();
+        spec.guarantee_axis = GuaranteeAxis::Default;
+        spec.extra.insert(name.to_owned(), value);
+
+        assert!(matches!(
+            rendered_settings(&spec),
+            Err(MicroError::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn sixteen_separate_identities_can_request_one_context_per_browser() {
+        let mut spec = rendered_spec_with_mismatched_expectations();
+        spec.guarantee_axis = GuaranteeAxis::Default;
+        spec.extra.insert(
+            "identity_profile".to_owned(),
+            json!("sixteen_separate_identities"),
+        );
+        spec.extra
+            .insert("contexts_per_process".to_owned(), json!(1));
+
+        let diagnostic = rendered_settings(&spec).unwrap().rendered_identity.unwrap();
+
+        assert_eq!(diagnostic.concurrent_pages, 16);
+        assert_eq!(diagnostic.target_browser_processes, 16);
     }
 
     #[test]
@@ -4628,7 +4789,7 @@ mod tests {
     }
 
     #[test]
-    fn foxhound_rendered_settings_and_page_evidence_never_echo_expected_fields() {
+    fn rendered_settings_ignore_expected_viewport_and_keep_cache_in_the_trial_home() {
         let mut spec = rendered_spec_with_mismatched_expectations();
         spec.extra
             .insert("browser_cache_verify".to_owned(), json!("every_launch"));
@@ -4639,18 +4800,50 @@ mod tests {
         assert_eq!(crawl["browser"]["viewport"]["width"], json!(1280));
         assert_eq!(crawl["browser"]["viewport"]["height"], json!(720));
         assert!(crawl.pointer("/browser_cache/verify").is_none());
+    }
 
-        // `sandbox_condition_from_run_report` derives Disabled from `report["weakened"]`.
-        let weakened_report = json!({
-            "lifecycle": "finished",
-            "weakened": [{ "key": "security.browser_sandbox", "value": false }]
-        });
-        let observed_sandbox = sandbox_condition_from_run_report(&weakened_report);
-        assert_eq!(observed_sandbox, SandboxCondition::Disabled);
+    fn rendered_trial_output(
+        spec: &AdapterTrialSpec,
+        items: Vec<AdapterItem>,
+    ) -> AdapterTrialOutput {
+        let process = ProcessStartIdentity {
+            pid: 42,
+            start_time_ticks: Some(100),
+            boot_id: Some("boot".to_owned()),
+        };
+        let run = FoxhoundTransportRun {
+            outcome: FoxhoundCrawlOutcome {
+                succeeded: 1,
+                items,
+                browser_launched: true,
+                browser_processes: Vec::new(),
+                observed_sandbox: SandboxCondition::Disabled,
+                delivery_error: None,
+                first_result_ms: Some(5_555.0),
+                last_consumed_ms: Some(6_000.0),
+            },
+            engine_process: process.clone(),
+            engine_instance_id: "eng-1".to_owned(),
+            cache_digests: Some(1),
+        };
+        foxhound_output::crawl(
+            spec,
+            &process,
+            rendered_settings(spec).unwrap(),
+            None,
+            run,
+            Instant::now(),
+        )
+    }
 
-        // `stamp_rendered_page_evidence` never echoes `expected_viewport`, `expected_account`,
-        // or `require_sandbox`.
-        let mut items = vec![AdapterItem {
+    #[test]
+    fn rendered_delivery_uses_the_observed_viewport_and_sandbox_with_the_public_account() {
+        let mut spec = rendered_spec_with_mismatched_expectations();
+        spec.extra
+            .insert("account".to_owned(), json!("not-configured"));
+        spec.extra
+            .insert("browser_cache_verify".to_owned(), json!("every_launch"));
+        let items = vec![AdapterItem {
             url: "http://rendered.localhost:8080/sites/1/1".to_owned(),
             status: 200,
             title: None,
@@ -4667,9 +4860,14 @@ mod tests {
             }),
             bytes: 24,
         }];
-        stamp_rendered_page_evidence(&mut items, &spec, &observed_sandbox);
-        let rp = items[0].rendered_page.as_ref().expect("rendered_page");
-        assert_eq!(rp.account.as_deref(), Some(DEFAULT_RENDERED_ACCOUNT));
+
+        let output = rendered_trial_output(&spec, items);
+
+        let rp = output.items[0]
+            .rendered_page
+            .as_ref()
+            .expect("rendered_page");
+        assert_eq!(rp.account.as_deref(), Some("public"));
         assert_eq!(
             rp.viewport,
             Some(ViewportSize {
@@ -4680,51 +4878,95 @@ mod tests {
         assert_eq!(rp.sandbox, Some(SandboxCondition::Disabled));
     }
 
+    fn run_cold_trial(
+        spec: &AdapterTrialSpec,
+        run: impl FnOnce(Option<&Path>, Option<&Path>, bool) -> Result<(), MicroError>,
+    ) -> AdapterTrialOutput {
+        let env = goodfetch_test_support::TestEnv::new();
+        let input = env.folder().join("spec.json");
+        let output = env.folder().join("output.json");
+        std::fs::write(&input, serde_json::to_vec(spec).unwrap()).unwrap();
+
+        run(Some(&input), Some(&output), false).unwrap();
+        serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn collie_does_not_count_an_invalid_target_as_a_browser_launch() {
+        let mut spec = rendered_spec_with_mismatched_expectations();
+        spec.scenario = "browser".to_owned();
+        spec.proving_ground_addr = "bad addr".to_owned();
+        let output = run_cold_trial(&spec, run_collie_competitor_cli);
+        assert!(!output.ok);
+        assert!(!output.browser_launched);
+        assert!(output.rendered_lifetime.is_none());
+        assert_eq!(output.pages_fetched, 0);
+        assert_eq!(output.items, Vec::<AdapterItem>::new());
+    }
+
     #[test]
     fn foxhound_lifetime_evidence_separates_opening_metrics_and_cache_and_sandbox() {
         let spec = rendered_spec_with_mismatched_expectations();
-        let settings =
-            TrialSettings::from_spec(&spec, "127.0.0.1", &["rendered.localhost".to_owned()])
-                .expect("rendered trial settings");
-        let effective = settings.rendered_identity.expect("identity settings");
-        let outcome = FoxhoundCrawlOutcome {
-            succeeded: 1,
-            items: Vec::new(),
-            report_browser_time_ms: 9_999,
-            browser_launched: true,
-            observed_sandbox: SandboxCondition::Disabled,
-            delivery_error: None,
-            first_result_ms: Some(5_555.0),
-            last_consumed_ms: Some(6_000.0),
-        };
-        let proc_id = ProcessStartIdentity {
-            pid: 42,
-            start_time_ticks: Some(100),
-            boot_id: Some("boot".to_owned()),
-        };
-        let lt = build_foxhound_lifetime_evidence(
-            &spec,
-            proc_id.clone(),
-            proc_id,
-            "eng-1".to_owned(),
-            Some(effective),
-            &outcome,
-            Some(100),
-            Some(350),
-            Some(12.5),
-            Some(0.02),
-            Some(1),
-        );
-        assert_eq!(
+        let lt = rendered_trial_output(&spec, Vec::new())
+            .rendered_lifetime
+            .unwrap();
+        // The engine startup interval and whole-crawl IO are not isolated
+        // browser opening measurements. Only cache digests are counted here.
+        assert!(matches!(
             lt.opening_metrics.elapsed_opening_ms,
-            Metric::Measured(12.5)
-        );
-        assert_eq!(lt.opening_metrics.cpu_seconds, Metric::Measured(0.02));
-        assert_eq!(lt.opening_metrics.bytes_read, Metric::Measured(250));
+            Metric::Missing(_)
+        ));
+        assert!(matches!(lt.opening_metrics.cpu_seconds, Metric::Missing(_)));
+        assert!(matches!(lt.opening_metrics.bytes_read, Metric::Missing(_)));
+        assert_eq!(lt.opening_metrics.cache_digests, Some(1));
         assert_eq!(lt.requested_page_cache, PageCacheMode::Cold);
         assert_eq!(lt.applied_page_cache, PageCacheMode::Unchanged);
         assert_eq!(lt.sandbox, SandboxCondition::Disabled);
         assert!(lt.lending_isolation.is_preserved());
+    }
+
+    #[test]
+    fn matched_text_crawl_delivers_the_selected_article_paragraphs_and_observed_title() {
+        let pg = crate::proving_ground::ProvingGroundHandle::start(4144, None)
+            .expect("start proving ground");
+        let mut spec = rendered_spec_with_mismatched_expectations();
+        spec.scenario = "extraction".to_owned();
+        spec.seed_url = format!("http://article.localhost:{}/sites/8/1", pg.address().port());
+        spec.proving_ground_addr = pg.address().to_string();
+        spec.expected_pages = 8;
+        spec.render_js = false;
+        spec.extract_main_content = true;
+        spec.extra.clear();
+        let answers = pg
+            .get_json::<goodfetch_test_support::ArticleAnswers>(&format!(
+                "{}/8",
+                goodfetch_test_support::ROUTES.article_answers
+            ))
+            .expect("article oracle");
+        let result = run_cold_trial(&spec, run_foxhound_competitor_cli);
+        assert!(result.ok, "{:?}", result.error);
+        assert!(!result.browser_launched);
+        let verdict = crate::witness::snapshot::verify_article_delivery(
+            &result.items,
+            &answers,
+            8,
+            Some(ExtractionFormat::Text),
+            &spec.seed_url,
+        );
+        assert!(verdict.ok, "{:?}", verdict.failure_reason);
+        for page in &answers.pages {
+            let item = result
+                .items
+                .iter()
+                .find(|item| item.url.ends_with(&page.path))
+                .unwrap();
+            assert_eq!(item.title.as_deref(), Some(page.title.as_str()));
+            assert_eq!(
+                item.main_text.as_deref(),
+                Some(page.paragraphs.join("\n\n").as_str())
+            );
+            assert_eq!(item.status, 0);
+        }
     }
 
     #[test]
@@ -4750,24 +4992,19 @@ mod tests {
             extra: BTreeMap::new(),
         };
         let mut runner = FoxhoundWarmRunner::new();
-        let out1 = runner.run_trial(&spec);
-        let out2 = runner.run_trial(&spec);
+        let out1 = runner.run_trial(&spec).expect("live session");
         assert!(out1.ok, "warm run 1 failed: {:?}", out1.error);
+        let first_engine = runner.linked.as_ref().unwrap().engine_instance_id.clone();
+        let out2 = runner.run_trial(&spec).expect("live session");
         assert!(out2.ok, "warm run 2 failed: {:?}", out2.error);
-        let lt1 = out1.rendered_lifetime.as_ref().expect("warm 1 lifetime");
-        let lt2 = out2.rendered_lifetime.as_ref().expect("warm 2 lifetime");
-        assert!(lt1.driver_process.same_instance(&lt2.driver_process));
-        assert_eq!(lt1.engine_instance_id, lt2.engine_instance_id);
-        let seq = crate::witness::rendered::verify_lifecycle_sequence(
-            crate::competitor::LifecycleKind::Warm,
-            &[lt1, lt2],
-            crate::witness::rendered::BrowserLifetimeCondition::EngineWarmFreshBrowserPerJob,
+        assert_eq!(
+            runner.linked.as_ref().unwrap().engine_instance_id,
+            first_engine
         );
-        assert!(
-            seq.ok,
-            "persistent warm Foxhound engine must satisfy warm lifecycle: {:?}",
-            seq.violations
-        );
+        for out in [out1, out2] {
+            assert!(!out.browser_launched);
+            assert!(out.rendered_lifetime.is_none());
+        }
     }
 
     #[test]

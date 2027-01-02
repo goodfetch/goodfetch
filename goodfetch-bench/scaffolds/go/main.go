@@ -33,13 +33,31 @@ type AdapterItem struct {
 	Bytes  int    `json:"bytes"`
 }
 
+type HTTPClientSettings struct {
+	WorkerLimit         int    `json:"worker_limit"`
+	PageBudget          *int   `json:"page_budget"`
+	RequestTimeoutMs    int64  `json:"request_timeout_ms"`
+	RetryLimit          int    `json:"retry_limit"`
+	TransportRetryLimit *int   `json:"transport_retry_limit"`
+	ClientScope         string `json:"client_scope"`
+	PolicyScope         string `json:"policy_scope"`
+	DocumentCache       string `json:"document_cache"`
+}
+
+type HTTPClientEvidence struct {
+	PageAttempts     int                `json:"page_attempts"`
+	BudgetRejections *int               `json:"budget_rejections"`
+	Settings         HTTPClientSettings `json:"settings"`
+}
+
 type TrialOutput struct {
-	OK              bool          `json:"ok"`
-	Error           *string       `json:"error,omitempty"`
-	PagesFetched    int           `json:"pages_fetched"`
-	Items           []AdapterItem `json:"items"`
-	BrowserLaunched bool          `json:"browser_launched"`
-	ElapsedMs       float64       `json:"elapsed_ms"`
+	OK              bool               `json:"ok"`
+	Error           *string            `json:"error,omitempty"`
+	PagesFetched    int                `json:"pages_fetched"`
+	Items           []AdapterItem      `json:"items"`
+	BrowserLaunched bool               `json:"browser_launched"`
+	ElapsedMs       float64            `json:"elapsed_ms"`
+	HTTPClient      HTTPClientEvidence `json:"http_client"`
 }
 
 type WarmIn struct {
@@ -61,6 +79,19 @@ func newClient(pgAddr string, timeout time.Duration) *http.Client {
 			DisableKeepAlives: true,
 		},
 	}
+}
+
+func fetch(client *http.Client, target string) (int, []byte, error) {
+	resp, err := client.Get(target)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNotFound {
+		return resp.StatusCode, nil, fmt.Errorf("HTTP status %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(resp.Body)
+	return resp.StatusCode, body, err
 }
 
 func parseDisallow(robots string) []string {
@@ -104,11 +135,24 @@ func runTrial(spec TrialSpec) TrialOutput {
 	if spec.ExpectedPages < 1 {
 		spec.ExpectedPages = 1
 	}
-	timeout := time.Duration(spec.TimeoutMs) * time.Millisecond
-	if timeout < time.Second {
-		timeout = 30 * time.Second
+	if spec.TimeoutMs < 1 {
+		spec.TimeoutMs = 30_000
 	}
-	client := newClient(spec.ProvingGroundAddr, timeout)
+	client := newClient(spec.ProvingGroundAddr, time.Duration(spec.TimeoutMs)*time.Millisecond)
+	policyScope := "disabled"
+	if spec.RespectRobots {
+		policyScope = "job"
+	}
+	// ExpectedPages caps deliveries. There is no dispatch budget, and
+	// net/http does not expose a transport retry limit.
+	evidence := HTTPClientEvidence{Settings: HTTPClientSettings{
+		WorkerLimit:      1,
+		RequestTimeoutMs: client.Timeout.Milliseconds(),
+		RetryLimit:       0,
+		ClientScope:      "request",
+		PolicyScope:      policyScope,
+		DocumentCache:    "bypassed",
+	}}
 
 	queue := []string{spec.SeedURL}
 	visited := map[string]bool{}
@@ -131,12 +175,12 @@ func runTrial(spec TrialSpec) TrialOutput {
 			rules, ok := robotsCache[parsed.Host]
 			if !ok {
 				rURL := fmt.Sprintf("%s://%s/robots.txt", parsed.Scheme, parsed.Host)
-				if resp, err := client.Get(rURL); err == nil {
-					body, _ := io.ReadAll(resp.Body)
-					resp.Body.Close()
-					if resp.StatusCode == 200 {
-						rules = parseDisallow(string(body))
-					}
+				status, body, err := fetch(client, rURL)
+				if err != nil {
+					break
+				}
+				if status == http.StatusOK {
+					rules = parseDisallow(string(body))
 				}
 				robotsCache[parsed.Host] = rules
 			}
@@ -145,20 +189,20 @@ func runTrial(spec TrialSpec) TrialOutput {
 			}
 		}
 
-		resp, err := client.Get(cur)
+		evidence.PageAttempts++
+		status, body, err := fetch(client, cur)
 		if err != nil {
+			break
+		}
+		if status == http.StatusNotFound {
 			continue
 		}
-		body, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if resp.StatusCode == 200 {
-			items = append(items, AdapterItem{URL: cur, Status: resp.StatusCode, Bytes: len(body)})
-			for _, m := range hrefRe.FindAllStringSubmatch(string(body), -1) {
-				if ref, err := url.Parse(m[1]); err == nil {
-					next := parsed.ResolveReference(ref).String()
-					if !visited[next] {
-						queue = append(queue, next)
-					}
+		items = append(items, AdapterItem{URL: cur, Status: status, Bytes: len(body)})
+		for _, m := range hrefRe.FindAllStringSubmatch(string(body), -1) {
+			if ref, err := url.Parse(m[1]); err == nil {
+				next := parsed.ResolveReference(ref).String()
+				if !visited[next] {
+					queue = append(queue, next)
 				}
 			}
 		}
@@ -177,6 +221,7 @@ func runTrial(spec TrialSpec) TrialOutput {
 		Items:           items,
 		BrowserLaunched: false,
 		ElapsedMs:       float64(time.Since(started).Microseconds()) / 1000.0,
+		HTTPClient:      evidence,
 	}
 }
 

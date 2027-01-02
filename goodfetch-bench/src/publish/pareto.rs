@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use super::conclusions::{complete_compute_cost, complete_peak_pss, ranked_in_scope};
 use super::{
     CellEligibilityKey, ConclusionScopeKey, DependentConclusionStatus, HoldStatus,
     ParetoFrontierConclusion, PublishError, arm_variant_label, is_recovery_excluded,
@@ -68,7 +69,7 @@ pub fn validate_pareto_scoring_policy(policy: ParetoScoringPolicy) -> Result<(),
 /// 3. `stealth_score` (`↑`, `[0, 1]`, measured on anti-bot / access cells, `None` when not applicable)
 /// 4. `peak_sum_pss_bytes` (`↓`, simultaneous process-tree `sum(PSS)` bytes)
 /// 5. `compute_cost_usd_per_1k` (`↓`, normalized compute density `$/1,000 verified` from versioned Price table)
-/// 6. `tail_latency_p99_ms` (`↓`, open-loop/merged `p99` ms, falling back to `wall_ms_per_verified`)
+/// 6. `tail_latency_p99_ms` (`↓`, observed merged histogram `p99` in ms)
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Pareto6dObjectives {
     /// `[1]` Verified throughput (`verified_results / true_window_seconds`, higher is better).
@@ -84,7 +85,7 @@ pub struct Pareto6dObjectives {
     /// `[5]` Normalized compute cost in USD per 1,000 verified results (lower is better).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compute_cost_usd_per_1k: Option<f64>,
-    /// `[6]` Tail latency (`p99` ms when histogram present, else `wall_ms_per_verified`, lower is better).
+    /// `[6]` Tail latency (measured `p99` in ms, lower is better).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tail_latency_p99_ms: Option<f64>,
 }
@@ -103,7 +104,7 @@ pub struct Pareto6dReferenceBox {
     pub nadir_quality: f64,
     /// Whether the stealth/access dimension was active in this scope.
     pub stealth_active: bool,
-    /// Nadir reference `sum(PSS)` in bytes (`1.1 * max_i pss_i`, `None` when PSS unmeasured).
+    /// Nadir reference `sum(PSS)` in bytes (`1.1 * max_i pss_i`, `None` when PSS is inapplicable).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nadir_pss_bytes: Option<f64>,
     /// Nadir reference compute cost `$/1k verified` (`1.1 * max_i cost_i`).
@@ -204,7 +205,7 @@ pub struct Level4ParetoScope {
     pub feasibility_floor: f64,
     /// Enforced multi-objective scoring policy (always `pareto_6d_hypervolume`).
     pub scoring_policy: ParetoScoringPolicy,
-    /// Publication status (`published`, `deferred` while held, or `unavailable` on missing price / zero verified).
+    /// Publication status, including holds, incomplete telemetry and missing prices.
     pub status: DependentConclusionStatus,
     /// Exact normalized 6D Hypervolume indicator in `[0.0, 1.0]` (`None` when deferred or unavailable).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -259,7 +260,9 @@ impl Level4ParetoScope {
 #[must_use]
 pub fn pareto_6d_dominates(a: &Pareto6dObjectives, b: &Pareto6dObjectives) -> bool {
     const EPS: f64 = 1e-12;
-    if !a.verified_goodput.is_finite()
+    if a.tail_latency_p99_ms.is_none()
+        || b.tail_latency_p99_ms.is_none()
+        || !a.verified_goodput.is_finite()
         || !b.verified_goodput.is_finite()
         || !a.quality_score.is_finite()
         || !b.quality_score.is_finite()
@@ -471,28 +474,29 @@ fn hypervolume_recursive(points: &[Vec<f64>], dim: usize) -> f64 {
     total_vol
 }
 
-/// Extracts raw 6D objectives from a single cell view.
-fn extract_cell_objectives(cell: &CellThreePlusOneViews) -> Pareto6dObjectives {
+struct FeasibleArm<'a> {
+    view: &'a CellThreePlusOneViews,
+    completion_rate: f64,
+    objectives: Pareto6dObjectives,
+}
+
+/// Keep the measured completion used to compute quality with its objectives.
+fn extract_cell_objectives(cell: &CellThreePlusOneViews) -> Option<FeasibleArm<'_>> {
+    let (completion_rate, verified_goodput) = cell.verified_rates()?;
+    let completion = completion_rate.clamp(0.0, 1.0);
     let quality_score = match cell.mean_extraction_f1 {
-        Some(f1) if f1.is_finite() => f1.clamp(0.0, 1.0) * cell.completion_rate.clamp(0.0, 1.0),
-        _ => cell.completion_rate.clamp(0.0, 1.0),
+        Some(f1) if f1.is_finite() => f1.clamp(0.0, 1.0) * completion,
+        _ => completion,
     };
     let stealth_score = if let Some(w8) = &cell.antibot_w8 {
         w8.factual_verification_rate
             .filter(|r| r.is_finite())
             .map(|r| r.clamp(0.0, 1.0))
     } else {
-        is_stealth_family(&cell.family).then_some(cell.completion_rate.clamp(0.0, 1.0))
+        is_stealth_family(&cell.family).then_some(completion)
     };
-    let peak_sum_pss_bytes = match cell.view2_per_verified.peak_sum_pss_bytes {
-        Metric::Measured(bytes) => Some(bytes),
-        _ => None,
-    };
-    let compute_cost_usd_per_1k = cell
-        .view4_compute_density
-        .usd_per_1k_verified
-        .as_usd()
-        .filter(|v| v.is_finite() && *v >= 0.0);
+    let peak_sum_pss_bytes = complete_peak_pss(cell);
+    let compute_cost_usd_per_1k = complete_compute_cost(cell);
     #[expect(
         clippy::cast_precision_loss,
         reason = "histogram nanosecond quantiles convert cleanly to f64 milliseconds"
@@ -501,18 +505,23 @@ fn extract_cell_objectives(cell: &CellThreePlusOneViews) -> Pareto6dObjectives {
         .view1_raw
         .latency_quantiles
         .as_ref()
-        .and_then(|q| q.p99_ns.or(q.p95_ns).or(q.p50_ns))
+        .filter(|q| q.sample_count >= crate::open_loop::histogram::MIN_SAMPLES_FOR_P99)
+        .and_then(|q| q.p99_ns)
         .map(|ns| ns as f64 / 1_000_000.0)
-        .or(cell.view2_per_verified.wall_ms_per_verified)
         .filter(|v| v.is_finite() && *v >= 0.0);
-    Pareto6dObjectives {
-        verified_goodput: cell.view1_raw.throughput_verified_per_sec,
+    let objectives = Pareto6dObjectives {
+        verified_goodput,
         quality_score,
         stealth_score,
         peak_sum_pss_bytes,
         compute_cost_usd_per_1k,
         tail_latency_p99_ms,
-    }
+    };
+    Some(FeasibleArm {
+        view: cell,
+        completion_rate,
+        objectives,
+    })
 }
 
 fn is_stealth_family(family: &str) -> bool {
@@ -531,37 +540,32 @@ fn is_stealth_family(family: &str) -> bool {
     clippy::cast_precision_loss,
     reason = "memory byte counts fit cleanly within f64 normalization precision"
 )]
-fn build_reference_box(
-    feasible: &[(&CellThreePlusOneViews, Pareto6dObjectives)],
-) -> Pareto6dReferenceBox {
+fn build_reference_box(feasible: &[FeasibleArm<'_>]) -> Pareto6dReferenceBox {
     let ideal_goodput = feasible
         .iter()
-        .map(|(_, o)| o.verified_goodput)
+        .map(|arm| arm.objectives.verified_goodput)
         .filter(|v| v.is_finite() && *v > 0.0)
         .fold(0.0_f64, f64::max)
         .max(1e-9);
-    let stealth_active = feasible.iter().any(|(_, o)| o.stealth_score.is_some());
-    let max_pss = feasible
+    let stealth_active = feasible
         .iter()
-        .filter_map(|(_, o)| o.peak_sum_pss_bytes.map(|b| b as f64))
-        .fold(None, |acc: Option<f64>, v| {
-            Some(acc.map_or(v, |a| a.max(v)))
-        });
-    let nadir_pss_bytes = max_pss.map(|m| if m > 0.0 { m * 1.1 } else { 1.0 });
-    let max_cost = feasible
+        .any(|arm| arm.objectives.stealth_score.is_some());
+    let nadir = |max: f64| if max > 0.0 { max * 1.1 } else { 1.0 };
+    let nadir_pss_bytes = feasible
         .iter()
-        .filter_map(|(_, o)| o.compute_cost_usd_per_1k)
-        .fold(None, |acc: Option<f64>, v| {
-            Some(acc.map_or(v, |a| a.max(v)))
-        });
-    let nadir_cost_usd_per_1k = max_cost.map(|m| if m > 0.0 { m * 1.1 } else { 1.0 });
-    let max_lat = feasible
+        .filter_map(|arm| arm.objectives.peak_sum_pss_bytes.map(|b| b as f64))
+        .reduce(f64::max)
+        .map(nadir);
+    let nadir_cost_usd_per_1k = feasible
         .iter()
-        .filter_map(|(_, o)| o.tail_latency_p99_ms)
-        .fold(None, |acc: Option<f64>, v| {
-            Some(acc.map_or(v, |a| a.max(v)))
-        });
-    let nadir_tail_latency_ms = max_lat.map(|m| if m > 0.0 { m * 1.1 } else { 1.0 });
+        .filter_map(|arm| arm.objectives.compute_cost_usd_per_1k)
+        .reduce(f64::max)
+        .map(nadir);
+    let nadir_tail_latency_ms = feasible
+        .iter()
+        .filter_map(|arm| arm.objectives.tail_latency_p99_ms)
+        .reduce(f64::max)
+        .map(nadir);
 
     Pareto6dReferenceBox {
         ideal_goodput,
@@ -680,8 +684,8 @@ fn build_canonical_projections(entries: &[Pareto6dArmEntry]) -> Vec<Pareto2dProj
 
 /// Builds Level 4 6D Pareto frontier & exact Hypervolume evaluations for every
 /// full scope present in `views`, respecting 14-day review holds, the hard
-/// `>= 95%` verified validity feasibility floor, and missing-price / zero-verified
-/// rank unavailability.
+/// `>= 95%` verified validity feasibility floor and the required measurements
+/// and prices for every otherwise eligible arm.
 ///
 /// # Errors
 ///
@@ -705,7 +709,7 @@ pub(crate) fn build_level4_pareto_scopes(
         Vec<&CellThreePlusOneViews>,
     > = BTreeMap::new();
     for cell in views {
-        if cell.arm.ends_with("@previous") {
+        if cell.is_descriptive() || cell.arm.ends_with("@previous") {
             continue;
         }
         let scope = ConclusionScopeKey::from_cell(cell);
@@ -757,42 +761,37 @@ pub(crate) fn build_level4_pareto_scopes(
         }
 
         // 2. Hard >= 95% verified validity feasibility floor + telemetry/correctness checks.
-        let scope_measures_pss = cells.iter().any(|c| {
-            matches!(
-                c.view2_per_verified.peak_sum_pss_bytes,
-                Metric::Measured(_) | Metric::Partial { .. }
-            )
-        });
-        let mut feasible: Vec<(&CellThreePlusOneViews, Pareto6dObjectives)> = Vec::new();
+        let mut feasible = Vec::new();
         let mut infeasible: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut missing_price_for_feasible = false;
         let mut any_verified_delivery = false;
 
         for &cell in &cells {
-            if cell.view1_raw.verified_results > 0 {
+            if ranked_in_scope(cell) && cell.view1_raw.verified_results > 0 {
                 any_verified_delivery = true;
             }
             let label = arm_variant_label(&cell.arm, cell.allocator.as_deref());
             let mut reasons = Vec::new();
+            if !ranked_in_scope(cell) {
+                reasons.push("secondary_allocator_control".to_owned());
+            }
             if !cell.invalidation.is_valid() {
                 reasons.push(format!("invalidated:{}", cell.invalidation.label()));
             }
-            if cell.feasibility != FeasibilityStatus::MeetsFloor {
-                reasons.push("below_95pct_validity_floor".to_owned());
+            match cell.feasibility {
+                FeasibilityStatus::MeetsFloor => {}
+                FeasibilityStatus::BelowFloor => {
+                    reasons.push("below_95pct_validity_floor".to_owned());
+                }
+                FeasibilityStatus::Unavailable => {
+                    reasons.push("feasibility_unavailable".to_owned());
+                }
             }
             if cell.view1_raw.verified_results == 0 {
                 reasons.push("zero_verified_deliveries".to_owned());
             }
             if cell.view1_raw.false_success_count > 0 {
                 reasons.push("false_success_present".to_owned());
-            }
-            let pss_ok = match cell.view2_per_verified.peak_sum_pss_bytes {
-                Metric::Measured(_) => true,
-                Metric::Partial { .. } => false,
-                _ => !scope_measures_pss,
-            };
-            if !pss_ok {
-                reasons.push("partial_or_missing_pss".to_owned());
             }
             if is_recovery_excluded(excluded_tools, &cell.arm, &cell.family) {
                 reasons.push("missing_recovery_capability".to_owned());
@@ -809,16 +808,37 @@ pub(crate) fn build_level4_pareto_scopes(
             }
 
             if reasons.is_empty() {
-                let objectives = extract_cell_objectives(cell);
-                if objectives.compute_cost_usd_per_1k.is_none() {
+                let Some(arm) = extract_cell_objectives(cell) else {
+                    infeasible.insert(label, vec!["rates_unavailable".to_owned()]);
+                    continue;
+                };
+                if arm.objectives.compute_cost_usd_per_1k.is_none() {
                     missing_price_for_feasible = true;
                 }
-                feasible.push((cell, objectives));
+                feasible.push(arm);
             } else {
                 infeasible.insert(label, reasons);
             }
         }
 
+        // Only a uniformly inapplicable dimension can have neutral weight.
+        // Losing a sample on one peer or on the whole host withholds the score.
+        let pss_required = feasible.iter().any(|arm| {
+            !matches!(
+                arm.view.view2_per_verified.peak_sum_pss_bytes,
+                Metric::NotApplicable
+            )
+        });
+        let mut missing_pss = false;
+        if pss_required {
+            for arm in &feasible {
+                if arm.objectives.peak_sum_pss_bytes.is_none() {
+                    missing_pss = true;
+                    let label = arm_variant_label(&arm.view.arm, arm.view.allocator.as_deref());
+                    infeasible.insert(label, vec!["partial_or_missing_pss".to_owned()]);
+                }
+            }
+        }
         let infeasible_arms: Vec<InfeasibleArmNote> = infeasible
             .into_iter()
             .map(|(arm_label, reasons)| InfeasibleArmNote { arm_label, reasons })
@@ -829,17 +849,41 @@ pub(crate) fn build_level4_pareto_scopes(
                 .iter()
                 .all(|c| c.antibot_w8.as_ref().is_some_and(|w8| w8.inconclusive_only));
 
-        // 3. Fail-honest unavailability when all W8 cells are inconclusive-only,
-        //    zero verified deliveries, or missing required compute price.
-        if all_w8_inconclusive_only || !any_verified_delivery || missing_price_for_feasible {
+        // A missing tail must not substitute a different quantile or count
+        // throughput twice. Hold the score for the entire comparison.
+        let missing_tail = feasible
+            .iter()
+            .any(|arm| arm.objectives.tail_latency_p99_ms.is_none());
+        if all_w8_inconclusive_only
+            || !any_verified_delivery
+            || missing_price_for_feasible
+            || missing_pss
+            || missing_tail
+            || feasible.is_empty()
+        {
             let reason = if all_w8_inconclusive_only {
                 format!(
                     "6D Pareto rank unavailable for `{}`: all participating W8 cells recorded only inconclusive Rung 2 vendor outcomes",
                     scope.family
                 )
-            } else if any_verified_delivery {
+            } else if missing_price_for_feasible {
                 format!(
                     "6D Pareto rank unavailable for `{}`: missing required compute Price table unit rate or CPU/RAM telemetry",
+                    scope.family
+                )
+            } else if missing_pss {
+                format!(
+                    "6D Pareto rank unavailable for `{}` without simultaneous sum(PSS) for each eligible arm",
+                    scope.family
+                )
+            } else if missing_tail {
+                format!(
+                    "6D Pareto rank unavailable for `{}` without p99 for each eligible arm",
+                    scope.family
+                )
+            } else if any_verified_delivery {
+                format!(
+                    "No eligible arm in `{}` for the 6D Pareto rank",
                     scope.family
                 )
             } else {
@@ -873,22 +917,18 @@ pub(crate) fn build_level4_pareto_scopes(
         }
 
         // Canonical sort by arm label before dominance & HV for strict permutation invariance.
-        feasible.sort_by(|(a, _), (b, _)| {
-            arm_variant_label(&a.arm, a.allocator.as_deref())
-                .cmp(&arm_variant_label(&b.arm, b.allocator.as_deref()))
-        });
+        feasible.sort_by_key(|arm| arm_variant_label(&arm.view.arm, arm.view.allocator.as_deref()));
 
         let ref_box = build_reference_box(&feasible);
         let mut entries: Vec<Pareto6dArmEntry> = Vec::with_capacity(feasible.len());
         let mut frontier_labels: BTreeSet<String> = BTreeSet::new();
 
-        for (idx, &(cell, ref objectives)) in feasible.iter().enumerate() {
-            let dominated = feasible
-                .iter()
-                .enumerate()
-                .any(|(other_idx, (_, other_obj))| {
-                    other_idx != idx && pareto_6d_dominates(other_obj, objectives)
-                });
+        for (idx, arm) in feasible.iter().enumerate() {
+            let cell = arm.view;
+            let objectives = &arm.objectives;
+            let dominated = feasible.iter().enumerate().any(|(other_idx, other)| {
+                other_idx != idx && pareto_6d_dominates(&other.objectives, objectives)
+            });
             let on_frontier = !dominated;
             let arm_label = arm_variant_label(&cell.arm, cell.allocator.as_deref());
             if on_frontier {
@@ -898,7 +938,7 @@ pub(crate) fn build_level4_pareto_scopes(
                 arm_label,
                 arm: cell.arm.clone(),
                 allocator: cell.allocator.clone(),
-                completion_rate: cell.completion_rate,
+                completion_rate: arm.completion_rate,
                 objectives: objectives.clone(),
                 normalized_point: normalize_objectives(objectives, &ref_box),
                 on_frontier,
@@ -996,23 +1036,33 @@ mod tests {
             allocator: None,
             concurrency: 16,
             network_profile: NetworkLatencyProfile::None,
+            descriptive_reasons: BTreeSet::new(),
+            job_constraints: None,
+            http_client: None,
             arm: arm.to_owned(),
             blocks_total,
             blocks_completed: blocks_ok,
-            completion_rate,
+            completion_rate: Some(completion_rate),
+            descriptive_delivery: None,
             feasibility: FeasibilityStatus::from_counts(blocks_ok, blocks_total),
             invalidation: InvalidationState::Valid,
             rate_card_version: "goodfetch-price-table.v1".to_owned(),
             view1_raw: RawView {
-                throughput_verified_per_sec: goodput,
+                throughput_verified_per_sec: Some(goodput),
                 harmonic_mean_rate_per_sec: Some(goodput),
                 true_window_seconds: 10.0,
                 verified_results: if blocks_ok > 0 { 100 } else { 0 },
                 false_success_count: 0,
-                latency_quantiles: None,
+                latency_quantiles: {
+                    use crate::open_loop::histogram::{HdrHistogram, QuantileSummary};
+                    let mut histogram = HdrHistogram::default_nanos();
+                    let nanos = std::time::Duration::from_secs_f64(p99_ms / 1000.0).as_nanos();
+                    histogram.record_n(u64::try_from(nanos).unwrap(), 300);
+                    Some(QuantileSummary::from_histogram(&histogram))
+                },
             },
             view2_per_verified: PerVerifiedView {
-                wall_ms_per_verified: Some(p99_ms),
+                wall_ms_per_verified: Some(1_000.0 / goodput),
                 cpu_seconds_per_verified: Some(0.01),
                 ram_gb_seconds_per_verified: Some(0.01),
                 peak_memory_bytes: Metric::Measured(pss_mib * 1024 * 1024),
@@ -1103,6 +1153,172 @@ mod tests {
                 "each non-convex frontier arm must have positive exclusive HV: {entry:?}"
             );
         }
+    }
+
+    #[rstest::rstest]
+    #[case::no_histogram(0)]
+    #[case::only_median(10)]
+    #[case::only_p95(298)]
+    fn missing_measured_p99_withholds_the_six_dimension_score(#[case] samples: u64) {
+        use crate::open_loop::histogram::{HdrHistogram, QuantileSummary};
+
+        let measured = make_cell("measured", 100, 100, 400.0, 40, Some(0.10), 8.0);
+        let mut sparse = make_cell("sparse", 100, 100, 800.0, 30, Some(0.05), 1.0);
+        sparse.view1_raw.latency_quantiles = (samples > 0).then(|| {
+            let mut histogram = HdrHistogram::default_nanos();
+            histogram.record_n(5_000_000, samples);
+            QuantileSummary::from_histogram(&histogram)
+        });
+        let entries = build_level4_pareto_scopes(
+            &[measured, sparse],
+            &BTreeMap::new(),
+            &[],
+            &BTreeSet::new(),
+            ParetoScoringPolicy::Pareto6dHypervolume,
+        )
+        .unwrap();
+        assert_eq!(entries.len(), 1);
+        let scope = &entries[0];
+        assert!(matches!(
+            scope.status,
+            DependentConclusionStatus::Unavailable { .. }
+        ));
+        assert!(scope.hypervolume.is_none());
+        assert!(scope.reference_box.is_none());
+        assert_eq!(scope.frontier_arms, Vec::<String>::new());
+        assert_eq!(scope.feasible_arms, Vec::<Pareto6dArmEntry>::new());
+        assert_eq!(
+            scope.canonical_projections,
+            Vec::<Pareto2dProjection>::new()
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::missing_tail(None, false)]
+    #[case::measured_tail(Some(5.0), true)]
+    fn a_faster_arm_needs_a_measured_p99_to_dominate(
+        #[case] tail_latency_p99_ms: Option<f64>,
+        #[case] dominates: bool,
+    ) {
+        let measured = Pareto6dObjectives {
+            verified_goodput: 400.0,
+            quality_score: 1.0,
+            stealth_score: None,
+            peak_sum_pss_bytes: Some(40 * 1024 * 1024),
+            compute_cost_usd_per_1k: Some(0.10),
+            tail_latency_p99_ms: Some(8.0),
+        };
+        let faster = Pareto6dObjectives {
+            verified_goodput: 800.0,
+            peak_sum_pss_bytes: Some(30 * 1024 * 1024),
+            compute_cost_usd_per_1k: Some(0.05),
+            tail_latency_p99_ms,
+            ..measured
+        };
+        assert_eq!(pareto_6d_dominates(&faster, &measured), dominates);
+    }
+
+    #[test]
+    fn inapplicable_pss_stays_inactive_when_no_eligible_arm_uses_it() {
+        let mut left = make_cell("left", 100, 100, 400.0, 40, Some(0.10), 8.0);
+        let mut right = make_cell("right", 100, 100, 700.0, 50, Some(0.05), 1.0);
+        let mut excluded = make_cell("excluded", 94, 100, 800.0, 30, Some(0.04), 0.5);
+        left.view2_per_verified.peak_sum_pss_bytes = Metric::NotApplicable;
+        right.view2_per_verified.peak_sum_pss_bytes = Metric::NotApplicable;
+        excluded.view2_per_verified.peak_sum_pss_bytes = Metric::partial(200, "late sampler");
+        let scopes = build_level4_pareto_scopes(
+            &[left, right, excluded],
+            &BTreeMap::new(),
+            &[],
+            &BTreeSet::new(),
+            ParetoScoringPolicy::Pareto6dHypervolume,
+        )
+        .unwrap();
+        let scope = &scopes[0];
+        assert_eq!(scope.status, DependentConclusionStatus::Published);
+        assert_eq!(scope.feasible_arms.len(), 2);
+        assert!(
+            scope
+                .reference_box
+                .as_ref()
+                .unwrap()
+                .nadir_pss_bytes
+                .is_none()
+        );
+        assert!(scope.hypervolume.is_some());
+    }
+
+    const NO_PSS: Metric<u64> = Metric::Missing(crate::types::MissingReason::NoSamplesCollected {});
+
+    #[rstest::rstest]
+    #[case::all_missing(NO_PSS, NO_PSS)]
+    #[case::all_denied(Metric::Denied, Metric::Denied)]
+    #[case::one_missing(Metric::Measured(5), NO_PSS)]
+    #[case::one_partial(Metric::partial(20, "late sampler"), Metric::Measured(5))]
+    #[case::incomplete_coverage(Metric::NotApplicable, Metric::Measured(5))]
+    #[case::unsupported(Metric::Unsupported, Metric::Unsupported)]
+    #[case::zero(Metric::Measured(5), Metric::Measured(0))]
+    fn incomplete_pss_withholds_the_full_pareto_comparison(
+        #[case] a: Metric<u64>,
+        #[case] b: Metric<u64>,
+    ) {
+        let mut left = make_cell("left", 100, 100, 400.0, 40, Some(0.10), 8.0);
+        let mut right = make_cell("right", 100, 100, 700.0, 50, Some(0.05), 1.0);
+        left.view2_per_verified.peak_sum_pss_bytes = a;
+        right.view2_per_verified.peak_sum_pss_bytes = b;
+        let scopes = build_level4_pareto_scopes(
+            &[left, right],
+            &BTreeMap::new(),
+            &[],
+            &BTreeSet::new(),
+            ParetoScoringPolicy::Pareto6dHypervolume,
+        )
+        .unwrap();
+        let scope = &scopes[0];
+        assert!(matches!(
+            scope.status,
+            DependentConclusionStatus::Unavailable { .. }
+        ));
+        assert!(scope.hypervolume.is_none());
+        assert!(scope.reference_box.is_none());
+        assert_eq!(scope.frontier_arms, Vec::<String>::new());
+        assert_eq!(
+            scope.canonical_projections,
+            Vec::<Pareto2dProjection>::new()
+        );
+        assert!(
+            scope
+                .infeasible_arms
+                .iter()
+                .any(|arm| arm.reasons.iter().any(|r| r == "partial_or_missing_pss"))
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::missing_cpu(None, Some(10.0))]
+    #[case::missing_ram(Some(10.0), None)]
+    fn no_compute_winner_when_either_resource_component_is_unknown(
+        #[case] cpu: Option<f64>,
+        #[case] ram: Option<f64>,
+    ) {
+        let valid = make_cell("valid", 100, 100, 500.0, 50, Some(0.10), 10.0);
+        let mut partial = make_cell("partial", 100, 100, 900.0, 40, Some(0.01), 5.0);
+        partial.view4_compute_density.cpu_seconds_per_1k_verified = cpu;
+        partial.view4_compute_density.ram_gb_seconds_per_1k_verified = ram;
+        let scopes = build_level4_pareto_scopes(
+            &[valid, partial],
+            &BTreeMap::new(),
+            &[],
+            &BTreeSet::new(),
+            ParetoScoringPolicy::Pareto6dHypervolume,
+        )
+        .expect("6D Pareto");
+        assert!(matches!(
+            scopes[0].status,
+            DependentConclusionStatus::Unavailable { .. }
+        ));
+        assert_eq!(scopes[0].frontier_arms, Vec::<String>::new());
+        assert!(scopes[0].hypervolume.is_none());
     }
 
     #[test]
@@ -1210,12 +1426,16 @@ mod tests {
         arm_inconclusive.antibot_w8 = Some(make_w8_summary(None, true));
 
         // Direct extraction check: inconclusive cell with 100% completion_rate still has stealth_score == None.
-        let inconclusive_obj = extract_cell_objectives(&arm_inconclusive);
+        let inconclusive_obj = extract_cell_objectives(&arm_inconclusive)
+            .unwrap()
+            .objectives;
         assert_eq!(
             inconclusive_obj.stealth_score, None,
             "W8 cell with factual_verification_rate=None must never fall back to completion_rate"
         );
-        let lower_obj = extract_cell_objectives(&arm_lower_stealth);
+        let lower_obj = extract_cell_objectives(&arm_lower_stealth)
+            .unwrap()
+            .objectives;
         assert_eq!(lower_obj.stealth_score, Some(0.60));
 
         // Mixed scope: inconclusive arm is marked infeasible with `w8_rung2_inconclusive_only`;

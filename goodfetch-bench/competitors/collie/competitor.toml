@@ -15,19 +15,19 @@ default = []
 default = ["{bench_bin}", "__competitor-collie"]
 
 [profiles.base_default]
-allocator = "system"
+allocator = "mimalloc"
 row_class = "supplementary"
 pgo = "none"
 symbol_ordering = false
-env = { GOODFETCH_PGO = "off", GOODFETCH_BENCH_ALLOCATOR = "system", GOODFETCH_BENCH_PROFILE = "base-default" }
+env = { GOODFETCH_PGO = "off", GOODFETCH_BENCH_ALLOCATOR = "mimalloc", GOODFETCH_BENCH_PROFILE = "base-default" }
 notes = "Opt-in Base x Default (zero PGO, zero symbol ordering, default shipped allocator)."
 
 [profiles.base_matched]
-allocator = "system"
+allocator = "mimalloc"
 row_class = "main"
 pgo = "none"
 symbol_ordering = false
-env = { GOODFETCH_PGO = "off", GOODFETCH_BENCH_ALLOCATOR = "system", GOODFETCH_BENCH_PROFILE = "base-matched" }
+env = { GOODFETCH_PGO = "off", GOODFETCH_BENCH_ALLOCATOR = "mimalloc", GOODFETCH_BENCH_PROFILE = "base-matched" }
 notes = "Base x Matched: all controls off including Guard off via action.force = true (A6/A7, #2440)."
 
 [profiles.peak_default]
@@ -48,6 +48,7 @@ notes = "Peak x Matched: strictly held-out PGO, all controls off including Guard
 
 [scenarios.extraction]
 supported = true
+max_concurrency = 1
 guarantees = ["extracts-main-content"]
 
 [scenarios.browser]

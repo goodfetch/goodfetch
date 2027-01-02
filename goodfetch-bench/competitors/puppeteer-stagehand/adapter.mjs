@@ -6,11 +6,12 @@
  * (spec #4144, ticket #4175; fairness & arm separation in #4728).
  */
 
+import { channel } from "node:diagnostics_channel";
+import { once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { launch } from "puppeteer-core";
 import {
   argValue,
   assertLaunchedBrowserParity,
@@ -20,9 +21,11 @@ import {
   fetchProvingGroundTaskUrls,
   isW8ReportPage,
   isW8Scenario,
+  libraryVisitor,
   nextInstanceId,
+  observeChrome,
   parseW8TerminalReportBody,
-  readRenderedPageEvidence,
+  readProcessIdentity,
   requestedViewportForSpec,
   resolveCanonicalChrome,
   runAdapterCli,
@@ -34,6 +37,24 @@ import {
 } from "../../scaffolds/node/runtime.mjs";
 
 const ADAPTER_DIR = path.dirname(fileURLToPath(import.meta.url));
+
+// Keep Stagehand's launch independent of Puppeteer's module initialization.
+async function launch(options) {
+  const puppeteer = await import("puppeteer-core");
+  return puppeteer.launch(options);
+}
+
+function launchJobBrowser(spec, chromeInfo, timeout) {
+  const matched = (spec.guarantee_axis ?? "matched") === "matched";
+  return launch({
+    executablePath: chromeInfo.executablePath,
+    headless: true,
+    defaultViewport: requestedViewportForSpec(spec),
+    args: resolverArgsForSpec(spec),
+    // A long navigation can outlive the SDK's separate CDP command deadline.
+    ...(matched ? { timeout, protocolTimeout: timeout } : {}),
+  });
+}
 
 function readPinnedChromeBuild() {
   const pinsPath = path.resolve(
@@ -152,40 +173,45 @@ function resolverArgsForSpec(spec) {
   return args;
 }
 
-// Direct input parity matching Collie and Playwright `fill` without
-// character-by-character `page.type()` keystroke inflation.
-async function directFillInput(page, selector, value) {
-  await page.focus(selector);
-  await page.$eval(
-    selector,
-    (el, newValue) => {
-      const valString = String(newValue);
-      if (el.isContentEditable) {
-        el.innerText = valString;
-      } else {
-        el.value = valString;
-      }
-      el.dispatchEvent(new Event("input", { bubbles: true }));
-      el.dispatchEvent(new Event("change", { bubbles: true }));
-    },
-    value,
-  );
+async function performAction(page, step, timeout) {
+  const signal = AbortSignal.timeout(timeout);
+  // The shared CSS plan includes controls in open shadow roots. Use one
+  // Puppeteer lookup for either tree and keep its first-match semantics.
+  const target = await page.waitForSelector(`pierce/${step.selector}`, { timeout });
+  try {
+    signal.throwIfAborted();
+    if (step.action === "click") {
+      await target.click();
+    } else if (step.action === "fill") {
+      // Select existing form text and send one browser-native insertion.
+      // Assigning value and dispatching events forges an untrusted input.
+      await target.evaluate((field) => {
+        field.focus();
+        field.select();
+      });
+      signal.throwIfAborted();
+      await page.keyboard.sendCharacter(step.value);
+    } else if (step.action === "press") {
+      await target.press(step.key);
+    }
+    signal.throwIfAborted();
+  } finally {
+    await target.dispose();
+  }
 }
 
 // Symmetric collie-scenario lifecycle across Collie, Playwright, and Puppeteer:
 // keep the adapter process warm across `--warm` trials, but always launch and
-// close a fresh Chromium instance per trial (never reusing `sharedBrowserState`).
+// close a fresh Chromium instance per trial.
 async function runCollieActionabilityTrial(spec, started) {
   const pgAddr = spec.proving_ground_addr;
+  const timeout = Number(spec.timeout_ms || 30000);
+  const actionTimeout = Number(spec.extra?.action_timeout_ms || 1000);
   const plan = Array.isArray(spec.extra?.plan) ? spec.extra.plan : [];
   const taskUrls = await fetchProvingGroundTaskUrls(pgAddr);
 
   const chromeInfo = resolvePuppeteerChrome(spec);
-  const browser = await launch({
-    executablePath: chromeInfo.executablePath,
-    headless: true,
-    args: resolverArgsForSpec(spec),
-  });
+  const browser = await launchJobBrowser(spec, chromeInfo, timeout);
 
   let outcome;
   try {
@@ -198,17 +224,9 @@ async function runCollieActionabilityTrial(spec, started) {
         taskUrls,
         plan,
         page,
-        timeoutMs: Math.max(5000, Number(spec.timeout_ms || 30000)),
-        executeStep: async (targetPage, step) => {
-          if (step.action === "click") {
-            await targetPage.click(step.selector);
-          } else if (step.action === "fill") {
-            await directFillInput(targetPage, step.selector, step.value);
-          } else if (step.action === "press") {
-            await targetPage.focus(step.selector);
-            await targetPage.keyboard.press(step.key);
-          }
-        },
+        timeoutMs: timeout,
+        executeStep: (targetPage, step) => performAction(targetPage, step, actionTimeout),
+        classifyError: (err) => (err.name === "TimeoutError" ? "timeout" : err.name),
       });
       await page.close();
     } finally {
@@ -229,40 +247,177 @@ async function runCollieActionabilityTrial(spec, started) {
   });
 }
 
-async function runStagehandTrial(spec, started, engineInstanceId) {
+// Stagehand 4.4 sends Browser.close, then immediately signals Chrome's
+// process group. On Linux this can kill the zygote during shutdown. Let
+// Chrome stop its own children first, keeping the SDK close as a backstop.
+async function closeLinuxChrome(child) {
+  if (child.exitCode !== null || child.signalCode !== null || !child.kill("SIGTERM")) {
+    throw new Error("Stagehand Chrome exited before shutdown");
+  }
+  // Even an expired job needs the SDK's three-second termination grace.
+  // The job's own deadline still includes all cleanup.
+  const [code, signal] = await once(child, "exit", { signal: AbortSignal.timeout(3000) });
+  if (code !== 0) throw new Error(`Stagehand Chrome exited with ${signal ?? code}`);
+}
+
+async function launchStagehandBrowser(localBrowser, options, cleanup, attempt) {
+  if (process.platform !== "linux") {
+    attempt.phase = "launch";
+    return cleanup.adopt(await localBrowser.launch(options), (browser) => browser.close());
+  }
+
+  // The SDK exposes no ChildProcess. Match only this launch, by executable
+  // and a private profile we own even if the SDK loses its CDP connection.
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "stagehand-chrome-"));
+  cleanup.defer(() => fs.rmSync(userDataDir, { recursive: true, force: true }));
+  const launches = channel("child_process");
+  const children = [];
+  const record = ({ process }) => children.push(process);
+  let browser;
+  let child;
+  launches.subscribe(record);
+  try {
+    attempt.phase = "launch";
+    browser = await localBrowser.launch({ ...options, userDataDir });
+  } finally {
+    launches.unsubscribe(record);
+    child = children.find(
+      (candidate) =>
+        candidate.spawnfile === options.executablePath &&
+        candidate.spawnargs.includes(`--user-data-dir=${userDataDir}`),
+    );
+    if (child) {
+      attempt.spawnObserved = Number.isInteger(child.pid) && child.pid > 0;
+      cleanup.defer(async () => {
+        if (child.exitCode === null && child.signalCode === null && child.kill("SIGKILL")) {
+          await once(child, "exit");
+        }
+      });
+    }
+  }
+  cleanup.defer(() => browser.close());
+  if (!child) throw new Error("Stagehand did not launch the selected Chrome with its own profile");
+  cleanup.defer(() => closeLinuxChrome(child));
+  return browser;
+}
+
+class StagehandDeadlineError extends Error {
+  constructor(phase) {
+    super("Stagehand job deadline expired");
+    this.code = "ERR_STAGEHAND_DEADLINE";
+    this.phase = phase;
+  }
+}
+
+function writeStagehandFailure(out, detail) {
+  if (!out || fs.existsSync(out)) return;
+  try {
+    fs.writeFileSync(`${out}.failure.json`, JSON.stringify(detail), { flag: "wx", mode: 0o600 });
+  } catch {
+    // A diagnostic is secondary. Leave the original error and any existing file intact.
+    return;
+  }
+}
+
+function reportStagehandFailure(attempt, error) {
+  // Async disposal nests earlier failures in suppressed. The SDK also pairs
+  // an initialization error with a failed Chrome cleanup or invalidation.
+  let cause = error;
+  while (cause instanceof SuppressedError) cause = cause.suppressed;
+  const phase = attempt.pageErrors?.has(cause) ? "page" : attempt.phase;
+  const initializing = phase === "launch" || phase === "create";
+  if (
+    initializing &&
+    cause instanceof AggregateError &&
+    cause.cause instanceof Error &&
+    cause.errors.length === 2 &&
+    cause.errors[0] === cause.cause
+  ) {
+    cause = cause.cause;
+  }
+  let reason = "exception";
+  if (cause instanceof StagehandDeadlineError) {
+    reason = "job_deadline";
+  } else if (
+    initializing &&
+    cause instanceof Error &&
+    cause.constructor === Error &&
+    cause.message === "Stagehand initialization timed out after 60000ms"
+  ) {
+    // Stagehand 4.4.0's fixed initialization timer raises a plain Error.
+    reason = "sdk_init_timeout";
+  }
+  writeStagehandFailure(attempt.out, {
+    phase,
+    reason,
+    spawn_observed: attempt.spawnObserved,
+    cleanup_failed: !Object.is(cause, error),
+  });
+  return cause;
+}
+
+async function closeStagehandPage(page, cleanup) {
+  try {
+    await page.close();
+  } catch (error) {
+    // runBoundedCrawl closes in finally. Let disposal combine the close
+    // error with any pending navigation failure instead of replacing it.
+    cleanup.defer(() => {
+      throw error;
+    });
+  }
+}
+
+async function runStagehandTrial(spec, started, attempt = {}) {
   const { Stagehand, localBrowser } = await import("@browserbasehq/stagehand");
   const chromeInfo = resolvePuppeteerChrome(spec);
   const target = Math.max(1, Number(spec.expected_pages || 1));
   const concurrency = Math.max(1, Number(spec.concurrency || 4));
-  const timeout = Math.max(5000, Number(spec.timeout_ms || 30000));
+  const timeout = Number(spec.timeout_ms || 30000);
   const seedUrl = String(spec.seed_url);
   const seedOrigin = new URL(seedUrl).origin;
   const launchArgs = resolverArgsForSpec(spec);
-  const sandbox = sandboxFromLaunchArgs(launchArgs);
   const viewport = requestedViewportForSpec(spec);
-  const account = typeof spec?.extra?.account === "string" ? spec.extra.account : "public";
 
-  const openStart = performance.now();
-  const browser = await localBrowser.launch({
-    executablePath: chromeInfo.executablePath,
-    headless: true,
-    args: [...launchArgs, `--window-size=${viewport.width},${viewport.height}`],
-  });
-  const openElapsedMs = performance.now() - openStart;
-  const browserPid =
-    typeof browser?.process === "function" ? (browser.process()?.pid ?? null) : null;
-  const browserInstanceId = nextInstanceId("stagehand-browser");
-  let stagehand = null;
-  let crawlResult = { items: [], firstResultMs: null, lastConsumedMs: null };
-  try {
-    stagehand = await Stagehand.create({
+  function elapsedWithinDeadline(phase) {
+    const elapsedMs = performance.now() - started;
+    if (elapsedMs >= timeout) throw new StagehandDeadlineError(phase);
+    return elapsedMs;
+  }
+
+  let observed;
+  let openElapsedMs;
+  let engineInstanceId;
+  let crawlResult;
+  {
+    await using cleanup = new AsyncDisposableStack();
+    const browser = await launchStagehandBrowser(
+      localBrowser,
+      {
+        executablePath: chromeInfo.executablePath,
+        headless: true,
+        chromiumSandbox: spec.extra?.require_sandbox !== false,
+        viewport,
+        args: launchArgs,
+      },
+      cleanup,
+      attempt,
+    );
+    observed = observeChrome(chromeInfo);
+    attempt.phase = "create";
+    const stagehand = await Stagehand.create({
       browser,
       logging: { level: "off" },
     });
+    cleanup.defer(() => stagehand.close());
+    attempt.phase = "page";
+    engineInstanceId = nextInstanceId("stagehand");
     const ctx = stagehand.browser.context;
     const initialPages = await ctx.pages();
     const firstPage = initialPages[0] ?? (await ctx.newPage());
 
+    openElapsedMs = elapsedWithinDeadline("open");
+    attempt.phase = "navigation";
     crawlResult = await runBoundedCrawl({
       seedUrl,
       seedOrigin,
@@ -270,51 +425,23 @@ async function runStagehandTrial(spec, started, engineInstanceId) {
       concurrency,
       started,
       openPage: async (index) => {
-        if (index === 0) {
-          if (typeof firstPage.setViewportSize === "function") {
-            await firstPage.setViewportSize(viewport.width, viewport.height);
-          }
-          return { page: firstPage, close: async () => {} };
-        }
-        const page = await ctx.newPage();
-        if (typeof page.setViewportSize === "function") {
+        let page;
+        try {
+          page = index === 0 ? firstPage : await ctx.newPage();
           await page.setViewportSize(viewport.width, viewport.height);
+        } catch (error) {
+          // Other workers can already be navigating.
+          (attempt.pageErrors ??= new Set()).add(error);
+          throw error;
         }
-        return { page, close: () => page.close() };
-      },
-      visitPage: async (page, url) => {
-        const resp = await page.goto(url, { waitUntil: "load", timeout });
-        const status = typeof resp?.status === "function" ? resp.status() : (resp?.status ?? 200);
-        const title = await page.title();
-        const html = await page.evaluate(() => document.documentElement.outerHTML);
-        const pageEvidence = await page.evaluate(readRenderedPageEvidence);
-        const hrefs =
-          target > 1
-            ? await page.evaluate(() =>
-                Array.from(document.querySelectorAll("a[href]")).map(
-                  (a) => a.getAttribute("href") || "",
-                ),
-              )
-            : [];
         return {
-          status,
-          title,
-          scriptMarker: pageEvidence.scriptMarker,
-          renderedPage: {
-            account,
-            viewport: { width: pageEvidence.width, height: pageEvidence.height },
-            sandbox,
-          },
-          bytes: Buffer.byteLength(html, "utf8"),
-          hrefs,
+          page,
+          close: () => (attempt.out ? closeStagehandPage(page, cleanup) : page.close()),
         };
       },
+      visitPage: libraryVisitor({ scenario: spec.scenario, sandbox: observed.sandbox, timeout }),
     });
-  } finally {
-    if (stagehand) {
-      await stagehand.close();
-    }
-    await browser.close();
+    attempt.phase = "close";
   }
 
   return buildRenderedTrialOutput({
@@ -324,15 +451,11 @@ async function runStagehandTrial(spec, started, engineInstanceId) {
     launched: true,
     firstResultMs: crawlResult.firstResultMs,
     lastConsumedMs: crawlResult.lastConsumedMs,
-    closeCompletedMs: performance.now() - started,
+    closeCompletedMs: elapsedWithinDeadline("close"),
     openElapsedMs,
     engineInstanceId,
-    browserInstanceId,
-    browserPid,
-    browserLifetime: "fresh_per_job",
     spec,
-    launchArgs,
-    chromeVersion: chromeInfo.versionString,
+    ...observed,
   });
 }
 
@@ -432,13 +555,12 @@ async function runW8AntibotTrial(spec, started, engineInstanceId) {
   });
 }
 
-async function runTrial(spec, sharedBrowserState, arm) {
+async function runTrial(spec, warmEngineInstanceId, { arm, coldStagehand }) {
   const started = performance.now();
-  const engineInstanceId = sharedBrowserState?.engineInstanceId ?? nextInstanceId(`${arm}-cold`);
-  const useStagehand = arm === "stagehand" || spec.extra?.stagehand === true;
-  if (useStagehand) {
-    return runStagehandTrial(spec, started, engineInstanceId);
+  if (arm === "stagehand") {
+    return runStagehandTrial(spec, started, coldStagehand);
   }
+  const engineInstanceId = warmEngineInstanceId ?? nextInstanceId(`${arm}-cold`);
   if (spec.scenario === "collie") {
     return runCollieActionabilityTrial(spec, started);
   }
@@ -447,57 +569,20 @@ async function runTrial(spec, sharedBrowserState, arm) {
   }
   const target = Math.max(1, Number(spec.expected_pages || 1));
   const concurrency = Math.max(1, Number(spec.concurrency || 4));
-  const timeout = Math.max(5000, Number(spec.timeout_ms || 30000));
+  const timeout = Number(spec.timeout_ms || 30000);
   const seedUrl = String(spec.seed_url);
   const seedOrigin = new URL(seedUrl).origin;
   const chromeInfo = resolvePuppeteerChrome(spec);
-  const launchArgs = resolverArgsForSpec(spec);
-  const launchKey = JSON.stringify(launchArgs);
-  const sandbox = sandboxFromLaunchArgs(launchArgs);
-  const viewport = requestedViewportForSpec(spec);
-  const account = typeof spec?.extra?.account === "string" ? spec.extra.account : "public";
-
-  let browser = sharedBrowserState?.browser ?? null;
-  let reusedBrowser = false;
-  let ownsBrowser = false;
-  let openElapsedMs = 0;
-  if (browser && sharedBrowserState?.launchKey !== launchKey) {
-    await browser.close();
-    sharedBrowserState.browser = null;
-    sharedBrowserState.browserInstanceId = null;
-    sharedBrowserState.launchKey = null;
-    browser = null;
-  }
-  if (browser) {
-    reusedBrowser = true;
-  } else {
-    const openStart = performance.now();
-    browser = await launch({
-      executablePath: chromeInfo.executablePath,
-      headless: true,
-      defaultViewport: viewport,
-      args: launchArgs,
-    });
-    openElapsedMs = performance.now() - openStart;
-    const newBrowserId = nextInstanceId("puppeteer-browser");
-    if (sharedBrowserState) {
-      sharedBrowserState.browser = browser;
-      sharedBrowserState.browserInstanceId = newBrowserId;
-      sharedBrowserState.launchKey = launchKey;
-    } else {
-      ownsBrowser = true;
-    }
-  }
-  const browserPid =
-    typeof browser?.process === "function" ? (browser.process()?.pid ?? null) : null;
-  const browserInstanceId =
-    sharedBrowserState?.browserInstanceId ?? nextInstanceId("puppeteer-browser");
-
+  const browser = await launchJobBrowser(spec, chromeInfo, timeout);
+  const browserProcess = readProcessIdentity(browser.process()?.pid);
+  const sandbox = sandboxFromLaunchArgs(browser.process()?.spawnargs);
+  let openElapsedMs;
   let crawlResult = { items: [], firstResultMs: null, lastConsumedMs: null };
   try {
     assertLaunchedBrowserParity(await browser.version(), chromeInfo, "Puppeteer");
     const context = await browser.createBrowserContext();
     try {
+      openElapsedMs = performance.now() - started;
       crawlResult = await runBoundedCrawl({
         seedUrl,
         seedOrigin,
@@ -506,42 +591,15 @@ async function runTrial(spec, sharedBrowserState, arm) {
         started,
         openPage: async () => {
           const page = await context.newPage();
-          await page.setViewport(viewport);
           return { page, close: () => page.close() };
         },
-        visitPage: async (page, url) => {
-          const resp = await page.goto(url, { waitUntil: "load", timeout });
-          const status = resp ? resp.status() : 200;
-          const html = await page.content();
-          const title = await page.title();
-          const pageEvidence = await page.evaluate(readRenderedPageEvidence);
-          const hrefs =
-            target > 1
-              ? await page.$$eval("a[href]", (anchors) =>
-                  anchors.map((a) => a.getAttribute("href") || ""),
-                )
-              : [];
-          return {
-            status,
-            title,
-            scriptMarker: pageEvidence.scriptMarker,
-            renderedPage: {
-              account,
-              viewport: { width: pageEvidence.width, height: pageEvidence.height },
-              sandbox,
-            },
-            bytes: Buffer.byteLength(html, "utf8"),
-            hrefs,
-          };
-        },
+        visitPage: libraryVisitor({ scenario: spec.scenario, sandbox, timeout }),
       });
     } finally {
       await context.close();
     }
   } finally {
-    if (ownsBrowser && browser) {
-      await browser.close();
-    }
+    await browser.close();
   }
 
   return buildRenderedTrialOutput({
@@ -554,44 +612,58 @@ async function runTrial(spec, sharedBrowserState, arm) {
     closeCompletedMs: performance.now() - started,
     openElapsedMs,
     engineInstanceId,
-    browserInstanceId,
-    browserPid,
-    browserLifetime: reusedBrowser ? "reused_across_jobs" : "fresh_per_job",
+    browserProcess,
     spec,
-    launchArgs,
+    sandbox,
     chromeVersion: chromeInfo.versionString,
   });
 }
 
-runAdapterCli({
-  parseExtraArgs: (args) => {
-    const arm = argValue(args, "--arm") || "puppeteer";
-    if (arm !== "puppeteer" && arm !== "stagehand") {
-      process.stderr.write(`invalid --arm value: ${arm} (expected puppeteer or stagehand)\n`);
-      process.exit(2);
-    }
-    return { arm };
-  },
-  onWarmStart: ({ arm }) => {
-    // Verify canonical CHROME_BIN and version parity at browser-arm startup (fail closed).
-    resolvePuppeteerChrome(null);
-    return {
-      browser: null,
-      browserInstanceId: null,
-      launchKey: null,
-      engineInstanceId: nextInstanceId(`${arm}-warm`),
-    };
-  },
-  onWarmClose: async (sharedBrowserState) => {
-    if (sharedBrowserState?.browser) {
-      await sharedBrowserState.browser.close();
-    }
-  },
-  runTrial: (spec, sharedBrowserState, { arm }) => runTrial(spec, sharedBrowserState ?? null, arm),
-  usage:
-    "usage: adapter.mjs [--arm puppeteer|stagehand] --spec <in.json> --out <out.json> | --warm\n",
-  ignoreInvalidWarmJson: true,
-}).catch((err) => {
-  process.stderr.write(`${err instanceof Error ? err.stack || err.message : String(err)}\n`);
+async function main() {
+  let coldStagehand;
+  try {
+    await runAdapterCli({
+      parseExtraArgs: (args) => {
+        const arm = argValue(args, "--arm") || "puppeteer";
+        if (arm !== "puppeteer" && arm !== "stagehand") {
+          process.stderr.write(`invalid --arm value: ${arm} (expected puppeteer or stagehand)\n`);
+          process.exit(2);
+        }
+        if (arm === "stagehand") {
+          // Stagehand disables the sandbox when CI is set. This process runs one arm only.
+          delete process.env.CI;
+          if (!args.includes("--warm")) {
+            coldStagehand = { out: argValue(args, "--out"), phase: "setup", spawnObserved: false };
+          }
+        }
+        return { arm, coldStagehand };
+      },
+      onWarmStart: async ({ arm }) => {
+        resolvePuppeteerChrome(null);
+        if (arm === "stagehand") {
+          // Only Node and the module persist. Each job owns a new Stagehand instance.
+          await import("@browserbasehq/stagehand");
+          return null;
+        }
+        await import("puppeteer-core");
+        return nextInstanceId("puppeteer-warm");
+      },
+      runTrial,
+      usage:
+        "usage: adapter.mjs [--arm puppeteer|stagehand] --spec <in.json> --out <out.json> | --warm\n",
+      ignoreInvalidWarmJson: true,
+    });
+  } catch (error) {
+    throw coldStagehand ? reportStagehandFailure(coldStagehand, error) : error;
+  }
+}
+
+main().catch((err) => {
+  const detail = err instanceof Error ? err.stack || err.message : String(err);
+  const diagnostic =
+    err instanceof StagehandDeadlineError
+      ? JSON.stringify({ code: err.code, phase: err.phase, detail })
+      : detail;
+  process.stderr.write(`${diagnostic}\n`);
   process.exit(1);
 });

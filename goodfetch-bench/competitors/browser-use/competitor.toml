@@ -10,11 +10,13 @@ lifecycles = ["cold", "warm"]
 
 [build_cmd]
 default = ["uv", "sync", "--locked", "--project", "{dir}"]
+env = { UV_PROJECT_ENVIRONMENT = "{dir}/.venv" }
 
 [run_cmd]
 default = ["uv", "run", "--project", "{dir}", "--no-sync", "python", "{dir}/adapter.py"]
 
 [run_cmd.env]
+UV_PROJECT_ENVIRONMENT = "{dir}/.venv"
 ANONYMIZED_TELEMETRY = "false"
 
 [profiles.base_default]
@@ -47,6 +49,7 @@ notes = "Browser Use 1.0.12 local headless Chromium runtime tuned for matched gu
 
 [scenarios.rendered]
 supported = true
+max_concurrency = 1
 guarantees = ["executes-java-script"]
 
 [scenarios.browser]

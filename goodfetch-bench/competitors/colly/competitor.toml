@@ -19,7 +19,7 @@ allocator = "go-runtime"
 row_class = "main"
 pgo = "none"
 symbol_ordering = false
-notes = "Colly v2.3.0 async Collector with native defaults and Go stdlib HTTP transport."
+notes = "Colly v2.3.0 async Collector with bounded parallelism and Go's native stale connection policy."
 
 [profiles.base_matched]
 allocator = "go-runtime"
@@ -33,7 +33,7 @@ allocator = "go-runtime"
 row_class = "main"
 pgo = "none"
 symbol_ordering = false
-notes = "Colly v2.3.0 async Collector with native defaults."
+notes = "Colly v2.3.0 async Collector with bounded parallelism and Go's native stale connection policy."
 
 [profiles.peak_matched]
 allocator = "go-runtime"
@@ -43,6 +43,8 @@ symbol_ordering = false
 notes = "Colly v2.3.0 async Collector tuned for matched guarantees."
 
 [scenarios.raw]
+# Matched uses httptrace to cancel stale-connection retries on a best-effort
+# basis while retaining Go's keep-alive pool keyed by the logical host.
 supported = true
 guarantees = ["no-browser-on-http"]
 

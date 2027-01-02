@@ -20,11 +20,11 @@ import {
   extractMcpText,
   isMainModule,
   nextInstanceId,
+  observeToolBrowser,
   requestedViewportForSpec,
   resolveCanonicalChrome,
   runAdapterCli,
   runBoundedCrawl,
-  sandboxFromRequire,
 } from "../../scaffolds/node/runtime.mjs";
 
 const ADAPTER_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -72,18 +72,16 @@ export function buildChromeDevtoolsMcpArgs({
   return args;
 }
 
-async function runTrial(spec, warmEngineInstanceId = null) {
+async function runTrial(spec) {
   const started = performance.now();
   const chromeInfo = resolveCanonicalChrome(spec);
   const targetPages = Math.max(1, Number(spec.expected_pages || 1));
-  const timeoutMs = Math.max(10_000, Number(spec.timeout_ms || 60_000));
+  const timeoutMs = Number(spec.timeout_ms || 30000);
   const seedUrl = String(spec.seed_url);
   const seedOrigin = new URL(seedUrl).origin;
   const hostIp = extractHostIp(spec.proving_ground_addr);
   const viewport = requestedViewportForSpec(spec);
-  const account = typeof spec?.extra?.account === "string" ? spec.extra.account : "public";
   const requireSandbox = spec?.extra?.require_sandbox !== false;
-  const sandbox = sandboxFromRequire(requireSandbox);
 
   const mcpArgs = buildChromeDevtoolsMcpArgs({
     executablePath: chromeInfo.executablePath,
@@ -98,13 +96,10 @@ async function runTrial(spec, warmEngineInstanceId = null) {
   const client = new StdioMcpClient(CHROME_DEVTOOLS_MCP_BIN, mcpArgs, childEnv, {
     serverLabel: "chrome-devtools-mcp",
   });
-  const browserInstanceId = nextInstanceId("chrome-devtools-mcp-browser");
-  const engineInstanceId = warmEngineInstanceId ?? nextInstanceId("chrome-devtools-mcp-cold");
+  const engineInstanceId = nextInstanceId("chrome-devtools-mcp");
 
-  let openElapsedMs = null;
-  let launched = false;
-  let firstNav = true;
-  let crawlResult = { items: [], firstResultMs: null, lastConsumedMs: null };
+  let observed;
+  let crawlResult;
 
   try {
     await client.initialize(timeoutMs);
@@ -116,24 +111,19 @@ async function runTrial(spec, warmEngineInstanceId = null) {
       started,
       openPage: () => ({ page: null, close: async () => {} }),
       visitPage: async (_page, current) => {
-        const navStart = performance.now();
         await client.callTool(
           "navigate_page",
           { type: "url", url: current, timeout: timeoutMs },
           timeoutMs,
         );
-        launched = true;
-        if (firstNav) {
-          openElapsedMs = performance.now() - navStart;
-          firstNav = false;
-        }
+        observed ??= observeToolBrowser(chromeInfo, client.proc.pid);
         const evalRes = await client.callTool(
           "evaluate_script",
           { function: INSPECT_PAGE_FN, waitForStableDom: false },
           timeoutMs,
         );
         const data = extractJsonObjectFromText(extractMcpText(evalRes));
-        return buildInspectedVisit(data, { account, viewport, sandbox });
+        return buildInspectedVisit(data, { scenario: spec.scenario, sandbox: observed.sandbox });
       },
     });
   } finally {
@@ -144,16 +134,15 @@ async function runTrial(spec, warmEngineInstanceId = null) {
     label: "chrome-devtools-mcp",
     targetPages,
     items: crawlResult.items,
-    launched,
+    launched: true,
     firstResultMs: crawlResult.firstResultMs,
     lastConsumedMs: crawlResult.lastConsumedMs,
     closeCompletedMs: performance.now() - started,
-    openElapsedMs,
+    // Browser startup cannot be separated from the first navigation.
+    openElapsedMs: null,
     engineInstanceId,
-    browserInstanceId,
     spec,
-    sandbox,
-    chromeVersion: chromeInfo.versionString,
+    ...observed,
   });
 }
 
@@ -161,9 +150,8 @@ if (isMainModule(import.meta.url)) {
   runAdapterCli({
     onWarmStart: () => {
       resolveCanonicalChrome(null);
-      return nextInstanceId("chrome-devtools-mcp-warm");
     },
-    runTrial: (spec, warmEngineInstanceId) => runTrial(spec, warmEngineInstanceId ?? null),
+    runTrial,
   }).catch((err) => {
     process.stderr.write(`${String(err)}\n`);
     process.exit(1);

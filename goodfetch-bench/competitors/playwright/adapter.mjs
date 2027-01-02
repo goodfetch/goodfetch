@@ -12,9 +12,10 @@ import {
   fetchProvingGroundTaskUrls,
   isW8ReportPage,
   isW8Scenario,
+  libraryVisitor,
   nextInstanceId,
+  observeChrome,
   parseW8TerminalReportBody,
-  readRenderedPageEvidence,
   requestedViewportForSpec,
   resolveCanonicalChrome,
   runAdapterCli,
@@ -33,6 +34,17 @@ function resolvePlaywrightChrome(spec) {
   });
 }
 
+function launchJobBrowser(spec, chromeInfo, args, timeout) {
+  const matched = (spec.guarantee_axis ?? "matched") === "matched";
+  return chromium.launch({
+    headless: true,
+    chromiumSandbox: spec.extra?.require_sandbox !== false,
+    executablePath: chromeInfo.executablePath,
+    args,
+    ...(matched ? { timeout } : {}),
+  });
+}
+
 // Symmetric collie-scenario lifecycle across Collie, Playwright, and Puppeteer:
 // keep the adapter process warm across `--warm` trials, but launch and close a
 // fresh Chromium instance per trial so no adapter skips browser launch cost.
@@ -42,27 +54,28 @@ async function runCollieActionabilityTrial(spec, started) {
   const hostIp = extractHostIp(pgAddr);
   const force = Boolean(spec.extra?.force);
   const guardMode = force ? "guard-off" : "guard-on";
-  const actionTimeout = Math.max(100, Number(spec.extra?.action_timeout_ms || 1000));
+  const timeout = Number(spec.timeout_ms || 30000);
+  const actionTimeout = Number(spec.extra?.action_timeout_ms || 1000);
   const plan = Array.isArray(spec.extra?.plan) ? spec.extra.plan : [];
   const taskUrls = await fetchProvingGroundTaskUrls(pgAddr);
 
-  const browser = await chromium.launch({
-    headless: true,
-    executablePath: chromeInfo.executablePath,
-    args: buildChromeHostResolverArgs(hostIp),
-  });
+  const launchArgs = buildChromeHostResolverArgs(hostIp);
+  const browser = await launchJobBrowser(spec, chromeInfo, launchArgs, timeout);
 
   let outcome;
   try {
     assertLaunchedBrowserParity(browser.version(), chromeInfo, "Playwright");
-    const context = await browser.newContext({ ignoreHTTPSErrors: true });
+    const context = await browser.newContext({
+      ignoreHTTPSErrors: true,
+      viewport: requestedViewportForSpec(spec),
+    });
     const page = await context.newPage();
     outcome = await runColliePlan({
       pgAddr,
       taskUrls,
       plan,
       page,
-      timeoutMs: spec.timeout_ms || 30000,
+      timeoutMs: timeout,
       executeStep: async (targetPage, step) => {
         if (step.action === "click") {
           await targetPage.locator(step.selector).click({ force, timeout: actionTimeout });
@@ -208,24 +221,17 @@ async function runTrial(spec, warmEngineInstanceId = null) {
   }
   const targetPages = Math.max(1, Number(spec.expected_pages || 1));
   const concurrency = Math.max(1, Number(spec.concurrency || 4));
-  const timeoutMs = Math.max(5000, Number(spec.timeout_ms || 30000));
+  const timeout = Number(spec.timeout_ms || 30000);
   const chromeInfo = resolvePlaywrightChrome(spec);
   const hostIp = extractHostIp(spec.proving_ground_addr);
   const launchArgs = buildChromeHostResolverArgs(hostIp, {
     requireSandbox: spec?.extra?.require_sandbox,
   });
-  const sandbox = sandboxFromLaunchArgs(launchArgs);
-  const account = typeof spec?.extra?.account === "string" ? spec.extra.account : "public";
   const viewport = requestedViewportForSpec(spec);
 
-  const openStart = performance.now();
-  const browser = await chromium.launch({
-    headless: true,
-    executablePath: chromeInfo.executablePath,
-    args: launchArgs,
-  });
-  const openElapsedMs = performance.now() - openStart;
-  const browserInstanceId = nextInstanceId("playwright-browser");
+  const browser = await launchJobBrowser(spec, chromeInfo, launchArgs, timeout);
+  const observed = observeChrome(chromeInfo);
+  let openElapsedMs;
   const engineInstanceId = warmEngineInstanceId ?? nextInstanceId("playwright-cold");
 
   let crawlResult = { items: [], firstResultMs: null, lastConsumedMs: null };
@@ -233,9 +239,9 @@ async function runTrial(spec, warmEngineInstanceId = null) {
     assertLaunchedBrowserParity(browser.version(), chromeInfo, "Playwright");
     const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport });
     try {
+      openElapsedMs = performance.now() - started;
       crawlResult = await runBoundedCrawl({
         seedUrl: spec.seed_url,
-        seedOrigin: null,
         target: targetPages,
         concurrency,
         started,
@@ -243,32 +249,7 @@ async function runTrial(spec, warmEngineInstanceId = null) {
           const page = await context.newPage();
           return { page, close: () => page.close() };
         },
-        visitPage: async (page, url) => {
-          const resp = await page.goto(url, { waitUntil: "load", timeout: timeoutMs });
-          const status = resp?.status() ?? 0;
-          if (status !== 200) {
-            return { status, bytes: 0, hrefs: [] };
-          }
-          const html = await page.content();
-          const pageEvidence = await page.evaluate(readRenderedPageEvidence);
-          const hrefs =
-            targetPages > 1
-              ? await page.evaluate(() =>
-                  Array.from(document.querySelectorAll("a[href]")).map((a) => a.href),
-                )
-              : [];
-          return {
-            status,
-            scriptMarker: pageEvidence.scriptMarker,
-            renderedPage: {
-              account,
-              viewport: { width: pageEvidence.width, height: pageEvidence.height },
-              sandbox,
-            },
-            bytes: Buffer.byteLength(html),
-            hrefs,
-          };
-        },
+        visitPage: libraryVisitor({ scenario: spec.scenario, sandbox: observed.sandbox, timeout }),
       });
     } finally {
       await context.close();
@@ -287,9 +268,8 @@ async function runTrial(spec, warmEngineInstanceId = null) {
     closeCompletedMs: performance.now() - started,
     openElapsedMs,
     engineInstanceId,
-    browserInstanceId,
     spec,
-    sandbox,
+    ...observed,
     chromeVersion: chromeInfo.versionString,
   });
 }

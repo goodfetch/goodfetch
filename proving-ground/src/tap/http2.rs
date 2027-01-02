@@ -14,6 +14,7 @@ use loona_hpack::Decoder;
 use super::text;
 use crate::observation::{
     ByteCount, Connection, Http2Connection, Http2Stream, Part, Protocol, RequestHead, RequestId,
+    WriteTime,
 };
 
 const DATA: u8 = 0x0;
@@ -291,7 +292,7 @@ impl Exchange {
         }
     }
 
-    pub(super) fn sent(&mut self, connection: &Connection, bytes: &[u8]) {
+    pub(super) fn sent(&mut self, connection: &Connection, bytes: &[u8], at: WriteTime) {
         let streams = &mut self.streams;
         let frames = self.outgoing.read(bytes, |stream, length, part| {
             add(connection, streams, stream, length, false, part);
@@ -300,13 +301,13 @@ impl Exchange {
             if matches!(frame.kind, HEADERS | CONTINUATION)
                 && let Some(block) = block(&mut self.outgoing_block, &frame)
             {
-                self.answer(connection, frame.stream, &block);
+                self.answer(connection, frame.stream, &block, at);
             }
         }
     }
 
     /// Records the status of a stream's final answer.
-    fn answer(&mut self, connection: &Connection, stream: u32, block: &[u8]) {
+    fn answer(&mut self, connection: &Connection, stream: u32, block: &[u8], at: WriteTime) {
         if self.lost {
             return;
         }
@@ -326,7 +327,7 @@ impl Exchange {
         {
             entry.answered = true;
             if let Some(request) = entry.request {
-                connection.answered(request, status);
+                connection.answered(request, status, at);
             }
         }
     }

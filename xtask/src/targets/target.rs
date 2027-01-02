@@ -8,7 +8,7 @@ use serde::Serialize;
 use crate::rss::crawl::CONCURRENCY;
 use crate::rss::scenario::Scenario;
 
-use super::measured::Measured;
+use super::measured::{ComparisonTarget, Measured};
 
 const MIB: u64 = 1024 * 1024;
 
@@ -27,18 +27,20 @@ pub(crate) enum Target {
     /// The peak of the resident-memory check's crawl of 100, 1,000 or
     /// 10,000 pages, held to the tighter of its scenario's target and the
     /// bar (spec #2165), Spider's peak at that size and 16 in flight in the
-    /// latest `just compare` report.
+    /// latest `just bench compare` report.
     CrawlPeak100,
     CrawlPeak1000,
     CrawlPeak10000,
-    /// At least Spider's pages per second, in the same comparison run.
+    /// At least the fastest eligible competitor's steady pages per second.
     CrawlPagesPerSecond,
+    /// At most the fastest eligible competitor's delay to the first request.
+    CrawlFirstRequest,
 }
 
 impl Target {
     /// Each target with the Products it is measured on, in the report's
     /// order.
-    pub(crate) const ALL: [(Self, &'static [Product]); 7] = [
+    pub(crate) const ALL: [(Self, &'static [Product]); 8] = [
         (Self::StartupToHello, &[Product::Collie, Product::Foxhound]),
         (
             Self::IdleAttachedEngine,
@@ -49,6 +51,7 @@ impl Target {
         (Self::CrawlPeak1000, &[Product::Foxhound]),
         (Self::CrawlPeak10000, &[Product::Foxhound]),
         (Self::CrawlPagesPerSecond, &[Product::Foxhound]),
+        (Self::CrawlFirstRequest, &[Product::Foxhound]),
     ];
 
     /// Its name in the report and in the write-ups file.
@@ -61,6 +64,7 @@ impl Target {
             Self::CrawlPeak1000 => "crawl-peak-1000",
             Self::CrawlPeak10000 => "crawl-peak-10000",
             Self::CrawlPagesPerSecond => "crawl-pages-per-second",
+            Self::CrawlFirstRequest => "crawl-first-request",
         }
     }
 
@@ -72,7 +76,7 @@ impl Target {
             Self::CrawlPeak100 => Some(Scenario::Crawl100),
             Self::CrawlPeak1000 => Some(Scenario::Crawl1000),
             Self::CrawlPeak10000 => Some(Scenario::Crawl10000),
-            Self::StartupToHello | Self::CrawlPagesPerSecond => None,
+            Self::StartupToHello | Self::CrawlPagesPerSecond | Self::CrawlFirstRequest => None,
         }
     }
 
@@ -87,7 +91,8 @@ impl Target {
             }
             (_, Some(scenario)) => mebibytes(scenario.target_bytes()),
             (Self::StartupToHello, None) => milliseconds(STARTUP_TO_HELLO_SECONDS),
-            (_, None) => "at least Spider's".to_owned(),
+            (Self::CrawlFirstRequest, None) => "at most the shortest eligible startup".to_owned(),
+            (_, None) => "at least the fastest eligible steady rate".to_owned(),
         }
     }
 
@@ -95,12 +100,21 @@ impl Target {
     pub(crate) fn title(self) -> &'static str {
         match self {
             Self::StartupToHello => "Startup to `hello`, Attached engine, median",
-            Self::IdleAttachedEngine => "Idle RSS of an Attached engine after `hello`",
-            Self::IdleDaemon => "Idle RSS of a Daemon with no run",
-            Self::CrawlPeak100 => "Peak RSS of the 100-page HTTP crawl, 16 in flight",
-            Self::CrawlPeak1000 => "Peak RSS of the 1,000-page HTTP crawl, 16 in flight",
-            Self::CrawlPeak10000 => "Peak RSS of the 10,000-page HTTP crawl, 16 in flight",
-            Self::CrawlPagesPerSecond => "Pages per second on the 1,000-page HTTP crawl",
+            Self::IdleAttachedEngine => "Idle resident memory of an Attached engine after `hello`",
+            Self::IdleDaemon => "Idle resident memory of a Daemon with no run",
+            Self::CrawlPeak100 => "Peak resident memory of the 100-page HTTP crawl, 16 in flight",
+            Self::CrawlPeak1000 => {
+                "Peak resident memory of the 1,000-page HTTP crawl, 16 in flight"
+            }
+            Self::CrawlPeak10000 => {
+                "Peak resident memory of the 10,000-page HTTP crawl, 16 in flight"
+            }
+            Self::CrawlPagesPerSecond => {
+                "Steady pages per second on the 1,000-page HTTP crawl, 16 in flight"
+            }
+            Self::CrawlFirstRequest => {
+                "Time to first request on the 1,000-page HTTP crawl, 16 in flight"
+            }
         }
     }
 }
@@ -151,7 +165,7 @@ pub(crate) struct Row {
 }
 
 /// A figure measured against its target.
-enum Figure {
+enum Figure<'a> {
     Seconds {
         figure: f64,
         target: f64,
@@ -165,11 +179,8 @@ enum Figure {
         figure: u64,
         spider: u64,
     },
-    /// Foxhound's pages per second against Spider's.
-    PagesPerSecond {
-        figure: f64,
-        spider: f64,
-    },
+    PagesPerSecond(&'a ComparisonTarget),
+    FirstRequest(&'a ComparisonTarget),
 }
 
 /// `bytes` in MiB, one decimal.
@@ -185,7 +196,7 @@ fn pages_per_second(rate: f64) -> String {
     format!("{rate:.1} pages per second")
 }
 
-impl Figure {
+impl Figure<'_> {
     fn value(&self) -> String {
         match *self {
             Self::Seconds { target, .. } => milliseconds(target),
@@ -193,8 +204,15 @@ impl Figure {
             Self::PeakAgainstSpider { spider, .. } => {
                 format!("at most Spider's {}", mebibytes(spider))
             }
-            Self::PagesPerSecond { spider, .. } => {
-                format!("at least Spider's {}", pages_per_second(spider))
+            Self::PagesPerSecond(pair) => {
+                format!(
+                    "at least {}'s {}",
+                    pair.rival,
+                    pages_per_second(pair.rival_value)
+                )
+            }
+            Self::FirstRequest(pair) => {
+                format!("at most {}'s {:.1} ms", pair.rival, pair.rival_value)
             }
         }
     }
@@ -205,7 +223,8 @@ impl Figure {
             Self::Bytes { figure, .. } | Self::PeakAgainstSpider { figure, .. } => {
                 mebibytes(figure)
             }
-            Self::PagesPerSecond { figure, .. } => pages_per_second(figure),
+            Self::PagesPerSecond(pair) => pages_per_second(pair.foxhound),
+            Self::FirstRequest(pair) => format!("{:.1} ms", pair.foxhound),
         }
     }
 
@@ -220,9 +239,10 @@ impl Figure {
                 figure,
                 spider: target,
             } => (figure > target).then(|| mebibytes(figure - target)),
-            Self::PagesPerSecond { figure, spider } => {
-                (figure < spider).then(|| pages_per_second(spider - figure))
-            }
+            Self::PagesPerSecond(pair) => (pair.foxhound < pair.rival_value)
+                .then(|| pages_per_second(pair.rival_value - pair.foxhound)),
+            Self::FirstRequest(pair) => (pair.foxhound > pair.rival_value)
+                .then(|| format!("{:.1} ms", pair.foxhound - pair.rival_value)),
         }
     }
 }
@@ -239,11 +259,26 @@ fn median(mut values: Vec<u64>) -> Option<u64> {
     }
 }
 
+/// The two timing targets select their own competitor on the same raw site.
+fn timing(target: Target, measured: &Measured) -> Option<(Figure<'_>, String)> {
+    let report = measured.comparison.as_ref()?;
+    let (pair, figure) = if target == Target::CrawlFirstRequest {
+        let pair = report.first_request_ms.as_ref()?;
+        (pair, Figure::FirstRequest(pair))
+    } else {
+        let pair = report.steady_pages_per_sec.as_ref()?;
+        (pair, Figure::PagesPerSecond(pair))
+    };
+    let source = format!(
+        "paired medians against the fastest eligible competitor {} ({}) in the cold, unshaped raw cell of `just bench compare`, Peak × Matched, commit `{}`",
+        pair.rival, pair.rival_allocator, report.commit
+    );
+    Some((figure, source))
+}
+
 /// A target's figure on `product` with where it comes from, or why it was
 /// not measured.
-fn figure(target: Target, product: Product, measured: &Measured) -> (Option<Figure>, String) {
-    let spider_source =
-        |commit: &str| format!("scenario 1 of `just compare`'s report, commit `{commit}`");
+fn figure(target: Target, product: Product, measured: &Measured) -> (Option<Figure<'_>>, String) {
     match target {
         Target::StartupToHello => match measured.startup.get(&product) {
             Some(startup) => (
@@ -263,6 +298,9 @@ fn figure(target: Target, product: Product, measured: &Measured) -> (Option<Figu
             let Some(scenario) = target.scenario() else {
                 return (None, "no scenario measures it".to_owned());
             };
+            if measured.metrics(scenario, product).len() > 1 {
+                return (None, "incompatible resident-memory metrics".to_owned());
+            }
             let peaks = measured.peaks(scenario, product);
             let runs = peaks.len();
             let Some(bytes) = median(peaks) else {
@@ -288,14 +326,14 @@ fn figure(target: Target, product: Product, measured: &Measured) -> (Option<Figu
             // its size (spec #2165).
             let target_bytes = scenario.target_bytes();
             let at = format!("{} pages and {CONCURRENCY} in flight", crawl.pages);
-            match measured.spider_peak(crawl.pages) {
+            match measured.spider_peak(scenario) {
                 Some((spider, commit)) if spider < target_bytes => (
                     Some(Figure::PeakAgainstSpider {
                         figure: bytes,
                         spider,
                     }),
                     format!(
-                        "{source}; Spider's from the sizes cell of `just compare`'s report at {at}, commit `{commit}`, tighter than {}",
+                        "{source}. Spider's median tree PSS peak in `just bench compare` at {at}, commit `{commit}`, is tighter than {}",
                         mebibytes(target_bytes)
                     ),
                 ),
@@ -305,7 +343,7 @@ fn figure(target: Target, product: Product, measured: &Measured) -> (Option<Figu
                         target: target_bytes,
                     }),
                     format!(
-                        "{source}; {} is tighter than Spider's {} in the sizes cell of `just compare`'s report at {at}, commit `{commit}`",
+                        "{source}. {} is at least as tight as Spider's median tree PSS peak of {} in `just bench compare` at {at}, commit `{commit}`",
                         mebibytes(target_bytes),
                         mebibytes(spider)
                     ),
@@ -316,21 +354,18 @@ fn figure(target: Target, product: Product, measured: &Measured) -> (Option<Figu
                         target: target_bytes,
                     }),
                     format!(
-                        "{source}; the latest `just compare` report has no Spider peak at {at}, so {} alone holds it",
+                        "{source}. No comparable Spider tree PSS peak at {at} is available, so {} alone holds it",
                         mebibytes(target_bytes)
                     ),
                 ),
             }
         }
-        Target::CrawlPagesPerSecond => match &measured.spider {
-            Some(report) => (
-                Some(Figure::PagesPerSecond {
-                    figure: report.tools.foxhound.pages_per_second,
-                    spider: report.tools.spider.pages_per_second,
-                }),
-                spider_source(&report.commit),
+        Target::CrawlPagesPerSecond | Target::CrawlFirstRequest => match timing(target, measured) {
+            Some((figure, source)) => (Some(figure), source),
+            None => (
+                None,
+                "no complete matching 1,000-page comparison at 16 in flight".to_owned(),
             ),
-            None => (None, "no `just compare` report yet".to_owned()),
         },
     }
 }
@@ -350,11 +385,10 @@ fn rss_metadata(
     let Some(scenario) = target.scenario() else {
         return (None, None, None, None);
     };
-    let metric = measured
-        .metrics(scenario, product)
-        .first()
-        .copied()
-        .map(str::to_owned);
+    let metric = match measured.metrics(scenario, product).as_slice() {
+        [Some(label)] => Some(label.as_str().to_owned()),
+        _ => None,
+    };
     let working_set = median(measured.working_set_bytes(scenario, product)).map(mebibytes);
     let disclosures: Vec<String> = measured
         .fallback_disclosures(scenario, product)

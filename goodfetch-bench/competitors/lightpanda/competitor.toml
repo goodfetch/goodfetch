@@ -72,6 +72,7 @@ disable_metrics = "true"
 
 [scenarios.rendered]
 supported = true
+max_concurrency = 1
 guarantees = ["executes-java-script"]
 
 [scenarios.browser]

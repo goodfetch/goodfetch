@@ -10,36 +10,40 @@ lifecycles = ["cold", "warm"]
 
 [build_cmd]
 default = ["uv", "sync", "--locked", "--project", "{dir}"]
+env = { UV_PROJECT_ENVIRONMENT = "{dir}/.venv" }
 
 [run_cmd]
 default = ["uv", "run", "--project", "{dir}", "--no-sync", "python", "{dir}/adapter.py"]
+env = { UV_PROJECT_ENVIRONMENT = "{dir}/.venv" }
 
 [profiles.base_matched]
 allocator = "system"
 row_class = "main"
 pgo = "none"
 symbol_ordering = false
-notes = "Crawlee Python 1.11.4 HttpCrawler + lxml + MemoryStorageClient on matched concurrency and robots policy."
+notes = "Crawlee Python 1.11.4 HttpCrawler with lxml, MemoryStorageClient and one Impit connection pool per origin. Session rotation and retries disabled."
 
 [profiles.peak_default]
 allocator = "system"
 row_class = "main"
 pgo = "none"
 symbol_ordering = false
-notes = "Crawlee Python 1.11.4 HttpCrawler + lxml + MemoryStorageClient with native defaults."
+notes = "Crawlee Python 1.11.4 HttpCrawler with lxml, MemoryStorageClient and one Impit connection pool per origin. Session rotation and retries disabled."
 
 [profiles.peak_matched]
 allocator = "system"
 row_class = "main"
 pgo = "none"
 symbol_ordering = false
-notes = "Crawlee Python 1.11.4 HttpCrawler + lxml + MemoryStorageClient tuned for matched guarantees."
+notes = "Crawlee Python 1.11.4 HttpCrawler with lxml, MemoryStorageClient and one Impit connection pool per origin. Session rotation and retries disabled."
 
 [scenarios.raw]
 supported = true
 guarantees = ["no-browser-on-http"]
 
 [scenarios.polite]
+# The HttpCrawler pre-navigation hook checks the destination's policy over
+# its Impit HTTP client before the page is requested.
 supported = true
 guarantees = ["respects-robots-txt", "no-browser-on-http"]
 

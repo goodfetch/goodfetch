@@ -15,7 +15,12 @@ use crate::types::HostError;
 
 pub mod linux;
 pub mod macos;
+mod memory;
+mod timing;
 pub mod windows;
+mod worker;
+
+pub(crate) use worker::BlockingWorker;
 
 /// Process groups used by Linux fallback launches and macOS warm adapters.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -39,6 +44,32 @@ pub(crate) mod unix {
                 }
                 Ok(())
             });
+        }
+    }
+
+    pub(super) fn wait_for_exit(root_pid: u32) -> std::io::Result<()> {
+        let id = libc::id_t::from(root_pid);
+        loop {
+            let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
+            // SAFETY: the owner holds this child unreaped. The output buffer
+            // is aligned and writable for one siginfo_t and never read here.
+            // WNOWAIT leaves reaping to the owner after measurement.
+            let rc = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    id,
+                    info.as_mut_ptr(),
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            };
+            if rc == 0 {
+                return Ok(());
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
         }
     }
 

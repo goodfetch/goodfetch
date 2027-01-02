@@ -1573,10 +1573,7 @@ impl Store {
         } else {
             (Row::AuditOpens, Row::AuditTransactions)
         };
-        let busy_timeout = self.retained_under.as_ref().map_or_else(
-            || crate::waits::Waits::catalog_defaults().store_busy,
-            |settings| settings.waits_now().store_busy,
-        );
+        let busy_timeout = Settings::waits_or_default(self.retained_under.as_ref()).store_busy;
         let connection = File::new(&self.path, self.vfs.as_deref()).open(&Opening {
             folder,
             access,

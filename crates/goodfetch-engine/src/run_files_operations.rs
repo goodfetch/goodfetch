@@ -18,7 +18,6 @@ use goodfetch_protocol::checkpoint::{
     CheckpointStreamParams, CheckpointStreamed, FILE_WRITE_FAILED, FileWriteFailedDetails,
     PATH_NOT_WRITABLE, PathNotWritableDetails, WriteSide,
 };
-use goodfetch_protocol::connection::{CALL_CANCELLED, CallCancelledDetails, CancelledBy};
 use goodfetch_protocol::download::{
     DOWNLOAD_SAVE_AS, DownloadId, DownloadSaveAsParams, DownloadSaved,
 };
@@ -37,7 +36,7 @@ use goodfetch_saved_file::{os_code, reason_of};
 use rusqlite::OptionalExtension as _;
 use sha2::{Digest as _, Sha256};
 
-use crate::call_error::CallError;
+use crate::call_error::{CallError, cancelled_by_client};
 use crate::checkpoint;
 use crate::composition::{CallContext, Handler};
 use crate::response_recording;
@@ -922,15 +921,7 @@ fn save_error(error: SaveError, path: &str, folder: &Path) -> CallError {
                 WriteSide::Program,
             ),
         ),
-        SaveError::Cancelled => CallError::new(
-            &CALL_CANCELLED,
-            "The call was cancelled by its Client.",
-            &CallCancelledDetails {
-                by: CancelledBy::Client,
-                closed: None,
-                person: None,
-            },
-        ),
+        SaveError::Cancelled => cancelled_by_client(),
     }
 }
 

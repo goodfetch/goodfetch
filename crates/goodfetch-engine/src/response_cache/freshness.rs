@@ -194,6 +194,19 @@ pub struct ResponseHead {
     pub headers: Vec<(String, String)>,
 }
 
+impl ResponseHead {
+    /// The original Content-Encoding and Content-Length describe the wire
+    /// bytes. Keeping either on a decoded body can break replay.
+    #[must_use]
+    pub fn for_decoded_body(mut self) -> Self {
+        self.headers.retain(|(name, _)| {
+            !name.eq_ignore_ascii_case("content-encoding")
+                && !name.eq_ignore_ascii_case("content-length")
+        });
+        self
+    }
+}
+
 /// What the index holds of one response, which freshness is judged on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Stored {

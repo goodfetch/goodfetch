@@ -1,8 +1,4 @@
-// Shared crawl-Run read and Export helpers (ADRs 0102, 0103, 0117 and 0120):
-// owns the read-only crawl host interface, `crawlRunHost` projection for
-// `CrawlRunReport` and `CrawlRunProgress`, shared read option types, credit
-// constants, stream-framing helpers, and all six read/Export operations shared
-// by `CrawlRun`, `CrawlRunView`, `BatchRun`/`BatchView`, and `AttemptRun`.
+// Read-only crawl operations (ADRs 0102, 0103, 0117 and 0120).
 import type { Caller, CollieOperationTypes } from "@goodfetch/collie-client/generated";
 import {
   collieWire,

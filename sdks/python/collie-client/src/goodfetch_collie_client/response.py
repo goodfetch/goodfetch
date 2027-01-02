@@ -24,7 +24,7 @@ import anyio
 import anyio.to_thread
 
 from goodfetch_collie_client import _decoding
-from goodfetch_collie_client._file_saving import CHUNKS_AHEAD
+from goodfetch_collie_client._file_saving import CHUNKS_AHEAD, stream_failure
 from goodfetch_collie_client._framing import object_members
 from goodfetch_collie_client._rpc import CallDeadline
 from goodfetch_collie_client.caller import result_of
@@ -154,20 +154,6 @@ def _read(handle: models.BodyHandle) -> bytes:
         message = f"could not read the response's body from `{handle.path}`: {error}"
         raise BodyUnavailableError(message) from error
     return body
-
-
-def _sole_failure(failures: BaseExceptionGroup[BaseException]) -> BaseException:
-    """Returns the lone leaf failure of `failures`, or `failures` if multiple."""
-    leaves: list[BaseException] = []
-    pending: list[BaseException] = [failures]
-    while pending:
-        failure = pending.pop()
-        if isinstance(failure, BaseExceptionGroup):
-            group = cast("BaseExceptionGroup[BaseException]", failure)
-            pending.extend(group.exceptions)
-        else:
-            leaves.append(failure)
-    return leaves[0] if len(leaves) == 1 else failures
 
 
 async def _stream_remote_body(
@@ -310,7 +296,7 @@ async def _stream_remote_body(
             result = await make_call()
             group.cancel_scope.cancel()
     except BaseExceptionGroup as failures:
-        failed = _sole_failure(failures)
+        failed = stream_failure(failures)
     if chunk_error is not None:
         raise chunk_error
     if failed is not None:

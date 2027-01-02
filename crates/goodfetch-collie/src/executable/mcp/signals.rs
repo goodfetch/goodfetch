@@ -1,86 +1,26 @@
 //! Shutdown signal handling for `mcp --http` (ADR 0093).
 
-#[cfg(any(unix, windows))]
 use std::future::Future;
 
 use tokio_util::sync::CancellationToken;
 
-/// Shutdown signals for `mcp --http`, installed before startup readiness is
-/// announced so an immediate `SIGTERM`/`SIGINT` (Unix) or Ctrl-C /
-/// `CTRL_BREAK_EVENT` (Windows, ADR 0093) never races listener registration.
-pub(super) struct ShutdownSignals {
-    #[cfg(unix)]
-    interrupt: Option<tokio::signal::unix::Signal>,
-    #[cfg(unix)]
-    terminate: Option<tokio::signal::unix::Signal>,
-    #[cfg(windows)]
-    ctrl_c: Option<tokio::signal::windows::CtrlC>,
-    /// `CTRL_BREAK_EVENT`, which a process group receives where Unix sends
-    /// `SIGTERM`/`SIGINT` (ADR 0093).
-    #[cfg(windows)]
-    ctrl_break: Option<tokio::signal::windows::CtrlBreak>,
-}
-
-impl ShutdownSignals {
-    #[cfg(unix)]
-    pub(super) fn listening() -> Self {
-        use tokio::signal::unix::{SignalKind, signal};
-        Self {
-            interrupt: signal(SignalKind::interrupt()).ok(),
-            terminate: signal(SignalKind::terminate()).ok(),
-        }
-    }
-
-    #[cfg(windows)]
-    pub(super) fn listening() -> Self {
-        Self {
-            ctrl_c: tokio::signal::windows::ctrl_c().ok(),
-            ctrl_break: tokio::signal::windows::ctrl_break().ok(),
-        }
-    }
-
-    #[cfg(not(any(unix, windows)))]
-    pub(super) fn listening() -> Self {
-        Self {}
-    }
-
-    pub(super) async fn wait(mut self, shutdown: CancellationToken) {
-        #[cfg(unix)]
-        {
-            tokio::select! {
-                () = shutdown.cancelled() => {}
-                () = received(self.interrupt.as_mut().map(tokio::signal::unix::Signal::recv)) => {}
-                () = received(self.terminate.as_mut().map(tokio::signal::unix::Signal::recv)) => {}
-            }
-        }
-        #[cfg(windows)]
-        {
-            tokio::select! {
-                () = shutdown.cancelled() => {}
-                () = received(self.ctrl_c.as_mut().map(tokio::signal::windows::CtrlC::recv)) => {}
-                () = received(self.ctrl_break.as_mut().map(tokio::signal::windows::CtrlBreak::recv)) => {}
-            }
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
-            tokio::select! {
-                () = shutdown.cancelled() => {}
-                _ = tokio::signal::ctrl_c() => {}
-            }
-        }
-    }
-}
-
-/// Resolves once the signal `listening` waits for arrives; never when the
-/// signal could not be registered or its stream ended.
 #[cfg(any(unix, windows))]
-async fn received(listening: Option<impl Future<Output = Option<()>>>) {
-    let arrived = match listening {
-        Some(listening) => listening.await.is_some(),
-        None => false,
-    };
-    if !arrived {
-        std::future::pending::<()>().await;
+use super::super::link::Interrupts;
+
+/// Register before the HTTP server announces readiness, even if its signal
+/// task has not been polled yet.
+pub(super) fn shutdown_on_interrupt(shutdown: CancellationToken) -> impl Future<Output = ()> {
+    #[cfg(any(unix, windows))]
+    let mut signals = Interrupts::listening();
+    async move {
+        #[cfg(any(unix, windows))]
+        let interrupt = signals.next();
+        #[cfg(not(any(unix, windows)))]
+        let interrupt = tokio::signal::ctrl_c();
+        tokio::select! {
+            () = shutdown.cancelled() => {}
+            _ = interrupt => shutdown.cancel(),
+        }
     }
 }
 
@@ -90,6 +30,7 @@ mod tests {
     use std::task::{Context, Poll, Waker};
 
     use super::*;
+    use crate::executable::link::received;
     use crate::runtime::{self, Threads};
 
     #[test]
@@ -111,9 +52,9 @@ mod tests {
         let rt = runtime::multi_thread(Threads::of(None));
         rt.block_on(async {
             let shutdown = CancellationToken::new();
-            let signals = ShutdownSignals::listening();
+            let waiting = shutdown_on_interrupt(shutdown.clone());
             shutdown.cancel();
-            signals.wait(shutdown).await;
+            waiting.await;
         });
     }
 }

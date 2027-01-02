@@ -22,6 +22,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final, cast
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from collections.abc import Set as AbstractSet
 
 __all__ = [
@@ -32,9 +33,7 @@ __all__ = [
     "warn_experimental",
 ]
 
-# The frames between `warnings.warn` and the member's caller: `_warn_once`,
-# `warn_deprecated`, `warn_experimental`, `warn_entry` or
-# `warn_deprecated_settings`, then the member.
+# `_warn_once`, the marker helper, the member, then its caller.
 _CALLER: Final = 4
 
 
@@ -103,15 +102,20 @@ def warn_deprecated_settings(
     setting's text by its dotted wire key: a member taking `settings`
     calls it first, and a key set to `None`, which clears, is set.
     """
+    for message in deprecated_setting_warnings(settings, deprecated):
+        # This path has no _warn_once frame.
+        warnings.warn(message, DeprecationWarning, stacklevel=_CALLER - 1)
+
+
+def deprecated_setting_warnings(
+    settings: Mapping[str, object] | None, deprecated: Mapping[str, str]
+) -> Iterator[str]:
+    """Reserve each warning just before delivery, even when warnings raise."""
     if settings is None:
         return
     for key, text in deprecated.items():
-        if _sets(settings, key):
-            _warn_once(
-                ("deprecated setting", key),
-                f"The setting `{key}` is deprecated. {text}",
-                DeprecationWarning,
-            )
+        if _sets(settings, key) and _first_use(("deprecated setting", key)):
+            yield f"The setting `{key}` is deprecated. {text}"
 
 
 def _sets(settings: Mapping[str, object], key: str) -> bool:
@@ -134,6 +138,14 @@ def _experimental(name: str) -> str:
     return f"`{name}` is Experimental: outside semver until it is promoted (ADR 0030)."
 
 
+def _first_use(key: tuple[str, str]) -> bool:
+    with _lock:
+        if key in _warned:
+            return False
+        _warned.add(key)
+        return True
+
+
 def _warn_once(
     key: tuple[str, str],
     message: str,
@@ -141,8 +153,5 @@ def _warn_once(
     *,
     stacklevel: int = _CALLER,
 ) -> None:
-    with _lock:
-        if key in _warned:
-            return
-        _warned.add(key)
-    warnings.warn(message, category, stacklevel=stacklevel)
+    if _first_use(key):
+        warnings.warn(message, category, stacklevel=stacklevel)

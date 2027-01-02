@@ -27,7 +27,7 @@ use goodfetch_engine::admission::{Room, SecondCopies};
 use goodfetch_engine::governor::RunGovernor;
 use goodfetch_engine::ledger::RunCharging;
 use goodfetch_engine::run_identity::RunIdentity;
-use goodfetch_engine::run_trace::RunTrace;
+use goodfetch_engine::run_trace::{PROVENANCE_WRITE_FAILURE, RunTrace};
 use goodfetch_engine::settings::Resolved;
 use goodfetch_protocol::foxhound::fetch::{
     FETCH_COALESCE, FETCH_HEDGE_ENABLED, FETCH_HEDGE_MAX_PERCENT,
@@ -446,19 +446,20 @@ async fn hedged(
     drop(governed);
     drop(hedge_bytes);
     requester.second_copies.give_back(copy).await;
-    provenance(
-        run.trace,
-        json!({
-            "action": HEDGED,
-            "session_id": requester.session,
-            "crawl_request_id": requester.request_id,
-            "method": hop.method.as_str(),
-            "url": hop.url.as_str(),
-            "after_ms": u64::try_from(threshold.as_millis()).unwrap_or(u64::MAX),
-            "answered_by": answered_by.as_str(),
-        }),
-    )
-    .await;
+    run.trace
+        .provenance_with(|| {
+            json!({
+                "action": HEDGED,
+                "session_id": requester.session,
+                "crawl_request_id": requester.request_id,
+                "method": hop.method.as_str(),
+                "url": hop.url.as_str(),
+                "after_ms": u64::try_from(threshold.as_millis()).unwrap_or(u64::MAX),
+                "answered_by": answered_by.as_str(),
+            })
+        })
+        .await
+        .unwrap_or_else(|error| warn_provenance(&error));
     outcome
 }
 
@@ -466,24 +467,21 @@ async fn hedged(
 /// answered with the response of `shared_from`, an identical request in
 /// flight from its Session.
 async fn record_shared(trace: &RunTrace, hop: &Hop, requester: &Requester<'_>, shared_from: &str) {
-    provenance(
-        trace,
-        json!({
-            "action": RESPONSE_SHARED,
-            "session_id": requester.session,
-            "crawl_request_id": requester.request_id,
-            "method": hop.method.as_str(),
-            "url": hop.url.as_str(),
-            "shared_from": shared_from,
-        }),
-    )
-    .await;
+    trace
+        .provenance_with(|| {
+            json!({
+                "action": RESPONSE_SHARED,
+                "session_id": requester.session,
+                "crawl_request_id": requester.request_id,
+                "method": hop.method.as_str(),
+                "url": hop.url.as_str(),
+                "shared_from": shared_from,
+            })
+        })
+        .await
+        .unwrap_or_else(|error| warn_provenance(&error));
 }
 
-/// Writes `entry` to the Provenance log of `trace`; a line that cannot be
-/// written is logged and lost, as the tiers' own are.
-async fn provenance(trace: &RunTrace, entry: serde_json::Value) {
-    if let Err(error) = trace.provenance(entry).await {
-        tracing::warn!(%error, "a Provenance entry of the Run trace cannot be written");
-    }
+fn warn_provenance(error: &std::io::Error) {
+    tracing::warn!(%error, "{PROVENANCE_WRITE_FAILURE}");
 }

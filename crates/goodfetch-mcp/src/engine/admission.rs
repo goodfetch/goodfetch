@@ -5,17 +5,17 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::Duration;
 
-use goodfetch_protocol::catalog::ErrorCodeDefinition;
 use goodfetch_protocol::connection::{CONNECTION_LOST, CancelledBy, cancelled_call};
 use goodfetch_protocol::jsonrpc::{
     ErrorData, ErrorObject, META, ProtocolFailure, RequestId, RequestMeta, TraceContext, Version,
 };
 use goodfetch_rpc_client::call_bounds::CallBounds;
-use goodfetch_rpc_client::deadline::{Deadline, SubmittedDeadline};
-use goodfetch_rpc_client::wire::encode_line;
+use goodfetch_rpc_client::deadline::{Deadline, SubmittedDeadline, redirect_engine_deadline};
+use goodfetch_rpc_client::wire::{encode_line, patch_map_timeout};
 use goodfetch_rpc_client::write_queue::{Frame, Unwritten};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot};
 
@@ -46,6 +46,29 @@ pub struct CallMeta {
     /// `None` for operations without a call-wait timeout and Run-lifetime
     /// openers (`OperationKind::Opener`, ADR 0080).
     pub timeout_setting: Option<&'static str>,
+}
+
+impl CallMeta {
+    fn deadline(self, arguments: &Map<String, Value>) -> Option<Deadline> {
+        self.timeout_setting
+            .and_then(|key| Deadline::from_wire_params(key, arguments.get("timeout")))
+    }
+
+    /// The temporary link must carry the first-dispatched wire timeout
+    /// without subtracting redirect or task-wakeup time again (ADR 0038).
+    pub(super) fn prepare_redirect(
+        &mut self,
+        arguments: &mut Map<String, Value>,
+        first_dispatched_ms: Option<u64>,
+    ) -> Option<Duration> {
+        let (_, handshake_timeout) =
+            redirect_engine_deadline(self.deadline(arguments), first_dispatched_ms);
+        if let Some(ms) = first_dispatched_ms {
+            patch_map_timeout(arguments, ms);
+        }
+        self.timeout_setting = None;
+        handshake_timeout
+    }
 }
 
 /// Validates caller-supplied [`EngineLinkBounds`] via
@@ -95,6 +118,7 @@ impl CallFailure {
 /// Resources owned by an admitted call until its first dispatch.
 pub(super) struct PendingCall {
     pub(super) frame: Frame,
+    pub(super) cancellable: bool,
     pub(super) run_id: Option<String>,
     pub(super) progress: Option<mpsc::Sender<ProgressUpdate>>,
     pub(super) sequence: Option<SequenceSpec>,
@@ -105,7 +129,7 @@ pub(super) struct PendingCall {
 impl PendingCall {
     pub(super) fn cancel(self, reply: CancelReply) {
         if reply == CancelReply::AwaitTerminal {
-            self.fail(cancelled_call_error(
+            self.fail(cancelled_call(
                 CancelledBy::Client,
                 "The continued call was cancelled before dispatch.",
             ));
@@ -133,7 +157,6 @@ pub(super) struct QueueTicket {
 /// One admitted call handed from [`Admission`] to the engine actor.
 pub(super) struct SubmittedCall {
     pub(super) ticket: QueueTicket,
-    pub(super) meta: CallMeta,
     pub(super) deadline: Option<SubmittedDeadline>,
     pub(super) call: PendingCall,
 }
@@ -202,6 +225,14 @@ struct AdmissionState {
     inbox: VecDeque<ActorEvent>,
 }
 
+impl AdmissionState {
+    fn alloc_id(&mut self) -> i64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+}
+
 /// Synchronous caller-side admission gate shared between [`super::EngineLink`]
 /// handles and the single engine actor task.
 ///
@@ -231,13 +262,11 @@ impl std::fmt::Debug for Admission {
 }
 
 impl Admission {
-    /// Creates a new admission gate whose request IDs start at `first_id`.
     pub(super) fn new(
         bounds: CallBounds,
         queued: Unwritten,
         writer: Unwritten,
         wake: mpsc::Sender<()>,
-        first_id: i64,
         runtime: Handle,
     ) -> Arc<Self> {
         Arc::new(Self {
@@ -248,7 +277,7 @@ impl Admission {
             runtime,
             shared_across_callers: AtomicUsize::new(0),
             state: Mutex::new(AdmissionState {
-                next_id: first_id,
+                next_id: super::FIRST_SUBSCRIPTION_ID + 1,
                 last_order: 0,
                 pending_calls: 0,
                 closed: false,
@@ -273,10 +302,7 @@ impl Admission {
     /// Allocates a unique JSON-RPC request ID from the shared sequence (used by
     /// the actor for `events.subscribe` so IDs never collide with user calls).
     pub(super) fn alloc_id(&self) -> i64 {
-        let mut state = self.state.lock();
-        let id = state.next_id;
-        state.next_id += 1;
-        id
+        self.state.lock().alloc_id()
     }
 
     /// Atomically transfers a dispatched frame's byte charge from `queued` to
@@ -321,8 +347,7 @@ impl Admission {
             drop(state);
             return Err(ReserveError::Overloaded(refused().to_error_object()));
         }
-        let id = state.next_id;
-        state.next_id += 1;
+        let id = state.alloc_id();
         state.pending_calls += 1;
         drop(state);
         let permit = Permit {
@@ -376,10 +401,10 @@ impl Admission {
             .inbox
             .push_back(ActorEvent::Submit(Box::new(SubmittedCall {
                 ticket,
-                meta,
                 deadline: submitted_deadline,
                 call: PendingCall {
                     frame,
+                    cancellable: meta.cancellable,
                     run_id,
                     progress,
                     sequence,
@@ -417,9 +442,7 @@ impl Admission {
             Err(ReserveError::Overloaded(error)) => return Err(SubmitError::Rejected(error)),
         };
 
-        let deadline = meta
-            .timeout_setting
-            .and_then(|key| Deadline::from_wire_params(key, arguments.get("timeout")));
+        let deadline = meta.deadline(arguments);
         let run_id = arguments
             .get("run_id")
             .and_then(Value::as_str)
@@ -580,29 +603,12 @@ impl serde::Serialize for ParamsWithMeta<'_> {
     }
 }
 
-/// Builds a JSON-RPC [`ErrorObject`] from a canonical [`ErrorCodeDefinition`].
-pub(super) fn error_from_definition(
-    definition: &ErrorCodeDefinition,
-    message: String,
-    details: Map<String, Value>,
-) -> ErrorObject {
-    ErrorObject::from_definition(definition, message, details)
-}
-
-/// Builds a canonical `call_cancelled` [`ErrorObject`].
-pub(super) fn cancelled_call_error(by: CancelledBy, message: &str) -> ErrorObject {
-    cancelled_call(by, message)
-}
-
-/// Builds a canonical `connection_lost` [`ErrorObject`].
 pub(super) fn connection_closed_error(message: &str) -> ErrorObject {
-    let details = json!({
-        "fix": "Reconnect to the engine or restart the Daemon, then retry the tool call."
-    })
-    .as_object()
-    .cloned()
-    .unwrap_or_default();
-    error_from_definition(&CONNECTION_LOST, message.to_owned(), details)
+    let details = Map::from_iter([(
+        "fix".to_owned(),
+        Value::from("Reconnect to the engine or restart the Daemon, then retry the tool call."),
+    )]);
+    ErrorObject::from_definition(&CONNECTION_LOST, message.to_owned(), details)
 }
 
 /// Builds a canonical `invalid_params` [`ErrorObject`], optionally carrying
@@ -630,6 +636,7 @@ mod tests {
     use goodfetch_protocol::connection::WaitedFor;
     use goodfetch_rpc_client::deadline::{Deadlines, now};
     use goodfetch_rpc_client::wire::{BorrowedRequest, encode_request_line};
+    use serde_json::json;
 
     use super::*;
 
@@ -818,7 +825,6 @@ mod tests {
             queued.clone(),
             writer.clone(),
             wake_tx,
-            3,
             rt.handle().clone(),
         );
 

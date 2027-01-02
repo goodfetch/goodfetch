@@ -63,6 +63,7 @@ mod sync;
 mod tier_choice;
 mod tier_race;
 mod warc;
+mod work_item_row;
 mod work_items;
 mod yield_check;
 

@@ -65,6 +65,7 @@ pub use self::run_limits::Given;
 pub use self::sizing::{SliceSizing, slice_size};
 pub use self::standing::{Placement, standing};
 pub use self::temporary::{temporary_filesystem, temporary_in};
+use crate::settings::Settings;
 use crate::sqlite_store::{
     self, Access, Counting, Durability, File, Folder, OpenError, Opening, Schema, Wait, immediate,
 };
@@ -437,7 +438,7 @@ pub struct Ledger {
     changes: Arc<Changes>,
     /// Optional group-ledger authority and own redirect-row owner name.
     group: Arc<GroupHooks>,
-    settings: Option<crate::settings::Settings>,
+    settings: Option<Settings>,
 }
 
 impl Ledger {
@@ -468,23 +469,13 @@ impl Ledger {
     /// Attaches the engine's settings so SQLite busy timeouts derive from
     /// `timeout.hello` (ADR 0059).
     #[must_use]
-    pub(crate) fn with_settings(mut self, settings: crate::settings::Settings) -> Self {
+    pub(crate) fn with_settings(mut self, settings: Settings) -> Self {
         self.settings = Some(settings);
         self
     }
 
-    fn busy_timeout(&self) -> Duration {
-        self.settings.as_ref().map_or_else(
-            || crate::waits::Waits::catalog_defaults().store_busy,
-            |settings| settings.waits_now().store_busy,
-        )
-    }
-
     fn redirect_timeout(&self) -> Duration {
-        self.settings.as_ref().map_or_else(
-            || crate::waits::Waits::catalog_defaults().peer_redirect_timeout,
-            |settings| settings.waits_now().peer_redirect_timeout,
-        )
+        Settings::waits_or_default(self.settings.as_ref()).peer_redirect_timeout
     }
 
     /// Installs or clears the group [`SliceAuthority`] used by a non-lead
@@ -1206,7 +1197,7 @@ impl Ledger {
         let connection = File::new(&self.path, self.vfs.as_deref()).open(&Opening {
             folder,
             access,
-            wait: Wait::Busy(self.busy_timeout()),
+            wait: Wait::Busy(Settings::waits_or_default(self.settings.as_ref()).store_busy),
             durability: Durability::SYNCED,
             counting: Some(Counting {
                 work: &self.work,

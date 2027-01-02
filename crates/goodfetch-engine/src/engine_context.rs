@@ -57,7 +57,7 @@ use crate::run_index::RunIndex;
 use crate::sandbox_probe::SandboxProbe;
 use crate::saved_identities::SavedIdentityStore;
 use crate::secrets::DriverSlot;
-use crate::settings::{Resolved, Settings};
+use crate::settings::{Resolved, Settings, StoreConnections};
 use crate::signed_set::TrustRoot;
 use crate::sync::{AtomicBool, AtomicU64, Mutex};
 use crate::tasks::TaskOwner;
@@ -272,45 +272,39 @@ impl Stores {
         (work, governor, settings): (CountedWork, &Governor, &Settings),
         user_stores: &[&'static UserStoreKind],
     ) -> Self {
+        let connections = StoreConnections {
+            vfs: vfs.clone(),
+            owner: connections,
+            settings: Some(settings.clone()),
+        };
         let contributed = user_stores
             .iter()
             .map(|kind| {
-                UserStore::open(
+                UserStore::with_connections(
                     home.per_major(version).join(kind.file()),
                     kind,
-                    vfs.clone(),
-                    Arc::clone(&connections),
+                    connections.clone(),
                 )
-                .with_settings(settings.clone())
             })
             .collect();
         let cache_folder = home.response_cache(version);
-        let response_cache = ResponseCache::of(
-            cache_folder.clone(),
-            vfs.clone(),
-            Arc::clone(&connections),
-            work,
-        )
-        .with_settings(settings.clone())
-        .watching(governor.sample(cache_folder), governor.storage());
+        let response_cache =
+            ResponseCache::with_connections(cache_folder.clone(), connections.clone(), work)
+                .watching(governor.sample(cache_folder), governor.storage());
         Self {
-            known_certificates: KnownCertificates::of(home, vfs.clone(), Arc::clone(&connections))
-                .with_settings(settings.clone()),
+            known_certificates: KnownCertificates::with_connections(home, connections.clone()),
             attach_leases: AttachLeaseHost::owned(owner.state_owner()),
-            saved_identities: SavedIdentityStore::of(
+            saved_identities: SavedIdentityStore::with_connections(
                 home.saved_identities(version),
                 home.saved_identities_lock(version),
                 version,
-                vfs.clone(),
-                Arc::clone(&connections),
+                connections.clone(),
             )
-            .with_settings(settings.clone())
             .with_response_cache(response_cache.clone(), CALLER),
             response_cache,
             recordings: Recordings::owned(owner.state_owner()),
             blocking_off: crate::blocking_off::BlockingOffSync::default(),
-            run_index: RunIndex::of(home.run_index(version), version, vfs.clone(), connections)
-                .with_settings(settings.clone()),
+            run_index: RunIndex::with_connections(home.run_index(version), version, connections),
             ledger: Ledger::owned(home.usage_ledger(), vfs, owner.state_owner())
                 .with_settings(settings.clone()),
             owner,

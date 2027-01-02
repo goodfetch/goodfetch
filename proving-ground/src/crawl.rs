@@ -70,8 +70,9 @@ use crate::clock::Stopwatch;
 use crate::exchange::Reply;
 use crate::generator;
 use crate::observation::Observations;
+use crate::route::canonical_number;
 use crate::sync::Mutex;
-use crate::task::{self, Entry, Expected, Finding, Kind, Record, Task};
+use crate::task::{Expected, Finding, Kind, Record, Task, TaskFamily};
 
 pub(crate) use limits::Held;
 
@@ -407,27 +408,21 @@ pub(crate) fn tasks(seed: u64, port: Option<u16>) -> Vec<Task> {
 /// A crawl task of `family`, served on `<ordinal>.<host>`, starting at
 /// `start` (a path) and expecting `records`.
 fn crawl_task(
-    (host, family): (&str, &'static str),
+    (host, family): (&'static str, &'static str),
     ordinal: u32,
     port: Option<u16>,
     start: &str,
     description: &'static str,
     records: Vec<Record>,
 ) -> Task {
-    let task_host = format!("{ordinal}.{host}");
-    Task {
-        entry: Entry {
-            id: format!("{family}/{ordinal}"),
-            family,
-            kind: Kind::Crawl,
-            start_url: format!("{}{start}", task::origin(&task_host, port)),
-            description,
-            account: None,
-            time_steps: None,
-        },
-        host: task_host,
-        expected: Expected::records(records),
-    }
+    TaskFamily { host, name: family }.at_path(
+        ordinal,
+        port,
+        Kind::Crawl,
+        start,
+        description,
+        |_| Expected::records(records),
+    )
 }
 
 /// An HTML document with `title` and `body`.
@@ -455,24 +450,6 @@ fn name(seed: u64, place: &[u64]) -> String {
             .expect("invariant: a word index is below 16")]
     };
     format!("{} {}", word(1, &ADJECTIVES), word(2, &NOUNS))
-}
-
-/// A number written without a sign or leading zeros, so each page has one
-/// URL.
-fn canonical_number(text: &str) -> Option<u64> {
-    let number = text.parse::<u64>().ok()?;
-    (number.to_string() == text).then_some(number)
-}
-
-/// The number of an ID `<prefix><digits>`, `digits` of them, within
-/// `1..=last`.
-fn numbered(id: &str, prefix: &str, digits: usize, last: u64) -> Option<u64> {
-    let text = id.strip_prefix(prefix)?;
-    let number = text.parse::<u64>().ok()?;
-    (text.len() == digits
-        && text.bytes().all(|b| b.is_ascii_digit())
-        && (1..=last).contains(&number))
-    .then_some(number)
 }
 
 /// Counts per task host, such as the requests to a trap.

@@ -1,16 +1,13 @@
-// Minimal loopback RFC 6455 JSON-RPC WebSocket peer for testing real redirect
-// handshakes and streamed operations over WebSocket in unit tests.
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import { createServer, type Server } from "node:http";
 import type { Duplex } from "node:stream";
 import { isRecord } from "../../src/framing.ts";
 
-/** A loopback JSON-RPC WebSocket peer started by `startWsPeer`. */
 export interface WsPeer {
   readonly url: string;
   readonly received: Record<string, unknown>[];
-  readonly closedCount: () => number;
-  closeAllSockets(): void;
+  waitForDisconnect(): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -74,12 +71,10 @@ export async function startWsPeer(
   onMessage: (
     message: Record<string, unknown>,
     send: (reply: Record<string, unknown>) => void,
-    socket: Duplex,
   ) => void | Promise<void>,
 ): Promise<WsPeer> {
   const received: Record<string, unknown>[] = [];
   const sockets = new Set<Duplex>();
-  let closed = 0;
   const server: Server = createServer();
   server.on("upgrade", (req, socket) => {
     const key = req.headers["sec-websocket-key"];
@@ -116,7 +111,7 @@ export async function startWsPeer(
           const parsed: unknown = JSON.parse(text);
           if (isRecord(parsed)) {
             received.push(parsed);
-            void onMessage(parsed, send, socket);
+            void onMessage(parsed, send);
           }
         },
         () => {
@@ -126,7 +121,6 @@ export async function startWsPeer(
     });
     socket.on("close", () => {
       sockets.delete(socket);
-      closed += 1;
     });
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -137,11 +131,8 @@ export async function startWsPeer(
   return {
     url: `ws://127.0.0.1:${address.port}`,
     received,
-    closedCount: () => closed,
-    closeAllSockets: () => {
-      for (const s of sockets) {
-        s.destroy();
-      }
+    async waitForDisconnect() {
+      await Promise.all(Array.from(sockets, (socket) => once(socket, "close")));
     },
     close: () =>
       new Promise<void>((resolve) => {

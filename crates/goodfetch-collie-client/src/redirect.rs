@@ -80,10 +80,7 @@ impl RedirectSlot {
             .await
     }
 
-    /// Opens a temporary WebSocket channel for a `KeptBy::Client` file/folder
-    /// save redirect, enforcing remaining wall budget (`expires_at - now`,
-    /// floored at 1 ms) before dialing and after `hello` so already-expired
-    /// saves fail closed with `deadline_exceeded` without dialing (ADR 0038).
+    /// A redirected save with no recorded expiry uses its configured timeout.
     pub(crate) async fn open_channel_for_save(
         &self,
         advertise_url: &str,
@@ -95,15 +92,16 @@ impl RedirectSlot {
         let Some(redirector) = self.0.get() else {
             return Err(original);
         };
-        redirector
-            .open_channel_for_save(
-                advertise_url,
-                client_expires_at,
-                fallback_timeout,
-                method,
-                original,
-            )
-            .await
+        if let Some(expires_at) = client_expires_at {
+            let (guard, deadline) = redirector
+                .open_before(advertise_url, expires_at, method, original)
+                .await?;
+            return Ok((guard, Some(deadline)));
+        }
+        let (guard, _) = redirector
+            .open_channel(advertise_url, fallback_timeout, original)
+            .await?;
+        Ok((guard, fallback_timeout.map(Deadline::Client)))
     }
 
     /// Follows a `run_moved` redirect once when a redirector is attached, or
@@ -334,33 +332,23 @@ impl Redirector {
         Ok((CloseOnDrop::new(sender), engine_instance))
     }
 
-    async fn open_channel_for_save(
+    /// The original client deadline covers both `hello` and the redirected
+    /// call. An already expired call must not dial the member (ADR 0038).
+    async fn open_before(
         &self,
         advertise_url: &str,
-        client_expires_at: Option<Instant>,
-        fallback_timeout: Option<Duration>,
+        expires_at: Instant,
         method: &str,
         original: Error,
-    ) -> Result<(CloseOnDrop, Option<Deadline>), Error> {
-        if let Some(expires_at) = client_expires_at {
-            let Some(remaining_before) = remaining_client_budget(expires_at, now_on(&self.runtime))
-            else {
-                return Err(Error::timed_out().in_call(method));
-            };
-            let (guard, _) = self
-                .open_channel(advertise_url, Some(remaining_before), original)
-                .await?;
-            let Some(remaining_after) = remaining_client_budget(expires_at, now_on(&self.runtime))
-            else {
-                return Err(Error::timed_out().in_call(method));
-            };
-            Ok((guard, Some(Deadline::Client(remaining_after))))
-        } else {
-            let (guard, _) = self
-                .open_channel(advertise_url, fallback_timeout, original)
-                .await?;
-            Ok((guard, fallback_timeout.map(Deadline::Client)))
-        }
+    ) -> Result<(CloseOnDrop, Deadline), Error> {
+        let remaining = || {
+            remaining_client_budget(expires_at, now_on(&self.runtime))
+                .ok_or_else(|| Error::timed_out().in_call(method))
+        };
+        let (guard, _) = self
+            .open_channel(advertise_url, Some(remaining()?), original)
+            .await?;
+        Ok((guard, Deadline::Client(remaining()?)))
     }
 
     /// Follows a `run_moved` redirect to `request.advertise_url` once for
@@ -380,18 +368,10 @@ impl Redirector {
         let (guard, redirect_timeout, call_params) = if matches!(timeout, Some(Deadline::Client(_)))
             && let Some(expires_at) = client_expires_at
         {
-            let Some(remaining_before) = remaining_client_budget(expires_at, now_on(&self.runtime))
-            else {
-                return Err(Error::timed_out().in_call(&method));
-            };
-            let (guard, _) = self
-                .open_channel(advertise_url, Some(remaining_before), original)
+            let (guard, deadline) = self
+                .open_before(advertise_url, expires_at, &method, original)
                 .await?;
-            let Some(remaining_after) = remaining_client_budget(expires_at, now_on(&self.runtime))
-            else {
-                return Err(Error::timed_out().in_call(&method));
-            };
-            (guard, Some(Deadline::Client(remaining_after)), params)
+            (guard, Some(deadline), params)
         } else {
             let (redirect_timeout, handshake_timeout) =
                 redirect_engine_deadline(timeout, first_dispatched_timeout_ms);

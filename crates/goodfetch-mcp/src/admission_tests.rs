@@ -10,18 +10,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::engine::{
-    CallMeta, EngineConnector, EngineLink, EngineLinkBounds, EngineLinkConfig, EngineLinkError,
+    CallMeta, EngineConnector, EngineLink, EngineLinkBounds, EngineLinkError,
     SharedEngineConnector, SupervisedEngineCall,
 };
 use crate::profiles::{ProfileName, ResolvedProfile};
 use crate::resources::ResourceStore;
 use crate::server::{McpServer, ServerOptions};
 use crate::test_harness::{
-    FakeEngine, await_handle, connect_fake_engine, paused_runtime, poll_once, pump,
+    FakeEngine, await_handle, connect_fake_engine, link_config, paused_runtime, poll_once, pump,
 };
 use crate::transports;
 use goodfetch_protocol::catalog::Product;
-use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::jsonrpc::{Message, RequestId, TraceContext};
 use goodfetch_protocol::page::{Navigated, PageResponse};
 use goodfetch_sync::Mutex;
@@ -70,14 +69,7 @@ impl Harness {
         hello_timeouts: Vec<Value>,
     ) -> Self {
         let tasks = TaskTracker::new();
-        let config = EngineLinkConfig {
-            product,
-            product_version: ProductVersion::parse("0.1.0").expect("valid version"),
-            token: None,
-            live_view_base_url: None,
-            redirect_dialer: None,
-            connect_timeout: None,
-        };
+        let config = link_config(product);
         let (link, engine) = connect_fake_engine(
             &tasks,
             config,
@@ -955,22 +947,50 @@ fn opener_lifetime_preserved_vs_run_finish_bounded_and_absent_setting() {
 }
 
 #[test]
+fn dropping_connect_after_hello_before_receiving_the_link_closes_the_peer() {
+    struct Ready(tokio::sync::Notify);
+
+    impl std::task::Wake for Ready {
+        fn wake(self: Arc<Self>) {
+            self.0.notify_one();
+        }
+    }
+
+    paused_runtime().block_on(async {
+        let (client, peer) = tokio::io::duplex(8192);
+        let mut engine = FakeEngine::new(peer);
+        let config = link_config(Product::Collie);
+        let mut connecting = Box::pin(EngineLink::connect(client, config));
+        let ready = Arc::new(Ready(tokio::sync::Notify::new()));
+        let waker = std::task::Waker::from(Arc::clone(&ready));
+        assert!(
+            connecting
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(&waker))
+                .is_pending()
+        );
+
+        engine
+            .accept_hello_blocking(Product::Collie, "01testengineinstance000000", None, &[])
+            .await;
+        // A caller can cancel after the handshake wakes it but before it polls again.
+        tokio::time::timeout(Duration::from_secs(1), ready.0.notified())
+            .await
+            .expect("hello completion wakes the caller");
+        drop(connecting);
+
+        engine.expect_eof().await;
+    });
+}
+
+#[test]
 fn invalid_bounds_rejected_with_setting_invalid() {
     let rt = paused_runtime();
     rt.block_on(async {
-        let base_config = || EngineLinkConfig {
-            product: Product::Collie,
-            product_version: ProductVersion::parse("0.1.0").unwrap(),
-            token: None,
-            live_view_base_url: None,
-            redirect_dialer: None,
-            connect_timeout: None,
-        };
-
         let (a, _b) = tokio::io::duplex(1024);
         let err_pending = EngineLink::connect_with_bounds(
             a,
-            base_config(),
+            link_config(Product::Collie),
             EngineLinkBounds {
                 max_pending_calls: Some(0),
                 max_queued_write_bytes: None,
@@ -991,7 +1011,7 @@ fn invalid_bounds_rejected_with_setting_invalid() {
         let (a, _b) = tokio::io::duplex(1024);
         let err_bytes = EngineLink::connect_with_bounds(
             a,
-            base_config(),
+            link_config(Product::Collie),
             EngineLinkBounds {
                 max_pending_calls: None,
                 max_queued_write_bytes: Some(0),
@@ -1210,14 +1230,7 @@ fn direct_link_queued_cancel_returns_call_cancelled() {
         let tasks = TaskTracker::new();
         let (mcp_io, engine_io) = tokio::io::duplex(16 * 1024);
         let mut engine = FakeEngine::new(engine_io);
-        let config = EngineLinkConfig {
-            product: Product::Collie,
-            product_version: ProductVersion::parse("0.1.0").unwrap(),
-            token: None,
-            live_view_base_url: None,
-            redirect_dialer: None,
-            connect_timeout: None,
-        };
+        let config = link_config(Product::Collie);
         let mut conn = tasks.spawn(EngineLink::connect(mcp_io, config));
         let hello = engine.read_request().await;
         engine
@@ -1472,14 +1485,7 @@ impl EngineConnector for ScriptedConnector {
             let cap = self.caps.lock().pop_front().flatten();
             let (mcp_io, engine_io) = tokio::io::duplex(64 * 1024);
             let mut engine = FakeEngine::new(engine_io);
-            let config = EngineLinkConfig {
-                product: Product::Collie,
-                product_version: ProductVersion::parse("0.1.0").expect("valid version"),
-                token: None,
-                live_view_base_url: None,
-                redirect_dialer: None,
-                connect_timeout: None,
-            };
+            let config = link_config(Product::Collie);
             let mut handle = self.tasks.spawn(EngineLink::connect(mcp_io, config));
             let hello = engine.read_request().await;
             engine
@@ -1735,14 +1741,7 @@ impl EngineConnector for FallibleScriptedConnector {
                 ScriptedConnectOutcome::Open { cap, product } => {
                     let (mcp_io, engine_io) = tokio::io::duplex(64 * 1024);
                     let mut engine = FakeEngine::new(engine_io);
-                    let config = EngineLinkConfig {
-                        product,
-                        product_version: ProductVersion::parse("0.1.0").expect("valid version"),
-                        token: None,
-                        live_view_base_url: None,
-                        redirect_dialer: None,
-                        connect_timeout: None,
-                    };
+                    let config = link_config(product);
                     let mut handle = self.tasks.spawn(EngineLink::connect(mcp_io, config));
                     let hello = engine.read_request().await;
                     engine
@@ -2228,14 +2227,7 @@ async fn connect_direct_link(
 ) -> (EngineLink, FakeEngine) {
     let (mcp_io, engine_io) = tokio::io::duplex(buf_size);
     let mut engine = FakeEngine::new(engine_io);
-    let config = EngineLinkConfig {
-        product: Product::Collie,
-        product_version: ProductVersion::parse("0.1.0").expect("valid version"),
-        token: None,
-        live_view_base_url: None,
-        redirect_dialer: None,
-        connect_timeout: None,
-    };
+    let config = link_config(Product::Collie);
     let mut conn = tasks.spawn(EngineLink::connect_with_bounds(mcp_io, config, bounds));
     let hello = engine.read_request().await;
     engine
@@ -2535,7 +2527,6 @@ fn stalled_small_pipe_enforces_overload_unblocks_actor_and_closes_cleanly() {
         );
         pump(16).await;
 
-        // Call 3 pushes unwritten bytes past 500 -> immediate `connection_overloaded`.
         assert_queued_bytes_overloaded(
             &link,
             "overflow-payload-past-500-bytes-xxxxxxxxxxxxxxxxxxxx",
@@ -2543,7 +2534,6 @@ fn stalled_small_pipe_enforces_overload_unblocks_actor_and_closes_cleanly() {
         )
         .await;
 
-        // While writer stays stalled, actor timer expires call2 and inbound reply completes call0.
         tokio::time::advance(Duration::from_millis(500)).await;
         let call2_err = await_handle(&mut call2, "queued timer while writer stalled")
             .await

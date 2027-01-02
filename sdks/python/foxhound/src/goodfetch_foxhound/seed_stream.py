@@ -18,6 +18,7 @@ from goodfetch_collie_client.caller import result_of
 from goodfetch_collie_client.goodfetch_error import BaseGoodfetchError
 from goodfetch_collie_client.host_logging import CLIENT_LOGGER
 
+from goodfetch_foxhound._run_inputs import wire_model
 from goodfetch_foxhound.crawl import check_startable
 from goodfetch_foxhound.generated.models import (
     Enqueued,
@@ -31,7 +32,6 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from goodfetch_collie_client.listeners import Order, Streams
-    from pydantic import BaseModel
 
     from goodfetch_foxhound.crawl import AsyncCrawl, Crawl
 
@@ -44,13 +44,6 @@ MAX_QUEUED_ANSWERS = 256
 CREDIT = "$/credit"
 ENQUEUED = "$/enqueued"
 SEEDS = "$/seeds"
-
-
-def _wire_model(model: BaseModel) -> dict[str, object]:
-    """Serializes `model` to wire JSON omitting unset fields."""
-    return model.model_dump(
-        mode="json", by_alias=True, exclude_unset=True, warnings=False
-    )
 
 
 async def _close_source(
@@ -91,7 +84,7 @@ class SeedStreamReading(StreamReading[Enqueued]):
     ) -> None:
         """Takes connection, `run.add_seeds` params, crawl, seed source and order."""
         super().__init__(connection, "run.add_seeds", order, regrant=16)
-        self._params = _wire_model(params)
+        self._params = wire_model(params)
         self._crawl = crawl
         self._source = source
         self._credits = 0
@@ -178,7 +171,7 @@ class SeedStreamReading(StreamReading[Enqueued]):
                 self._credits -= len(batch)
                 payload: dict[str, object] = {
                     "id": self._id,
-                    "seeds": [_wire_model(item) for item in batch],
+                    "seeds": [wire_model(item) for item in batch],
                 }
                 if ended:
                     payload["end"] = True

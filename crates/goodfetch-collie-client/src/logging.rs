@@ -91,7 +91,7 @@ pub fn engine_log_level() -> LogLevel {
         .into_iter()
         .filter_map(|told| {
             let level = level_of(told)?;
-            (level <= STATIC_MAX_LEVEL).then(|| (told, relayed("", level).kept()))
+            (level <= STATIC_MAX_LEVEL).then(|| (told, relayed("", level).metadata()))
         })
         .collect()
     });
@@ -197,7 +197,7 @@ fn level_of(level: LogLevel) -> Option<Level> {
 /// followed by `target`'s segments, less a leading `goodfetch`, or
 /// [`ENGINE`] alone when `target` is empty or a segment is not an
 /// identifier.
-pub(crate) fn engine_target(target: &str) -> String {
+fn engine_target(target: &str) -> String {
     let segments: Vec<&str> = target.split("::").collect();
     let own = match segments.split_first() {
         Some((&"goodfetch", rest)) => rest,
@@ -213,8 +213,6 @@ pub(crate) fn engine_target(target: &str) -> String {
     })
 }
 
-/// Whether `segment` is a Rust identifier: a letter or `_`, then letters,
-/// digits and `_`.
 fn is_identifier(segment: &str) -> bool {
     let mut chars = segment.chars();
     chars
@@ -262,19 +260,8 @@ fn relayed(target: &str, level: Level) -> &'static Relayed {
     made
 }
 
-/// A callsite of the engine's events, made when the first event of its
-/// target and level arrives.
 struct Relayed {
     metadata: OnceLock<Metadata<'static>>,
-}
-
-impl Relayed {
-    /// Its metadata, kept for the process.
-    fn kept(&'static self) -> &'static Metadata<'static> {
-        self.metadata
-            .get()
-            .expect("invariant: a relayed callsite's metadata is set before it is registered")
-    }
 }
 
 impl Callsite for Relayed {

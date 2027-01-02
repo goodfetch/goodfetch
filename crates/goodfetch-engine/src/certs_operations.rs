@@ -8,7 +8,7 @@
 //! `person_required`. A store of another major is refused with
 //! `format_version_unsupported` (ADR 0066).
 
-use goodfetch_protocol::audit::{Actor, CERTIFICATE_CHANGE_ACCEPTED, CERTIFICATE_PIN_FORGOTTEN};
+use goodfetch_protocol::audit::{CERTIFICATE_CHANGE_ACCEPTED, CERTIFICATE_PIN_FORGOTTEN};
 use goodfetch_protocol::formats::KNOWN_CERTIFICATES;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::tls::{
@@ -17,7 +17,6 @@ use goodfetch_protocol::tls::{
 };
 use serde_json::json;
 
-use crate::audit::{AuditError, Origin};
 use crate::call_error::CallError;
 use crate::call_error::format_refusal;
 use crate::composition::{CallContext, Handler};
@@ -58,15 +57,7 @@ async fn accept(
             ),
         )
     })?;
-    let engine = context.engine().clone();
-    let origin = Origin {
-        actor: Actor::Person {
-            name: context.person(),
-        },
-        surface: Some(context.surface()),
-        layer: None,
-        run_id: None,
-    };
+    let engine = context.engine();
     let now = engine.now();
     let accepted = engine
         .known_certificates()
@@ -82,13 +73,10 @@ async fn accept(
         "pinned_spki_sha256": pinned,
         "accepted_spki_sha256": key.to_string(),
     });
-    let pin = accepted.pin;
-    engine
-        .audit()
-        .record(&origin, &CERTIFICATE_CHANGE_ACCEPTED, details, now)
-        .await
-        .map_err(|error| unrecorded(&error))?;
-    Ok(pin)
+    context
+        .record_answer(&CERTIFICATE_CHANGE_ACCEPTED, None, details, now)
+        .await?;
+    Ok(accepted.pin)
 }
 
 async fn forget(
@@ -96,27 +84,21 @@ async fn forget(
     context: CallContext,
 ) -> Result<CertsForgotten, CallError> {
     let host = host_of(&params.host)?;
-    let engine = context.engine().clone();
-    let origin = Origin {
-        actor: Actor::Person {
-            name: context.person(),
-        },
-        surface: Some(context.surface()),
-        layer: None,
-        run_id: None,
-    };
+    let engine = context.engine();
     let forgotten = engine
         .known_certificates()
         .forget(CALLER, &host)
         .await
         .map_err(|error| refusal(error, "written"))?;
     if forgotten {
-        let details = json!({ "host": host });
-        engine
-            .audit()
-            .record(&origin, &CERTIFICATE_PIN_FORGOTTEN, details, engine.now())
-            .await
-            .map_err(|error| unrecorded(&error))?;
+        context
+            .record_answer(
+                &CERTIFICATE_PIN_FORGOTTEN,
+                None,
+                json!({ "host": host }),
+                engine.now(),
+            )
+            .await?;
     }
     Ok(CertsForgotten { host, forgotten })
 }
@@ -129,15 +111,6 @@ fn host_of(host: &str) -> Result<String, CallError> {
             format!("`{host}` names no host"),
         )
     })
-}
-
-/// The failure a call answers when a person's answer was made but the
-/// Audit log could not record it.
-fn unrecorded(error: &AuditError) -> CallError {
-    CallError::protocol(
-        ProtocolFailure::InternalError,
-        format!("the answer was made, but the Audit log cannot record it: {error}"),
-    )
 }
 
 /// The failure a call answers when the store could not be `done`.

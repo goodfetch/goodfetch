@@ -42,20 +42,15 @@ use goodfetch_frontier::queue_position::QueuePosition;
 use goodfetch_frontier::revisit::{self, DueKey, DueWindow};
 use goodfetch_frontier::{Lookup, SharedBudget, queue_position};
 use goodfetch_protocol::foxhound::batch::InputPosition;
-use goodfetch_protocol::foxhound::crawl::Seed;
-use goodfetch_protocol::foxhound::frontier::{Enqueued, SeedAttempt};
 use goodfetch_protocol::foxhound::outcomes::OutcomeKind;
 use goodfetch_protocol::run::RunId;
 use goodfetch_session_pool::SessionPool;
 use rusqlite::Connection;
 
-/// An attempt-staged admission answer (`None` once the attempt ended).
-type StagedAnswer<T> = Option<Result<T, CallError>>;
-
 /// What a links batch's job answers.
 type Linked = asks::Staged<goodfetch_protocol::foxhound::frontier::EnqueuedLinks>;
 
-use super::admission::{self, AdmissionContext, Enqueue, EnqueueInput, Link, LinksBatch};
+use super::admission::{self, AdmissionContext, Link, LinksBatch};
 use super::asks::{self, Answering, Ask, BatchRetryOutcome, HopAsk, Queued};
 use super::kept::Whole;
 use super::revisits::{OpenedRevisits, Refusal};
@@ -122,6 +117,10 @@ const ATTEMPT_ENDED: Syncing = Syncing::Attempt { ended: 1, bytes: 0 };
 /// attempt, which ends none, in its batch, and synced where each attempt's
 /// writes are a batch of their own.
 const STAGED: Syncing = Syncing::Attempt { ended: 0, bytes: 0 };
+
+/// A links batch or redirect hop promises nothing outside its attempt.
+/// The outcome syncs the write even when it ran on behalf of a reader.
+const UNTIL_OUTCOME: Syncing = Syncing::Deferred { charged: 0 };
 
 /// The run file of a running crawl, as its Run state reads and writes it:
 /// the Run's run-state writer, with what each admission is judged within,
@@ -272,44 +271,29 @@ impl Stored {
         self.invariants.shared_frontier()
     }
 
-    /// Answers `ask`. What an attempt stages, and a redirect hop's
-    /// question, is answered with its job, queued with the run-state
-    /// writer now, in the loop's order, which its task waits for: `None`.
-    /// What gives the crawl work with no attempt, a seed, a batch of seeds
-    /// or a re-admission, is written first and then answered: the work
-    /// items it added, each keyed as it was added, for the loop to offer
-    /// their domains' queues, and what it changed of the crawl's requests
-    /// by state.
+    /// One-off admissions, batch changes and re-admissions finish their
+    /// write before the delivery loop offers the new work to its queues.
+    /// For work owned by an attempt the loop queues the write in order
+    /// and hands its future to the waiting task instead.
     pub(super) async fn answer(&self, ask: Ask, continuous: bool) -> Option<Given> {
-        // A program's links batch and a redirect hop promise nothing
-        // outside: their attempt's outcome syncs them. A handler's enqueue
-        // is synced as it was; #2168 answers it from memory.
-        let unsynced = Syncing::Deferred { charged: 0 };
-        let this = self.clone();
-        match ask {
-            Ask::Seed { seed, answer } => {
-                let written = self
-                    .writer
-                    .write_one_off(move |connection| this.admit_seed(connection, &seed));
-                return Some(answered(answer, written.await));
-            }
+        let given = match ask {
             Ask::Seeds { seeds, answer } => {
-                let written = self
-                    .writer
-                    .write_one_off(move |connection| this.admit_seeds(connection, seeds));
-                return Some(answered(answer, written.await));
+                self.live_admission(answer, move |conn, positions, ctx| {
+                    admission::seeds(conn, positions, ctx, seeds)
+                })
+                .await
             }
             Ask::Forwarded { requests, answer } => {
-                let written = self
-                    .writer
-                    .write_one_off(move |connection| this.admit_forwarded(connection, requests));
-                return Some(answered(answer, written.await));
+                self.live_admission(answer, move |conn, positions, ctx| {
+                    admission::transferred(conn, positions, ctx, requests)
+                })
+                .await
             }
             Ask::Readmit { blocked, answer } => {
-                let written = self
-                    .writer
-                    .write_one_off(move |connection| this.readmit(connection, blocked, continuous));
-                return Some(answered(answer, written.await));
+                self.write_answer(answer, move |stored, conn| {
+                    stored.readmit(conn, blocked, continuous)
+                })
+                .await
             }
             Ask::BatchAppend {
                 run_id,
@@ -317,10 +301,10 @@ impl Stored {
                 caller,
                 answer,
             } => {
-                let written = self.writer.write_one_off(move |connection| {
-                    this.batch_append(connection, &run_id, &inputs, &caller)
-                });
-                return Some(answered(answer, written.await));
+                self.write_answer(answer, move |stored, conn| {
+                    stored.batch_append(conn, &run_id, &inputs, &caller)
+                })
+                .await
             }
             Ask::BatchRetry {
                 run_id,
@@ -329,77 +313,82 @@ impl Stored {
                 caller,
                 answer,
             } => {
-                let written = self.writer.write_one_off(move |connection| {
-                    this.batch_retry(connection, &run_id, &positions, blocked, &caller)
-                });
-                return Some(answered(answer, written.await));
-            }
-            Ask::StagedSeed {
-                seed,
-                attempt,
-                answer,
-            } => {
-                // Made inside a handler, it rides its attempt's batch: a
-                // crash that takes it takes the outcome after it, so the
-                // page makes it again (ADR 0142; synced at `full`).
-                self.stage_seed(seed, attempt, answer).await;
+                self.write_answer(answer, move |stored, conn| {
+                    stored.batch_retry(conn, &run_id, &positions, blocked, &caller)
+                })
+                .await
             }
             Ask::StagedSeeds {
                 seeds,
                 attempt,
                 answer,
-            } => self.stage_seeds(seeds, attempt, answer).await,
-            Ask::Enqueue { enqueue, answer } => {
-                self.queue(answer, STAGED, move |connection| {
-                    this.enqueue(connection, &enqueue)
+            } => {
+                // A crash that loses these seeds also loses the handler's
+                // outcome, so the handler adds them again (ADR 0142).
+                self.queue(answer, STAGED, move |stored, connection| {
+                    stored.intake.admitting(|| {
+                        admission::stage_seeds(
+                            connection,
+                            &stored.staging,
+                            stored.admission_context(),
+                            &attempt,
+                            seeds,
+                        )
+                    })
                 })
                 .await;
+                return None;
+            }
+            Ask::Enqueue { enqueue, answer } => {
+                self.queue(answer, STAGED, move |stored, connection| {
+                    enqueue.stage(connection, &stored.staging, stored.admission_context())
+                })
+                .await;
+                return None;
             }
             Ask::Links { links, answer } => {
-                // The write of its own a program's batch asks the writer
-                // for; a code-free page's batch rides its outcome's
-                // (#2245).
-                self.work.count(Row::BatchTransactions);
-                if let Some(lookup) = self.look_up(&links) {
-                    self.waited(1);
-                    drop(answer.send(self.links_after_lookup(links, lookup, unsynced)));
-                    return None;
-                }
-                self.queue(answer, unsynced, move |connection| {
-                    this.links(connection, &links)
-                })
-                .await;
+                self.queue_links(links, answer).await;
+                return None;
             }
             Ask::Hop { hop, asks, answer } => {
-                if self.invariants.frontier().unwritten().is_some() {
-                    drop(answer.send(self.hop_on_reader(hop, asks)));
-                    return None;
-                }
-                if matches!(asks, HopAsk::Check | HopAsk::Rewrite) {
-                    self.work.count(Row::HopTransactions);
-                }
-                self.queue(answer, unsynced, move |connection| {
-                    this.hop(connection, &hop, asks)
-                })
-                .await;
+                self.queue_hop(hop, asks, answer).await;
+                return None;
             }
-        }
-        None
+        };
+        Some(given)
     }
 
-    /// Queues `job` with the run-state writer now, synced as `syncing`
-    /// says, and answers `answer` with it; a task that is gone, its Run's
-    /// cancellation having taken it, is answered nothing.
+    /// The loop still needs the committed changes if the caller has left.
+    async fn write_answer<T, F>(&self, answer: asks::Written<T>, job: F) -> Given
+    where
+        T: Send + 'static,
+        F: FnOnce(&Self, &Connection) -> rusqlite::Result<(T, Given)> + Send + 'static,
+    {
+        let stored = self.clone();
+        let written = self
+            .writer
+            .write_one_off(move |conn| job(&stored, conn))
+            .await;
+        let (result, given) = match written {
+            Ok((result, given)) => (Ok(result), given),
+            Err(error) => (Err(error.into()), Given::default()),
+        };
+        drop(answer.send(result));
+        given
+    }
+
+    /// Reserve in delivery order. The attempt waits for completion and
+    /// may have been cancelled before we send the future.
     async fn queue<T, F>(&self, answer: Answering<T>, syncing: Syncing, job: F)
     where
         T: Send + 'static,
-        F: FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
+        F: FnOnce(&Self, &Connection) -> rusqlite::Result<T> + Send + 'static,
     {
-        // The asking page's task waits for the writer's answer.
         self.waited(1);
         let queued: Queued<T> = match self.writer.reserve().await {
             Ok(place) => {
-                let written = place.write_with(syncing, job);
+                let stored = self.clone();
+                let written = place.write_with(syncing, move |conn| job(&stored, conn));
                 Box::pin(async move { written.await.map_err(StateError::from) })
             }
             Err(error) => Box::pin(std::future::ready(Err(error.into()))),
@@ -407,89 +396,12 @@ impl Stored {
         drop(answer.send(queued));
     }
 
-    /// Queues an attempt-staged single seed admission while intake is open.
-    async fn stage_seed(
-        &self,
-        seed: Seed,
-        attempt: SeedAttempt,
-        answer: Answering<Option<StagedAnswer<Enqueued>>>,
-    ) {
-        self.queue_staged(
-            answer,
-            attempt,
-            move |connection, positions, state, attempt| {
-                admission::seed(
-                    connection,
-                    positions,
-                    AdmissionContext {
-                        egress: &state.egress,
-                        invariants: &state.invariants,
-                        work: &state.work,
-                    },
-                    &seed,
-                    Some(attempt),
-                )
-            },
-        )
-        .await;
-    }
-
-    /// Queues an attempt-staged batch of seeds while intake is open.
-    async fn stage_seeds(
-        &self,
-        seeds: Vec<Seed>,
-        attempt: SeedAttempt,
-        answer: Answering<Option<StagedAnswer<Vec<Enqueued>>>>,
-    ) {
-        self.queue_staged(
-            answer,
-            attempt,
-            move |connection, positions, state, attempt| {
-                admission::staged_seeds(
-                    connection,
-                    positions,
-                    AdmissionContext {
-                        egress: &state.egress,
-                        invariants: &state.invariants,
-                        work: &state.work,
-                    },
-                    seeds,
-                    attempt,
-                )
-            },
-        )
-        .await;
-    }
-
-    /// Queues an attempt-staged admission job while intake is open.
-    async fn queue_staged<T, F>(
-        &self,
-        answer: Answering<Option<StagedAnswer<T>>>,
-        attempt: SeedAttempt,
-        admit: F,
-    ) where
-        T: Send + 'static,
-        F: FnOnce(
-                &Connection,
-                &mut crate::work_items::Positions,
-                &Self,
-                &SeedAttempt,
-            ) -> crate::staging::Answered<T>
-            + Send
-            + 'static,
-    {
-        let this = self.clone();
-        self.queue(answer, STAGED, move |connection| {
-            this.intake.admitting(|| {
-                this.staging.admit(
-                    connection,
-                    &attempt.crawl_request_id,
-                    attempt.lease_epoch,
-                    |connection, positions| admit(connection, positions, &this, &attempt),
-                )
-            })
-        })
-        .await;
+    fn admission_context(&self) -> AdmissionContext<'_> {
+        AdmissionContext {
+            egress: &self.egress,
+            invariants: &self.invariants,
+            work: &self.work,
+        }
     }
 
     /// Counts `pages` waits of a page for the run file's writer
@@ -497,6 +409,21 @@ impl Stored {
     fn waited(&self, pages: usize) {
         self.work
             .count_many(Row::RunPageWaits, u64::try_from(pages).unwrap_or(u64::MAX));
+    }
+
+    async fn queue_links(&self, links: LinksBatch, answer: Answering<Linked>) {
+        // Only a program asks for a separate transaction. A code-free
+        // page commits its links with its outcome (#2245).
+        self.work.count(Row::BatchTransactions);
+        if let Some(lookup) = self.look_up(&links) {
+            self.waited(1);
+            drop(answer.send(self.links_after_lookup(links, lookup)));
+            return;
+        }
+        self.queue(answer, UNTIL_OUTCOME, move |stored, connection| {
+            stored.links(connection, &links)
+        })
+        .await;
     }
 
     /// The lookups of the URLs of `links` that memory does not hold:
@@ -509,17 +436,9 @@ impl Stored {
         }))
     }
 
-    /// The job of `links`, queued with the run-state writer, synced as
-    /// `syncing` says, once `lookup` read the URLs it reads, on a reader
-    /// in one transaction, and the other batches' reads it waits for
-    /// answered: its job reads none of them. The lookup's answers stand
-    /// until the job is written.
-    fn links_after_lookup(
-        &self,
-        links: LinksBatch,
-        mut lookup: Lookup,
-        syncing: Syncing,
-    ) -> Queued<Linked> {
+    /// A batch may share other batches' reads. Keep the lookup alive
+    /// until the write finishes so its answers stay valid.
+    fn links_after_lookup(&self, links: LinksBatch, mut lookup: Lookup) -> Queued<Linked> {
         let this = self.clone();
         Box::pin(async move {
             if lookup.reads() {
@@ -538,9 +457,10 @@ impl Stored {
             }
             lookup.wait().await;
             let place = this.writer.reserve().await?;
-            let writing = this.clone();
             let written = place
-                .write_with(syncing, move |connection| writing.links(connection, &links))
+                .write_with(UNTIL_OUTCOME, move |connection| {
+                    this.links(connection, &links)
+                })
                 .await
                 .map_err(StateError::from);
             drop(lookup);
@@ -577,69 +497,25 @@ impl Stored {
         Ok((count, (rows, changed)))
     }
 
-    fn admit_seed(
+    async fn live_admission<T: Send + 'static>(
         &self,
-        connection: &Connection,
-        seed: &Seed,
-    ) -> rusqlite::Result<(StagedAnswer<Enqueued>, Given)> {
-        let mut positions = Positions::keying(connection, self.keys.clone())?;
-        let admitted = self.intake.admitting(|| {
-            admission::seed(
-                connection,
-                &mut positions,
-                AdmissionContext {
-                    egress: &self.egress,
-                    invariants: &self.invariants,
-                    work: &self.work,
-                },
-                seed,
-                None,
-            )
-        })?;
-        // With no attempt, none ended: it always answers.
-        Ok((admitted.flatten(), given(connection, &mut positions)?))
-    }
-
-    fn admit_seeds(
-        &self,
-        connection: &Connection,
-        seeds: Vec<Seed>,
-    ) -> rusqlite::Result<(StagedAnswer<Vec<Enqueued>>, Given)> {
-        let mut positions = Positions::keying(connection, self.keys.clone())?;
-        let admitted = self.intake.admitting(|| {
-            admission::seeds(
-                connection,
-                &mut positions,
-                AdmissionContext {
-                    egress: &self.egress,
-                    invariants: &self.invariants,
-                    work: &self.work,
-                },
-                seeds,
-            )
-        })?;
-        Ok((admitted, given(connection, &mut positions)?))
-    }
-
-    fn admit_forwarded(
-        &self,
-        connection: &Connection,
-        requests: Vec<crate::partition::TransferredCrawlRequest>,
-    ) -> rusqlite::Result<(StagedAnswer<Vec<Enqueued>>, Given)> {
-        let mut positions = Positions::keying(connection, self.keys.clone())?;
-        let admitted = self.intake.admitting(|| {
-            admission::transferred(
-                connection,
-                &mut positions,
-                AdmissionContext {
-                    egress: &self.egress,
-                    invariants: &self.invariants,
-                    work: &self.work,
-                },
-                requests,
-            )
-        })?;
-        Ok((admitted, given(connection, &mut positions)?))
+        answer: asks::Written<Option<Result<T, CallError>>>,
+        admit: impl FnOnce(
+            &Connection,
+            &mut Positions,
+            AdmissionContext<'_>,
+        ) -> rusqlite::Result<Result<T, CallError>>
+        + Send
+        + 'static,
+    ) -> Given {
+        self.write_answer(answer, move |stored, connection| {
+            let mut positions = Positions::keying(connection, stored.keys.clone())?;
+            let admitted = stored
+                .intake
+                .admitting(|| admit(connection, &mut positions, stored.admission_context()))?;
+            Ok((admitted, given(connection, &mut positions)?))
+        })
+        .await
     }
 
     /// Appends inputs to a live batch Run inside `Intake::admitting`.
@@ -726,37 +602,6 @@ impl Stored {
         Ok((result, (rows, changed)))
     }
 
-    /// Stages `enqueue` with its attempt.
-    fn enqueue(
-        &self,
-        connection: &Connection,
-        enqueue: &Enqueue,
-    ) -> crate::staging::Answered<goodfetch_protocol::foxhound::frontier::Enqueued> {
-        let request = &enqueue.request;
-        self.staging.admit(
-            connection,
-            &request.crawl_request_id,
-            request.lease_epoch,
-            |connection, positions| {
-                admission::enqueue(
-                    connection,
-                    positions,
-                    AdmissionContext {
-                        egress: &self.egress,
-                        invariants: &self.invariants,
-                        work: &self.work,
-                    },
-                    EnqueueInput {
-                        params: request,
-                        payload: enqueue.payload.as_ref(),
-                        document: enqueue.document.as_ref(),
-                        known_from: enqueue.from.as_ref(),
-                    },
-                )
-            },
-        )
-    }
-
     /// Stages the batch `links` with its attempt, and notes with it the
     /// requests it added through links suspected traps: their Provenance
     /// entries wait for the attempt's commit, which writes those of the
@@ -766,20 +611,13 @@ impl Stored {
         connection: &Connection,
         links: &LinksBatch,
     ) -> crate::staging::Answered<goodfetch_protocol::foxhound::frontier::EnqueuedLinks> {
-        let (work_item, lease_epoch) = (
-            links.request.crawl_request_id.as_str(),
-            links.request.lease_epoch,
-        );
-        let answered = self.staging.admit(
-            connection,
-            work_item,
-            lease_epoch,
-            |connection, positions| admission::links(connection, positions, links),
-        )?;
+        let answered = links.stage(connection, &self.staging)?;
         Ok(answered.map(|answered| {
             answered.map(|admitted| {
-                self.staging
-                    .suspected(AttemptKey::new(work_item, lease_epoch), admitted.suspected);
+                self.staging.suspected(
+                    AttemptKey::new(&links.request.crawl_request_id, links.request.lease_epoch),
+                    admitted.suspected,
+                );
                 admitted.links
             })
         }))
@@ -822,6 +660,25 @@ impl Stored {
         }
     }
 
+    async fn queue_hop(
+        &self,
+        hop: ChainHop,
+        asks: HopAsk,
+        answer: Answering<goodfetch_frontier::Hop>,
+    ) {
+        if self.invariants.frontier().unwritten().is_some() {
+            drop(answer.send(self.hop_on_reader(hop, asks)));
+            return;
+        }
+        if matches!(asks, HopAsk::Check | HopAsk::Rewrite) {
+            self.work.count(Row::HopTransactions);
+        }
+        self.queue(answer, UNTIL_OUTCOME, move |stored, connection| {
+            stored.hop(connection, &hop, asks)
+        })
+        .await;
+    }
+
     /// A redirect hop's question, answered on a reader while the writer
     /// batches, beside the visits it has not committed (#2168): the page
     /// waits for no write. A check that a reader finds out of the scope,
@@ -831,10 +688,9 @@ impl Stored {
     fn hop_on_reader(&self, hop: ChainHop, asks: HopAsk) -> Queued<goodfetch_frontier::Hop> {
         let this = self.clone();
         Box::pin(async move {
-            let hop = Arc::new(hop);
-            let unsynced = Syncing::Deferred { charged: 0 };
             match asks {
                 HopAsk::Check | HopAsk::Rewrite => {
+                    let hop = Arc::new(hop);
                     let before = this.commits();
                     let (reading, asked) = (this.clone(), Arc::clone(&hop));
                     let answer = this
@@ -852,10 +708,9 @@ impl Stored {
                     this.waited(1);
                     this.work.count(Row::HopTransactions);
                     let place = this.writer.reserve().await?;
-                    let writing = this.clone();
                     Ok(place
-                        .write_with(unsynced, move |connection| {
-                            writing.hop(connection, &hop, asks)
+                        .write_with(UNTIL_OUTCOME, move |connection| {
+                            this.hop(connection, &hop, asks)
                         })
                         .await?)
                 }
@@ -885,11 +740,11 @@ impl Stored {
                         goodfetch_frontier::Reached::Follow(pending) => pending,
                     };
                     let place = this.writer.reserve().await?;
-                    let invariants = this.invariants.clone();
+                    let invariants = this.invariants;
                     // Queued now, in the page's order: the answer does not
                     // wait for its batch, and dropping the future does not
                     // withdraw the visit.
-                    drop(place.write_with(unsynced, move |connection| {
+                    drop(place.write_with(UNTIL_OUTCOME, move |connection| {
                         goodfetch_frontier::VisitedStore::new(connection)
                             .with_unwritten(invariants.frontier().unwritten())
                             .visit_pending(pending)
@@ -1791,16 +1646,4 @@ fn given(connection: &Connection, positions: &mut Positions) -> rusqlite::Result
     let mut changed = Changed::default();
     let added = work_items::leasable_added(connection, &changed.adds(positions))?;
     Ok((added, changed.with_sitemaps(connection)?))
-}
-
-/// Answers `answer` with what its job `written` answered, and gives what
-/// the job gave the crawl, nothing when it failed; a task that is gone is
-/// answered nothing.
-fn answered<T>(answer: asks::Written<T>, written: Result<(T, Given), RunStateError>) -> Given {
-    let (answered, given) = match written {
-        Ok((answered, given)) => (Ok(answered), given),
-        Err(error) => (Err(error.into()), Given::default()),
-    };
-    drop(answer.send(answered));
-    given
 }

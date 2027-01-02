@@ -124,7 +124,7 @@ pub use goodfetch_protocol::run_trace::{
 pub use handler::{HandlerCall, HandlerRequests};
 pub use handlerless::HandlerlessStart;
 pub use identities::Identities;
-pub use key_value_store::{KeyValueStore, StoredBytes};
+pub use key_value_store::{KeyValueStore, KeyValueStoreView, StoredBytes};
 pub use limits::{Limits, Money, MoneyError, UsageKind};
 pub use listener_queue::ListenerQueue;
 pub use locator::{LocatorFilterOptions, RoleOptions, TextMatch, TextOptions};
@@ -132,7 +132,7 @@ pub use raw_call::RawCall;
 pub use response::{Exchange, Response};
 pub use run::{DispatchEvidence, Start, StartDispatch};
 pub use run_copies::{Checkpoint, RunTrace};
-pub use run_view::{KeyValueStoreView, RunView};
+pub use run_view::RunView;
 pub use schedules::{CreatedSchedule, Schedules};
 pub use schema::{Schema, SchemaError, to_json};
 /// The `schemars` whose `JsonSchema` a [`Schema`] derives from, re-exported

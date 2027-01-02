@@ -1,14 +1,12 @@
-// Unit tests for `Response` (ADRs 0024, 0055, 0085, 0118, and 0119): local
-// `handle.path` reads vs remote `page.body` streaming under `$/credit` and
-// `timeout.wait`, single-hop `run_moved` redirects, incremental chunk checks
-// and SHA-256 verification, decoding from `BodyHandle.encoding`, synchronous
-// `encoding()`, and UTF-8 `json()` ignoring a leading BOM.
+// Remote bodies stream under credit limits. Local bodies read from the handle's path.
+// See ADRs 0024, 0055, 0085, 0118 and 0119.
 import { createHash } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, onTestFinished, test } from "vitest";
-import { playedEngine } from "../tests/helpers/played-engine.ts";
+import { type InMemoryTransport, playScript } from "@goodfetch/test-support";
+import { afterEach, assert, beforeEach, describe, expect, onTestFinished, test } from "vitest";
+import { type PlayedEngine, playedEngine } from "../tests/helpers/played-engine.ts";
 import { startWsPeer } from "../tests/helpers/ws-peer.ts";
 import type { CallOptions } from "./caller.ts";
 import { ClientConnection } from "./client-connection.ts";
@@ -110,7 +108,6 @@ async function bodyHandle(bytes: Uint8Array, encoding: string): Promise<types.Bo
   };
 }
 
-/** The error `promise` rejects with. */
 async function failure(promise: Promise<unknown>): Promise<unknown> {
   try {
     await promise;
@@ -120,25 +117,38 @@ async function failure(promise: Promise<unknown>): Promise<unknown> {
   throw new Error("expected promise to reject");
 }
 
-/** Opens a remote `ClientConnection` backed by an in-memory `playedEngine`. */
+function connectRemote(transport: InMemoryTransport, timeout?: number): Promise<ClientConnection> {
+  return ClientConnection.open({
+    transport,
+    needs: "collie",
+    errorClasses: collieErrorClasses,
+    operationNames: collieOperationNames,
+    timeout,
+    reached: { kind: "remote", home: null, url: "ws://127.0.0.1:7900" },
+  });
+}
+
+async function scriptedRemote(script: string): Promise<ClientConnection> {
+  const played = playScript(script);
+  const connection = await connectRemote(played.transport);
+  onTestFinished(async () => {
+    await connection.close();
+    expect(played.done()).toEqual({ kind: "finished" });
+  });
+  return connection;
+}
+
 async function openRemote(
   options: {
     readonly timeouts?: readonly Readonly<Record<string, unknown>>[] | undefined;
     readonly timeout?: number | undefined;
   } = {},
 ): Promise<{
-  readonly engine: ReturnType<typeof playedEngine>;
+  readonly engine: PlayedEngine;
   readonly connection: ClientConnection;
 }> {
   const engine = playedEngine();
-  const opening = ClientConnection.open({
-    transport: engine.transport,
-    needs: "collie",
-    errorClasses: collieErrorClasses,
-    operationNames: collieOperationNames,
-    timeout: options.timeout,
-    reached: { kind: "remote", home: null, url: "ws://127.0.0.1:7900" },
-  });
+  const opening = connectRemote(engine.transport, options.timeout);
   const hello = await engine.next();
   engine.send({
     id: hello["id"],
@@ -151,17 +161,40 @@ async function openRemote(
     },
   });
   const connection = await opening;
-  onTestFinished(async () => {
-    engine.end();
-    await connection.close().catch(() => undefined);
-  });
+  onTestFinished(() => connection.close());
   return { engine, connection };
 }
 
-/** Reads the next message from `engine` skipping `$/credit` notifications. */
-async function nextNonCredit(
-  engine: ReturnType<typeof playedEngine>,
-): Promise<Record<string, unknown>> {
+function creditFor(message: Record<string, unknown>, id: number): number {
+  expect(message["method"]).toBe("$/credit");
+  const params = message["params"];
+  assert(isRecord(params));
+  expect(params["id"]).toBe(id);
+  const credits = params["credits"];
+  assert(typeof credits === "number");
+  expect(Number.isSafeInteger(credits)).toBe(true);
+  expect(credits).toBeGreaterThan(0);
+  return credits;
+}
+
+async function readBodyRequest(engine: PlayedEngine): Promise<{
+  readonly id: number;
+  readonly params: unknown;
+  readonly credits: number;
+}> {
+  const request = await engine.next();
+  expect(request["method"]).toBe("page.body");
+  const id = request["id"];
+  assert(typeof id === "number");
+  const credits = creditFor(await engine.next(), id);
+  return { id, params: request["params"], credits };
+}
+
+async function expectRegrant(engine: PlayedEngine, id: number): Promise<void> {
+  expect(creditFor(await engine.next(), id)).toBe(1);
+}
+
+async function nextNonCredit(engine: PlayedEngine): Promise<Record<string, unknown>> {
   for (;;) {
     const message = await engine.next();
     if (message["method"] !== "$/credit") {
@@ -371,32 +404,10 @@ describe("Response", () => {
     "remote connection streams page.body across multiple $/credit-paced chunks and never reads an existing local file at handle.path",
     { tags: ["story:11-85"] },
     async () => {
-      const engine = playedEngine();
-      const opening = ClientConnection.open({
-        transport: engine.transport,
-        needs: "collie",
-        errorClasses: collieErrorClasses,
-        operationNames: collieOperationNames,
-        reached: { kind: "remote", home: null, url: "ws://127.0.0.1:7900" },
-      });
-      const hello = await engine.next();
-      engine.send({
-        id: hello["id"],
-        result: {
-          protocol_version: "0.1",
-          product: "collie",
-          product_version: "0.0.0",
-          engine_instance: "eng-remote-1",
-          timeouts: [{ key: "timeout.wait", value: 5_000, layer: "default" }],
-        },
-      });
-      const connection = await opening;
-      onTestFinished(async () => {
-        engine.end();
-        await connection.close().catch(() => undefined);
+      const { engine, connection } = await openRemote({
+        timeouts: [{ key: "timeout.wait", value: 5_000, layer: "default" }],
       });
 
-      // Plant a real local file at handle.path with decoy bytes to prove remote never touches disk.
       const decoyPath = join(folder, "local-decoy.bin");
       await writeFile(decoyPath, new TextEncoder().encode("DECOY-LOCAL-BYTES"));
 
@@ -415,49 +426,34 @@ describe("Response", () => {
       );
 
       const reading = response.text();
-      const bodyReq = await engine.next();
-      expect(bodyReq["method"]).toBe("page.body");
-      expect(bodyReq["params"]).toEqual({ run_id: "run-remote-1", body: digest });
+      const bodyReq = await readBodyRequest(engine);
+      expect(bodyReq.params).toEqual({ run_id: "run-remote-1", body: digest });
+      expect(bodyReq.credits).toBeGreaterThanOrEqual(2);
 
-      const initialCredit = await engine.next();
-      expect(initialCredit["method"]).toBe("$/credit");
-      const initialCreditParams = isRecord(initialCredit["params"]) ? initialCredit["params"] : {};
-      expect(initialCreditParams["id"]).toBe(bodyReq["id"]);
-      expect(Number(initialCreditParams["credits"])).toBeGreaterThanOrEqual(2);
-
-      // Stream body in two chunks and check per-chunk credit replenishment.
       const part1 = SHIFT_JIS_BYTES.subarray(0, 2);
       const part2 = SHIFT_JIS_BYTES.subarray(2);
       engine.send({
         method: "$/chunk",
         params: {
-          id: bodyReq["id"],
+          id: bodyReq.id,
           offset: 0,
           data: Buffer.from(part1).toString("base64"),
         },
       });
-      const credit1 = await engine.next();
-      expect(credit1).toMatchObject({
-        method: "$/credit",
-        params: { id: bodyReq["id"], credits: 1 },
-      });
+      await expectRegrant(engine, bodyReq.id);
 
       engine.send({
         method: "$/chunk",
         params: {
-          id: bodyReq["id"],
+          id: bodyReq.id,
           offset: part1.byteLength,
           data: Buffer.from(part2).toString("base64"),
         },
       });
-      const credit2 = await engine.next();
-      expect(credit2).toMatchObject({
-        method: "$/credit",
-        params: { id: bodyReq["id"], credits: 1 },
-      });
+      await expectRegrant(engine, bodyReq.id);
 
       engine.send({
-        id: bodyReq["id"],
+        id: bodyReq.id,
         result: { size: SHIFT_JIS_BYTES.byteLength },
       });
 
@@ -469,29 +465,7 @@ describe("Response", () => {
     "remote json() streams page.body and ignores a leading UTF-8 BOM regardless of BodyHandle.encoding",
     { tags: ["story:11-85"] },
     async () => {
-      const engine = playedEngine();
-      const opening = ClientConnection.open({
-        transport: engine.transport,
-        needs: "collie",
-        errorClasses: collieErrorClasses,
-        operationNames: collieOperationNames,
-        reached: { kind: "remote", home: null, url: "ws://127.0.0.1:7900" },
-      });
-      const hello = await engine.next();
-      engine.send({
-        id: hello["id"],
-        result: {
-          protocol_version: "0.1",
-          product: "collie",
-          product_version: "0.0.0",
-          engine_instance: "eng-remote-json",
-        },
-      });
-      const connection = await opening;
-      onTestFinished(async () => {
-        engine.end();
-        await connection.close().catch(() => undefined);
-      });
+      const { engine, connection } = await openRemote();
 
       const payload = Uint8Array.from([
         0xef,
@@ -514,19 +488,17 @@ describe("Response", () => {
       );
 
       const reading = response.json();
-      const bodyReq = await engine.next();
-      expect(bodyReq["method"]).toBe("page.body");
-      await engine.next(); // initial $/credit
+      const bodyReq = await readBodyRequest(engine);
       engine.send({
         method: "$/chunk",
         params: {
-          id: bodyReq["id"],
+          id: bodyReq.id,
           offset: 0,
           data: Buffer.from(payload).toString("base64"),
         },
       });
-      await engine.next(); // regrant $/credit
-      engine.send({ id: bodyReq["id"], result: { size: payload.byteLength } });
+      await expectRegrant(engine, bodyReq.id);
+      engine.send({ id: bodyReq.id, result: { size: payload.byteLength } });
 
       expect(await reading).toEqual({ ok: true, name: "café" });
     },
@@ -551,10 +523,8 @@ describe("Response", () => {
       );
 
       const reading = response.body();
-      const bodyReq = await engine.next();
-      expect(bodyReq["method"]).toBe("page.body");
-      await engine.next(); // initial $/credit
-      engine.send({ id: bodyReq["id"], result: { size: 0 } });
+      const bodyReq = await readBodyRequest(engine);
+      engine.send({ id: bodyReq.id, result: { size: 0 } });
 
       expect(Uint8Array.from(await reading)).toEqual(new Uint8Array(0));
     },
@@ -604,17 +574,15 @@ describe("Response", () => {
       );
 
       const reading = failure(response.body());
-      const bodyReq = await engine.next();
-      expect(bodyReq["method"]).toBe("page.body");
-      await engine.next(); // initial $/credit
+      const bodyReq = await readBodyRequest(engine);
 
       // Send violating chunk and do NOT send a final reply: client must cancel immediately.
-      engine.send({ method: "$/chunk", params: chunk(bodyReq["id"]) });
+      engine.send({ method: "$/chunk", params: chunk(bodyReq.id) });
 
       const cancel = await nextNonCredit(engine);
       expect(cancel).toMatchObject({
         method: "$/cancel",
-        params: { id: bodyReq["id"] },
+        params: { id: bodyReq.id },
       });
 
       const error = await reading;
@@ -623,199 +591,126 @@ describe("Response", () => {
     },
   );
 
-  test(
-    "remote body() rejects with body_unavailable on truncated stream, PageBodyRead.size mismatch, or SHA-256 mismatch",
+  const fullBody = Buffer.from("hello world");
+  const validDigest = createHash("sha256").update(fullBody).digest("hex");
+  test.for([
+    {
+      name: "truncated stream",
+      sent: Buffer.from("hello"),
+      size: fullBody.length,
+      digest: validDigest,
+    },
+    {
+      name: "PageBodyRead.size mismatch",
+      sent: fullBody,
+      size: fullBody.length + 1,
+      digest: validDigest,
+    },
+    { name: "SHA-256 mismatch", sent: fullBody, size: fullBody.length, digest: "f".repeat(64) },
+  ])(
+    "remote body() rejects with body_unavailable on $name",
     { tags: ["story:11-85"] },
-    async () => {
+    async ({ sent, size, digest }) => {
       const { engine, connection } = await openRemote();
-      const payload = new TextEncoder().encode("hello world");
-      const digest = createHash("sha256").update(payload).digest("hex");
+      const handle: types.BodyHandle = {
+        runId: "run-corrupt",
+        body: digest,
+        path: join(folder, "corrupt.bin"),
+        size: fullBody.length,
+        encoding: "UTF-8",
+      };
+      const response = new Response(fakeHost("page-1", [], handle, connection), pageResponse());
+      const reading = failure(response.body());
+      const { id } = await readBodyRequest(engine);
+      engine.send({
+        method: "$/chunk",
+        params: { id, offset: 0, data: sent.toString("base64") },
+      });
+      await expectRegrant(engine, id);
+      engine.send({ id, result: { size } });
 
-      // 1. Truncated stream (received < handle.size)
-      {
-        const handle: types.BodyHandle = {
-          runId: "run-trunc",
-          body: digest,
-          path: join(folder, "trunc.bin"),
-          size: payload.byteLength,
-          encoding: "UTF-8",
-        };
-        const response = new Response(fakeHost("page-1", [], handle, connection), pageResponse());
-        const reading = failure(response.body());
-        const req = await engine.next();
-        await engine.next(); // initial $/credit
-        engine.send({
-          method: "$/chunk",
-          params: { id: req["id"], offset: 0, data: Buffer.from("hello").toString("base64") },
-        });
-        await engine.next(); // regrant
-        engine.send({ id: req["id"], result: { size: payload.byteLength } });
-
-        const err = await reading;
-        expect(err).toBeInstanceOf(BodyUnavailableError);
-        expect(err).toMatchObject({ code: "body_unavailable" });
-      }
-
-      // 2. PageBodyRead.size disagrees with handle.size
-      {
-        const handle: types.BodyHandle = {
-          runId: "run-size",
-          body: digest,
-          path: join(folder, "size.bin"),
-          size: payload.byteLength,
-          encoding: "UTF-8",
-        };
-        const response = new Response(fakeHost("page-1", [], handle, connection), pageResponse());
-        const reading = failure(response.body());
-        const req = await engine.next();
-        await engine.next(); // initial $/credit
-        engine.send({
-          method: "$/chunk",
-          params: { id: req["id"], offset: 0, data: Buffer.from(payload).toString("base64") },
-        });
-        await engine.next(); // regrant
-        engine.send({ id: req["id"], result: { size: payload.byteLength + 1 } });
-
-        const err = await reading;
-        expect(err).toBeInstanceOf(BodyUnavailableError);
-        expect(err).toMatchObject({ code: "body_unavailable" });
-      }
-
-      // 3. SHA-256 digest mismatch
-      {
-        const handle: types.BodyHandle = {
-          runId: "run-hash",
-          body: "f".repeat(64),
-          path: join(folder, "hash.bin"),
-          size: payload.byteLength,
-          encoding: "UTF-8",
-        };
-        const response = new Response(fakeHost("page-1", [], handle, connection), pageResponse());
-        const reading = failure(response.body());
-        const req = await engine.next();
-        await engine.next(); // initial $/credit
-        engine.send({
-          method: "$/chunk",
-          params: { id: req["id"], offset: 0, data: Buffer.from(payload).toString("base64") },
-        });
-        await engine.next(); // regrant
-        engine.send({ id: req["id"], result: { size: payload.byteLength } });
-
-        const err = await reading;
-        expect(err).toBeInstanceOf(BodyUnavailableError);
-        expect(err).toMatchObject({ code: "body_unavailable" });
-      }
+      const err = await reading;
+      expect(err).toBeInstanceOf(BodyUnavailableError);
+      expect(err).toMatchObject({ code: "body_unavailable" });
     },
   );
 
-  test(
-    "remote body(), text(), and json() normalize page.body body_not_found to body_unavailable (keeping message and cause), while raw connection.call preserves body_not_found",
+  const missingBodyId = "a".repeat(64);
+
+  const missingBody = {
+    code: "body_not_found",
+    runId: "run-missing",
+    typedDetails: { body: missingBodyId },
+  };
+
+  test.for(["body", "text", "json"] as const)(
+    "remote %s() normalizes body_not_found to body_unavailable, keeping message and cause",
     { tags: ["story:11-85"] },
-    async () => {
-      const { engine, connection } = await openRemote();
-      const bodyId = "a".repeat(64);
+    async (method) => {
+      const connection = await scriptedRemote("page/body-not-found.json");
       const handle: types.BodyHandle = {
         runId: "run-missing",
-        body: bodyId,
+        body: missingBodyId,
         path: join(folder, "missing.bin"),
         size: 10,
         encoding: "UTF-8",
       };
-      const sendBodyNotFound = async (): Promise<void> => {
-        const req = await engine.next();
-        expect(req["method"]).toBe("page.body");
-        await engine.next(); // initial $/credit
-        engine.send({
-          id: req["id"],
-          error: {
-            code: -32004,
-            message: "body was evicted from run folder",
-            data: { code: "body_not_found", retryable: false, body: bodyId },
-          },
-        });
-      };
-
-      for (const readVia of [
-        (r: Response) => r.body(),
-        (r: Response) => r.text(),
-        (r: Response) => r.json(),
-      ]) {
-        const response = new Response(fakeHost("page-1", [], handle, connection), pageResponse());
-        const failing = failure(readVia(response));
-        await sendBodyNotFound();
-
-        const error = await failing;
-        expect(error).toBeInstanceOf(BodyUnavailableError);
-        expect(error).toMatchObject({
-          code: "body_unavailable",
-          message: "body was evicted from run folder",
-        });
-        if (!(error instanceof BodyUnavailableError)) {
-          throw new Error("expected BodyUnavailableError");
-        }
-        expect(error.cause).toBeInstanceOf(BodyNotFoundError);
-        expect(error.cause).toMatchObject({ code: "body_not_found" });
-      }
-
-      // Raw connection.call("page.body", ...) preserves body_not_found unchanged.
-      const rawFailing = failure(
-        connection.call("page.body", { run_id: "run-missing", body: bodyId }),
-      );
-      const rawReq = await nextNonCredit(engine);
-      expect(rawReq["method"]).toBe("page.body");
-      engine.send({
-        id: rawReq["id"],
-        error: {
-          code: -32004,
-          message: "body was evicted from run folder",
-          data: { code: "body_not_found", retryable: false, body: bodyId },
-        },
+      const response = new Response(fakeHost("page-1", [], handle, connection), pageResponse());
+      const error = await failure(response[method]());
+      assert.instanceOf(error, BodyUnavailableError);
+      expect(error).toMatchObject({
+        code: "body_unavailable",
+        message: "body was evicted from run folder",
       });
-      const rawErr = await rawFailing;
-      expect(rawErr).toBeInstanceOf(BodyNotFoundError);
-      expect(rawErr).toMatchObject({ code: "body_not_found" });
+      expect(error.cause).toBeInstanceOf(BodyNotFoundError);
+      expect(error.cause).toMatchObject(missingBody);
     },
   );
 
-  test(
-    "remote body() cancels immediately on second-chunk offset mismatch or incremental overflow past handle.size",
+  test("raw page.body calls preserve body_not_found", { tags: ["story:11-85"] }, async () => {
+    const connection = await scriptedRemote("page/raw-body-not-found.json");
+    const error = await failure(
+      connection.call("page.body", { run_id: "run-missing", body: missingBodyId }),
+    );
+    expect(error).toBeInstanceOf(BodyNotFoundError);
+    expect(error).toMatchObject(missingBody);
+  });
+
+  test.for([
+    { name: "offset mismatch", offset: 4, data: "xy" },
+    { name: "overflow past handle.size", offset: 3, data: "abcd" },
+  ])(
+    "remote body() cancels immediately on second-chunk $name",
     { tags: ["story:11-85"] },
-    async () => {
+    async ({ offset, data }) => {
       const { engine, connection } = await openRemote();
+      const handle: types.BodyHandle = {
+        runId: "run-chunk2",
+        body: "0".repeat(64),
+        path: join(folder, "chunk2.bin"),
+        size: 6,
+        encoding: "UTF-8",
+      };
+      const response = new Response(fakeHost("page-1", [], handle, connection), pageResponse());
+      const reading = failure(response.body());
+      const req = await readBodyRequest(engine);
 
-      for (const badSecondChunk of [
-        { offset: 4, data: Buffer.from("xy").toString("base64") },
-        { offset: 3, data: Buffer.from("abcd").toString("base64") },
-      ]) {
-        const handle: types.BodyHandle = {
-          runId: "run-chunk2",
-          body: "0".repeat(64),
-          path: join(folder, "chunk2.bin"),
-          size: 6,
-          encoding: "UTF-8",
-        };
-        const response = new Response(fakeHost("page-1", [], handle, connection), pageResponse());
-        const reading = failure(response.body());
-        const req = await engine.next();
-        await engine.next(); // initial $/credit
+      engine.send({
+        method: "$/chunk",
+        params: { id: req.id, offset: 0, data: Buffer.from("abc").toString("base64") },
+      });
+      await expectRegrant(engine, req.id);
 
-        engine.send({
-          method: "$/chunk",
-          params: { id: req["id"], offset: 0, data: Buffer.from("abc").toString("base64") },
-        });
-        await engine.next(); // regrant $/credit
+      engine.send({
+        method: "$/chunk",
+        params: { id: req.id, offset, data: Buffer.from(data).toString("base64") },
+      });
+      const cancel = await nextNonCredit(engine);
+      expect(cancel).toMatchObject({ method: "$/cancel", params: { id: req.id } });
 
-        engine.send({
-          method: "$/chunk",
-          params: { id: req["id"], ...badSecondChunk },
-        });
-        const cancel = await nextNonCredit(engine);
-        expect(cancel).toMatchObject({ method: "$/cancel", params: { id: req["id"] } });
-
-        const err = await reading;
-        expect(err).toBeInstanceOf(BodyUnavailableError);
-        expect(err).toMatchObject({ code: "body_unavailable" });
-      }
+      const err = await reading;
+      expect(err).toBeInstanceOf(BodyUnavailableError);
+      expect(err).toMatchObject({ code: "body_unavailable" });
     },
   );
 
@@ -836,12 +731,10 @@ describe("Response", () => {
       const response = new Response(fakeHost("page-1", [], handle, connection), pageResponse());
 
       const reading = failure(response.body());
-      const req = await engine.next();
-      expect(req["method"]).toBe("page.body");
-      await engine.next(); // initial $/credit
+      const req = await readBodyRequest(engine);
 
       const cancel = await nextNonCredit(engine);
-      expect(cancel).toMatchObject({ method: "$/cancel", params: { id: req["id"] } });
+      expect(cancel).toMatchObject({ method: "$/cancel", params: { id: req.id } });
 
       const err = await reading;
       expect(err).toBeInstanceOf(DeadlineExceededError);
@@ -912,9 +805,7 @@ describe("Response", () => {
           send({ id: msg["id"], result: { size: payload.byteLength } });
         }
       });
-      onTestFinished(async () => {
-        await target.close();
-      });
+      onTestFinished(() => target.close());
 
       const { engine, connection } = await openRemote({
         timeout: 5_000,
@@ -945,52 +836,53 @@ describe("Response", () => {
         });
       };
 
-      // 1. Single-hop run_moved before first $/chunk succeeds and closes temp WS.
       {
         const response = new Response(fakeHost("page-1", [], handle, connection), pageResponse());
         const reading = response.body();
-        const req = await engine.next();
-        expect(req["method"]).toBe("page.body");
-        await engine.next(); // initial $/credit
-        sendRunMoved(req["id"]);
+        const req = await readBodyRequest(engine);
+        sendRunMoved(req.id);
 
         const bytes = await reading;
         expect(Uint8Array.from(bytes)).toEqual(payload);
         expect(targetBodyCalls).toBe(1);
-        expect(target.received.some((m) => m["method"] === "$/credit")).toBe(true);
+        await target.waitForDisconnect();
+        const redirected = target.received.find((m) => m["method"] === "page.body");
+        const grant = target.received.find((m) => m["method"] === "$/credit");
+        const id = redirected?.["id"];
+        assert(typeof id === "number");
+        assert.isDefined(grant);
+        expect(creditFor(grant, id)).toBeGreaterThanOrEqual(2);
       }
 
-      // 2. Second run_moved from redirected target fails closed with RunMovedError.
       {
         targetMode = "second-redirect";
         const response = new Response(fakeHost("page-1", [], handle, connection), pageResponse());
         const reading = failure(response.body());
-        const req = await engine.next();
-        await engine.next(); // initial $/credit
-        sendRunMoved(req["id"]);
+        const req = await readBodyRequest(engine);
+        sendRunMoved(req.id);
 
         const err = await reading;
         expect(err).toBeInstanceOf(RunMovedError);
         expect(targetBodyCalls).toBe(2);
+        await target.waitForDisconnect();
       }
 
-      // 3. run_moved AFTER first $/chunk does NOT redirect and fails with RunMovedError.
+      // After a chunk, switching peers would mix bytes from different streams.
       {
         targetMode = "stream";
         const response = new Response(fakeHost("page-1", [], handle, connection), pageResponse());
         const reading = failure(response.body());
-        const req = await engine.next();
-        await engine.next(); // initial $/credit
+        const req = await readBodyRequest(engine);
         engine.send({
           method: "$/chunk",
           params: {
-            id: req["id"],
+            id: req.id,
             offset: 0,
             data: Buffer.from(payload.subarray(0, 4)).toString("base64"),
           },
         });
-        await engine.next(); // regrant $/credit
-        sendRunMoved(req["id"]);
+        await expectRegrant(engine, req.id);
+        sendRunMoved(req.id);
 
         const err = await reading;
         expect(err).toBeInstanceOf(RunMovedError);
@@ -1004,7 +896,6 @@ describe("Response", () => {
     { tags: ["story:11-85"] },
     async () => {
       let targetMode: "stall-body" | "slow-hello" = "stall-body";
-      let targetBodyCalls = 0;
 
       const target = await startWsPeer(async (msg, send) => {
         if (msg["method"] === "hello") {
@@ -1022,16 +913,12 @@ describe("Response", () => {
               timeouts: [{ key: "timeout.wait", value: 60_000, layer: "default" }],
             },
           });
-          return;
         }
-        if (msg["method"] === "page.body") {
-          targetBodyCalls += 1;
-          // Intentionally stall so remaining timeout.wait expires on redirected channel.
-        }
+        // Leave page.body pending until the Client's budget expires.
       });
-      onTestFinished(async () => {
-        await target.close();
-      });
+      const bodyCalls = () =>
+        target.received.filter((message) => message["method"] === "page.body");
+      onTestFinished(() => target.close());
 
       const { engine, connection } = await openRemote({
         timeout: 5_000,
@@ -1045,16 +932,13 @@ describe("Response", () => {
         encoding: "UTF-8",
       };
 
-      // 1. Primary holds 100ms then redirects -> target stalls page.body -> remaining ~140ms expires.
       {
-        const t0 = Date.now();
         const response = new Response(fakeHost("page-1", [], handle, connection), pageResponse());
         const reading = failure(response.body());
-        const req = await engine.next();
-        await engine.next(); // initial $/credit
+        const req = await readBodyRequest(engine);
         await new Promise((resolve) => setTimeout(resolve, 100));
         engine.send({
-          id: req["id"],
+          id: req.id,
           error: {
             code: -32000,
             message: "run moved",
@@ -1063,25 +947,26 @@ describe("Response", () => {
         });
 
         const err = await reading;
-        expect(err).toBeInstanceOf(DeadlineExceededError);
+        assert.instanceOf(err, DeadlineExceededError);
         expect(err).toMatchObject({
           code: "deadline_exceeded",
           limit: { key: "timeout.wait" },
         });
-        expect(Date.now() - t0).toBeLessThan(600);
-        expect(targetBodyCalls).toBe(1);
+        expect(err.limit?.value).toBeGreaterThan(0);
+        expect(err.limit?.value).toBeLessThan(190);
+        await target.waitForDisconnect();
+        expect(bodyCalls()).toHaveLength(1);
       }
 
-      // 2. Remaining budget exhausted during redirected hello -> fails closed without sending page.body.
+      // If hello consumes the remaining budget, the target cannot receive page.body.
       {
         targetMode = "slow-hello";
         const response = new Response(fakeHost("page-1", [], handle, connection), pageResponse());
         const reading = failure(response.body());
-        const req = await engine.next();
-        await engine.next(); // initial $/credit
+        const req = await readBodyRequest(engine);
         await new Promise((resolve) => setTimeout(resolve, 100));
         engine.send({
-          id: req["id"],
+          id: req.id,
           error: {
             code: -32000,
             message: "run moved",
@@ -1094,8 +979,11 @@ describe("Response", () => {
         expect(err).toMatchObject({
           code: "deadline_exceeded",
           limit: { key: "timeout.wait" },
+          details: { waited_for: "hello" },
         });
-        expect(targetBodyCalls).toBe(1);
+        await target.waitForDisconnect();
+        expect(target.received.filter((msg) => msg["method"] === "hello")).toHaveLength(2);
+        expect(bodyCalls()).toHaveLength(1);
       }
     },
   );

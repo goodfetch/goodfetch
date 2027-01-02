@@ -515,17 +515,21 @@ fn outgoing_capture_and_mode_record_strip_headers_unless_truncated() {
             status: 200,
             headers: vec![
                 ("content-type".to_owned(), "text/html".to_owned()),
-                ("content-encoding".to_owned(), "gzip".to_owned()),
-                ("content-length".to_owned(), "999".to_owned()),
+                ("Content-Encoding".to_owned(), "gzip".to_owned()),
+                ("x-extra".to_owned(), "first".to_owned()),
+                ("CONTENT-LENGTH".to_owned(), "999".to_owned()),
+                ("x-extra".to_owned(), "second".to_owned()),
             ],
         };
+        let decoded_headers = vec![
+            ("content-type".to_owned(), "text/html".to_owned()),
+            ("x-extra".to_owned(), "first".to_owned()),
+            ("x-extra".to_owned(), "second".to_owned()),
+        ];
         let stripped = recorded_response_head(raw_head.clone(), false);
-        assert_eq!(
-            stripped.headers,
-            vec![("content-type".to_owned(), "text/html".to_owned())]
-        );
+        assert_eq!(stripped.headers, decoded_headers);
         let kept = recorded_response_head(raw_head.clone(), true);
-        assert_eq!(kept.headers.len(), 3);
+        assert_eq!(kept, raw_head);
 
         let observer_inner = Arc::new(RecordingObserver {
             seen: Mutex::new(Vec::new()),
@@ -558,19 +562,16 @@ fn outgoing_capture_and_mode_record_strip_headers_unless_truncated() {
 
         let seen = observer_inner.seen.lock();
         assert_eq!(seen.len(), 1);
-        assert_eq!(
-            seen[0].0.headers,
-            vec![("content-type".to_owned(), "text/html".to_owned())]
-        );
+        assert_eq!(seen[0].0.headers, decoded_headers);
         assert_eq!(seen[0].1, b"decoded-html");
         assert!(!seen[0].2);
         drop(seen);
 
         let recorded = capture.captured.lock();
         assert_eq!(recorded.len(), 2);
-        assert_eq!(recorded[0].1.headers.len(), 1);
+        assert_eq!(recorded[0].1.headers, decoded_headers);
         assert!(!recorded[0].3);
-        assert_eq!(recorded[1].1.headers.len(), 3);
+        assert_eq!(recorded[1].1, kept);
         assert!(recorded[1].3);
     });
 }

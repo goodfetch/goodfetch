@@ -960,7 +960,7 @@ impl PageContext {
             {
                 return;
             }
-            let decoded_head = hop_steps::recorded_response_head(head, false);
+            let decoded_head = head.for_decoded_body();
             if storing.navigation {
                 // Hold main-frame navigations until Block classification,
                 // Page check and consent handling pass so a failed page never
@@ -1096,7 +1096,9 @@ impl PageContext {
                 return None;
             }
         };
-        let headers = cdp_response::strip_decoded_headers(head.headers)
+        let head = head.for_decoded_body();
+        let headers = head
+            .headers
             .into_iter()
             .map(|(name, value)| Header { name, value })
             .collect();

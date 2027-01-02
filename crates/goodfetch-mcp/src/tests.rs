@@ -32,18 +32,19 @@ use crate::engine::{EngineLink, EngineLinkConfig, build_clean_link};
 use crate::profiles::{ProfileName, ResolvedProfile};
 use crate::server::{McpServer, ServerOptions};
 use crate::test_harness::{
-    DUPLEX_BUF_BYTES, hello_ok_value, multi_thread_runtime as test_runtime,
-    read_json_message as read_message, read_tool_request_from_lines as read_tool_request,
+    DUPLEX_BUF_BYTES, InMemoryServer, expect_tool_cancel, hello_ok_value, link_config,
+    multi_thread_runtime as test_runtime, read_json_message as read_message,
+    read_tool_request_from_lines as read_tool_request, server_options, untargeted_warning,
     write_json_line as write_line,
 };
 use crate::transports;
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct RecordingClient {
-    progress: Arc<Mutex<Vec<ProgressNotificationParam>>>,
-    progress_notify: Arc<tokio::sync::Notify>,
-    sampling_requests: Arc<Mutex<usize>>,
-    elicitation_requests: Arc<Mutex<usize>>,
+    progress: Mutex<Vec<ProgressNotificationParam>>,
+    progress_notify: tokio::sync::Notify,
+    sampling_requests: Mutex<usize>,
+    elicitation_requests: Mutex<usize>,
 }
 
 impl ClientHandler for RecordingClient {
@@ -84,113 +85,38 @@ fn hello_ok(id: &RequestId) -> Value {
     hello_ok_value(id, Product::Collie, "01testengineinstance000000", None, &[])
 }
 
-/// Spawns an in-memory MCP server connected to a custom engine task and
-/// returns the `rmcp` client + client recorder + shutdown tracker.
-async fn start_in_memory<F, Fut>(
+async fn start_in_memory<Fut>(
     live_view_base_url: Option<String>,
-    engine_fn: F,
-) -> (
-    rmcp::service::RunningService<RoleClient, RecordingClient>,
-    RecordingClient,
-    TaskTracker,
-)
+    engine_fn: impl FnOnce(tokio::io::DuplexStream) -> Fut,
+) -> InMemoryServer<RecordingClient>
 where
-    F: FnOnce(tokio::io::DuplexStream) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    start_in_memory_with_profile(
-        Product::Collie,
-        ResolvedProfile::for_product(Product::Collie, ProfileName::Browser),
+    let product = Product::Collie;
+    let profile = ResolvedProfile::for_product(product, ProfileName::Browser);
+    InMemoryServer::start(
+        RecordingClient::default(),
+        server_options(product, profile),
         live_view_base_url,
         engine_fn,
     )
     .await
 }
 
-/// Spawns an in-memory MCP server with a chosen [`Product`] and [`ResolvedProfile`].
-async fn start_in_memory_with_profile<F, Fut>(
-    product: Product,
-    profile: ResolvedProfile,
-    live_view_base_url: Option<String>,
-    engine_fn: F,
-) -> (
-    rmcp::service::RunningService<RoleClient, RecordingClient>,
-    RecordingClient,
-    TaskTracker,
-)
-where
-    F: FnOnce(tokio::io::DuplexStream) -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = ()> + Send + 'static,
-{
-    start_in_memory_with_options(
-        product,
-        profile,
-        crate::resources::ResourceStore::default(),
-        live_view_base_url,
-        engine_fn,
-    )
-    .await
-}
-
-/// Spawns an in-memory MCP server with a chosen [`Product`], [`ResolvedProfile`]
-/// and [`crate::resources::ResourceStore`].
-async fn start_in_memory_with_options<F, Fut>(
+async fn start_in_memory_with_profile<Fut>(
     product: Product,
     profile: ResolvedProfile,
     resources: crate::resources::ResourceStore,
-    live_view_base_url: Option<String>,
-    engine_fn: F,
-) -> (
-    rmcp::service::RunningService<RoleClient, RecordingClient>,
-    RecordingClient,
-    TaskTracker,
-)
+    engine_fn: impl FnOnce(tokio::io::DuplexStream) -> Fut,
+) -> InMemoryServer<RecordingClient>
 where
-    F: FnOnce(tokio::io::DuplexStream) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    let tasks = TaskTracker::new();
-    let (mcp_engine_side, fake_engine_side) = tokio::io::duplex(64 * 1024);
-    tasks.spawn(engine_fn(fake_engine_side));
-
-    let config = EngineLinkConfig {
-        product,
-        product_version: ProductVersion::parse("0.1.0").unwrap(),
-        token: None,
-        live_view_base_url,
-        redirect_dialer: None,
-        connect_timeout: None,
+    let options = ServerOptions {
+        resources,
+        ..server_options(product, profile)
     };
-    let (link, _hello) = EngineLink::connect(mcp_engine_side, config)
-        .await
-        .expect("engine link hello succeeded");
-
-    let server = McpServer::new(
-        ServerOptions {
-            product,
-            version: "0.1.0".to_owned(),
-            profile,
-            resources,
-            continuation: None,
-        },
-        link,
-    );
-
-    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-    let (server_read, server_write) = tokio::io::split(server_io);
-    tasks.spawn(async move {
-        let _ = transports::serve_io(server, server_read, server_write).await;
-    });
-
-    let recorder = RecordingClient::default();
-    let (client_read, client_write) = tokio::io::split(client_io);
-    let client = recorder
-        .clone()
-        .serve((client_read, client_write))
-        .await
-        .expect("rmcp client initialized");
-
-    (client, recorder, tasks)
+    InMemoryServer::start(RecordingClient::default(), options, None, engine_fn).await
 }
 
 async fn hello_only_engine(stream: tokio::io::DuplexStream) {
@@ -207,7 +133,7 @@ async fn hello_only_engine(stream: tokio::io::DuplexStream) {
 fn initialize_names_collie_and_carries_instructions_without_sampling_or_elicitation() {
     let rt = test_runtime();
     rt.block_on(async {
-        let (client, recorder, tasks) = start_in_memory(None, |engine_io| async move {
+        let session = start_in_memory(None, |engine_io| async move {
             let (r, mut w) = tokio::io::split(engine_io);
             let mut lines = BufReader::new(r).lines();
             let Message::Request(hello) = read_message(&mut lines).await else {
@@ -222,6 +148,8 @@ fn initialize_names_collie_and_carries_instructions_without_sampling_or_elicitat
             let _ = lines.next_line().await;
         })
         .await;
+        let client = &session.client;
+        let recorder = client.service();
 
         let info = client.peer_info().expect("server info received");
         assert_eq!(
@@ -244,9 +172,7 @@ fn initialize_names_collie_and_carries_instructions_without_sampling_or_elicitat
         assert_eq!(*recorder.sampling_requests.lock().unwrap(), 0);
         assert_eq!(*recorder.elicitation_requests.lock().unwrap(), 0);
 
-        let _ = client.cancel().await;
-        tasks.close();
-        tasks.wait().await;
+        session.shutdown().await;
     });
 }
 
@@ -255,7 +181,7 @@ fn initialize_names_collie_and_carries_instructions_without_sampling_or_elicitat
 fn tool_call_returns_structured_content_json_text_and_error_code_as_is_error_with_fix_first() {
     let rt = test_runtime();
     rt.block_on(async {
-        let (client, recorder, tasks) = start_in_memory(None, |engine_io| async move {
+        let session = start_in_memory(None, |engine_io| async move {
             let (r, mut w) = tokio::io::split(engine_io);
             let mut lines = BufReader::new(r).lines();
             let Message::Request(hello) = read_message(&mut lines).await else {
@@ -263,7 +189,6 @@ fn tool_call_returns_structured_content_json_text_and_error_code_as_is_error_wit
             };
             write_line(&mut w, &hello_ok(&hello.id)).await;
 
-            // Call 1: run.start succeeds
             let req1 = read_tool_request(&mut lines).await;
             assert_eq!(req1.method, "run.start");
             write_line(
@@ -279,7 +204,6 @@ fn tool_call_returns_structured_content_json_text_and_error_code_as_is_error_wit
             )
             .await;
 
-            // Call 2: run.finish fails with a typed Error code carrying a fix
             let req2 = read_tool_request(&mut lines).await;
             assert_eq!(req2.method, "run.finish");
             write_line(
@@ -303,6 +227,8 @@ fn tool_call_returns_structured_content_json_text_and_error_code_as_is_error_wit
             let _ = lines.next_line().await;
         })
         .await;
+        let client = &session.client;
+        let recorder = client.service();
 
         let ok_res = client
             .call_tool(CallToolRequestParams::new("run_start").with_arguments(Map::new()))
@@ -350,9 +276,7 @@ fn tool_call_returns_structured_content_json_text_and_error_code_as_is_error_wit
         assert_eq!(*recorder.sampling_requests.lock().unwrap(), 0);
         assert_eq!(*recorder.elicitation_requests.lock().unwrap(), 0);
 
-        let _ = client.cancel().await;
-        tasks.close();
-        tasks.wait().await;
+        session.shutdown().await;
     });
 }
 
@@ -480,14 +404,7 @@ fn cancelled_tool_call_reports_a_non_retryable_client_cancellation() {
             cancel_observed.notify_one();
         };
         let call = async {
-            let config = EngineLinkConfig {
-                product: Product::Collie,
-                product_version: ProductVersion::parse("0.1.0").unwrap(),
-                token: None,
-                live_view_base_url: None,
-                redirect_dialer: None,
-                connect_timeout: None,
-            };
+            let config = link_config(Product::Collie);
             let (link, _) = EngineLink::connect(client, config).await.unwrap();
             let mut args = Map::new();
             args.insert("run_id".to_owned(), json!("run_slow"));
@@ -532,7 +449,7 @@ fn cancellation_sends_dollar_cancel_to_engine() {
         let (cancelled_tx, cancelled_rx) = tokio::sync::oneshot::channel::<i64>();
         let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
 
-        let (client, _recorder, tasks) = start_in_memory(None, |engine_io| async move {
+        let session = start_in_memory(None, |engine_io| async move {
             let (r, mut w) = tokio::io::split(engine_io);
             let mut lines = BufReader::new(r).lines();
             let Message::Request(hello) = read_message(&mut lines).await else {
@@ -543,20 +460,14 @@ fn cancellation_sends_dollar_cancel_to_engine() {
             let req = read_tool_request(&mut lines).await;
             let _ = started_tx.send(());
 
-            // Wait for $/cancel notification (skipping any $/credit)
-            let cancel = loop {
-                match read_message(&mut lines).await {
-                    Message::Notification(n) if n.method == "$/credit" => {}
-                    Message::Notification(n) if n.method == "$/cancel" => break n,
-                    other => panic!("expected $/cancel notification, got {other:?}"),
-                }
+            expect_tool_cancel(&mut lines, &req.id).await;
+            let RequestId::Number(cancelled_id) = req.id else {
+                panic!("expected numeric request ID");
             };
-            assert_eq!(cancel.method, "$/cancel");
-            let cancelled_id = cancel.params.unwrap()["id"].as_i64().unwrap();
-            assert_eq!(RequestId::Number(cancelled_id), req.id);
             let _ = cancelled_tx.send(cancelled_id);
         })
         .await;
+        let client = &session.client;
 
         let mut args = Map::new();
         args.insert("run_id".to_owned(), Value::String("run_slow".to_owned()));
@@ -586,9 +497,7 @@ fn cancellation_sends_dollar_cancel_to_engine() {
             .unwrap();
         assert!(cancelled_id >= 1);
 
-        let _ = client.cancel().await;
-        tasks.close();
-        tasks.wait().await;
+        session.shutdown().await;
     });
 }
 
@@ -649,21 +558,7 @@ async fn play_progress_and_pause_engine(
     )
     .await;
 
-    write_line(
-        &mut w,
-        &json!({
-            "jsonrpc": "2.0",
-            "method": "$/log",
-            "params": {
-                "level": "warn",
-                "target": "goodfetch::run",
-                "message": "Storage is running low",
-                "fields": {},
-                "dropped": 0
-            }
-        }),
-    )
-    .await;
+    write_line(&mut w, &untargeted_warning("Storage is running low")).await;
 
     let _ = release_rx.recv().await;
     write_line(
@@ -683,11 +578,13 @@ fn progress_token_receives_progress_warnings_and_human_pause_link_without_creden
     let rt = test_runtime();
     rt.block_on(async {
         let (release_tx, release_rx) = mpsc::channel::<()>(1);
-        let (client, recorder, tasks) = start_in_memory(
+        let session = start_in_memory(
             Some("https://admin:top-secret-password@live.local:8443/?token=leaked#frag".to_owned()),
             move |engine_io| play_progress_and_pause_engine(engine_io, release_rx),
         )
         .await;
+        let client = &session.client;
+        let recorder = client.service();
 
         let mut args = Map::new();
         args.insert("run_id".to_owned(), Value::String("run_prog".to_owned()));
@@ -762,9 +659,7 @@ fn progress_token_receives_progress_warnings_and_human_pause_link_without_creden
             "warning forwarded: {messages:?}"
         );
 
-        let _ = client.cancel().await;
-        tasks.close();
-        tasks.wait().await;
+        session.shutdown().await;
     });
 }
 
@@ -775,7 +670,7 @@ fn traceparent_and_tracestate_propagate_to_engine_meta_without_baggage() {
     rt.block_on(async {
         let (seen_meta_tx, seen_meta_rx) = tokio::sync::oneshot::channel::<Value>();
 
-        let (client, _recorder, tasks) = start_in_memory(None, |engine_io| async move {
+        let session = start_in_memory(None, |engine_io| async move {
             let (r, mut w) = tokio::io::split(engine_io);
             let mut lines = BufReader::new(r).lines();
             let Message::Request(hello) = read_message(&mut lines).await else {
@@ -798,6 +693,7 @@ fn traceparent_and_tracestate_propagate_to_engine_meta_without_baggage() {
             let _ = lines.next_line().await;
         })
         .await;
+        let client = &session.client;
 
         let tp = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
         let ts = "vendor=value";
@@ -826,9 +722,7 @@ fn traceparent_and_tracestate_propagate_to_engine_meta_without_baggage() {
             "baggage must not be passed to engine: {engine_meta}"
         );
 
-        let _ = client.cancel().await;
-        tasks.close();
-        tasks.wait().await;
+        session.shutdown().await;
     });
 }
 
@@ -1434,7 +1328,8 @@ fn annotations_follow_operation_class_and_open_world_rule() {
 
     // Verify wire delivery over in-memory rmcp client for all 3 classes + openWorldHint.
     test_runtime().block_on(async {
-        let (client, _recorder, tasks) = start_in_memory(None, hello_only_engine).await;
+        let session = start_in_memory(None, hello_only_engine).await;
+        let client = &session.client;
 
         let list = client.list_tools(None).await.expect("list_tools");
         let by_name = |name: &str| {
@@ -1469,9 +1364,7 @@ fn annotations_follow_operation_class_and_open_world_rule() {
         assert_eq!(page_read.read_only_hint, Some(true));
         assert_eq!(page_read.open_world_hint, Some(false));
 
-        let _ = client.cancel().await;
-        tasks.close();
-        tasks.wait().await;
+        session.shutdown().await;
     });
 }
 
@@ -1504,8 +1397,14 @@ fn deprecated_fixture_entry_sets_prefix_and_schema_flag() {
 
     test_runtime().block_on(async {
         let profile = ResolvedProfile::from_operations("fixture".to_owned(), vec![&DEPRECATED_OP]);
-        let (client, _recorder, tasks) =
-            start_in_memory_with_profile(Product::Collie, profile, None, hello_only_engine).await;
+        let session = start_in_memory_with_profile(
+            Product::Collie,
+            profile,
+            crate::resources::ResourceStore::default(),
+            hello_only_engine,
+        )
+        .await;
+        let client = &session.client;
 
         let list = client.list_tools(None).await.expect("list_tools");
         assert_eq!(list.tools.len(), 1);
@@ -1522,9 +1421,7 @@ fn deprecated_fixture_entry_sets_prefix_and_schema_flag() {
             "deprecated fixture inputSchema must set deprecated: true"
         );
 
-        let _ = client.cancel().await;
-        tasks.close();
-        tasks.wait().await;
+        session.shutdown().await;
     });
 }
 
@@ -1644,10 +1541,10 @@ fn measure_named_mcp_workloads() -> serde_json::Map<String, Value> {
 
     test_runtime().block_on(async {
         let run_started_for_engine = run_started_payload.clone();
-        let (client, _recorder, tasks) = start_in_memory_with_profile(
+        let session = start_in_memory_with_profile(
             Product::Collie,
             profile,
-            None,
+            crate::resources::ResourceStore::default(),
             move |stream| async move {
                 let (read, mut writer) = tokio::io::split(stream);
                 let mut reader = BufReader::new(read);
@@ -1766,6 +1663,7 @@ fn measure_named_mcp_workloads() -> serde_json::Map<String, Value> {
             },
         )
         .await;
+        let client = &session.client;
 
         let calls: [(&str, &str, Value); 7] = [
             ("run_start", "run_start", json!({})),
@@ -1820,9 +1718,7 @@ fn measure_named_mcp_workloads() -> serde_json::Map<String, Value> {
             );
         }
 
-        let _ = client.cancel().await;
-        tasks.close();
-        tasks.wait().await;
+        session.shutdown().await;
         sizes
     })
 }
@@ -1901,13 +1797,14 @@ fn every_profile_projection_is_a_snapshot_and_identical_in_foxhound() {
     // `code` profile offers zero per-operation tools (until #1375 adds code_mode_run)
     // and serves cleanly over rmcp in-memory.
     test_runtime().block_on(async {
-        let (client, _recorder, tasks) = start_in_memory_with_profile(
+        let session = start_in_memory_with_profile(
             Product::Collie,
             ResolvedProfile::for_product(Product::Collie, ProfileName::Code),
-            None,
+            crate::resources::ResourceStore::default(),
             hello_only_engine,
         )
         .await;
+        let client = &session.client;
         let list = client.list_tools(None).await.expect("list_tools");
         assert!(
             list.tools.is_empty(),
@@ -1917,9 +1814,7 @@ fn every_profile_projection_is_a_snapshot_and_identical_in_foxhound() {
                 .map(|t| t.name.as_ref())
                 .collect::<Vec<_>>()
         );
-        let _ = client.cancel().await;
-        tasks.close();
-        tasks.wait().await;
+        session.shutdown().await;
     });
 }
 
@@ -2160,14 +2055,14 @@ fn resources_and_skills_served_over_mcp_with_verified_digests() {
     );
 
     test_runtime().block_on(async {
-        let (client, _recorder, tasks) = start_in_memory_with_options(
+        let session = start_in_memory_with_profile(
             Product::Collie,
             ResolvedProfile::for_product(Product::Collie, ProfileName::Code),
             store,
-            None,
             hello_only_engine,
         )
         .await;
+        let client = &session.client;
 
         let tools = client.list_tools(None).await.expect("list_tools");
         assert_eq!(tools.tools.len(), 0);
@@ -2183,10 +2078,10 @@ fn resources_and_skills_served_over_mcp_with_verified_digests() {
             r.uri == "goodfetch://docs/runs.md" && r.mime_type.as_deref() == Some("text/markdown")
         }));
 
-        let (llms_text, _) = read_text_resource(&client, LLMS_TXT_URI).await;
+        let (llms_text, _) = read_text_resource(client, LLMS_TXT_URI).await;
         assert!(llms_text.contains("0.1.0") && llms_text.contains("goodfetch://docs/runs.md"));
 
-        let (runs_text, runs_mime) = read_text_resource(&client, "goodfetch://docs/runs.md").await;
+        let (runs_text, runs_mime) = read_text_resource(client, "goodfetch://docs/runs.md").await;
         assert_eq!(runs_mime.as_deref(), Some("text/markdown"));
         assert!(runs_text.contains("Every action runs inside a Run."));
 
@@ -2216,15 +2111,13 @@ fn resources_and_skills_served_over_mcp_with_verified_digests() {
         assert_ne!(manifest_files.len(), 0);
         for entry in manifest_files {
             assert!(entry.digest.starts_with("sha256:"));
-            let (text, _) = read_text_resource(&client, &entry.uri).await;
+            let (text, _) = read_text_resource(client, &entry.uri).await;
             entry
                 .verify(text.as_bytes())
                 .expect("skill file bytes must match manifest digest");
         }
 
-        let _ = client.cancel().await;
-        tasks.close();
-        tasks.wait().await;
+        session.shutdown().await;
     });
 }
 
@@ -2391,18 +2284,8 @@ impl crate::engine::EngineConnector for ScriptedSessionConnector {
         ));
 
         Box::pin(async move {
-            let (link, _) = EngineLink::connect(
-                client_stream,
-                EngineLinkConfig {
-                    product: Product::Collie,
-                    product_version: ProductVersion::parse("0.1.0").unwrap(),
-                    token: None,
-                    live_view_base_url: None,
-                    redirect_dialer: None,
-                    connect_timeout: None,
-                },
-            )
-            .await?;
+            let (link, _) =
+                EngineLink::connect(client_stream, link_config(Product::Collie)).await?;
             Ok(link)
         })
     }
@@ -2738,7 +2621,6 @@ fn streamable_http_two_concurrent_sessions_keep_independent_limits_and_cancellat
         .expect("both held calls reached their engine connections");
         handle_a.cancel(None).await.expect("cancel request A");
 
-        // Wait until $/cancel reaches session A's engine actor.
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let notified = cancel_notify.notified();
@@ -3392,7 +3274,7 @@ fn dropped_engine_connection_returns_unavailable_connection_lost_code() {
 
     let rt = test_runtime();
     rt.block_on(async {
-        let (client, _recorder, tasks) = start_in_memory(None, |stream| async move {
+        let session = start_in_memory(None, |stream| async move {
             let (read, mut writer) = tokio::io::split(stream);
             let mut reader = BufReader::new(read);
             let mut line = String::new();
@@ -3419,6 +3301,7 @@ fn dropped_engine_connection_returns_unavailable_connection_lost_code() {
             }
         })
         .await;
+        let client = &session.client;
 
         let result = client
             .call_tool(CallToolRequestParams::new("run_start").with_arguments(Map::new()))
@@ -3433,9 +3316,7 @@ fn dropped_engine_connection_returns_unavailable_connection_lost_code() {
         assert_eq!(structured["group"], ErrorGroup::Unavailable.as_str());
         assert_eq!(structured["retryable"], true);
 
-        let _ = client.cancel().await;
-        tasks.close();
-        tasks.wait().await;
+        session.shutdown().await;
     });
 }
 
@@ -4061,10 +3942,10 @@ fn foxhound_crawl_start_records_outcomes_and_dataset_query_results_snapshot() {
     use crate::projection::tool_result_wire_bytes;
 
     let sizes = test_runtime().block_on(async {
-        let (client, _recorder, tasks) = start_in_memory_with_profile(
+        let session = start_in_memory_with_profile(
             Product::Foxhound,
             ResolvedProfile::for_product(Product::Foxhound, ProfileName::Full),
-            None,
+            crate::resources::ResourceStore::default(),
             |engine_io| async move {
                 let (r, mut w) = tokio::io::split(engine_io);
                 let mut lines = BufReader::new(r).lines();
@@ -4187,6 +4068,7 @@ fn foxhound_crawl_start_records_outcomes_and_dataset_query_results_snapshot() {
             },
         )
         .await;
+        let client = &session.client;
 
         let info = client.peer_info().expect("server info");
         assert_eq!(
@@ -4235,9 +4117,7 @@ fn foxhound_crawl_start_records_outcomes_and_dataset_query_results_snapshot() {
             );
         }
 
-        let _ = client.cancel().await;
-        tasks.close();
-        tasks.wait().await;
+        session.shutdown().await;
         results
     });
 
@@ -4254,10 +4134,10 @@ fn crawl_start_rejects_handler_bearing_inputs_without_reaching_engine() {
         let engine_calls = Arc::new(Mutex::new(0usize));
         let engine_calls_clone = Arc::clone(&engine_calls);
 
-        let (client, _recorder, tasks) = start_in_memory_with_profile(
+        let session = start_in_memory_with_profile(
             Product::Foxhound,
             ResolvedProfile::for_product(Product::Foxhound, ProfileName::Crawl),
-            None,
+            crate::resources::ResourceStore::default(),
             move |engine_io| async move {
                 let (r, mut w) = tokio::io::split(engine_io);
                 let mut lines = BufReader::new(r).lines();
@@ -4288,6 +4168,7 @@ fn crawl_start_rejects_handler_bearing_inputs_without_reaching_engine() {
             },
         )
         .await;
+        let client = &session.client;
 
         let bad_inputs = [
             json!({
@@ -4325,9 +4206,7 @@ fn crawl_start_rejects_handler_bearing_inputs_without_reaching_engine() {
             "handler-bearing crawl_start inputs must never reach the engine"
         );
 
-        let _ = client.cancel().await;
-        tasks.close();
-        tasks.wait().await;
+        session.shutdown().await;
     });
 }
 
@@ -4345,10 +4224,10 @@ fn run_export_returns_resource_link_under_cap_and_reads_via_export_stream() {
     let payload_len = payload_bytes.len() as u64;
 
     test_runtime().block_on(async {
-        let (client, _recorder, tasks) = start_in_memory_with_profile(
+        let session = start_in_memory_with_profile(
             Product::Foxhound,
             ResolvedProfile::for_product(Product::Foxhound, ProfileName::Data),
-            None,
+            crate::resources::ResourceStore::default(),
             move |engine_io| async move {
                 let (r, mut w) = tokio::io::split(engine_io);
                 let mut lines = BufReader::new(r).lines();
@@ -4436,6 +4315,7 @@ fn run_export_returns_resource_link_under_cap_and_reads_via_export_stream() {
             },
         )
         .await;
+        let client = &session.client;
 
         // 1. Under size cap: returns Export descriptor + resource_link readable via resources/read.
         let small = client
@@ -4458,7 +4338,7 @@ fn run_export_returns_resource_link_under_cap_and_reads_via_export_stream() {
         assert_eq!(link.uri, "goodfetch://exports/run_1.export-1-aaaa");
         assert_eq!(link.mime_type.as_deref(), Some("application/json"));
 
-        let (read_text, read_mime) = read_text_resource(&client, &link.uri).await;
+        let (read_text, read_mime) = read_text_resource(client, &link.uri).await;
         assert_eq!(read_mime.as_deref(), Some("application/json"));
         assert_eq!(read_text, "[{\"title\":\"Widget\"}]\n");
 
@@ -4482,9 +4362,7 @@ fn run_export_returns_resource_link_under_cap_and_reads_via_export_stream() {
             "over-cap run_export must omit resource_link"
         );
 
-        let _ = client.cancel().await;
-        tasks.close();
-        tasks.wait().await;
+        session.shutdown().await;
     });
 }
 
@@ -4509,11 +4387,10 @@ fn code_mode_flag_adds_code_mode_run_and_trims_declarations_to_profile() {
     ));
 
     test_runtime().block_on(async {
-        let (client, _recorder, tasks) = start_in_memory_with_options(
+        let session = start_in_memory_with_profile(
             Product::Foxhound,
             data_profile,
             store,
-            None,
             |engine_io| async move {
                 let (r, mut w) = tokio::io::split(engine_io);
                 let mut lines = BufReader::new(r).lines();
@@ -4556,11 +4433,12 @@ fn code_mode_flag_adds_code_mode_run_and_trims_declarations_to_profile() {
             },
         )
         .await;
+        let client = &session.client;
 
         let tools = client.list_tools(None).await.expect("list_tools");
         assert!(tools.tools.iter().any(|t| t.name == CODE_MODE_TOOL_NAME));
 
-        let (decls, mime) = read_text_resource(&client, CODE_MODE_DECLARATIONS_URI).await;
+        let (decls, mime) = read_text_resource(client, CODE_MODE_DECLARATIONS_URI).await;
         assert_eq!(mime.as_deref(), Some("text/typescript"));
         assert!(
             decls.contains("dataset.query"),
@@ -4606,9 +4484,7 @@ fn code_mode_flag_adds_code_mode_run_and_trims_declarations_to_profile() {
             .expect("code_mode_run");
         assert_ne!(ran.is_error, Some(true));
 
-        let _ = client.cancel().await;
-        tasks.close();
-        tasks.wait().await;
+        session.shutdown().await;
     });
 
     // `code` profile declarations expose all eligible Foxhound operations (`full`)
@@ -4643,19 +4519,9 @@ fn code_mode_flag_adds_code_mode_run_and_trims_declarations_to_profile() {
 async fn make_negotiation_server(tasks: &TaskTracker) -> McpServer {
     let (mcp_engine_side, fake_engine_side) = tokio::io::duplex(64 * 1024);
     tasks.spawn(hello_only_engine(fake_engine_side));
-    let (link, _hello) = EngineLink::connect(
-        mcp_engine_side,
-        EngineLinkConfig {
-            product: Product::Collie,
-            product_version: ProductVersion::parse("0.1.0").unwrap(),
-            token: None,
-            live_view_base_url: None,
-            redirect_dialer: None,
-            connect_timeout: None,
-        },
-    )
-    .await
-    .expect("engine link hello succeeded");
+    let (link, _hello) = EngineLink::connect(mcp_engine_side, link_config(Product::Collie))
+        .await
+        .expect("engine link hello succeeded");
     McpServer::new(
         ServerOptions {
             product: Product::Collie,
@@ -4953,7 +4819,7 @@ fn page_formats_mcp_tool_forwards_passages_selection_resolve_and_projects_passag
         let citation_engine = citation.clone();
         let selection_engine = selection.clone();
         let result_engine = expected_result.clone();
-        let (client, _recorder, tasks) = start_in_memory(None, move |engine_io| async move {
+        let session = start_in_memory(None, move |engine_io| async move {
             let (r, mut w) = tokio::io::split(engine_io);
             let mut lines = BufReader::new(r).lines();
             let Message::Request(hello) = read_message(&mut lines).await else {
@@ -4961,7 +4827,6 @@ fn page_formats_mcp_tool_forwards_passages_selection_resolve_and_projects_passag
             };
             write_line(&mut w, &hello_ok(&hello.id)).await;
 
-            // Call 1: page.formats with passages + selection + resolve succeeds
             let req1 = read_tool_request(&mut lines).await;
             assert_eq!(req1.method, "page.formats");
             let params1 = req1.params.expect("page.formats params");
@@ -4979,7 +4844,6 @@ fn page_formats_mcp_tool_forwards_passages_selection_resolve_and_projects_passag
             )
             .await;
 
-            // Call 2: page.formats resolve fails with typed PASSAGE_INVALID
             let req2 = read_tool_request(&mut lines).await;
             assert_eq!(req2.method, "page.formats");
             write_line(
@@ -5005,6 +4869,7 @@ fn page_formats_mcp_tool_forwards_passages_selection_resolve_and_projects_passag
             let _ = lines.next_line().await;
         })
         .await;
+        let client = &session.client;
 
         let ok_args = json!({
             "page_id": "page_1",
@@ -5063,9 +4928,7 @@ fn page_formats_mcp_tool_forwards_passages_selection_resolve_and_projects_passag
             err_text.text
         );
 
-        let _ = client.cancel().await;
-        tasks.close();
-        tasks.wait().await;
+        session.shutdown().await;
     });
 }
 
@@ -5190,7 +5053,7 @@ fn table_grids_and_selector_mcp_tools_forward_params_and_project_typed_errors() 
         let locate_engine = locate_result.clone();
         let suggest_engine = suggest_result.clone();
 
-        let (client, _recorder, tasks) = start_in_memory(None, move |engine_io| async move {
+        let session = start_in_memory(None, move |engine_io| async move {
             let (r, mut w) = tokio::io::split(engine_io);
             let mut lines = BufReader::new(r).lines();
             let Message::Request(hello) = read_message(&mut lines).await else {
@@ -5334,6 +5197,7 @@ fn table_grids_and_selector_mcp_tools_forward_params_and_project_typed_errors() 
             let _ = lines.next_line().await;
         })
         .await;
+        let client = &session.client;
 
         // 1. page_formats expand_grid
         let fmt_res = client
@@ -5505,9 +5369,7 @@ fn table_grids_and_selector_mcp_tools_forward_params_and_project_typed_errors() 
                 .starts_with("Re-run page_locate_text to refresh the snapshot revision.")
         );
 
-        let _ = client.cancel().await;
-        tasks.close();
-        tasks.wait().await;
+        session.shutdown().await;
     });
 }
 
@@ -5604,7 +5466,6 @@ fn streamable_http_stateful_and_stateless_reconnect_preserve_isolation() {
                                 }),
                             )
                             .await;
-                            // Wait for second call (held in flight) or signal, then drop socket without replying.
                             tokio::select! {
                                 () = drop_signal.cancelled() => {}
                                 maybe_line = lines.next_line() => {
@@ -5641,14 +5502,7 @@ fn streamable_http_stateful_and_stateless_reconnect_preserve_isolation() {
                         }
                     }
                 });
-                let config = EngineLinkConfig {
-                    product: Product::Collie,
-                    product_version: ProductVersion::parse("0.1.0").unwrap(),
-                    token: None,
-                    live_view_base_url: None,
-                    redirect_dialer: None,
-                    connect_timeout: None,
-                };
+                let config = link_config(Product::Collie);
                 let (link, _) = crate::engine::EngineLink::connect(mcp_io, config).await?;
                 opened_links.lock().push(link.clone());
                 Ok(link)

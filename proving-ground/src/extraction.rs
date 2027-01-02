@@ -14,6 +14,7 @@
 //! Every other expected Record comes from the same seed data as the pages.
 
 mod content_pages;
+mod listed;
 mod markdown_pages;
 mod reference_pages;
 mod structured_pages;
@@ -23,14 +24,27 @@ use std::fmt::Write as _;
 
 use serde_json::json;
 
+use self::listed::Collection;
 use crate::generator;
-use crate::task::{Entry, Expected, Kind, Record, Task, origin};
+use crate::route::{NumberedId, canonical_number};
+use crate::task::{Expected, Kind, Record, Task, TaskFamily};
 
 /// The host name the family is served on.
 pub(crate) const HOST: &str = "extraction.test";
 
-const FAMILY: &str = "extraction";
+const FAMILY: TaskFamily = TaskFamily {
+    host: HOST,
+    name: "extraction",
+};
+const PRODUCT_ID: NumberedId = NumberedId::new("X-", 4);
 const FAMILY_PLACE: u64 = 21;
+
+const COLLECTIONS: [&Collection; 4] = [
+    &markdown_pages::PAGES,
+    &content_pages::PAGES,
+    &reference_pages::PAGES,
+    &structured_pages::PAGES,
+];
 
 /// The generator places of a product's values.
 const ADJECTIVE_PLACE: u64 = 1;
@@ -135,7 +149,7 @@ fn product(seed: u64, number: u64) -> Product {
         .collect();
     let rating = 10 + draw(seed, number, RATING_PLACE, 41);
     Product {
-        id: format!("X-{number:04}"),
+        id: PRODUCT_ID.format(number),
         name: format!(
             "{} {}",
             word(&ADJECTIVES, pick(ADJECTIVE_PLACE, ADJECTIVES.len())),
@@ -165,64 +179,56 @@ fn check_digit(digits: &str) -> u32 {
     (10 - sum % 10) % 10
 }
 
-/// The number of the product `X-NNNN` in `range`, if it is one.
-fn number_in(id: &str, range: &std::ops::RangeInclusive<u64>) -> Option<u64> {
-    let digits = id.strip_prefix("X-")?;
-    let number = digits.parse::<u64>().ok()?;
-    (digits.len() == 4
-        && digits.bytes().all(|byte| byte.is_ascii_digit())
-        && range.contains(&number))
-    .then_some(number)
-}
-
 /// The page at `path`, as its `Content-Type` and body; `None` when the
 /// family has no such page.
 pub(crate) fn page(seed: u64, path: &str) -> Option<(&'static str, Vec<u8>)> {
-    let html = |page: String| ("text/html; charset=utf-8", page.into_bytes());
+    if let Some(written) = path.strip_prefix("/api/products/") {
+        let page = canonical_number(written)?;
+        return api_page(seed, page).map(|body| ("application/json", body.into_bytes()));
+    }
     let page = match path {
         "/products" => index("Products", "/products", METADATA),
         "/shop" => shop(),
         "/churn" => churn_index(seed),
         "/variants" => index("Variants", "/variants", VARIANTS),
         "/huge" => huge(seed),
-        _ if path.starts_with(markdown_pages::INDEX) => markdown_pages::page(path)?,
-        _ if path.starts_with(content_pages::INDEX) => content_pages::page(path)?,
-        _ if path.starts_with(reference_pages::INDEX) => reference_pages::page(path)?,
-        _ if path.starts_with(structured_pages::INDEX) => structured_pages::page(path)?,
-        value_pages::PATH => value_pages::page(path)?,
-        _ => return routed(seed, path),
+        reference_pages::CHANGING => reference_pages::CHANGING_PAGE.to_owned(),
+        value_pages::PATH => value_pages::PAGE.to_owned(),
+        _ => COLLECTIONS
+            .into_iter()
+            .find_map(|pages| pages.page(path))
+            .or_else(|| product_page(seed, path))?,
     };
-    Some(html(page))
+    Some(("text/html; charset=utf-8", page.into_bytes()))
 }
 
 /// Where the page at `path` moves, a path on the same host the family
 /// answers `302 Found` with; `None` for a page that does not move.
 pub(crate) fn moved(path: &str) -> Option<String> {
-    reference_pages::moved(path)
+    COLLECTIONS.into_iter().find_map(|pages| pages.moved(path))
 }
 
-fn routed(seed: u64, path: &str) -> Option<(&'static str, Vec<u8>)> {
-    let html = |page: String| ("text/html; charset=utf-8", page.into_bytes());
+fn product_page(seed: u64, path: &str) -> Option<String> {
     if let Some(id) = path.strip_prefix("/products/") {
-        return number_in(id, &METADATA).map(|number| html(metadata_page(seed, number)));
-    }
-    if let Some(written) = path.strip_prefix("/api/products/") {
-        let page = written
-            .parse::<u64>()
-            .ok()
-            .filter(|page| page.to_string() == written)?;
-        return api_page(seed, page).map(|body| ("application/json", body.into_bytes()));
+        return PRODUCT_ID
+            .parse(id, METADATA)
+            .map(|number| metadata_page(seed, number));
     }
     if let Some(id) = path.strip_prefix("/churn/") {
-        return number_in(id, &CHURN).map(|number| html(churn_page(seed, number)));
+        return PRODUCT_ID
+            .parse(id, CHURN)
+            .map(|number| churn_page(seed, number));
     }
     if let Some(id) = path.strip_prefix("/variants/") {
-        return number_in(id, &VARIANTS).map(|number| html(variant_page(seed, number)));
+        return PRODUCT_ID
+            .parse(id, VARIANTS)
+            .map(|number| variant_page(seed, number));
     }
     let (region, rest) = path.strip_prefix('/')?.split_once('/')?;
     let region = REGIONS.iter().find(|candidate| candidate.id == region)?;
     let id = rest.strip_prefix("products/")?;
-    (number_in(id, &(REGIONAL..=REGIONAL)).is_some()).then(|| html(regional_page(seed, region)))
+    PRODUCT_ID.parse(id, REGIONAL..=REGIONAL)?;
+    Some(regional_page(seed, region))
 }
 
 fn head(lang: &str, title: &str, extra: &str) -> String {
@@ -239,7 +245,8 @@ fn index(title: &str, prefix: &str, products: std::ops::RangeInclusive<u64>) -> 
     for number in products {
         writeln!(
             html,
-            "<li><a href=\"{prefix}/X-{number:04}\">X-{number:04}</a></li>"
+            "<li><a href=\"{prefix}/{id}\">{id}</a></li>",
+            id = PRODUCT_ID.format(number),
         )
         .expect("invariant: writing to a String succeeds");
     }
@@ -330,7 +337,8 @@ fn churn_index(seed: u64) -> String {
     for number in CHURN {
         writeln!(
             html,
-            "<li class=\"{class}\"><a class=\"{link}\" href=\"/churn/X-{number:04}\">X-{number:04}</a></li>",
+            "<li class=\"{class}\"><a class=\"{link}\" href=\"/churn/{id}\">{id}</a></li>",
+            id = PRODUCT_ID.format(number),
             class = churned(seed, number, 10),
             link = churned(seed, number, 11),
         )
@@ -585,11 +593,6 @@ fn regional_page(seed: u64, region: &Region) -> String {
     html
 }
 
-/// The host name of the family's task `ordinal`.
-fn task_host(ordinal: u32) -> String {
-    format!("{ordinal}.{HOST}")
-}
-
 /// A Record of a product's `id`, `name` and `price`.
 fn listed(seed: u64, number: u64) -> Record {
     let product = product(seed, number);
@@ -639,22 +642,14 @@ fn regional_records(seed: u64) -> Vec<Record> {
 /// The family's tasks for `seed`, on their own host names and `port`.
 /// Ordinals are append-only (ADR 0063).
 pub(crate) fn tasks(seed: u64, port: Option<u16>) -> Vec<Task> {
-    let task = |ordinal: u32, kind, path: &str, description, records| Task {
-        host: task_host(ordinal),
-        entry: Entry {
-            id: format!("{FAMILY}/{ordinal}"),
-            family: FAMILY,
-            kind,
-            start_url: format!("{}{path}", origin(&task_host(ordinal), port)),
-            description,
-            account: None,
-            time_steps: None,
-        },
-        expected: Expected::records(records),
+    let task = |ordinal, kind, path: &str, description, records| {
+        FAMILY.at_path(ordinal, port, kind, path, description, |_| {
+            Expected::records(records)
+        })
     };
     let listing =
         |range: std::ops::RangeInclusive<u64>| range.map(|number| listed(seed, number)).collect();
-    vec![
+    let mut tasks = vec![
         task(
             1,
             Kind::Crawl,
@@ -702,7 +697,7 @@ pub(crate) fn tasks(seed: u64, port: Option<u16>) -> Vec<Task> {
         task(
             6,
             Kind::Crawl,
-            &format!("/us/products/X-{REGIONAL:04}"),
+            &format!("/us/products/{}", PRODUCT_ID.format(REGIONAL)),
             "Follow the page's alternate links to the product's page in each region and \
                 return one Record per region with the fields `id` (the region, the path's first \
                 segment), `language` (the page's language tag), `currency` (its ISO 4217 code) \
@@ -710,127 +705,16 @@ pub(crate) fn tasks(seed: u64, port: Option<u16>) -> Vec<Task> {
                 region's locale writes it.",
             regional_records(seed),
         ),
-        Task {
-            expected: Expected {
-                markdown_site: Some(HOST),
-                ..Expected::records(markdown_pages::records())
-            },
-            ..task(
-                7,
-                Kind::Crawl,
-                markdown_pages::INDEX,
-                "Crawl every page the index links and return one Record per page with the \
-                    fields `id` (the page's path) and `markdown`, the page's main content as \
-                    Markdown: empty for a page with no main content. Markdown is judged by its \
-                    structure (headings, paragraphs, list items, table cells, code blocks and \
-                    links), whatever syntax writes it.",
-                Vec::new(),
-            )
-        },
-        content_modes_task(port),
-        references_task(port),
-        structured_task(port),
-    ]
-}
-
-/// Task 10: the structured pages, each read for its metadata and contacts
-/// (spec #580, ticket #787).
-fn structured_task(port: Option<u16>) -> Task {
-    const ORDINAL: u32 = 10;
-    let origin = origin(&task_host(ORDINAL), port);
-    Task {
-        host: task_host(ORDINAL),
-        entry: Entry {
-            id: format!("{FAMILY}/{ORDINAL}"),
-            family: FAMILY,
-            kind: Kind::Crawl,
-            start_url: format!("{origin}{}", structured_pages::INDEX),
-            description: "Crawl every page the index links and return one Record per page with \
-                the fields `id` (the path the index links) and, as JSON objects: `metadata`, \
-                `{ \"title\", \"description\", \"canonical\", \"lang\", \"open_graph\", \
-                \"twitter\", \"json_ld\", \"microdata\", \"meta\" }`, the first `<title>`'s \
-                text, the `description` meta tag, the canonical link resolved, the root's \
-                `lang` (each `null` when absent), the Open Graph and Twitter meta tags as \
-                `{ \"property\", \"content\" }` in document order, each JSON-LD block as JSON, \
-                each top-level microdata item as `{ \"type\", \"id\", \"properties\" }` by the \
-                HTML Standard's JSON conversion, and every named meta tag neither Open Graph's nor Twitter's, by its name in lower case; and \
-                `contacts`, `{ \"emails\", \"phones\", \"social\" }`, each value once with the \
-                text it was read from (its link's text, else the value as written): e-mail \
-                addresses from `mailto:` links and text, telephone numbers from `tel:` links \
-                and text with `e164` only when the number carries its country code or the \
-                page's language tag has a region (a national number in text with neither is \
-                no number), and social profiles with their `network`. Each field is judged as \
-                a JSON value.",
-            account: None,
-            time_steps: None,
-        },
-        expected: Expected::records(structured_pages::records(&origin)),
-    }
-}
-
-/// Task 9: the reference pages, each read for its links, images, media
-/// and tables (spec #580; pitfall U08).
-fn references_task(port: Option<u16>) -> Task {
-    const ORDINAL: u32 = 9;
-    let origin = origin(&task_host(ORDINAL), port);
-    Task {
-        host: task_host(ORDINAL),
-        entry: Entry {
-            id: format!("{FAMILY}/{ORDINAL}"),
-            family: FAMILY,
-            kind: Kind::Crawl,
-            start_url: format!("{origin}{}", reference_pages::INDEX),
-            description: "Crawl every page the index links and return one Record per page with \
-                the fields `id` (the path the index links, before any redirect) and, as JSON \
-                arrays in document order: `links`, each `<a href>` and `<area href>` as \
-                `{ \"url\", \"href\", \"text\", \"rel\" }`; `images`, each `<img src>` as \
-                `{ \"url\", \"src\", \"alt\" }`; `media`, each `<video>` and `<audio>` source \
-                as `{ \"url\", \"src\", \"kind\" (\"video\" or \"audio\"), \"type\" }`; and \
-                `tables`, each table as `{ \"caption\", \"header_rows\", \"body_rows\" }`, a \
-                row a list of its cells' text, a row's header its first cell. `href` and `src` \
-                are as the page writes them, character references decoded; `url` is that \
-                value resolved against the document's base URL (its `<base href>`, else its \
-                URL after redirects) by the WHATWG URL Standard, `null` when it does not \
-                parse; `alt`, `type` and `caption` are `null` when absent; text has its white \
-                space collapsed. Each field is judged as a JSON value.",
-            account: None,
-            time_steps: None,
-        },
-        expected: Expected::records(reference_pages::records(&origin)),
-    }
-}
-
-/// Task 8: the content-mode pages, each read in every form `page.formats`
-/// gives (spec #580).
-fn content_modes_task(port: Option<u16>) -> Task {
-    const ORDINAL: u32 = 8;
-    Task {
-        host: task_host(ORDINAL),
-        entry: Entry {
-            id: format!("{FAMILY}/{ORDINAL}"),
-            family: FAMILY,
-            kind: Kind::Crawl,
-            start_url: format!(
-                "{}{}",
-                origin(&task_host(ORDINAL), port),
-                content_pages::INDEX
-            ),
-            description: "Crawl every page the index links and return one Record per page with \
-                the fields `id` (the page's path); `markdown`, the page's main content as \
-                Markdown; `markdown_full`, the whole body as Markdown; `markdown_fit`, the main \
-                content as Markdown without its link-dense blocks (more than half their text in \
-                links), its image-only blocks and the navigation lists the page repeats; \
-                `html_raw`, the page's HTML as it stands; `html_cleaned`, its HTML with what ad \
-                and annoyance filter lists hide taken out; `html_main`, the main content's HTML; \
-                and `text`, the main content's text. Markdown is judged by its structure, HTML \
-                by the text of its blocks and text white space aside, whatever syntax writes \
-                each.",
-            account: None,
-            time_steps: None,
-        },
-        expected: Expected {
-            markdown_site: Some(HOST),
-            ..Expected::records(content_pages::records())
-        },
-    }
+    ];
+    tasks.extend(COLLECTIONS.map(|pages| {
+        FAMILY.at_path(
+            pages.ordinal,
+            port,
+            Kind::Crawl,
+            pages.index,
+            pages.description,
+            |origin| pages.expected(origin),
+        )
+    }));
+    tasks
 }

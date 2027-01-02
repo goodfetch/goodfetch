@@ -32,6 +32,7 @@ from goodfetch_collie_client._events_stream import (
     stream_events,
 )
 from goodfetch_collie_client._framing import object_members
+from goodfetch_collie_client._internal import wire_params
 from goodfetch_collie_client._once import Once
 from goodfetch_collie_client._opening_loop import OpeningLoop
 from goodfetch_collie_client._opening_process import OpeningProcess
@@ -546,7 +547,7 @@ class ClientConnection:
             try:
                 self._greeted(await call("hello", params))
                 for limit in limits:
-                    await call("usage.set", _wire(_usage_set_params(limit)))
+                    await call("usage.set", wire_params(_usage_set_params(limit)))
             except GoodfetchError:
                 self._ended = True
                 raise
@@ -612,7 +613,7 @@ class ClientConnection:
         carries its caller's Trace context (ADR 0132).
         """
         self.ensure_owner(operation)
-        wire = carry(_wire(params), current())
+        wire = carry(wire_params(params), current())
         if dispatch_timeout is not None:
             ms = timeout_of(dispatch_timeout, "timeout.run")
             deadline: CallDeadline | None = (
@@ -2157,13 +2158,6 @@ def _check_protocol_version(answer: object) -> tuple[Mapping[str, object], str]:
     if not isinstance(spoken, str) or not speaks(spoken):
         raise _unsupported(spoken if isinstance(spoken, str) else None, fields)
     return fields, spoken
-
-
-def _wire(params: BaseModel) -> dict[str, object]:
-    """`params` as the wire spells them, a field left unset left out."""
-    from goodfetch_collie_client._internal import wire_params
-
-    return wire_params(params)
 
 
 def _usage_set_params(limit: RunLimit) -> UsageSetParams:

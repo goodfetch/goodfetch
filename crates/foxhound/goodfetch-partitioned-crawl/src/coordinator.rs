@@ -81,7 +81,6 @@ use self::balance::{
 };
 use self::forwarder::{
     DEFAULT_FORWARD_DELIVERY_DEADLINE, ForwardDurabilityPolicy, ForwarderHandle, ForwarderTarget,
-    prepare_forwarder,
 };
 use self::handoff::{
     ActivateDomainHandler, ArchivePartitionHandler, DrainDomainsHandler, ForwardStatusHandler,
@@ -94,7 +93,6 @@ use self::peer_handlers::{
     ReleaseMemberHandler, UnprepareMemberHandler, UnregisterHandler,
 };
 use self::registry::{CrawlRegistry, OpeningPartition, UnregisterOutcome, store_error};
-use self::start_gate::{AttachOutcome, PartitionStartGate};
 use crate::aggregation::{
     aggregate_lifecycle, aggregate_reports_with_availability, refresh_yield_comparison,
     running_placeholder, sum_usage,
@@ -555,7 +553,7 @@ impl State {
                 .map
                 .slots
                 .iter()
-                .filter_map(|slot| registry.active_forwarders.get(&slot.run_id).cloned())
+                .filter_map(|slot| registry.active_forwarder(&slot.run_id).cloned())
                 .collect()
         };
         for handle in handles {
@@ -756,45 +754,6 @@ impl State {
         )))))
     }
 
-    fn evict_forwarders_if_full(
-        forwarders: &mut BTreeMap<RunId, Arc<ForwarderHandle>>,
-        forwarder_gates: &mut BTreeMap<RunId, Arc<PartitionStartGate>>,
-        run_id: &RunId,
-    ) -> Vec<Arc<ForwarderHandle>> {
-        if forwarders.contains_key(run_id) || forwarders.len() < MAX_PARTITION_RUN_ENTRIES {
-            return Vec::new();
-        }
-        let mut evicted = Vec::new();
-        let drop_keys: Vec<RunId> = forwarders
-            .iter()
-            .filter(|(_, existing)| {
-                existing.is_finished() && existing.status().incomplete.is_none()
-            })
-            .map(|(k, _)| k.clone())
-            .collect();
-        for key in drop_keys {
-            forwarder_gates.remove(&key);
-            if let Some(handle) = forwarders.remove(&key) {
-                evicted.push(handle);
-            }
-        }
-        while forwarders.len() >= MAX_PARTITION_RUN_ENTRIES {
-            let victim = forwarders
-                .iter()
-                .find(|(_, existing)| existing.is_finished())
-                .map(|(k, _)| k.clone())
-                .or_else(|| forwarders.keys().next().cloned());
-            let Some(victim) = victim else {
-                break;
-            };
-            forwarder_gates.remove(&victim);
-            if let Some(handle) = forwarders.remove(&victim) {
-                evicted.push(handle);
-            }
-        }
-        evicted
-    }
-
     fn attach_forwarder(
         self: &Arc<Self>,
         target: ForwarderTarget,
@@ -809,114 +768,6 @@ impl State {
             context.engine().task_starter().clone(),
             purpose,
         )
-    }
-
-    fn attach_forwarder_with_handles(
-        self: &Arc<Self>,
-        target: ForwarderTarget,
-        peer: Arc<dyn GroupPeer>,
-        clock: Clock,
-        starter: TaskStarter,
-        purpose: &ForwarderFor,
-    ) -> Option<(Arc<dyn PartitionRouter>, Arc<ForwarderHandle>)> {
-        let run_id = target.local_run_id.clone();
-        let prepared = prepare_forwarder(target, Arc::clone(self), peer, starter, clock);
-        let router: Arc<dyn PartitionRouter> = Arc::clone(prepared.router()) as _;
-        let handle = Arc::clone(prepared.handle());
-        let register = matches!(
-            purpose,
-            ForwarderFor::StartResume(_) | ForwarderFor::StandaloneResume
-        );
-        let (previous, _evicted) = {
-            let now = clock.now();
-            let mut registry = self.registry.write();
-            let CrawlRegistry {
-                prepared: prepared_starts,
-                active_forwarders,
-                forwarder_gates,
-                forwarder_seq,
-                ..
-            } = &mut *registry;
-            let evicted =
-                Self::evict_forwarders_if_full(active_forwarders, forwarder_gates, &run_id);
-            let attached_gate = match purpose {
-                ForwarderFor::Start {
-                    ticket,
-                    max_replaceable_seq,
-                } => {
-                    let Some(entry) = prepared_starts.get_mut(&run_id) else {
-                        drop(registry);
-                        drop(evicted);
-                        return None;
-                    };
-                    if !entry.gate.matches_ticket(ticket.as_ref()) {
-                        drop(registry);
-                        drop(evicted);
-                        return None;
-                    }
-                    if active_forwarders
-                        .get(&run_id)
-                        .is_some_and(|previous| previous.attached_seq() > *max_replaceable_seq)
-                        || forwarder_gates
-                            .get(&run_id)
-                            .is_some_and(|prev_gate| prev_gate.blocks_start(ticket.as_ref(), now))
-                    {
-                        drop(registry);
-                        drop(evicted);
-                        return None;
-                    }
-                    let Some(outcome) = entry.gate.attach_forwarder(now) else {
-                        drop(registry);
-                        drop(evicted);
-                        return None;
-                    };
-                    match outcome {
-                        AttachOutcome::Hold(waiter) => {
-                            prepared.handle().set_start_waiter(waiter);
-                        }
-                        AttachOutcome::LaunchUnheld => {}
-                    }
-                    entry.attached = Some(Arc::clone(&handle));
-                    Some(Arc::clone(&entry.gate))
-                }
-                ForwarderFor::StartResume(ticket) => {
-                    if let Some(previous) = active_forwarders.get(&run_id) {
-                        previous.clear_start_waiter();
-                    }
-                    if let Some(ticket) = ticket
-                        && let Some(entry) = prepared_starts.get_mut(&run_id)
-                        && let Some(waiter) = entry.gate.waiter_for_start_resume(ticket, now)
-                    {
-                        prepared.handle().set_start_waiter(waiter);
-                        entry.attached = Some(Arc::clone(&handle));
-                        Some(Arc::clone(&entry.gate))
-                    } else {
-                        None
-                    }
-                }
-                ForwarderFor::StandaloneResume => {
-                    if let Some(previous) = active_forwarders.get(&run_id) {
-                        previous.clear_start_waiter();
-                    }
-                    None
-                }
-            };
-            if let Some(gate) = attached_gate {
-                forwarder_gates.insert(run_id.clone(), gate);
-            } else {
-                forwarder_gates.remove(&run_id);
-            }
-            *forwarder_seq = forwarder_seq.wrapping_add(1);
-            handle.set_attached_seq(*forwarder_seq);
-            let previous = active_forwarders.insert(run_id.clone(), Arc::clone(&handle));
-            (previous, evicted)
-        };
-        let previous_exit = previous.map(|prev| prev.cancel_for_replacement());
-        prepared.spawn(previous_exit);
-        if register {
-            self.runtime.register_router(run_id, Arc::clone(&router));
-        }
-        Some((router, handle))
     }
 
     async fn admit_forwarded(
@@ -3625,12 +3476,6 @@ pub(crate) mod test_support {
     use super::*;
 
     impl State {
-        pub(super) fn handoff_handles(&self) -> Option<(Arc<dyn GroupPeer>, RunIndex, Clock)> {
-            let host = self.host.lock();
-            let host = host.as_ref()?;
-            Some((host.peer()?, host.run_index.clone(), host.clock))
-        }
-
         pub(super) fn bind_store(&self, store: UserStore) {
             let per_major = store
                 .path()

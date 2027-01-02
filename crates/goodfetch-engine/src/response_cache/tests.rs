@@ -33,6 +33,7 @@ use super::{
 };
 use crate::clock::Clock;
 use crate::governor::{Filesystem, Governor, StorageSample};
+use crate::sqlite_store::{Access, File};
 use crate::tasks::{BlockingPolicy, TaskOwner};
 
 /// ADR 0059's test `Clock` start.
@@ -128,7 +129,7 @@ fn hit(lookup: Lookup) -> Hit {
 }
 
 fn body_files(env: &TestEnv) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(folder(env).join("bodies"))
+    let mut names: Vec<String> = std::fs::read_dir(folder(env).join(super::BODIES))
         .map(|entries| {
             entries
                 .map(|entry| entry.unwrap().file_name().into_string().unwrap())
@@ -139,8 +140,14 @@ fn body_files(env: &TestEnv) -> Vec<String> {
     names
 }
 
+fn open_index(env: &TestEnv, access: Access) -> Connection {
+    File::new(&folder(env).join(super::INDEX), None)
+        .connect(access)
+        .unwrap()
+}
+
 fn rows(env: &TestEnv) -> Vec<(String, String)> {
-    let connection = Connection::open(folder(env).join("index.sqlite")).unwrap();
+    let connection = open_index(env, Access::ReadOnly);
     let mut statement = connection
         .prepare("SELECT url, response_headers FROM entries ORDER BY url")
         .unwrap();
@@ -505,7 +512,7 @@ async fn a_logged_in_page_is_served_to_its_own_keeper_only() {
             (None, page("public")),
         ]
     );
-    let connection = Connection::open(folder(&env).join("index.sqlite")).unwrap();
+    let connection = open_index(&env, Access::ReadOnly);
     let partitions: Vec<String> = connection
         .prepare("SELECT partition FROM entries ORDER BY partition")
         .unwrap()
@@ -527,7 +534,7 @@ async fn a_body_is_stored_once_under_its_sha256() {
     stored(&cache, &get("/b", &[])).await;
 
     let files = body_files(&env);
-    std::fs::remove_file(folder(&env).join("bodies").join(&files[0])).unwrap();
+    std::fs::remove_file(folder(&env).join(super::BODIES).join(&files[0])).unwrap();
     let sha256 = data_encoding::HEXLOWER.encode(&<sha2::Sha256 as sha2::Digest>::digest(body()));
 
     assert_eq!(files, [sha256]);
@@ -784,8 +791,7 @@ async fn at_a_low_storage_level_nothing_new_is_stored_and_what_is_held_is_served
 /// The index at `env`'s cache, relabelled `version` as a newer engine
 /// would have written it.
 fn relabel(env: &TestEnv, version: &str) {
-    Connection::open(folder(env).join("index.sqlite"))
-        .unwrap()
+    open_index(env, Access::ReadWrite)
         .execute("UPDATE format SET version = ?1", [version])
         .unwrap();
 }
@@ -872,8 +878,7 @@ async fn the_head_sets_index_opens_and_takes_another_entry() {
     let env = TestEnv::new();
     let head = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../compat/response-cache/head");
     std::fs::create_dir_all(folder(&env)).unwrap();
-    Connection::open(folder(&env).join("index.sqlite"))
-        .unwrap()
+    open_index(&env, Access::Create)
         .execute_batch(&std::fs::read_to_string(head.join("response-cache.sql")).unwrap())
         .unwrap();
     // The set holds the index alone: the replayed entry's body is put back
@@ -1093,7 +1098,6 @@ async fn a_request_carrying_a_resolved_secret_leaves_no_canary_in_cache_bodies_o
         .unwrap()
         .with_masks(masks.clone());
 
-    // Store one clean public entry so the cache index and bodies folder exist on disk.
     let clean = get("/public", &[]);
     assert!(
         caching
@@ -1101,8 +1105,6 @@ async fn a_request_carrying_a_resolved_secret_leaves_no_canary_in_cache_bodies_o
             .await
     );
 
-    // Three requests carrying resolved secrets (URL query, header, POST body), whose
-    // responses echo the secrets back: none may be stored.
     let url_secret = get(&format!("/secret?token={token}"), &[]);
     let header_secret = get("/secret-header", &[("x-api-key", &header_val)]);
     let body_secret = request(
@@ -1122,8 +1124,8 @@ async fn a_request_carrying_a_resolved_secret_leaves_no_canary_in_cache_bodies_o
     }
 
     let cache_dir = folder(&env);
-    let mut outputs = vec![cache_dir.join("index.sqlite")];
-    let bodies_dir = cache_dir.join("bodies");
+    let mut outputs = vec![cache_dir.join(super::INDEX)];
+    let bodies_dir = cache_dir.join(super::BODIES);
     if bodies_dir.exists() {
         for entry in std::fs::read_dir(&bodies_dir).unwrap() {
             outputs.push(entry.unwrap().path());
@@ -1381,54 +1383,53 @@ async fn a_warmed_caches_store_and_hit_flush_start_no_task() {
     .await;
 
     assert_eq!(spawns.read(Row::InterceptedSpawns), 0);
-    // A round-trip write that does not call `CacheFile::flush` orders after
-    // the queued use flush on the writer actor.
-    cache.store.write(Some(()), |_, _| Ok(())).await.unwrap();
-    let connection = Connection::open(folder(&env).join("index.sqlite")).unwrap();
-    let used_at: String = connection
-        .query_row(
-            "SELECT used_at FROM entries WHERE url = ?1",
-            [request.url.as_str()],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(
-        goodfetch_protocol::point_in_time::from_rfc3339(&used_at).unwrap(),
-        at(20)
-    );
+    assert_eq!(flushed_use(&cache, &env, &request).await, at(20));
 }
 
-/// `uses.flushing` returns to `false` whenever `flush_uses` does not reach
-/// `CacheFile::flush` — missing index skip, `open` failure, or stopped
-/// writer — so later hits still flush `used_at`.
-#[tokio::test]
-async fn flush_uses_clears_flushing_on_skip_open_error_and_stopped_writer() {
-    // 1. Missing index (`kept.is_none() && !file.exists()`): skipped without creating the file.
-    let missing_env = TestEnv::new();
-    let missing_cache = cache(&missing_env);
-    missing_cache.uses.lock().flushing = true;
-    missing_cache.flush_uses();
-    missing_cache
-        .store
-        .write(Some(()), |_, _| Ok(()))
-        .await
+#[test]
+fn abandoning_a_completed_lookup_does_not_prevent_later_hits_from_recording_use() {
+    let runtime = goodfetch_runtime::current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
         .unwrap();
-    assert!(!missing_cache.uses.lock().flushing);
-    assert!(!folder(&missing_env).join("index.sqlite").exists());
+    runtime.block_on(async {
+        let env = TestEnv::new();
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+        let work = CountedWork::default();
+        let cache = ResponseCache::of(folder(&env), None, Arc::clone(&owner), work.clone());
+        let request = get("/abandoned-hit", &[]);
+        let partition = ada();
+        stored(&cache, &request).await;
 
-    // After recovery, a stored entry's hit still schedules and flushes `used_at`.
-    let request = get("/after-skip", &[]);
-    stored(&missing_cache, &request).await;
-    assert!(matches!(
-        missing_cache.lookup(&ada(), &request, at(15)).await,
-        Lookup::Fresh(_)
-    ));
-    missing_cache
-        .store
-        .write(Some(()), |_, _| Ok(()))
-        .await
-        .unwrap();
-    let connection = Connection::open(folder(&missing_env).join("index.sqlite")).unwrap();
+        // Hold the only blocking thread until the lookup has yielded to its caller.
+        let (release, held) = tokio::sync::oneshot::channel();
+        let mut blocker = std::pin::pin!(owner.blocking(move || held.blocking_recv()));
+        let mut lookup = Box::pin(cache.lookup(&partition, &request, at(10)));
+        {
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(blocker.as_mut().poll(&mut cx).is_pending());
+            assert!(lookup.as_mut().poll(&mut cx).is_pending());
+        }
+        release.send(()).unwrap();
+        blocker.await.unwrap();
+        // Drain the read on that thread without polling the caller for its result.
+        owner.blocking(|| ()).await;
+        assert_eq!(work.read(Row::CacheLookups), 1);
+        drop(lookup);
+
+        hit(cache.lookup(&partition, &request, at(20)).await);
+        let last_used = flushed_use(&cache, &env, &request).await;
+        owner.stop().await;
+        assert_eq!(last_used, at(20));
+    });
+}
+
+async fn flushed_use(cache: &ResponseCache, env: &TestEnv, request: &CacheRequest) -> SystemTime {
+    // A no-op write waits for all queued flushes. A store would itself
+    // flush pending uses and hide a missed flush.
+    cache.store.write(Some(()), |_, _| Ok(())).await.unwrap();
+    let connection = open_index(env, Access::ReadOnly);
     let used_at: String = connection
         .query_row(
             "SELECT used_at FROM entries WHERE url = ?1",
@@ -1436,33 +1437,73 @@ async fn flush_uses_clears_flushing_on_skip_open_error_and_stopped_writer() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(
-        goodfetch_protocol::point_in_time::from_rfc3339(&used_at).unwrap(),
-        at(15)
-    );
+    goodfetch_protocol::point_in_time::from_rfc3339(&used_at).unwrap()
+}
 
-    // 2. `open` failure (`index.sqlite` exists as a directory, so `open` fails before `flush`).
-    let open_err_env = TestEnv::new();
-    std::fs::create_dir_all(folder(&open_err_env).join("index.sqlite")).unwrap();
-    let open_err_cache = cache(&open_err_env);
-    open_err_cache.uses.lock().flushing = true;
-    open_err_cache.flush_uses();
-    let _ = open_err_cache.store.write(None, |_, _| Ok(())).await;
-    assert!(!open_err_cache.uses.lock().flushing);
+async fn assert_flush_recovers(original: &ResponseCache, env: &TestEnv) {
+    // A separate writer restores the index without touching the original's pending uses.
+    let request = get("/after-failure", &[]);
+    stored(&cache(env), &request).await;
+    assert!(matches!(
+        original.lookup(&ada(), &request, at(15)).await,
+        Lookup::Fresh(_)
+    ));
+    assert_eq!(flushed_use(original, env, &request).await, at(15));
+}
 
-    // 3. Closed/stopped writer (`try_write` returns `false`).
-    let stopped_env = TestEnv::new();
+// The index can disappear between a hit and the writer opening it.
+// Start at that boundary, without removing an open file on Windows.
+fn pending_hit(cache: &ResponseCache) -> Option<super::uses::Flush> {
+    cache.store.file().uses.record(super::Use {
+        partition: ada(),
+        kept_in: super::partition::PUBLIC.to_owned(),
+        method: "GET".to_owned(),
+        url: "https://cache.test/previous".to_owned(),
+        vary_key: String::new(),
+        replay_key: super::REVALIDATED.to_owned(),
+        at: at(10),
+    })
+}
+
+#[tokio::test]
+async fn a_flush_skips_a_missing_index_then_records_the_next_hit() {
+    let env = TestEnv::new();
+    let cache = cache(&env);
+    pending_hit(&cache).unwrap().submit(&cache);
+    cache.store.write(Some(()), |_, _| Ok(())).await.unwrap();
+    assert!(!folder(&env).join(super::INDEX).exists());
+    assert_flush_recovers(&cache, &env).await;
+}
+
+#[tokio::test]
+async fn hits_are_flushed_after_the_index_becomes_writable_again() {
+    let env = TestEnv::new();
+    let index = folder(&env).join(super::INDEX);
+    std::fs::create_dir_all(&index).unwrap();
+    let cache = cache(&env);
+    pending_hit(&cache).unwrap().submit(&cache);
+    assert!(matches!(
+        cache.store.write(None, |_, _| Ok(())).await,
+        Err(super::ResponseCacheError::Sqlite { path, .. }) if path == index
+    ));
+    std::fs::remove_dir(&index).unwrap();
+    assert_flush_recovers(&cache, &env).await;
+}
+
+#[tokio::test]
+async fn a_stopped_writer_returns_the_next_flush_to_the_reader() {
+    let env = TestEnv::new();
     let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
-    let stopped_cache = ResponseCache::of(
-        folder(&stopped_env),
+    let cache = ResponseCache::of(
+        folder(&env),
         None,
         Arc::clone(&owner),
         CountedWork::default(),
     );
+    let flush = pending_hit(&cache).unwrap();
     owner.stop().await;
-    stopped_cache.uses.lock().flushing = true;
-    stopped_cache.flush_uses();
-    assert!(!stopped_cache.uses.lock().flushing);
+    flush.submit(&cache);
+    assert!(pending_hit(&cache).is_some());
 }
 
 /// Synchronous `Caching::of` with a caching mode does not panic when called

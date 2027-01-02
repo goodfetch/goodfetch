@@ -19,6 +19,7 @@ use goodfetch_protocol::foxhound::crawl::{
 use goodfetch_test_support::TestEnv;
 use opentelemetry::metrics::MeterProvider as _;
 use opentelemetry_sdk::metrics::SdkMeterProvider;
+use rstest::rstest;
 use serde_json::{Value, json};
 
 use super::{
@@ -699,35 +700,21 @@ fn unset_max_pending_bytes_reproduces_today_behaviour() {
     );
 }
 
-/// `crawl.analysis.budget_scope` defaults to `waiting`, is validated, layered,
-/// locked, explained (showing `"at most N requests download at once"` under
-/// `all_bodies`), and refuses invalid `all_bodies` combinations at crawl start
-/// naming both settings and their layers (#3247).
-///
-/// Covers: `setting:crawl.analysis.budget_scope`, `setting:crawl.analysis.max_pending_bytes`, `operation:config.explain`, `operation:crawl.start`, `error:setting_invalid`, `error:setting_locked`
+/// Covers: `setting:crawl.analysis.budget_scope`, `setting:crawl.analysis.max_pending_bytes`, `operation:config.explain`
 #[test]
-fn all_bodies_is_validated_layered_locked_explained_and_refuses_invalid_combinations() {
+fn config_explains_the_analysis_budget_scope_and_parallelism() {
     let env = TestEnv::new();
-    let (engine, _registry, _provider) = metered_site(|_| Page::html("<html></html>"));
-    let (
-        default_explain,
-        all_bodies_explain,
-        invalid_choice,
-        alone_at_defaults,
-        body_gt_budget,
-        unset_budget,
-    ) = crawl_on(
-        &engine,
+    let (default, configured) = crawl(
         || dependencies(&env, RunStateOptions::default()),
         async |client| {
-            let default_explain = client
+            let default = client
                 .call(
                     "config.explain",
                     json!({ "keys": ["crawl.analysis.budget_scope"] }),
                     &mut |_| Reply::Silent,
                 )
                 .await;
-            let all_bodies_explain = client
+            let configured = client
                 .call(
                     "config.explain",
                     json!({
@@ -745,7 +732,28 @@ fn all_bodies_is_validated_layered_locked_explained_and_refuses_invalid_combinat
                     &mut |_| Reply::Silent,
                 )
                 .await;
-            let invalid_choice = client
+            (default, configured)
+        },
+    );
+    let entry = &default["result"]["settings"][0];
+    assert_eq!(entry["value"], "waiting");
+    assert_eq!(entry["layer"], "default");
+    assert!(entry.get("note").is_none());
+
+    let entry = &configured["result"]["settings"][0];
+    assert_eq!(entry["value"], "all_bodies");
+    assert_eq!(entry["layer"], "run");
+    assert_eq!(entry["note"], "at most 4 requests download at once");
+}
+
+/// Covers: `setting:crawl.analysis.budget_scope`, `operation:config.explain`, `error:setting_invalid`
+#[test]
+fn config_refuses_an_unknown_analysis_budget_scope() {
+    let env = TestEnv::new();
+    let reply = crawl(
+        || dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            client
                 .call(
                     "config.explain",
                     json!({
@@ -756,145 +764,85 @@ fn all_bodies_is_validated_layered_locked_explained_and_refuses_invalid_combinat
                     }),
                     &mut |_| Reply::Silent,
                 )
-                .await;
-            let alone_at_defaults = client
-                .call(
-                    "crawl.start",
-                    json!({
-                        "run_id": "all-bodies-defaults",
-                        "seeds": [{ "url": "https://shop.test/p1", "label": "page" }],
-                        "settings": {
-                            "crawl": { "analysis": { "budget_scope": "all_bodies" } },
-                        },
-                        "labels": { "page": {} },
-                    }),
-                    &mut |_| Reply::Silent,
-                )
-                .await;
-            let body_gt_budget = client
-                .call(
-                    "crawl.start",
-                    json!({
-                        "run_id": "all-bodies-body-gt-budget",
-                        "seeds": [{ "url": "https://shop.test/p1", "label": "page" }],
-                        "settings": {
-                            "crawl": {
-                                "analysis": {
-                                    "budget_scope": "all_bodies",
-                                    "max_pending_bytes": 4_096,
-                                },
-                            },
-                            "network": { "max_body_size": 8_192 },
-                        },
-                        "labels": { "page": {} },
-                    }),
-                    &mut |_| Reply::Silent,
-                )
-                .await;
-            let unset_budget = client
-                .call(
-                    "crawl.start",
-                    json!({
-                        "run_id": "all-bodies-unset-budget",
-                        "seeds": [{ "url": "https://shop.test/p1", "label": "page" }],
-                        "settings": {
-                            "crawl": {
-                                "analysis": {
-                                    "budget_scope": "all_bodies",
-                                    "max_pending_bytes": null,
-                                },
-                            },
-                        },
-                        "labels": { "page": {} },
-                    }),
-                    &mut |_| Reply::Silent,
-                )
-                .await;
-            (
-                default_explain,
-                all_bodies_explain,
-                invalid_choice,
-                alone_at_defaults,
-                body_gt_budget,
-                unset_budget,
-            )
+                .await
         },
-    )
-    .0;
-
-    // Default value and note behavior.
-    let default_entry = &default_explain["result"]["settings"][0];
-    assert_eq!(default_entry["value"], json!("waiting"));
-    assert_eq!(default_entry["layer"], json!("default"));
-    assert!(default_entry.get("note").is_none());
-
-    let explained_entry = &all_bodies_explain["result"]["settings"][0];
-    assert_eq!(explained_entry["value"], json!("all_bodies"));
-    assert_eq!(explained_entry["layer"], json!("run"));
-    assert_eq!(
-        explained_entry["note"],
-        json!("at most 4 requests download at once"),
-        "{explained_entry}"
     );
 
-    // Invalid choice value refused.
-    assert_eq!(
-        invalid_choice["error"]["data"]["code"],
-        json!("setting_invalid"),
-        "{invalid_choice}"
+    let details = &reply["error"]["data"];
+    assert_eq!(details["code"], "setting_invalid", "{reply}");
+    assert_eq!(details["key"], "crawl.analysis.budget_scope", "{reply}");
+}
+
+/// The refusal must identify the affected settings and their layers (#3247).
+///
+/// Covers: `setting:crawl.analysis.budget_scope`, `setting:crawl.analysis.max_pending_bytes`, `operation:crawl.start`, `error:setting_invalid`
+#[rstest]
+#[case::catalog_defaults(
+    json!({ "crawl": { "analysis": { "budget_scope": "all_bodies" } } }),
+    &["network.max_body_size", "default"],
+    &goodfetch_protocol::response_limits::DEFAULT_MAX_BODY_SIZE.to_string()
+)]
+#[case::body_too_large(
+    json!({
+        "crawl": { "analysis": { "budget_scope": "all_bodies", "max_pending_bytes": 4_096 } },
+        "network": { "max_body_size": 8_192 },
+    }),
+    &["network.max_body_size"],
+    "8192"
+)]
+#[case::unset(
+    json!({ "crawl": { "analysis": { "budget_scope": "all_bodies", "max_pending_bytes": null } } }),
+    &[],
+    "waiting"
+)]
+fn all_bodies_requires_a_budget_for_one_body(
+    #[case] settings: Value,
+    #[case] cause: &[&str],
+    #[case] remedy: &str,
+) {
+    let env = TestEnv::new();
+    let reply = crawl(
+        || dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "all-bodies-invalid-budget",
+                        "seeds": [{ "url": "https://shop.test/p1", "label": "page" }],
+                        "settings": settings,
+                        "labels": { "page": {} },
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await
+        },
     );
 
-    // Setting `all_bodies` alone at catalog defaults (64 MiB > 16 MiB) refused.
-    assert_eq!(
-        alone_at_defaults["error"]["data"]["code"],
-        json!("setting_invalid"),
-        "{alone_at_defaults}"
-    );
-    let msg_defaults = alone_at_defaults["error"]["message"]
-        .as_str()
-        .unwrap_or_default();
+    let details = &reply["error"]["data"];
+    assert_eq!(details["code"], "setting_invalid", "{reply}");
+    assert_eq!(details["key"], "crawl.analysis.budget_scope", "{reply}");
+    assert_eq!(details["layer"], "run", "{reply}");
+    let reason = details["reason"].as_str().expect("setting refusal reason");
     assert!(
-        msg_defaults.contains("crawl.analysis.budget_scope")
-            && msg_defaults.contains("network.max_body_size")
-            && msg_defaults.contains("crawl.analysis.max_pending_bytes")
-            && msg_defaults.contains("run")
-            && msg_defaults.contains("default"),
-        "expected both settings and their layers in refusal: {msg_defaults}"
+        reason.contains("crawl.analysis.budget_scope")
+            && reason.contains("crawl.analysis.max_pending_bytes")
+            && reason.contains("run")
+            && cause.iter().all(|text| reason.contains(*text)),
+        "{reply}"
     );
-
-    // Explicit `network.max_body_size` > `crawl.analysis.max_pending_bytes` refused.
-    assert_eq!(
-        body_gt_budget["error"]["data"]["code"],
-        json!("setting_invalid"),
-        "{body_gt_budget}"
-    );
-    let msg_gt = body_gt_budget["error"]["message"]
-        .as_str()
-        .unwrap_or_default();
+    let fix = details["fix"].as_str().expect("how to fix the budget");
     assert!(
-        msg_gt.contains("network.max_body_size")
-            && msg_gt.contains("crawl.analysis.max_pending_bytes")
-            && msg_gt.contains("run"),
-        "expected both settings and their layers in refusal: {msg_gt}"
+        fix.contains("crawl.analysis.max_pending_bytes")
+            && fix.contains("network.max_body_size")
+            && fix.contains(remedy),
+        "{reply}"
     );
+}
 
-    // `all_bodies` with unset budget refused.
-    assert_eq!(
-        unset_budget["error"]["data"]["code"],
-        json!("setting_invalid"),
-        "{unset_budget}"
-    );
-    let msg_unset = unset_budget["error"]["message"]
-        .as_str()
-        .unwrap_or_default();
-    assert!(
-        msg_unset.contains("crawl.analysis.budget_scope")
-            && msg_unset.contains("crawl.analysis.max_pending_bytes")
-            && msg_unset.contains("run"),
-        "expected both settings and their layers in refusal: {msg_unset}"
-    );
-
-    // Operator policy locks `crawl.analysis.budget_scope`.
+/// Covers: `setting:crawl.analysis.budget_scope`, `operation:config.explain`, `error:setting_locked`
+#[test]
+fn operator_policy_locks_the_analysis_budget_scope() {
     let locked_env = TestEnv::new();
     let policy_path = locked_env.home().join("1").join("operator-policy.toml");
     std::fs::create_dir_all(policy_path.parent().expect("policy parent")).unwrap();
@@ -903,10 +851,7 @@ fn all_bodies_is_validated_layered_locked_explained_and_refuses_invalid_combinat
         "version = \"0.1\"\n\n[lock.crawl.analysis]\nbudget_scope = \"all_bodies\"\n",
     )
     .unwrap();
-    let (locked_engine, _locked_registry, _locked_provider) =
-        metered_site(|_| Page::html("<html></html>"));
-    let (locked_explain, locked_override) = crawl_on(
-        &locked_engine,
+    let (locked_explain, locked_override) = crawl(
         || dependencies(&locked_env, RunStateOptions::default()),
         async |client| {
             let explain = client
@@ -930,8 +875,7 @@ fn all_bodies_is_validated_layered_locked_explained_and_refuses_invalid_combinat
                 .await;
             (explain, overridden)
         },
-    )
-    .0;
+    );
 
     assert_eq!(
         locked_explain["result"]["settings"][0]["value"],
@@ -1086,16 +1030,10 @@ fn counted(registry: &prometheus::Registry, shared_path: &str, work: &str) -> Op
         .map(|metric| metric.get_counter().get_value())
 }
 
-/// Deterministic gated transport for paused-clock `all_bodies` wake and hedge
-/// proofs: records every sent hop path and holds each response on a per-send
-/// channel until the test releases it, then delegates to `inner`.
 struct GatedTransport {
     inner: MemorySite,
-    sent: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-    gates: std::sync::Arc<
-        std::sync::Mutex<std::collections::VecDeque<tokio::sync::oneshot::Receiver<()>>>,
-    >,
-    notify_sent: std::sync::Arc<tokio::sync::Notify>,
+    sent: tokio::sync::watch::Sender<usize>,
+    releases: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
 impl goodfetch_fetch_tier::Transport for GatedTransport {
@@ -1104,19 +1042,12 @@ impl goodfetch_fetch_tier::Transport for GatedTransport {
         hop: &'a goodfetch_fetch_tier::Hop,
         reuse: goodfetch_fetch_tier::Reuse,
     ) -> goodfetch_fetch_tier::Sending<'a, goodfetch_fetch_tier::Sent> {
-        let path = hop.url.path().to_owned();
-        if path == "/robots.txt" {
+        if hop.url.path() == "/robots.txt" {
             return self.inner.send(hop, reuse);
         }
-        let gate = {
-            self.sent.lock().unwrap().push(path);
-            self.notify_sent.notify_waiters();
-            self.gates.lock().unwrap().pop_front()
-        };
+        self.sent.send_modify(|count| *count += 1);
         Box::pin(async move {
-            if let Some(rx) = gate {
-                let _ = rx.await;
-            }
+            self.releases.acquire().await.unwrap().forget();
             self.inner.send(hop, reuse).await
         })
     }
@@ -1140,21 +1071,12 @@ fn all_bodies_download_completion_wakes_actor_before_any_attempt_ends() {
     assert_eq!(quarter_body.len(), max_body / 4);
     let budget = (max_body * 4) as u64;
 
-    let mut releasers = Vec::new();
-    let mut gates = std::collections::VecDeque::new();
-    for _ in 0..6 {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        releasers.push(tx);
-        gates.push_back(rx);
-    }
-    let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let notify_sent = std::sync::Arc::new(tokio::sync::Notify::new());
-    let body_for_site = quarter_body;
+    let (sent, mut started_downloads) = tokio::sync::watch::channel(0);
+    let releases = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
     let transport = std::sync::Arc::new(GatedTransport {
-        inner: MemorySite::new(move |_| Page::html(body_for_site.clone())),
-        sent: std::sync::Arc::clone(&sent),
-        gates: std::sync::Arc::new(std::sync::Mutex::new(gates)),
-        notify_sent: std::sync::Arc::clone(&notify_sent),
+        inner: MemorySite::new(move |_| Page::html(quarter_body.clone())),
+        sent,
+        releases: std::sync::Arc::clone(&releases),
     });
 
     let registry = prometheus::Registry::new();
@@ -1168,114 +1090,105 @@ fn all_bodies_download_completion_wakes_actor_before_any_attempt_ends() {
     let tiers = goodfetch_fetch_tier::FetchTiers::serving(transport);
     let engine = engine_with(tiers).with_metrics(Metrics::new(&provider.meter(METER)));
 
-    let sent_ref = std::sync::Arc::clone(&sent);
-    let notify_ref = std::sync::Arc::clone(&notify_sent);
-    let (sent_initial, sent_after_first, sent_after_second, handlers_held_at_fifth, report) =
-        crawl_on(
-            &engine,
-            || dependencies(&env, RunStateOptions::default()),
-            async move |client| {
-                let seeds: Vec<_> = (1..=6)
-                    .map(|i| json!({ "url": format!("https://shop.test/p{i}"), "label": "page" }))
-                    .collect();
-                let started = client
-                    .call(
-                        "crawl.start",
-                        json!({
-                            "run_id": "all-bodies-wake",
-                            "seeds": seeds,
-                            "settings": {
-                                "crawl": {
-                                    "handler": { "concurrency": 16 },
-                                    "analysis": {
-                                        "budget_scope": "all_bodies",
-                                        "max_pending_bytes": budget,
-                                    },
+    let (report, _) = crawl_on(
+        &engine,
+        || dependencies(&env, RunStateOptions::default()),
+        async move |client| {
+            const PAGES: usize = 6;
+            let seeds: Vec<_> = (1..=PAGES)
+                .map(|i| json!({ "url": format!("https://shop.test/p{i}"), "label": "page" }))
+                .collect();
+            let started = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "all-bodies-wake",
+                        "seeds": seeds,
+                        "settings": {
+                            "crawl": {
+                                "handler": { "concurrency": 16 },
+                                "analysis": {
+                                    "budget_scope": "all_bodies",
+                                    "max_pending_bytes": budget,
                                 },
-                                "network": { "max_body_size": max_body },
-                                "site_preferences": { "respect_robots_txt": false },
                             },
-                            "labels": { "page": {} },
-                        }),
-                        &mut |_| Reply::Silent,
-                    )
-                    .await;
-                assert!(started["result"].is_object(), "{started}");
-
-                // Wait for the 4 initial downloads to be in flight.
-                while sent_ref.lock().unwrap().len() < 4 {
-                    notify_ref.notified().await;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                let sent_initial = sent_ref.lock().unwrap().len();
-
-                // 1st download completes (0.25 * max_body): 3 + 0.25 + 1 = 4.25 > 4.
-                let mut releasers = releasers.into_iter();
-                releasers.next().unwrap().send(()).unwrap();
-                while client.handled.is_empty() {
-                    let msg = client.next().await.expect("engine closed early");
-                    let _ = client
-                        .dispatch_engine_message(msg, &mut |_| Reply::Silent)
-                        .await;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                let sent_after_first = sent_ref.lock().unwrap().len();
-
-                // 2nd download completes (0.25 * max_body): 2 + 0.5 + 1 = 3.5 <= 4.
-                // A 5th request must start BEFORE either held handler answers!
-                releasers.next().unwrap().send(()).unwrap();
-                while client.handled.len() < 2 {
-                    let msg = client.next().await.expect("engine closed early");
-                    let _ = client
-                        .dispatch_engine_message(msg, &mut |_| Reply::Silent)
-                        .await;
-                }
-                while sent_ref.lock().unwrap().len() < 5 {
-                    notify_ref.notified().await;
-                }
-                let sent_after_second = sent_ref.lock().unwrap().len();
-                let handlers_held_at_fifth = client.silent.len();
-
-                // Release all remaining downloads and held handlers.
-                for tx in releasers {
-                    let _ = tx.send(());
-                }
-                for id in std::mem::take(&mut client.silent) {
-                    client
-                        .send(&json!({ "jsonrpc": "2.0", "id": id, "result": {} }))
-                        .await;
-                }
-                let report = client
-                    .call(
-                        "run.finish",
-                        json!({ "run_id": "all-bodies-wake" }),
-                        &mut |_| Reply::Records(vec![json!({ "ok": true })]),
-                    )
-                    .await;
-                (
-                    sent_initial,
-                    sent_after_first,
-                    sent_after_second,
-                    handlers_held_at_fifth,
-                    report,
+                            "network": { "max_body_size": max_body },
+                            "site_preferences": { "respect_robots_txt": false },
+                        },
+                        "labels": { "page": {} },
+                    }),
+                    &mut |_| Reply::Silent,
                 )
-            },
-        )
-        .0;
+                .await;
+            assert!(started["result"].is_object(), "{started}");
 
-    assert_eq!(sent_initial, 4, "4 initial downloads start");
-    assert_eq!(
-        sent_after_first, 4,
-        "no 5th request may start at 1st completion (3 + 0.25 + 1 = 4.25 > 4)"
+            let quiet_window = std::time::Duration::from_millis(50);
+            assert_eq!(
+                *started_downloads
+                    .wait_for(|count| *count >= 4)
+                    .await
+                    .unwrap(),
+                4,
+                "4 initial downloads start"
+            );
+            assert!(
+                tokio::time::timeout(quiet_window, started_downloads.changed())
+                    .await
+                    .is_err(),
+                "a fifth request started before any download completed"
+            );
+
+            releases.add_permits(1);
+            while client.handled.is_empty() {
+                let msg = client.next().await.expect("engine closed early");
+                let _ = client
+                    .dispatch_engine_message(msg, &mut |_| Reply::Silent)
+                    .await;
+            }
+            assert!(
+                tokio::time::timeout(quiet_window, started_downloads.changed())
+                    .await
+                    .is_err(),
+                "no 5th request may start at 1st completion (3 + 0.25 + 1 = 4.25 > 4)"
+            );
+
+            releases.add_permits(1);
+            while client.handled.len() < 2 {
+                let msg = client.next().await.expect("engine closed early");
+                let _ = client
+                    .dispatch_engine_message(msg, &mut |_| Reply::Silent)
+                    .await;
+            }
+            assert_eq!(
+                *started_downloads
+                    .wait_for(|count| *count >= 5)
+                    .await
+                    .unwrap(),
+                5,
+                "5th request must start at 2nd completion (2 + 0.5 + 1 = 3.5 <= 4)"
+            );
+            assert_eq!(
+                client.silent.len(),
+                2,
+                "5th request must start before any attempt ends"
+            );
+
+            releases.add_permits(PAGES - 2);
+            for id in std::mem::take(&mut client.silent) {
+                client
+                    .send(&json!({ "jsonrpc": "2.0", "id": id, "result": {} }))
+                    .await;
+            }
+            client
+                .call(
+                    "run.finish",
+                    json!({ "run_id": "all-bodies-wake" }),
+                    &mut |_| Reply::Records(vec![json!({ "ok": true })]),
+                )
+                .await
+        },
     );
-    assert_eq!(
-        sent_after_second, 5,
-        "5th request must start at 2nd completion (2 + 0.5 + 1 = 3.5 <= 4)"
-    );
-    assert_eq!(
-        handlers_held_at_fifth, 2,
-        "5th request must start before any attempt ends"
-    );
+
     assert_eq!(report["result"]["lifecycle"], json!("finished"), "{report}");
     assert_eq!(
         value_of(&registry, "goodfetch_crawl_analysis_pending_bytes_bytes"),
@@ -1465,7 +1378,6 @@ fn run_hedge_under_budget(budget: u64, max_body: usize) -> (usize, usize, f64, f
 fn all_bodies_hedge_second_copy_respects_budget_room_and_returns_on_cancel() {
     let max_body: usize = 4_096;
 
-    // 1.5 × max_body_size: 1st copy takes 1.0x, only 0.5x left -> NO hedge sent.
     let budget_1_5x = (max_body as u64) + (max_body as u64 / 2);
     let (slow_1_5, cancel_1_5, current_1_5, peak_1_5) =
         run_hedge_under_budget(budget_1_5x, max_body);
@@ -1483,7 +1395,6 @@ fn all_bodies_hedge_second_copy_respects_budget_room_and_returns_on_cancel() {
         "peak exceeded 1.5x budget: {peak_1_5} > {budget_1_5x}"
     );
 
-    // 2 × max_body_size: 1st copy takes 1.0x, 1.0x left -> hedge IS sent.
     let budget_2x = (max_body as u64) * 2;
     let (slow_2, cancel_2, current_2, peak_2) = run_hedge_under_budget(budget_2x, max_body);
     assert_eq!(

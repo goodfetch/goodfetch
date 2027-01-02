@@ -3,21 +3,13 @@
 //! as JSON (`pages/structured.toml`), served under `/structured/` and
 //! listed by `/structured`.
 
-use std::fmt::Write as _;
 use std::sync::LazyLock;
 
 use serde::Deserialize;
 
+use super::listed::{Collection, Format, ListedPage, read};
 use crate::task::Record;
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Pages {
-    pages: Vec<Page>,
-}
-
-/// One page: its path under `/structured/`, its HTML and each format as
-/// JSON with `{origin}` for the task's origin.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Page {
@@ -27,56 +19,35 @@ struct Page {
     contacts: String,
 }
 
-static PAGES: LazyLock<Pages> = LazyLock::new(|| {
-    toml::from_str(include_str!("../../pages/structured.toml"))
-        .expect("invariant: the committed structured pages parse, which the tests check")
-});
-
-/// The path of the index that lists every page.
-pub(super) const INDEX: &str = "/structured";
-
-/// The page at `path`: the index or one page's HTML.
-pub(super) fn page(path: &str) -> Option<String> {
-    if path == INDEX {
-        return Some(index());
-    }
-    let path = path.strip_prefix(INDEX)?.strip_prefix('/')?;
-    PAGES
-        .pages
-        .iter()
-        .find(|page| page.path == path)
-        .map(|page| page.html.clone())
-}
-
-fn index() -> String {
-    let mut html = String::from(
-        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>Structured pages</title>\n</head>\n<body>\n<ul>\n",
-    );
-    for page in &PAGES.pages {
-        writeln!(
-            html,
-            "<li><a href=\"{INDEX}/{path}\">{path}</a></li>",
-            path = page.path
-        )
-        .expect("invariant: writing to a String succeeds");
-    }
-    html.push_str("</ul>\n</body>\n</html>\n");
-    html
-}
-
-/// One Record per page: its listed path as `id`, and each format as JSON
-/// text, `origin` in place of `{origin}`.
-pub(super) fn records(origin: &str) -> Vec<Record> {
-    PAGES
-        .pages
-        .iter()
-        .map(|page| {
-            let json = |text: &str| text.replace("{origin}", origin).trim().to_owned();
-            Record::from([
-                ("id", format!("{INDEX}/{}", page.path)),
-                ("metadata", json(&page.metadata)),
-                ("contacts", json(&page.contacts)),
-            ])
+pub(super) static PAGES: Collection = Collection {
+    ordinal: 10,
+    index: "/structured",
+    title: "Structured pages",
+    description: "Crawl every page the index links and return one Record per page with \
+        the fields `id` (the path the index links) and, as JSON objects: `metadata`, \
+        `{ \"title\", \"description\", \"canonical\", \"lang\", \"open_graph\", \
+        \"twitter\", \"json_ld\", \"microdata\", \"meta\" }`, the first `<title>`'s \
+        text, the `description` meta tag, the canonical link resolved, the root's \
+        `lang` (each `null` when absent), the Open Graph and Twitter meta tags as \
+        `{ \"property\", \"content\" }` in document order, each JSON-LD block as JSON, \
+        each top-level microdata item as `{ \"type\", \"id\", \"properties\" }` by the \
+        HTML Standard's JSON conversion, and every named meta tag neither Open Graph's nor Twitter's, by its name in lower case; and \
+        `contacts`, `{ \"emails\", \"phones\", \"social\" }`, each value once with the \
+        text it was read from (its link's text, else the value as written): e-mail \
+        addresses from `mailto:` links and text, telephone numbers from `tel:` links \
+        and text with `e164` only when the number carries its country code or the \
+        page's language tag has a region (a national number in text with neither is \
+        no number), and social profiles with their `network`. Each field is judged as \
+        a JSON value.",
+    format: Format::Json,
+    pages: LazyLock::new(|| {
+        read(include_str!("../../pages/structured.toml"), |page: Page| {
+            ListedPage {
+                path: page.path,
+                moves_to: None,
+                fields: Record::from([("metadata", page.metadata), ("contacts", page.contacts)]),
+                html: page.html,
+            }
         })
-        .collect()
-}
+    }),
+};

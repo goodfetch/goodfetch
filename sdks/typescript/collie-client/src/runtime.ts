@@ -104,14 +104,8 @@ export {
 export { engineEnvironment, isolated, startProductTestEngine } from "./test-engine.ts";
 export {
   BaseSelection,
-  classifyStartError,
   cloneCredentials,
   cloneEffectApprovals,
-  dispatchSelectionEntry,
-  invalidSelectionParams,
-  runSelectionWithConcurrency,
-  verifyReviewHeader,
   type IsolatedSelectionFields,
   type StartEntryOutcome,
-  type StartFailureClassification,
 } from "./selection.ts";

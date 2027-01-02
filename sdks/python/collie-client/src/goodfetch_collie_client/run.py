@@ -26,6 +26,7 @@ import anyio
 
 from goodfetch_collie_client._followed import PagedReading
 from goodfetch_collie_client._framing import object_members
+from goodfetch_collie_client._internal import wire_params
 from goodfetch_collie_client._once import Once
 from goodfetch_collie_client._opened import Opened
 from goodfetch_collie_client._run_ops import open_run_progress, save_run_recording
@@ -586,7 +587,7 @@ class _AsyncHost(Generic[_Id]):
         """
         listening = self._listening(operation, event, payload, listener, opens)
         subscribed = subscribe(
-            self._connection, operation, _wire(params), listening, self.run.order
+            self._connection, operation, wire_params(params), listening, self.run.order
         )
         self.run.listening(self._value, subscribed)
         return subscribed.subscription()
@@ -610,7 +611,7 @@ class _AsyncHost(Generic[_Id]):
             ListenerFailedError: A listener of the value, or above it, threw.
         """
         listening = self._listening(operation, event, payload, listener)
-        wire = _wire(params)
+        wire = wire_params(params)
         owner = wire.get(param)
 
         def mine(data: object) -> bool:
@@ -684,13 +685,6 @@ class _AsyncHost(Generic[_Id]):
             return listener(opens.build(opened_payload, opened.open(opened_payload)))
 
         return Listening(event, payload, on_opened, failed, ended, opened=opened)
-
-
-def _wire(params: BaseModel) -> dict[str, object]:
-    """`params` as the call sends them."""
-    from goodfetch_collie_client._internal import wire_params
-
-    return wire_params(params)
 
 
 class _SyncHost(Generic[_Id]):

@@ -1,0 +1,44 @@
+{
+  "description": "A global events subscription receives a StreamRedirect without a Run ID.",
+  "steps": [
+    {
+      "expect": {
+        "method": "hello",
+        "params": {
+          "protocol_version": "0.1",
+          "surface": "sdk_python",
+          "needs": "collie",
+          "product_version": "0.0.0",
+          "form": "python",
+          "log_level": "warn"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "protocol_version": "0.1",
+          "product": "collie",
+          "product_version": "0.0.0",
+          "engine_instance": "eng-a"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "events.subscribe",
+        "params": {}
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "redirect": {
+            "owner": "member-b",
+            "url": "ws://127.0.0.1:7901"
+          }
+        }
+      }
+    }
+  ]
+}

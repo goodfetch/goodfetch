@@ -3,7 +3,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, onTestFinished, test, vi } from "vitest";
+import { afterEach, assert, beforeEach, describe, expect, onTestFinished, test, vi } from "vitest";
 import { playedEngine, type PlayedEngine } from "../tests/helpers/played-engine.ts";
 import { startWsPeer } from "../tests/helpers/ws-peer.ts";
 import { ClientConnection } from "./client-connection.ts";
@@ -830,7 +830,6 @@ describe("ClientConnection run_moved timeout preservation and StreamRedirect ove
       method: "events.subscribe",
       params: { run_id: "run-sr-1" },
     });
-    // Emit one event on primary, then send StreamRedirect to target.
     primary.send({
       method: "$/events",
       params: {
@@ -858,12 +857,9 @@ describe("ClientConnection run_moved timeout preservation and StreamRedirect ove
       after: { engine_instance: "0123456789abcdef", position: 7 },
     });
 
-    // Closing the last listener closes the temporary redirected WebSocket.
     sub.close();
-    await new Promise((resolve) => setTimeout(resolve, 40));
-    expect(target.closedCount()).toBeGreaterThanOrEqual(1);
+    await target.waitForDisconnect();
 
-    // Second consecutive StreamRedirect fails explicit events.subscribe stream with RunMovedError.
     targetMode = "second-redirect";
     const explicit = connection.openEventsStream({ run_id: "run-sr-1" }, {});
     const primarySub2 = await nextMethod(primary, "events.subscribe");
@@ -873,8 +869,9 @@ describe("ClientConnection run_moved timeout preservation and StreamRedirect ove
     });
     const loopErr = await failure(explicit.result);
     expect(loopErr).toBeInstanceOf(RunMovedError);
+    expect(target.received.filter((msg) => msg["method"] === "events.subscribe")).toHaveLength(2);
+    await target.waitForDisconnect();
 
-    // Finish run cleanly before close.
     const finishing = run.finish();
     const finishReq = await nextMethod(primary, "run.finish");
     primary.send({
@@ -998,7 +995,6 @@ describe("Run raw handle abort signal forwarding", () => {
   });
 
   test("preserves Client-kept dispatchTimeout remaining wall budget on run_moved and fails closed when expired", async () => {
-    const targetReceived: Record<string, unknown>[] = [];
     let targetMode: "slow-call" | "slow-hello" = "slow-call";
     const target = await startWsPeer(async (msg, send) => {
       if (msg["method"] === "hello") {
@@ -1014,13 +1010,10 @@ describe("Run raw handle abort signal forwarding", () => {
             engine_instance: "eng-target-dispatch",
           },
         });
-        return;
       }
-      if (msg["method"] === "run.start") {
-        targetReceived.push(msg);
-      }
-      // Stall longer than the remaining Client-kept dispatchTimeout budget.
+      // Leave run.start pending until the Client's budget expires.
     });
+    const starts = () => target.received.filter((message) => message["method"] === "run.start");
     onTestFinished(async () => {
       await target.close();
     });
@@ -1036,26 +1029,22 @@ describe("Run raw handle abort signal forwarding", () => {
     });
     await answerGreeting(primary);
     const connection = await opening;
-    onTestFinished(async () => {
-      primary.end();
-      await connection.close().catch(() => undefined);
-    });
+    onTestFinished(() => connection.close());
 
-    // 1) Partially elapsed dispatchTimeout (250 ms; 100 ms on primary) carries
-    //    remaining ~150 ms across redirect without adding `timeout` to wire params.
-    const t0 = Date.now();
+    // The target inherits only what the primary leaves of dispatchTimeout.
     const starting1 = failure(connection.start({ dispatchTimeout: 250 }));
     const req1 = await nextMethod(primary, "run.start");
     await new Promise((resolve) => setTimeout(resolve, 100));
     primary.send(runMovedReply(req1["id"], target.url));
     const err1 = await starting1;
-    expect(err1).toBeInstanceOf(DeadlineExceededError);
-    expect(Date.now() - t0).toBeLessThan(450);
-    expect(targetReceived).toHaveLength(1);
-    expect(targetReceived.map((msg) => paramsOf(msg)["timeout"])).toEqual([undefined]);
+    assert.instanceOf(err1, DeadlineExceededError);
+    expect(err1.limit?.key).toBe("timeout.run");
+    expect(err1.limit?.value).toBeGreaterThan(0);
+    expect(err1.limit?.value).toBeLessThan(200);
+    await target.waitForDisconnect();
+    expect(starts().map((msg) => paramsOf(msg)["timeout"])).toEqual([undefined]);
 
-    // 2) Remaining budget exhausted during redirected `hello` fails closed
-    //    without ever dispatching `run.start` to the target.
+    // Exhausting the budget during hello must leave the target without a second start.
     targetMode = "slow-hello";
     const starting2 = failure(connection.start({ dispatchTimeout: 200 }));
     const req2 = await nextMethod(primary, "run.start");
@@ -1063,6 +1052,9 @@ describe("Run raw handle abort signal forwarding", () => {
     primary.send(runMovedReply(req2["id"], target.url));
     const err2 = await starting2;
     expect(err2).toBeInstanceOf(DeadlineExceededError);
-    expect(targetReceived).toHaveLength(1);
+    expect(err2).toMatchObject({ details: { waited_for: "hello" } });
+    await target.waitForDisconnect();
+    expect(target.received.filter((msg) => msg["method"] === "hello")).toHaveLength(2);
+    expect(starts()).toHaveLength(1);
   });
 });

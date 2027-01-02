@@ -66,6 +66,7 @@ pub use backend::{
 pub use cached::over as cached_transport;
 pub use chain::{
     FollowRuntime, Following, Gating, HopGate, Redirected, Skip, Stop, Unfollowed, follow,
+    follow_robots_txt,
 };
 #[doc(hidden)]
 pub use charset::fuzz_prescan;

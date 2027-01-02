@@ -65,6 +65,25 @@ pub(crate) use values::{WidenedSourceDomains, by_entry, widened_source_domains};
 
 use crate::tasks::TaskOwner;
 
+/// The shared settings of the engine's kept SQLite connections. Standalone
+/// stores use the catalog's busy waits instead (ADRs 0059 and 0060).
+#[derive(Clone)]
+pub(crate) struct StoreConnections {
+    pub(crate) vfs: Option<String>,
+    pub(crate) owner: Arc<TaskOwner>,
+    pub(crate) settings: Option<Settings>,
+}
+
+impl StoreConnections {
+    pub(crate) fn standalone(vfs: Option<String>, owner: Arc<TaskOwner>) -> Self {
+        Self {
+            vfs,
+            owner,
+            settings: None,
+        }
+    }
+}
+
 /// The engine's settings: where its machine's layers are, and the Product
 /// whose keys it applies.
 #[derive(Clone)]
@@ -555,6 +574,12 @@ impl Settings {
             .map_or_else(crate::waits::Waits::catalog_defaults, |machine| {
                 machine.waits()
             })
+    }
+
+    /// Stores can also open standalone. Read the current snapshot at each
+    /// open so a refresh takes effect without reading a file (ADR 0059).
+    pub(crate) fn waits_or_default(settings: Option<&Self>) -> crate::waits::Waits {
+        settings.map_or_else(crate::waits::Waits::catalog_defaults, Self::waits_now)
     }
 
     /// Derived wait durations from the engine's settings snapshot, loading the

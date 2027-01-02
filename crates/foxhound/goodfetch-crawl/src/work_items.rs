@@ -41,7 +41,7 @@ use goodfetch_frontier::trap_links;
 use goodfetch_frontier::{LANE_FIRST_VISIT, LANE_SOURCE, ParsedUrl, sitemap, syndication};
 use goodfetch_protocol::foxhound::block::BlockCause;
 use goodfetch_protocol::foxhound::crawl::CrawlRequest;
-use goodfetch_protocol::foxhound::frontier::{HttpBody, HttpMethod};
+use goodfetch_protocol::foxhound::frontier::HttpBody;
 use goodfetch_protocol::foxhound::outcomes::{
     AttemptError, CrawlRequestOutcome, DatasetRecords, Ending, NotAddedAtCommit, NothingCommitted,
     OutcomeKind, OutcomeRequest, SkipReason,
@@ -55,6 +55,8 @@ use goodfetch_protocol::page::read::{TransformProvenance, UnreadField};
 use goodfetch_protocol::page::request::SecretHeader;
 use rusqlite::{Connection, OptionalExtension as _};
 use serde_json::{Map, Value};
+
+use crate::work_item_row;
 
 mod admission;
 mod handoff;
@@ -700,42 +702,6 @@ fn parse_u64(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<u64> {
     Ok(u64::try_from(row.get::<_, i64>(column)?).unwrap_or(0))
 }
 
-/// Decodes a JSON `TEXT` column into `T`, reporting decode errors as SQL conversion failures.
-fn decode_sql_json<T: serde::de::DeserializeOwned>(
-    column: usize,
-    json: &str,
-) -> rusqlite::Result<T> {
-    serde_json::from_str(json).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(
-            column,
-            rusqlite::types::Type::Text,
-            Box::new(error),
-        )
-    })
-}
-
-/// Decodes a nullable JSON `TEXT` column into `T`, defaulting when `NULL`.
-fn decode_optional_sql_json<T: serde::de::DeserializeOwned + Default>(
-    row: &rusqlite::Row<'_>,
-    column: usize,
-) -> rusqlite::Result<T> {
-    row.get::<_, Option<String>>(column)?
-        .map(|json| decode_sql_json(column, &json))
-        .transpose()
-        .map(Option::unwrap_or_default)
-}
-
-/// Parses an HTTP method column, reporting invalid methods as SQL conversion failures.
-fn parse_http_method(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<HttpMethod> {
-    HttpMethod::parse(&row.get::<_, String>(column)?).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(
-            column,
-            rusqlite::types::Type::Text,
-            Box::new(error),
-        )
-    })
-}
-
 /// Each revisit work item of `ids` whose status is ended (`succeeded`,
 /// `failed`, `unchanged`), in that order, as its next revisit lease takes it:
 /// attempts and lease epoch one up, `tries = 1`, `is_revisit = true`, with its
@@ -877,8 +843,8 @@ fn parse_leased_row(row: &rusqlite::Row<'_>, source: LeaseUrl<'_>) -> rusqlite::
             label: row.get(2)?,
             payload: None,
             depth: row.get(15)?,
-            method: parse_http_method(row, 9)?,
-            headers: decode_optional_sql_json(row, 12)?,
+            method: work_item_row::http_method(row, 9)?,
+            headers: work_item_row::optional_json(row, 12)?,
             body: row.get::<_, Option<Vec<u8>>>(10)?.map(HttpBody::new),
         },
         url,
@@ -901,7 +867,7 @@ fn parse_leased_row(row: &rusqlite::Row<'_>, source: LeaseUrl<'_>) -> rusqlite::
         initial_interval_ms: row
             .get::<_, Option<i64>>(13)?
             .and_then(|v| u64::try_from(v).ok()),
-        secret_headers: decode_optional_sql_json(row, 14)?,
+        secret_headers: work_item_row::optional_json(row, 14)?,
     })
 }
 
@@ -2092,7 +2058,7 @@ fn latest_outcome(
         )
         .and_then(|mut cached| cached.query_row([id], |row| row.get(0)).optional())?;
     outcome
-        .map(|outcome| decode_sql_json(0, &outcome))
+        .map(|outcome| work_item_row::json(0, &outcome))
         .transpose()
 }
 

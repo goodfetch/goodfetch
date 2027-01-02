@@ -1,0 +1,46 @@
+{
+  "description": "A Run-scoped events subscription receives a StreamRedirect to another member.",
+  "steps": [
+    {
+      "expect": {
+        "method": "hello",
+        "params": {
+          "protocol_version": "0.1",
+          "surface": "sdk_python",
+          "needs": "collie",
+          "product_version": "0.0.0",
+          "form": "python",
+          "log_level": "warn"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "protocol_version": "0.1",
+          "product": "collie",
+          "product_version": "0.0.0",
+          "engine_instance": "eng-a"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "events.subscribe",
+        "params": {
+          "run_id": "run-sr-1"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "redirect": {
+            "owner": "member-b",
+            "url": "ws://127.0.0.1:7901"
+          }
+        }
+      }
+    }
+  ]
+}

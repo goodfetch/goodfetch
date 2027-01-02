@@ -214,87 +214,13 @@ impl PeerServicesView for PeerHost {
 /// Engine services shared with the peer listener: production always carries a
 /// complete typed [`PeerHost`].
 #[derive(Clone)]
-pub(super) struct PeerServices(pub(super) Arc<dyn PeerServicesView>);
+pub(super) struct PeerServices(Arc<dyn PeerServicesView>);
 
-impl PeerServices {
-    pub(super) fn engine(&self) -> Option<&EngineContext> {
-        self.0.engine()
-    }
+impl std::ops::Deref for PeerServices {
+    type Target = dyn PeerServicesView;
 
-    pub(super) fn audit(&self) -> Option<&AuditLog> {
-        self.0.audit()
-    }
-
-    pub(super) fn settings(&self) -> Option<&Settings> {
-        self.0.settings()
-    }
-
-    pub(super) fn run_index(&self) -> Option<&RunIndex> {
-        self.0.run_index()
-    }
-
-    pub(super) fn refusals(&self) -> Option<Refusals> {
-        self.0.refusals()
-    }
-
-    pub(super) fn control_stores(&self) -> &Arc<ControlStateRegistry> {
-        self.0.control_stores()
-    }
-
-    pub(super) fn ledger(&self) -> Option<&Ledger> {
-        self.0.ledger()
-    }
-
-    pub(super) fn response_cache(&self) -> Option<&ResponseCache> {
-        self.0.response_cache()
-    }
-
-    pub(super) fn events(&self) -> Option<&Events> {
-        self.0.events()
-    }
-
-    pub(super) fn metrics(&self) -> Option<&Metrics> {
-        self.0.metrics()
-    }
-
-    pub(super) fn home(&self) -> Option<&Home> {
-        self.0.home()
-    }
-
-    pub(super) fn owner(&self) -> Option<&Arc<TaskOwner>> {
-        self.0.owner()
-    }
-
-    pub(super) fn governor(&self) -> Option<&Governor> {
-        self.0.governor()
-    }
-
-    pub(super) fn runs(&self) -> Option<&Runs> {
-        self.0.runs()
-    }
-
-    pub(super) fn live_view(&self) -> Option<&LiveView> {
-        self.0.live_view()
-    }
-
-    pub(super) fn local_dispatcher(&self) -> Option<&Arc<dyn LocalDispatcher>> {
-        self.0.local_dispatcher()
-    }
-
-    pub(super) fn sigterm_is_removal(&self) -> bool {
-        self.0.sigterm_is_removal()
-    }
-
-    pub(super) fn peer_extensions(
-        &self,
-    ) -> &Arc<BTreeMap<&'static str, Arc<dyn PeerExtensionHandler>>> {
-        self.0.peer_extensions()
-    }
-
-    pub(super) fn group_membership_hooks(
-        &self,
-    ) -> &Arc<[Arc<dyn crate::engine_context::GroupMembershipHook>]> {
-        self.0.group_membership_hooks()
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref()
     }
 }
 

@@ -191,6 +191,37 @@ fn rejection_numbers_advance_independently_after_full_purge() {
 }
 
 #[test]
+fn allocation_respects_rows_and_sink_acknowledgements_ahead_of_the_saved_counters() {
+    let env = TestEnv::in_memory();
+    let datasets = test_datasets();
+    let conn = open_db(&env.folder().join("stale.sqlite"), &datasets);
+    let at = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    commit_value(&conn, &datasets, "alpha", &json!({ "v": 1 }), at);
+    acknowledge_sink(&conn, "alpha", "sink", 9).unwrap();
+    commit_value(&conn, &datasets, "alpha", &json!({ "v": 2 }), at);
+    commit_rejected(&conn, &datasets, "alpha", &[json!({ "bad": 1 })], at);
+
+    conn.execute(
+        "UPDATE dataset_sequences SET last_record_number = 1, last_rejected_number = 0
+         WHERE dataset = 'alpha'",
+        [],
+    )
+    .unwrap();
+    commit_value(&conn, &datasets, "alpha", &json!({ "v": 3 }), at);
+    commit_rejected(&conn, &datasets, "alpha", &[json!({ "bad": 2 })], at);
+
+    assert_eq!(record_numbers(&conn, "alpha"), [1, 10, 11]);
+    let page = crate::rejections::page(&conn, "alpha", 0, None, |_, _| Ok(None)).unwrap();
+    assert_eq!(
+        page.records
+            .iter()
+            .map(|row| row.number)
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+}
+
+#[test]
 fn continuous_pruning_requires_age_and_all_sinks_and_preserves_sequence() {
     let env = TestEnv::in_memory();
     let file = env.folder().join("seq_continuous.sqlite");

@@ -13,13 +13,15 @@
 //! the flat declarations of the keys whose areas have no module yet, which
 //! leave as those modules arrive.
 
+use std::time::Duration;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::catalog::{
     Authority, Entries, ErrorCodeDefinition, ErrorGroup, Operation, OperationClass, OperationKind,
-    Product, ProtocolVersion, Reach, Setting, Stability, ValueKind, schema_of,
+    Product, ProtocolVersion, Reach, Setting, Stability, ValueKind, schema_of, wire_millis,
 };
 
 mod deployment;
@@ -1250,12 +1252,19 @@ pub const TIMEOUT_CONNECT: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
+/// The `timeout.close` default used by clients for each close (ADR 0078).
+pub const TIMEOUT_CLOSE_DEFAULT: Duration = Duration::from_secs(30);
+
+fn close_timeout_default() -> Value {
+    Value::from(wire_millis(TIMEOUT_CLOSE_DEFAULT))
+}
+
 /// `timeout.close` (ADRs 0080 and 0083).
 pub const TIMEOUT_CLOSE: Setting = Setting {
     name: "timeout.close",
     description: "How long each phase of a Run's stop may wait: how long `run.stop` or a scope's close waits for the Run's next safe point before failing with `deadline_exceeded` (the Run still stopping there), and how long that safe point then waits for each running Effect body's `effect.close` before cutting the body short (in a drain, no later than half of `daemon.drain_grace` from the drain's start): 30 s.",
     kind: ValueKind::Duration,
-    default: thirty_seconds,
+    default: close_timeout_default,
     clearable: false,
     authority: Authority::Every,
     weakens: None,

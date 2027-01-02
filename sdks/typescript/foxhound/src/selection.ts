@@ -4,8 +4,6 @@ import {
   BaseSelection,
   cloneCredentials,
   cloneEffectApprovals,
-  dispatchSelectionEntry,
-  runSelectionWithConcurrency,
   type IsolatedSelectionFields,
   type StartEntryOutcome,
 } from "@goodfetch/collie-client/runtime";
@@ -116,7 +114,7 @@ function isolateCrawlSpec(spec: SelectedCrawlSpec): IsolatedCrawlSpec {
  */
 export class CrawlSelection extends BaseSelection<SelectedCrawlSpec, IsolatedCrawlSpec> {
   constructor() {
-    super(isolateCrawlSpec, isolateCrawlSpec);
+    super(isolateCrawlSpec);
   }
 
   /**
@@ -129,46 +127,30 @@ export class CrawlSelection extends BaseSelection<SelectedCrawlSpec, IsolatedCra
     foxhound: Foxhound,
     options: StartCrawlSelectionOptions = {},
   ): Promise<readonly StartCrawlOutcome[]> {
-    this.verifyReview(review);
-    return runSelectionWithConcurrency(
-      review.planned,
-      options.maxConcurrency,
-      options.signal,
-      (planned): StartCrawlOutcome => ({
-        kind: "unsent",
-        position: planned.position,
+    return this.startReviewed(review, options, (planned, dispatch) => {
+      const base = {
+        seeds: planned.spec.seeds,
         runId: planned.runId,
-        reason: { kind: "cancelled" },
-      }),
-      (planned) =>
-        dispatchSelectionEntry(planned, options, (onDispatch) => {
-          const base = {
-            seeds: planned.spec.seeds,
-            runId: planned.runId,
-            checkpoint: planned.spec.checkpoint,
-            tags: planned.spec.tags,
-            limits: planned.spec.limits,
-            settings: planned.spec.settings,
-            recording: planned.spec.recording,
-            timeout: planned.spec.timeout,
-            signal: options.signal,
-            resend: false,
-            dispatchTimeout: options.dispatchTimeout,
-            onDispatch,
-          };
-          if (planned.spec.crawl instanceof Crawl) {
-            const crawlOptions: StartCrawlOptions = {
-              ...base,
-              workers: planned.spec.workers,
-            };
-            return foxhound.startCrawl(planned.spec.crawl, crawlOptions);
-          }
-          const codeFreeOptions: StartCodeFreeCrawlOptions = {
-            ...base,
-            detached: planned.spec.detached,
-          };
-          return foxhound.startCrawl(planned.spec.crawl, codeFreeOptions);
-        }),
-    );
+        checkpoint: planned.spec.checkpoint,
+        tags: planned.spec.tags,
+        limits: planned.spec.limits,
+        settings: planned.spec.settings,
+        recording: planned.spec.recording,
+        timeout: planned.spec.timeout,
+        ...dispatch,
+      };
+      if (planned.spec.crawl instanceof Crawl) {
+        const crawlOptions: StartCrawlOptions = {
+          ...base,
+          workers: planned.spec.workers,
+        };
+        return foxhound.startCrawl(planned.spec.crawl, crawlOptions);
+      }
+      const codeFreeOptions: StartCodeFreeCrawlOptions = {
+        ...base,
+        detached: planned.spec.detached,
+      };
+      return foxhound.startCrawl(planned.spec.crawl, codeFreeOptions);
+    });
   }
 }

@@ -53,7 +53,7 @@ use goodfetch_protocol::connection::{
 use goodfetch_protocol::executables::{ExecutableKind, InstalledExecutable};
 use goodfetch_protocol::settings::{
     BROWSERS_PATH_VARIABLE, DEPLOYMENT_PREFIX, DEPLOYMENT_VARIABLES, HOME_VARIABLE,
-    SettingInvalidDetails, SettingUnknownDetails, TIMEOUT_CLOSE,
+    SettingInvalidDetails, SettingUnknownDetails, TIMEOUT_CLOSE_DEFAULT,
 };
 use goodfetch_protocol::usage::{self, LimitUsage, USAGE_SET, UsageSetParams};
 use tokio::runtime::{Handle, Runtime};
@@ -574,7 +574,7 @@ impl ProductConnection {
         // executor (ADR 0081).
         let bounded = {
             let _entered = self.handle.enter();
-            tokio::time::timeout(close_timeout(), closing)
+            tokio::time::timeout(TIMEOUT_CLOSE_DEFAULT, closing)
         };
         bounded.await.unwrap_or_else(|_| Err(Error::timed_out()))
     }
@@ -1348,14 +1348,6 @@ fn record(product: Product, home: &Home, clock: Clock) -> std::io::Result<()> {
         copy: None,
         last_seen: clock.wall(),
     })
-}
-
-/// How long a close waits: `timeout.close`'s default (ADR 0078).
-fn close_timeout() -> Duration {
-    let millis = (TIMEOUT_CLOSE.default)()
-        .as_u64()
-        .expect("invariant: `timeout.close` defaults to a duration in milliseconds");
-    Duration::from_millis(millis)
 }
 
 mod project;
